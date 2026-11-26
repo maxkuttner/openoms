@@ -66,6 +66,9 @@ pub trait FeedHealth: Send + Sync {
     /// How often a live session hears from the venue at the least (its
     /// keepalive cadence); a session silent for twice this is stale.
     fn on_heartbeat_every(&self, _secs: u64) {}
+    /// The session is up but its upstream is not (a broker's gateway lost its
+    /// own connection): not live until `on_connected` again, with `reason` shown.
+    fn on_reconnecting(&self, _reason: &str) {}
 }
 
 /// A [`FeedHealth`] that reports nowhere — for tests and for hosts that don't

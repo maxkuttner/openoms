@@ -405,12 +405,26 @@ pub struct IbapiClient {
     pump: tokio::task::JoinHandle<()>,
 }
 
+/// Messages per second the OMS sends to IB Gateway, across all its clients.
+/// IBKR allows 50 per gateway (shared with TWS and other API clients) and
+/// rejects the excess with error 100; a line rebuild alone is up to 90
+/// `reqMktData` plus their cancels, on the session that carries orders.
+pub const MESSAGES_PER_SECOND: u32 = 40;
+
+/// The one budget every connection shares (clones share it): a request over
+/// it waits, never fails.
+fn rate_limiter() -> ibapi::RateLimiter {
+    static LIMITER: std::sync::OnceLock<ibapi::RateLimiter> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| ibapi::RateLimiter::per_second(MESSAGES_PER_SECOND)).clone()
+}
+
 impl IbapiClient {
-    /// Connects to IB Gateway at `addr` (`host:port`) as `client_id` and asks
-    /// for delayed (type 3) market data. As the master client id 0 it also binds
+    /// Connects to IB Gateway at `addr` (`host:port`) as `client_id`, paced
+    /// by the shared [`MESSAGES_PER_SECOND`] budget, and asks for delayed
+    /// (type 3) market data. As the master client id 0 it also binds
     /// orders entered in TWS (`reqAutoOpenOrders(true)`), so they stream too.
     pub async fn connect(addr: &str, client_id: i32) -> Result<Self, TwsError> {
-        let client = Client::connect(addr, client_id).await?;
+        let client = Client::builder().address(addr).client_id(client_id).rate_limiter(rate_limiter()).connect().await?;
         client.switch_market_data_type(MarketDataType::Delayed).await?;
         let client = Arc::new(client);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
@@ -1259,6 +1273,11 @@ mod tests {
         assert!(to_tws_ticks(&price(T::High, 11.0)).is_empty());
         assert_eq!(to_tws_ticks(&TickTypes::MarketDataType(MarketDataType::Delayed)), vec![TwsTick::DataType { delayed: true }]);
         assert_eq!(to_tws_ticks(&TickTypes::MarketDataType(MarketDataType::Realtime)), vec![TwsTick::DataType { delayed: false }]);
+    }
+
+    #[test]
+    fn the_message_budget_is_under_ibkrs_limit() {
+        assert!(MESSAGES_PER_SECOND < 50, "IBKR rejects past 50 messages a second");
     }
 
     #[test]

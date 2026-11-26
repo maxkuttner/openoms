@@ -23,7 +23,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::client::{SecType, TickField, TwsClient, TwsError, TwsEvent, TwsTick, LINE_REFUSALS};
+use super::client::{SecType, TickField, TwsClient, TwsError, TwsEvent, TwsTick};
 use super::exchanges;
 use crate::md::closes::{CloseKind, CloseSource};
 
@@ -36,6 +36,8 @@ pub const STREAM_CODE: &str = "ibkr-tws-quotes";
 /// Simultaneous market-data lines the OMS takes. IBKR grants 100 by default
 /// (more with commissions or booster packs); the rest stay free for TWS itself.
 pub const IBKR_MAX_LINES: usize = 90;
+/// The stream-health reason while IB Gateway has lost IBKR (1100).
+pub const GATEWAY_LOST: &str = "IB Gateway lost its connection to IBKR";
 /// Why a held listing has no IBKR line.
 pub const LINE_LIMIT_REASON: &str = "IBKR line limit";
 /// IBKR's historical-data pacing: at most this many requests per window …
@@ -337,6 +339,8 @@ impl LiveQuoteFeed for IbkrQuotes {
         let mut refused: BTreeSet<i64> = BTreeSet::new();
         let mut adds_open = true;
         let mut events_open = true;
+        // IB Gateway reported (1100) it lost IBKR and has not said it is back.
+        let mut lost = false;
         let mut check = tokio::time::interval(CONNECTED_CHECK);
         loop {
             tokio::select! {
@@ -344,8 +348,14 @@ impl LiveQuoteFeed for IbkrQuotes {
                     Some(adds) => {
                         // At the cap, lines of listings no longer held may be
                         // what blocks this one (lines are never dropped
-                        // mid-session): rebuild from what is held now.
-                        if self.open(client.as_ref(), adds, &mut open, &mut streams).await? {
+                        // mid-session): then rebuild from what is held now.
+                        // `Listings` holds the held listings only (the core
+                        // re-reads it for the held set before telling it), so
+                        // an open line it no longer knows is no longer held.
+                        // With everything still held, the new one stays refused.
+                        if self.open(client.as_ref(), adds, &mut open, &mut streams).await?
+                            && open.iter().any(|id| !matches!(self.listings.get(*id), Lookup::Known(_)))
+                        {
                             info!("IBKR quotes: line limit reached; rebuilding lines from the held set");
                             return Ok(());
                         }
@@ -357,18 +367,24 @@ impl LiveQuoteFeed for IbkrQuotes {
                     // The end-of-stream marker after a refusal already handled.
                     None if refused.contains(&id) => {}
                     None => return Err(ProviderError::Request(format!("IBKR ended the line of instrument {id}; resubscribing"))),
-                    Some(TwsTick::Ended { code: Some(code), message }) if LINE_REFUSALS.contains(&code) => {
+                    // Any coded error bound to the line (354, 10197, 101 max
+                    // tickers, 100 message rate, …) refuses that line only;
+                    // ending the session would bring the same error back on
+                    // every line, forever.
+                    Some(TwsTick::Ended { code: Some(code), message }) => {
                         warn!(instrument = id, code, %message, "IBKR quotes: IBKR refused this line");
                         open.remove(&id);
                         state.remove(&id);
                         refused.insert(id);
                         self.lines.refuse(id, refusal_reason(code, &message));
                     }
-                    Some(TwsTick::Ended { code, message }) => {
-                        return Err(ProviderError::Request(format!("IBKR ended the line of instrument {id} ({code:?}: {message}); resubscribing")));
+                    Some(TwsTick::Ended { code: None, message }) => {
+                        return Err(ProviderError::Request(format!("IBKR ended the line of instrument {id} ({message}); resubscribing")));
                     }
                     Some(tick) => {
-                        health.on_check();
+                        if !lost {
+                            health.on_check();
+                        }
                         let line = state.entry(id).or_default();
                         if !line.apply(tick) {
                             continue;
@@ -387,6 +403,16 @@ impl LiveQuoteFeed for IbkrQuotes {
                     Ok(TwsEvent::Error { order_id: None, code: 1101, .. }) => {
                         return Err(ProviderError::Request("IBKR reconnected and dropped market data (1101); resubscribing".into()));
                     }
+                    // IB Gateway lost IBKR: lines are silent until it is back.
+                    Ok(TwsEvent::Error { order_id: None, code: 1100, .. }) => {
+                        lost = true;
+                        health.on_reconnecting(GATEWAY_LOST);
+                    }
+                    // Back with data kept: the lines carry on.
+                    Ok(TwsEvent::Error { order_id: None, code: 1102, .. }) if lost => {
+                        lost = false;
+                        health.on_connected();
+                    }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => events_open = false,
                 },
@@ -394,7 +420,9 @@ impl LiveQuoteFeed for IbkrQuotes {
                     if !client.connected() {
                         return Err(ProviderError::Request("IBKR gateway disconnected".into()));
                     }
-                    health.on_check();
+                    if !lost {
+                        health.on_check();
+                    }
                 }
             }
         }
@@ -558,7 +586,13 @@ mod tests {
     }
 
     fn run_held(feed: Arc<IbkrQuotes>, held: Vec<InstrumentRef>) -> (crate::md::MdHandle, mpsc::Receiver<Quote>) {
+        let (md, quotes, _) = run_watched(feed, held);
+        (md, quotes)
+    }
+
+    fn run_watched(feed: Arc<IbkrQuotes>, held: Vec<InstrumentRef>) -> (crate::md::MdHandle, mpsc::Receiver<Quote>, StreamHealthRegistry) {
         let health = StreamHealthRegistry::new();
+        let registry = health.clone();
         let (md, quotes) = MarketDataGateway::new(health.clone());
         let handle = md.handle();
         handle.subscribe("held", held);
@@ -570,7 +604,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
-        (handle, quotes)
+        (handle, quotes, registry)
     }
 
     fn opened(fake: &FakeTws, con_id: i64) -> usize {
@@ -633,14 +667,58 @@ mod tests {
     #[tokio::test]
     async fn released_listings_free_their_lines() {
         let n = IBKR_MAX_LINES as i64;
-        let (fake, feed, _) = rig((1..=n + 1).map(|id| (id, stk(1000 + id))).collect());
+        let (fake, feed, dir) = rig((1..=n).map(|id| (id, stk(1000 + id))).collect());
         let (md, _quotes) = run_held(feed.clone(), (1..=n).map(|id| inst(id, "S", "SPOT", "XNYS")).collect());
         lines_open(&fake, IBKR_MAX_LINES).await;
+        // As the core does: listings are re-read for the held set before it is told.
+        dir.replace((11..=n + 1).map(|id| (id, stk(1000 + id))).collect());
         md.unsubscribe("held", &(1..=10).collect::<Vec<_>>());
         md.subscribe("held", vec![inst(n + 1, "S", "SPOT", "XNYS")]);
         until("the new listing has a line", || opened(&fake, 1000 + n + 1) == 1).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(feed.unsubscribed_reason(n + 1), None);
+    }
+
+    #[tokio::test]
+    async fn at_the_cap_with_everything_still_held_a_new_listing_is_refused_without_a_rebuild() {
+        let n = IBKR_MAX_LINES as i64;
+        let (fake, feed, _) = rig((1..=n + 1).map(|id| (id, stk(1000 + id))).collect());
+        let (md, _quotes) = run_held(feed.clone(), (1..=n).map(|id| inst(id, "S", "SPOT", "XNYS")).collect());
+        lines_open(&fake, IBKR_MAX_LINES).await;
+        md.subscribe("held", vec![inst(n + 1, "S", "SPOT", "XNYS")]);
+        until("refused", || feed.unsubscribed_reason(n + 1).is_some()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(feed.unsubscribed_reason(n + 1).as_deref(), Some("IBKR line limit"));
+        assert_eq!(fake.subscribed.lock().unwrap().len(), IBKR_MAX_LINES, "no line dropped and reopened");
+    }
+
+    #[tokio::test]
+    async fn any_coded_line_error_refuses_only_that_line() {
+        let (fake, feed, _) = rig(vec![(1, stk(AAPL)), (2, fut(ESZ6))]);
+        let mut quotes = run_on_gateway(feed.clone(), vec![inst(1, "AAPL", "SPOT", "XNAS"), inst(2, "ESZ6", "FUTURE", "XCME")]);
+        lines_open(&fake, 2).await;
+        fake.tick(ESZ6, TwsTick::Ended { code: Some(101), message: "Max number of tickers has been reached".into() });
+        until("reported", || feed.unsubscribed_reason(2).is_some()).await;
+        assert!(feed.unsubscribed_reason(2).unwrap().contains("101"));
+        fake.tick(AAPL, val(TickField::Bid, 189.5));
+        fake.tick(AAPL, val(TickField::Ask, 189.52));
+        assert_eq!(next(&mut quotes).await.instrument_id, 1, "the other lines keep streaming");
+        assert_eq!(opened(&fake, AAPL), 1, "no resubscribe");
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_lost_ibkr_is_not_reported_live() {
+        use crate::stream_health::StreamState;
+        let (fake, feed, _) = rig(vec![(1, stk(AAPL))]);
+        let (_md, _quotes, health) = run_watched(feed, vec![inst(1, "AAPL", "SPOT", "XNAS")]);
+        lines_open(&fake, 1).await;
+        until("live", || health.snapshot()[0].state == StreamState::Live).await;
+        let _ = fake.events_tx.send(TwsEvent::Error { order_id: None, code: 1100, message: "Connectivity between IB and TWS has been lost".into() });
+        until("not live", || health.snapshot()[0].state != StreamState::Live).await;
+        assert_eq!(health.snapshot()[0].last_error.as_deref(), Some("IB Gateway lost its connection to IBKR"));
+        let _ = fake.events_tx.send(TwsEvent::Error { order_id: None, code: 1102, message: "restored, data maintained".into() });
+        until("live again", || health.snapshot()[0].state == StreamState::Live).await;
+        assert_eq!(opened(&fake, AAPL), 1, "1102 keeps the lines");
     }
 
     #[test]

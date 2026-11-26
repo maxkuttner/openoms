@@ -323,6 +323,10 @@ impl dataprovider::FeedHealth for StreamHandle {
     fn on_heartbeat_every(&self, secs: u64) {
         self.set_heartbeat_secs(secs);
     }
+
+    fn on_reconnecting(&self, reason: &str) {
+        self.set_connecting_because(reason);
+    }
 }
 
 #[cfg(test)]
