@@ -22,12 +22,14 @@
 //! granularity. This is cross-vendor, at seconds, between genuinely different books
 //! — Binance and Bybit quote the same pair but are not the same market.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use dataprovider::Quote;
+use gateway::md::products::products;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -88,6 +90,8 @@ pub async fn run(
 ) {
     let mut venues: HashMap<i64, String> = HashMap::new();
     let mut active: HashMap<i64, Active> = HashMap::new();
+    let mut seeded: HashSet<String> = HashSet::new();
+    let mut seen_policy = policy.current();
     let mut count: u64 = 0;
 
     info!("mark router: started");
@@ -109,7 +113,26 @@ pub async fn run(
             continue;
         };
 
-        if route(&policy.current(), &venue, &mut active, &marks, &bus, &q) {
+        // A listing created after boot on a new venue has no venue_source rows yet.
+        ensure_seeded(&policy, &venue, &mut seeded, |v| {
+            let pool = pool.clone();
+            async move {
+                if let Err(e) = crate::venue_sources::seed(&pool, &[v]).await {
+                    warn!(error = %e, "mark router: could not seed venue sources");
+                    return None;
+                }
+                VenuePolicy::load(&pool).await.ok()
+            }
+        })
+        .await;
+
+        let current = policy.current();
+        if !Arc::ptr_eq(&current, &seen_policy) {
+            sweep(&current, &venues, &mut active, &marks);
+            seen_policy = current.clone();
+        }
+
+        if route(&current, &venue, &mut active, &marks, &bus, &q) {
             count += 1;
             if count % 10_000 == 0 {
                 debug!(quotes = count, "mark router: throughput");
@@ -118,6 +141,50 @@ pub async fn run(
     }
 
     info!(quotes = count, "mark router: all feeds closed, stopping");
+}
+
+/// First quote for a venue with no policy rows that some product covers: seed its
+/// default rows and swap the reloaded policy in. Attempted at most once per venue
+/// per process. `seed_and_load` seeds the venue and returns the reloaded policy.
+async fn ensure_seeded<F, Fut>(
+    policy: &PolicyHandle,
+    venue: &str,
+    seeded: &mut HashSet<String>,
+    seed_and_load: F,
+) where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Option<VenuePolicy>>,
+{
+    if !policy.current().order(venue).is_empty()
+        || !products().iter().any(|p| (p.covers)(venue))
+        || !seeded.insert(venue.to_string())
+    {
+        return;
+    }
+    info!(venue, "mark router: venue has no source policy, seeding defaults");
+    if let Some(p) = seed_and_load(venue.to_string()).await {
+        policy.set(p);
+    }
+}
+
+/// After a policy change, remove every mark (and ownership record) whose source no
+/// longer ranks for its listing's venue, so a disabled product's frozen price
+/// cannot keep valuing positions.
+fn sweep(
+    policy: &VenuePolicy,
+    venues: &HashMap<i64, String>,
+    active: &mut HashMap<i64, Active>,
+    marks: &MarkStore,
+) {
+    let ranks = |id: i64, source: &str| match venues.get(&id) {
+        Some(v) => policy.rank(v, source).is_some(),
+        None => false,
+    };
+    active.retain(|id, a| ranks(*id, a.source));
+    let gone = marks.retain(|id, m| ranks(id, m.source));
+    if !gone.is_empty() {
+        info!(removed = gone.len(), "mark router: policy changed, cleared marks of products no longer serving their venue");
+    }
 }
 
 /// Rank `q` by its listing's venue and, if accepted, set the mark. A product with
@@ -297,7 +364,7 @@ mod tests {
         assert!(!routed("BINANCE", &mut a, &marks, &quote("BYBIT", t(0))));
         assert!(marks.get(1).is_none());
         assert!(routed("BINANCE", &mut a, &marks, &quote("BINANCE", t(1))));
-        assert_eq!(marks.get(1).unwrap().source, "BINANCE");
+        assert_eq!(marks.get_any(1).unwrap().source, "BINANCE");
     }
 
     #[test]
@@ -306,7 +373,7 @@ mod tests {
         assert!(routed("XCME", &mut a, &marks, &quote("IBKR_TWS", t(0))));
         assert!(!routed("XCME", &mut a, &marks, &quote("DATABENTO", t(5))));
         assert!(routed("XCME", &mut a, &marks, &quote("DATABENTO", t(STALE_AFTER_SECS))));
-        assert_eq!(marks.get(1).unwrap().source, "DATABENTO");
+        assert_eq!(marks.get_any(1).unwrap().source, "DATABENTO");
         // Primary returns and preempts at once.
         assert!(routed("XCME", &mut a, &marks, &quote("IBKR_TWS", t(STALE_AFTER_SECS + 1))));
     }
@@ -328,9 +395,9 @@ mod tests {
         q.delayed = true;
         assert!(is_quote_usable(&q));
         assert!(routed("BINANCE", &mut a, &marks, &q));
-        let m = marks.get(1).unwrap();
+        let m = marks.get_any(1).unwrap();
         assert_eq!((m.bid, m.ask, m.last, m.delayed), (0.0, 0.0, Some(42.5), true));
-        assert_eq!(m.mid(), 42.5);
+        assert!(!m.is_two_sided());
     }
 
     fn t(secs: i64) -> DateTime<Utc> {
@@ -423,5 +490,36 @@ mod tests {
     #[test]
     fn negative_price_is_rejected() {
         assert!(!is_usable(-1.0, 2.0));
+    }
+
+    #[test]
+    fn disabling_the_only_product_clears_its_mark() {
+        let (mut a, marks) = (HashMap::new(), MarkStore::new());
+        assert!(routed("BINANCE", &mut a, &marks, &quote("BINANCE", t(0))));
+        let venues = HashMap::from([(1_i64, "BINANCE".to_string())]);
+        sweep(&policy(), &venues, &mut a, &marks);
+        assert!(marks.get(1).is_some(), "still enabled: kept");
+        let off = VenuePolicy::from_rows(&[("BINANCE", "BINANCE", 0, false)]);
+        sweep(&off, &venues, &mut a, &marks);
+        assert!(marks.get_any(1).is_none());
+        assert!(a.is_empty());
+    }
+
+    #[tokio::test]
+    async fn first_quote_for_an_unseeded_covered_venue_seeds_once_then_is_marked() {
+        let handle = PolicyHandle::new();
+        let mut seeded = HashSet::new();
+        let (mut a, marks) = (HashMap::new(), MarkStore::new());
+        let q = quote("BINANCE", t(0));
+        assert!(!route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q));
+
+        ensure_seeded(&handle, "BINANCE", &mut seeded, |_| async { Some(policy()) }).await;
+        assert!(route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q));
+
+        // Not attempted again, even if the policy is empty again.
+        handle.set(VenuePolicy::default());
+        ensure_seeded(&handle, "BINANCE", &mut seeded, |_| async { panic!("seeded twice") }).await;
+        // A venue no product covers is never seeded.
+        ensure_seeded(&handle, "NOWHERE", &mut seeded, |_| async { panic!("uncovered") }).await;
     }
 }
