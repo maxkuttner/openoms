@@ -2,7 +2,7 @@
 //! instrument, fetched through the venue's product order after the session
 //! ends, and backfilled when an instrument is first held.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use dataprovider::InstrumentRef;
@@ -24,6 +24,8 @@ const CRYPTO_DELAY_MINS: i64 = 5;
 const RETRY_MINS: i64 = 10;
 /// How often the scheduler looks at the clock.
 const TICK_SECS: u64 = 60;
+/// The scheduler's first pass waits this long, so it never overlaps the boot backfill.
+const BOOT_GRACE_SECS: u64 = 120;
 
 /// The delay after close before the scheduler first asks: crypto's UTC candle
 /// needs less time to settle than an exchange's official figure.
@@ -51,9 +53,21 @@ pub fn closed_session(cal: Option<&VenueCalendar>, now: DateTime<Utc>, delay: Du
         .find(|&d| trading_day(cal, d) && session_close_instant(Some(cal), d) + delay <= now)
 }
 
+/// What a fetch came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Fetched {
+    Stored,
+    /// Sources were asked and none had it (yet).
+    NotAvailable,
+    /// The venue has no enabled, close-capable product with a registered source:
+    /// nothing to retry until the setup changes.
+    NoSource,
+}
+
 /// Fetch and store `session`'s close for `inst`: first product in the venue's
 /// order (enabled, able to close, with a registered source) that has one wins.
-/// `Ok(false)` = nobody had it; `Err` only when every product tried failed.
+/// `Ok(false)` = nobody had it (or no source at all); `Err` only when every
+/// product tried failed.
 pub async fn fetch_close(
     pool: &PgPool,
     sources: &CloseSources,
@@ -61,7 +75,17 @@ pub async fn fetch_close(
     inst: &InstrumentRef,
     session: NaiveDate,
 ) -> Result<bool, String> {
-    let Some(venue) = inst.venue.as_deref() else { return Ok(false) };
+    fetch_outcome(pool, sources, policy, inst, session).await.map(|f| f == Fetched::Stored)
+}
+
+async fn fetch_outcome(
+    pool: &PgPool,
+    sources: &CloseSources,
+    policy: &VenuePolicy,
+    inst: &InstrumentRef,
+    session: NaiveDate,
+) -> Result<Fetched, String> {
+    let Some(venue) = inst.venue.as_deref() else { return Ok(Fetched::NoSource) };
     let can_close: Vec<&'static str> = products().into_iter().filter(|p| p.closes).map(|p| p.code).collect();
     let (mut tried, mut errors) = (0usize, Vec::new());
     for (product, enabled) in policy.order(venue) {
@@ -86,26 +110,47 @@ pub async fn fetch_close(
                 .execute(pool)
                 .await
                 .map_err(|e| format!("storing close: {e}"))?;
-                return Ok(true);
+                return Ok(Fetched::Stored);
             }
             Ok(Some((price, _))) => errors.push(format!("{product}: non-finite close {price}")),
             Ok(None) => {}
             Err(e) => errors.push(format!("{product}: {e}")),
         }
     }
-    if tried > 0 && errors.len() == tried {
+    if tried == 0 {
+        Ok(Fetched::NoSource)
+    } else if errors.len() == tried {
         Err(errors.join("; "))
     } else {
-        Ok(false)
+        Ok(Fetched::NotAvailable)
     }
 }
 
-async fn has_close(pool: &PgPool, instrument_id: i64, session: NaiveDate) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM daily_close WHERE instrument_id = $1 AND session_date = $2)")
-        .bind(instrument_id)
+/// Of `ids`, those with a stored close for `session`.
+async fn stored_ids(pool: &PgPool, ids: &[i64], session: NaiveDate) -> Result<HashSet<i64>, sqlx::Error> {
+    let rows: Vec<i64> = sqlx::query_scalar("SELECT instrument_id FROM daily_close WHERE instrument_id = ANY($1) AND session_date = $2")
+        .bind(ids)
         .bind(session)
-        .fetch_one(pool)
-        .await
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Each instrument paired with its session, minus those already stored (one
+/// query per distinct session).
+async fn missing<'a>(
+    pool: &PgPool,
+    plan: Vec<(&'a InstrumentRef, NaiveDate)>,
+) -> Result<Vec<(&'a InstrumentRef, NaiveDate)>, sqlx::Error> {
+    let mut by_session: BTreeMap<NaiveDate, Vec<i64>> = BTreeMap::new();
+    for (inst, session) in &plan {
+        by_session.entry(*session).or_default().push(inst.id);
+    }
+    let mut have: HashSet<(i64, NaiveDate)> = HashSet::new();
+    for (session, ids) in by_session {
+        have.extend(stored_ids(pool, &ids, session).await?.into_iter().map(|id| (id, session)));
+    }
+    Ok(plan.into_iter().filter(|(i, s)| !have.contains(&(i.id, *s))).collect())
 }
 
 /// Per instrument: the session being retried and when it was last tried.
@@ -123,6 +168,8 @@ pub async fn tick(
     retries: &mut Retries,
     now: DateTime<Utc>,
 ) {
+    retries.retain(|id, _| held.iter().any(|i| i.id == *id));
+    let mut plan = Vec::new();
     for inst in held {
         let cal = inst.venue.as_deref().and_then(|v| cals.get(v));
         let Some(session) = closed_session(cal, now, delay_for(cal)) else { continue };
@@ -137,23 +184,25 @@ pub async fn tick(
                 continue;
             }
         }
-        match has_close(pool, inst.id, session).await {
-            Ok(true) => {
-                retries.remove(&inst.id);
-                continue;
-            }
-            Ok(false) => {}
-            Err(e) => {
-                warn!(error = %e, "closes: could not check the stored close");
-                continue;
-            }
+        plan.push((inst, session));
+    }
+    let todo = match missing(pool, plan).await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(error = %e, "closes: could not check the stored closes");
+            return;
         }
-        match fetch_close(pool, sources, policy, inst, session).await {
-            Ok(true) => {
+    };
+    for (inst, session) in todo {
+        match fetch_outcome(pool, sources, policy, inst, session).await {
+            Ok(Fetched::Stored) => {
                 info!(instrument = inst.id, symbol = %inst.symbol, session = %session, "stored official close");
                 retries.remove(&inst.id);
             }
-            Ok(false) => {
+            Ok(Fetched::NoSource) => {
+                debug!(instrument = inst.id, symbol = %inst.symbol, "no close source for this venue; not retrying");
+            }
+            Ok(Fetched::NotAvailable) => {
                 debug!(instrument = inst.id, session = %session, "official close not available yet");
                 retries.insert(inst.id, (session, now));
             }
@@ -168,6 +217,8 @@ pub async fn tick(
 /// The scheduler, for the life of the process.
 pub async fn run(pool: PgPool, sources: CloseSources, policy: PolicyHandle) -> ! {
     let mut retries = Retries::new();
+    // the boot backfill (market_data's first pass) covers the held set; don't double the requests
+    tokio::time::sleep(std::time::Duration::from_secs(BOOT_GRACE_SECS)).await;
     loop {
         match (crate::market_data::held_instruments(&pool).await, load_all(&pool).await) {
             (Ok(held), Ok(cals)) => tick(&pool, &sources, &policy.current(), &cals, &held, &mut retries, Utc::now()).await,
@@ -178,7 +229,7 @@ pub async fn run(pool: PgPool, sources: CloseSources, policy: PolicyHandle) -> !
     }
 }
 
-/// Fetch the latest closed session's close of each instrument that lacks it.
+/// Fetch the latest due session's close of each instrument that lacks it.
 /// Called for every held instrument at boot (the first pass of `market_data`)
 /// and whenever an instrument newly enters the held set.
 pub async fn backfill(pool: PgPool, sources: CloseSources, policy: PolicyHandle, instrument_ids: Vec<i64>, now: DateTime<Utc>) {
@@ -196,19 +247,31 @@ pub async fn backfill(pool: PgPool, sources: CloseSources, policy: PolicyHandle,
         }
     };
     let policy = policy.current();
-    for (id, symbol, instrument_class, asset_class, venue) in rows.unwrap_or_default() {
-        let Some(symbol) = symbol else { continue };
-        let inst = InstrumentRef { id, symbol, instrument_class, asset_class, venue };
-        let cal = inst.venue.as_deref().and_then(|v| cals.get(v));
-        let Some(session) = closed_session(cal, now, Duration::zero()) else { continue };
-        match has_close(&pool, id, session).await {
-            Ok(false) => match fetch_close(&pool, &sources, &policy, &inst, session).await {
-                Ok(true) => info!(instrument = id, symbol = %inst.symbol, session = %session, "backfilled official close"),
-                Ok(false) => debug!(instrument = id, session = %session, "backfill: no close available"),
-                Err(e) => warn!(instrument = id, session = %session, error = %e, "backfill: fetching the close failed"),
-            },
-            Ok(true) => {}
-            Err(e) => warn!(error = %e, "closes: could not check the stored close"),
+    let insts: Vec<InstrumentRef> = rows
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, symbol, instrument_class, asset_class, venue)| Some(InstrumentRef { id, symbol: symbol?, instrument_class, asset_class, venue }))
+        .collect();
+    // the same delay as the scheduler: a figure asked for right at the close may be provisional
+    let plan = insts
+        .iter()
+        .filter_map(|inst| {
+            let cal = inst.venue.as_deref().and_then(|v| cals.get(v));
+            Some((inst, closed_session(cal, now, delay_for(cal))?))
+        })
+        .collect();
+    let todo = match missing(&pool, plan).await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(error = %e, "closes: could not check the stored closes");
+            return;
+        }
+    };
+    for (inst, session) in todo {
+        match fetch_outcome(&pool, &sources, &policy, inst, session).await {
+            Ok(Fetched::Stored) => info!(instrument = inst.id, symbol = %inst.symbol, session = %session, "backfilled official close"),
+            Ok(_) => debug!(instrument = inst.id, session = %session, "backfill: no close available"),
+            Err(e) => warn!(instrument = inst.id, session = %session, error = %e, "backfill: fetching the close failed"),
         }
     }
 }
@@ -354,6 +417,43 @@ mod tests {
         backfill(pool.clone(), sources, policy, vec![inst.id], utc(2026, 12, 2, 9, 0)).await;
 
         assert_eq!(stored(&pool, inst.id).await, vec![(date(2026, 12, 1), 101.5, "utc_close".into(), "BINANCE".into())]);
+        drop_inst(&pool, inst.id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn backfill_just_after_the_close_takes_the_previous_session() {
+        let pool = isolated_pool().await;
+        let inst = seed(&pool, "BINANCE", "SPOT", "CRYPTO").await;
+        let src = Fake::new("BINANCE", vec![Ok(Some((10.0, CloseKind::UtcClose)))]);
+        let sources = CloseSources::new();
+        sources.set(src.clone());
+        let policy = handle(&[("BINANCE", "BINANCE", 1, true)]);
+
+        // 00:03 UTC on the 2nd: Dec 1's candle may still be provisional
+        backfill(pool.clone(), sources.clone(), policy.clone(), vec![inst.id], utc(2026, 12, 2, 0, 3)).await;
+        assert_eq!(stored(&pool, inst.id).await.iter().map(|r| r.0).collect::<Vec<_>>(), vec![date(2026, 11, 30)]);
+        // 00:05: now Dec 1 is due
+        backfill(pool.clone(), sources, policy, vec![inst.id], utc(2026, 12, 2, 0, 5)).await;
+        assert_eq!(stored(&pool, inst.id).await.len(), 2);
+        drop_inst(&pool, inst.id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn a_venue_without_a_source_is_not_retried_and_gone_instruments_are_pruned() {
+        let pool = isolated_pool().await;
+        let inst = seed(&pool, "XNYS", "SPOT", "EQUITY").await;
+        let sources = CloseSources::new();
+        let policy = VenuePolicy::from_rows(&[("XNYS", "IBKR_TWS", 1, true)]);
+        let cals = HashMap::from([("XNYS".to_string(), nyse())]);
+        let mut retries = Retries::new();
+        retries.insert(inst.id + 1000, (date(2026, 12, 1), utc(2026, 12, 1, 21, 15)));
+
+        tick(&pool, &sources, &policy, &cals, &[inst.clone()], &mut retries, utc(2026, 12, 1, 21, 15)).await;
+
+        assert!(retries.is_empty(), "no retry entry for no source, and the unheld one is pruned: {retries:?}");
+        assert_eq!(fetch_outcome(&pool, &sources, &policy, &inst, date(2026, 12, 1)).await, Ok(Fetched::NoSource));
         drop_inst(&pool, inst.id).await;
     }
 
