@@ -205,4 +205,76 @@ mod tests {
         assert_eq!(second, 0, "second run applied {second} migrations; expected 0");
         assert!(pending(&pool).await.expect("pending").is_empty());
     }
+
+    /// Per-venue sources, daily closes and the calendar open time (oms 0081, public 0030).
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn venue_sources_and_closes_exist() {
+        let url = std::env::var("OMS_TEST_DATABASE_URL").expect("set OMS_TEST_DATABASE_URL to a disposable database");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .expect("connect isolated test database");
+
+        sqlx::query("DELETE FROM venue_source WHERE venue = 'TESTV'").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO venue_source (venue, product, rank) VALUES ('TESTV', 'ibkr_tws', 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let enabled: bool = sqlx::query_scalar("SELECT enabled FROM venue_source WHERE venue = 'TESTV' AND product = 'ibkr_tws'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(enabled, "enabled defaults to true");
+        sqlx::query("DELETE FROM venue_source WHERE venue = 'TESTV'").execute(&pool).await.unwrap();
+
+        sqlx::query("DELETE FROM instrument WHERE symbol = 'CLOSETEST'").execute(&pool).await.unwrap();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO instrument (symbol, venue, name, asset_class, instrument_class, currency, status, contract_size, price_precision, price_increment) \
+             VALUES ('CLOSETEST', 'XCME', 'CLOSETEST', 'INDEX', 'FUTURE', 'USD', 'ACTIVE', 50, 2, 0.25) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        for (day, kind) in [(1, "settlement"), (2, "official_close"), (3, "utc_close")] {
+            sqlx::query(
+                "INSERT INTO daily_close (instrument_id, session_date, price, kind, source) \
+                 VALUES ($1, make_date(2026, 11, $2), 100.5, $3, 'test')",
+            )
+            .bind(id)
+            .bind(day)
+            .bind(kind)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("kind {kind} should be accepted: {e}"));
+        }
+        let bad = sqlx::query(
+            "INSERT INTO daily_close (instrument_id, session_date, price, kind, source) \
+             VALUES ($1, make_date(2026, 11, 4), 1, 'bogus', 'test')",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await;
+        assert!(bad.is_err(), "a bad kind must be rejected");
+        sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+
+        let gone: Option<String> = sqlx::query_scalar("SELECT to_regclass('oms.provider_feed_policy')::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(gone.is_none(), "provider_feed_policy must be dropped");
+
+        let open: Option<chrono::NaiveTime> = sqlx::query_scalar("SELECT open_time FROM public.calendar WHERE code = 'XCME'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(open, chrono::NaiveTime::from_hms_opt(17, 0, 0));
+    }
 }

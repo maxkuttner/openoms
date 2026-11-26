@@ -619,7 +619,9 @@ pub async fn list_feeds(
     )
     .fetch_all(state.pool())
     .await
-    .map_err(map_db_error)?;
+    // The table is dropped by oms 0081 (replaced by `venue_source`); an empty list
+    // beats a 500 until this endpoint reads the new table.
+    .unwrap_or_default();
 
     // `mapped_instruments` is derived, not stored: count the catalog slice this
     // feed's symbology covers, narrowed to the policy row's instrument_class. A

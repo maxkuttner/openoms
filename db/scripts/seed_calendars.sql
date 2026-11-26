@@ -15,6 +15,10 @@
 -- Timezone is an IANA name, not an offset: 16:00 in New York is 20:00Z in summer and
 -- 21:00Z in winter, and Postgres applies the right one per date.
 --
+-- open_time is the session open (see 0030_CALENDAR_OPEN_TIME.sql): 09:30 ET for the
+-- NYSE/Nasdaq cash sessions, 17:00 Chicago for CME Globex (which wraps overnight to
+-- the 16:00 close). NULL means no stated open — treated as always open.
+--
 -- close_time is NULL for the crypto venues — they trade 24/7, and spot pairs carry
 -- no expiry_date at all, so there is nothing to derive. NULL is the honest value; a
 -- placeholder would invent an expiry instant for something that has none.
@@ -30,25 +34,26 @@
 SET ROLE oms;
 SET search_path TO public;
 
-INSERT INTO calendar (code, venue_id, timezone, close_time, description)
-SELECT c.code, v.id, c.timezone, c.close_time, c.description
+INSERT INTO calendar (code, venue_id, timezone, open_time, close_time, description)
+SELECT c.code, v.id, c.timezone, c.open_time, c.close_time, c.description
 FROM (VALUES
-    ('OPRA',    'America/New_York', TIME '16:00', 'US listed options (OPRA consolidated)'),
-    ('XNAS',    'America/New_York', TIME '16:00', 'Nasdaq'),
-    ('XNYS',    'America/New_York', TIME '16:00', 'New York Stock Exchange'),
-    ('ARCX',    'America/New_York', TIME '16:00', 'NYSE Arca'),
-    ('XASE',    'America/New_York', TIME '16:00', 'NYSE American'),
-    ('BATS',    'America/New_York', TIME '16:00', 'Cboe BZX'),
-    ('IEXG',    'America/New_York', TIME '16:00', 'IEX'),
-    ('OTCM',    'America/New_York', TIME '16:00', 'OTC Markets'),
-    ('XCME',    'America/Chicago',  TIME '16:00', 'CME Globex index futures'),
-    ('BINANCE', 'UTC',              NULL,         'Binance — 24/7, no close'),
-    ('BYBIT',   'UTC',              NULL,         'Bybit — 24/7, no close')
-) AS c(code, timezone, close_time, description)
+    ('OPRA',    'America/New_York', NULL,         TIME '16:00', 'US listed options (OPRA consolidated)'),
+    ('XNAS',    'America/New_York', TIME '09:30', TIME '16:00', 'Nasdaq'),
+    ('XNYS',    'America/New_York', TIME '09:30', TIME '16:00', 'New York Stock Exchange'),
+    ('ARCX',    'America/New_York', NULL,         TIME '16:00', 'NYSE Arca'),
+    ('XASE',    'America/New_York', NULL,         TIME '16:00', 'NYSE American'),
+    ('BATS',    'America/New_York', NULL,         TIME '16:00', 'Cboe BZX'),
+    ('IEXG',    'America/New_York', NULL,         TIME '16:00', 'IEX'),
+    ('OTCM',    'America/New_York', NULL,         TIME '16:00', 'OTC Markets'),
+    ('XCME',    'America/Chicago',  TIME '17:00', TIME '16:00', 'CME Globex index futures'),
+    ('BINANCE', 'UTC',              NULL,         NULL,         'Binance — 24/7, no close'),
+    ('BYBIT',   'UTC',              NULL,         NULL,         'Bybit — 24/7, no close')
+) AS c(code, timezone, open_time, close_time, description)
 JOIN venue v ON v.code = c.code
 ON CONFLICT (code) DO UPDATE SET
     venue_id    = EXCLUDED.venue_id,
     timezone    = EXCLUDED.timezone,
+    open_time   = EXCLUDED.open_time,
     close_time  = EXCLUDED.close_time,
     description = EXCLUDED.description,
     updated_at  = now();
