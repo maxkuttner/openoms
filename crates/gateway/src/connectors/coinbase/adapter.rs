@@ -693,6 +693,10 @@ impl crate::md::closes::CloseSource for CoinbaseCloses {
     }
 
     async fn close(&self, inst: &dataprovider::InstrumentRef, session: chrono::NaiveDate) -> Result<Option<(f64, crate::md::closes::CloseKind)>, String> {
+        // Own venue only: the same pair on another exchange is that exchange's close.
+        if inst.venue.as_deref() != Some(self.product()) {
+            return Ok(None);
+        }
         let body = crate::md::closes::get_json(&self.http, &daily_close_url(&inst.symbol, session)).await?;
         Ok(parse_daily_close(&body, session)?.map(|px| (px, crate::md::closes::CloseKind::UtcClose)))
     }
@@ -1049,6 +1053,14 @@ mod tests {
 mod close_tests {
     use super::*;
     use chrono::NaiveDate;
+
+    /// Own-venue rule: another venue's listing of the same pair is not this exchange's to close.
+    #[tokio::test]
+    async fn another_venues_listing_has_no_close_here() {
+        use crate::md::closes::CloseSource;
+        let inst = dataprovider::InstrumentRef { id: 1, symbol: "BTCUSDT".into(), instrument_class: Some("SPOT".into()), asset_class: Some("CRYPTO".into()), venue: Some("OKX".into()) };
+        assert_eq!(CoinbaseCloses::new().close(&inst, day(24)).await.unwrap(), None);
+    }
 
     fn day(d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 11, d).unwrap()

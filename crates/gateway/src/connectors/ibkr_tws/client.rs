@@ -202,14 +202,26 @@ pub enum TickField {
 }
 
 /// One market-data tick of a line (`reqMktData`), reduced to what a quote needs.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TwsTick {
     /// A price or size. `delayed`: IBKR sent it as a delayed tick type (66-71).
     Value { field: TickField, value: f64, delayed: bool },
     /// The market data type IBKR reports for the line (`marketDataType`):
     /// delayed (3, delayed-frozen 4) or not (1 real-time, 2 frozen).
     DataType { delayed: bool },
+    /// IBKR has no bid (or ask) now (it sends -1): that side is gone.
+    Cleared { field: TickField },
+    /// IBKR ended the line: `code` is the notice that refused or ended it
+    /// (354 no market-data subscription, 10197 competing session, …), `None`
+    /// when the subscription failed otherwise (a reconnect resets every line).
+    /// Nothing follows it.
+    Ended { code: Option<i32>, message: String },
 }
+
+/// Notices that refuse or end one market-data line (the connection is fine):
+/// no security definition, no market-data subscription, delayed data not
+/// enabled, a competing live session.
+pub const LINE_REFUSALS: &[i32] = &[200, 354, 10168, 10197];
 
 /// One line's ticks. Ends when IBKR ends the line or the socket drops;
 /// dropping it cancels the line at IBKR.
@@ -252,11 +264,13 @@ pub(crate) fn to_tws_ticks(t: &TickTypes) -> Vec<TwsTick> {
             _ => return None,
         })
     };
-    let price = |tt: &T, value: f64| {
-        field(tt)
-            .filter(|(f, _)| matches!(f, TickField::Bid | TickField::Ask | TickField::Last))
-            .filter(|_| value.is_finite() && value > 0.0)
-            .map(|(field, delayed)| TwsTick::Value { field, value, delayed })
+    let price = |tt: &T, value: f64| match field(tt) {
+        Some((f @ (TickField::Bid | TickField::Ask | TickField::Last), delayed)) if value.is_finite() && value > 0.0 => {
+            Some(TwsTick::Value { field: f, value, delayed })
+        }
+        // -1 (or 0): no bid/ask now. A last trade cannot be undone, so its "none" is dropped.
+        Some((f @ (TickField::Bid | TickField::Ask), _)) => Some(TwsTick::Cleared { field: f }),
+        _ => None,
     };
     let size = |tt: &T, value: f64| {
         field(tt)
@@ -916,8 +930,11 @@ impl TwsClient for IbapiClient {
         self.ensure_connected()?;
         let contract = ib_contract(con_id, sec_type, exchange, "", "")?;
         // Back from now to a little before `session` (IBKR counts trading days;
-        // a few extra cover weekends). Capped at a year: older is not asked for.
-        let back = (Utc::now().date_naive() - session).num_days().clamp(0, 365) as i32 + 3;
+        // a few extra cover weekends). At most 365 D, IBKR's longest day
+        // duration: older is not asked for.
+        // Assumption to verify live: the RTH daily TRADES bar of a future
+        // closes at the exchange settlement (see `close_kind`).
+        let back = (Utc::now().date_naive() - session).num_days().clamp(0, 362) as i32 + 3;
         let data = self
             .client
             .historical_data(&contract, BarSize::Day)
@@ -933,15 +950,31 @@ impl TwsClient for IbapiClient {
         self.ensure_connected()?;
         let contract = ib_contract(con_id, sec_type, exchange, "", "")?;
         let sub = self.client.market_data(&contract).subscribe().await?;
-        // Notices (e.g. 10167 "displaying delayed data") are not ticks; an
-        // error ends the line.
+        // Notices (e.g. 10167 "displaying delayed data") are not ticks, except
+        // those refusing the line; any error ends the line with `Ended`, and
+        // nothing is read after it.
         let ticks = sub
-            .take_while(|item| std::future::ready(item.is_ok()))
-            .filter_map(|item| {
-                std::future::ready(match item {
-                    Ok(SubscriptionItem::Data(t)) => Some(futures_util::stream::iter(to_tws_ticks(&t))),
-                    _ => None,
-                })
+            .scan(false, |ended, item| {
+                if *ended {
+                    return std::future::ready(None);
+                }
+                let out = match item {
+                    Ok(SubscriptionItem::Data(t)) => to_tws_ticks(&t),
+                    Ok(SubscriptionItem::Notice(n)) if LINE_REFUSALS.contains(&n.code) => {
+                        *ended = true;
+                        vec![TwsTick::Ended { code: Some(n.code), message: n.message }]
+                    }
+                    Ok(SubscriptionItem::Notice(_)) => vec![],
+                    Err(ibapi::Error::Notice(n)) => {
+                        *ended = true;
+                        vec![TwsTick::Ended { code: Some(n.code), message: n.message }]
+                    }
+                    Err(e) => {
+                        *ended = true;
+                        vec![TwsTick::Ended { code: None, message: e.to_string() }]
+                    }
+                };
+                std::future::ready(Some(futures_util::stream::iter(out)))
             })
             .flatten();
         Ok(Box::pin(ticks))
@@ -1220,7 +1253,9 @@ mod tests {
         assert_eq!(to_tws_ticks(&price(T::DelayedAsk, 10.6)), v(TickField::Ask, 10.6, true));
         assert_eq!(to_tws_ticks(&price(T::DelayedLast, 10.55)), v(TickField::Last, 10.55, true));
         assert_eq!(to_tws_ticks(&TickTypes::Size(TickSize { tick_type: T::DelayedBidSize, size: 300.0 })), v(TickField::BidSize, 300.0, true));
-        assert!(to_tws_ticks(&price(T::Bid, -1.0)).is_empty(), "IBKR's -1 is no price");
+        assert_eq!(to_tws_ticks(&price(T::Bid, -1.0)), vec![TwsTick::Cleared { field: TickField::Bid }], "IBKR's -1: no bid now");
+        assert_eq!(to_tws_ticks(&price(T::DelayedAsk, 0.0)), vec![TwsTick::Cleared { field: TickField::Ask }]);
+        assert!(to_tws_ticks(&price(T::Last, -1.0)).is_empty(), "a last trade is not undone");
         assert!(to_tws_ticks(&price(T::High, 11.0)).is_empty());
         assert_eq!(to_tws_ticks(&TickTypes::MarketDataType(MarketDataType::Delayed)), vec![TwsTick::DataType { delayed: true }]);
         assert_eq!(to_tws_ticks(&TickTypes::MarketDataType(MarketDataType::Realtime)), vec![TwsTick::DataType { delayed: false }]);

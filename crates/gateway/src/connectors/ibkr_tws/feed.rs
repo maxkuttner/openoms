@@ -23,7 +23,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::client::{SecType, TickField, TwsClient, TwsError, TwsTick};
+use super::client::{SecType, TickField, TwsClient, TwsError, TwsEvent, TwsTick, LINE_REFUSALS};
 use super::exchanges;
 use crate::md::closes::{CloseKind, CloseSource};
 
@@ -107,19 +107,30 @@ pub fn listings() -> Arc<Listings> {
 
 /// Held listings left without a line, by instrument id, with why.
 #[derive(Default)]
-pub struct LineBook(Mutex<HashMap<i64, &'static str>>);
+pub struct LineBook(Mutex<HashMap<i64, String>>);
 
 impl LineBook {
     fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
 
-    fn refuse(&self, instrument_id: i64, why: &'static str) {
-        self.0.lock().unwrap().insert(instrument_id, why);
+    fn refuse(&self, instrument_id: i64, why: impl Into<String>) {
+        self.0.lock().unwrap().insert(instrument_id, why.into());
     }
 
     fn reason(&self, instrument_id: i64) -> Option<String> {
-        self.0.lock().unwrap().get(&instrument_id).map(|r| r.to_string())
+        self.0.lock().unwrap().get(&instrument_id).cloned()
+    }
+}
+
+/// What a held listing's NoPrice says when IBKR refused its line with `code`.
+pub fn refusal_reason(code: i32, message: &str) -> String {
+    match code {
+        354 => "IBKR: no market data subscription".into(),
+        10168 => "IBKR: no market data subscription and delayed data not enabled".into(),
+        10197 => "IBKR: market data taken by a competing live session".into(),
+        200 => "IBKR: no such contract".into(),
+        _ => format!("IBKR refused the line ({code}): {message}"),
     }
 }
 
@@ -128,8 +139,9 @@ fn lines() -> Arc<LineBook> {
     LINES.get_or_init(Default::default).clone()
 }
 
-/// Why the running IBKR quote session has no line for `instrument_id`
-/// (`Some("IBKR line limit")`), or `None` when it has one or never tried.
+/// Why the running IBKR quote session has no line for `instrument_id`:
+/// `Some("IBKR line limit")`, or IBKR's refusal of the line (see
+/// [`refusal_reason`]); `None` when it has one or never tried.
 pub fn unsubscribed_reason(instrument_id: i64) -> Option<String> {
     lines().reason(instrument_id)
 }
@@ -168,6 +180,9 @@ impl Line {
         let before = (self.bid, self.ask, self.bid_size, self.ask_size, self.last, self.delayed);
         match tick {
             TwsTick::DataType { delayed } => self.delayed = delayed,
+            TwsTick::Cleared { field: TickField::Bid } => self.bid = None,
+            TwsTick::Cleared { field: TickField::Ask } => self.ask = None,
+            TwsTick::Cleared { .. } | TwsTick::Ended { .. } => {}
             TwsTick::Value { field, value, delayed } => {
                 self.delayed = delayed || (self.delayed && !matches!(field, TickField::Bid | TickField::Ask | TickField::Last));
                 match field {
@@ -183,10 +198,12 @@ impl Line {
     }
 
     /// The complete quote: the book with the last trade, or last-only
-    /// (`bid == ask == 0`) while there is no two-sided book.
+    /// (`bid == ask == 0`) while there is no two-sided book. A crossed book
+    /// (bid above ask, e.g. one side stale across a delayed feed) is not a
+    /// two-sided book: its mid would be no price.
     fn quote(&self, instrument_id: i64) -> Option<Quote> {
         let (bid, ask, bid_size, ask_size) = match (self.bid, self.ask) {
-            (Some(b), Some(a)) => (b, a, self.bid_size, self.ask_size),
+            (Some(b), Some(a)) if b <= a => (b, a, self.bid_size, self.ask_size),
             _ if self.last.is_some() => (0.0, 0.0, 0, 0),
             _ => return None,
         };
@@ -203,6 +220,9 @@ impl Line {
         })
     }
 }
+
+/// Every open line's ticks, tagged by instrument id; `None` = the line ended.
+type Lines = SelectAll<BoxStream<'static, (i64, Option<TwsTick>)>>;
 
 /// IBKR live quotes for the held listings it has a contract for, on the
 /// venues IBKR relays. One line per listing, at most [`IBKR_MAX_LINES`].
@@ -229,32 +249,38 @@ impl IbkrQuotes {
 
     /// Open a line for each of `wanted` (conId text → instrument id) not yet
     /// open, in instrument-id order, up to the cap; the rest are refused.
+    /// Whether any was refused for the cap.
+    ///
+    /// Each line's stream ends with `(id, None)`, so a line IBKR ends without
+    /// a word (a reconnect resets every subscription) is seen, not dropped.
     async fn open(
         &self,
         client: &dyn TwsClient,
         wanted: impl IntoIterator<Item = (String, i64)>,
         open: &mut BTreeSet<i64>,
-        streams: &mut SelectAll<BoxStream<'static, (i64, TwsTick)>>,
-    ) -> Result<(), ProviderError> {
+        streams: &mut Lines,
+    ) -> Result<bool, ProviderError> {
         let mut wanted: Vec<i64> = wanted.into_iter().map(|(_, id)| id).filter(|id| !open.contains(id)).collect();
         wanted.sort_unstable();
         wanted.dedup();
+        let mut capped = false;
         for id in wanted {
             if open.len() >= IBKR_MAX_LINES {
                 self.lines.refuse(id, LINE_LIMIT_REASON);
+                capped = true;
                 continue;
             }
             let Lookup::Known(l) = self.listings.get(id) else { continue };
             match client.quote_stream(l.con_id, l.sec_type, &l.exchange).await {
                 Ok(ticks) => {
                     open.insert(id);
-                    streams.push(ticks.map(move |t| (id, t)).boxed());
+                    streams.push(ticks.map(move |t| (id, Some(t))).chain(futures_util::stream::once(async move { (id, None) })).boxed());
                 }
                 Err(TwsError::NotConnected) => return Err(ProviderError::Request("IBKR gateway disconnected".into())),
                 Err(e) => warn!(instrument = id, con_id = l.con_id, error = %e, "IBKR quotes: no line for this listing"),
             }
         }
-        Ok(())
+        Ok(capped)
     }
 }
 
@@ -297,36 +323,73 @@ impl LiveQuoteFeed for IbkrQuotes {
         health: &dyn FeedHealth,
     ) -> Result<(), ProviderError> {
         let client = (self.client)().ok_or_else(|| ProviderError::Request("no IBKR gateway connected".into()))?;
+        let mut events = client.events();
         self.lines.clear();
         let mut open = BTreeSet::new();
-        let mut streams = SelectAll::new();
+        let mut streams: Lines = SelectAll::new();
         self.open(client.as_ref(), symbols, &mut open, &mut streams).await?;
         health.on_connected();
         info!(lines = open.len(), "IBKR quotes: live");
 
         let mut state: HashMap<i64, Line> = HashMap::new();
+        // Lines IBKR refused (no subscription, competing session): reported,
+        // not counted against the cap, retried by the next session.
+        let mut refused: BTreeSet<i64> = BTreeSet::new();
         let mut adds_open = true;
+        let mut events_open = true;
         let mut check = tokio::time::interval(CONNECTED_CHECK);
         loop {
             tokio::select! {
                 adds = add_rx.recv(), if adds_open => match adds {
-                    Some(adds) => self.open(client.as_ref(), adds, &mut open, &mut streams).await?,
+                    Some(adds) => {
+                        // At the cap, lines of listings no longer held may be
+                        // what blocks this one (lines are never dropped
+                        // mid-session): rebuild from what is held now.
+                        if self.open(client.as_ref(), adds, &mut open, &mut streams).await? {
+                            info!("IBKR quotes: line limit reached; rebuilding lines from the held set");
+                            return Ok(());
+                        }
+                    }
                     // Driver gone; nothing more will be added, but keep streaming.
                     None => adds_open = false,
                 },
-                Some((id, tick)) = streams.next(), if !streams.is_empty() => {
-                    health.on_check();
-                    let line = state.entry(id).or_default();
-                    if !line.apply(tick) {
-                        continue;
+                Some((id, tick)) = streams.next(), if !streams.is_empty() => match tick {
+                    // The end-of-stream marker after a refusal already handled.
+                    None if refused.contains(&id) => {}
+                    None => return Err(ProviderError::Request(format!("IBKR ended the line of instrument {id}; resubscribing"))),
+                    Some(TwsTick::Ended { code: Some(code), message }) if LINE_REFUSALS.contains(&code) => {
+                        warn!(instrument = id, code, %message, "IBKR quotes: IBKR refused this line");
+                        open.remove(&id);
+                        state.remove(&id);
+                        refused.insert(id);
+                        self.lines.refuse(id, refusal_reason(code, &message));
                     }
-                    let Some(quote) = line.quote(id) else { continue };
-                    health.on_event();
-                    if out.send(quote).await.is_err() {
-                        warn!("IBKR quotes: mark router gone, ending session");
-                        return Ok(());
+                    Some(TwsTick::Ended { code, message }) => {
+                        return Err(ProviderError::Request(format!("IBKR ended the line of instrument {id} ({code:?}: {message}); resubscribing")));
                     }
-                }
+                    Some(tick) => {
+                        health.on_check();
+                        let line = state.entry(id).or_default();
+                        if !line.apply(tick) {
+                            continue;
+                        }
+                        let Some(quote) = line.quote(id) else { continue };
+                        health.on_event();
+                        if out.send(quote).await.is_err() {
+                            warn!("IBKR quotes: mark router gone, ending session");
+                            return Ok(());
+                        }
+                    }
+                },
+                ev = events.recv(), if events_open => match ev {
+                    Ok(TwsEvent::Disconnected) => return Err(ProviderError::Request("IBKR gateway disconnected".into())),
+                    // Connectivity restored but market data lost: every line is gone.
+                    Ok(TwsEvent::Error { order_id: None, code: 1101, .. }) => {
+                        return Err(ProviderError::Request("IBKR reconnected and dropped market data (1101); resubscribing".into()));
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => events_open = false,
+                },
                 _ = check.tick() => {
                     if !client.connected() {
                         return Err(ProviderError::Request("IBKR gateway disconnected".into()));
@@ -377,11 +440,17 @@ pub struct IbkrCloses {
     client: ClientFn,
     listings: Arc<Listings>,
     pacer: Mutex<Pacer>,
+    /// (conId, session) IBKR had no bar for (an option that did not trade):
+    /// answered `None` from here, not asked again every retry.
+    no_bar: Mutex<BTreeSet<(i64, NaiveDate)>>,
 }
+
+/// How long a no-bar answer is remembered, in days past its session.
+const NO_BAR_DAYS: i64 = 7;
 
 impl IbkrCloses {
     pub fn new(client: ClientFn, listings: Arc<Listings>) -> Self {
-        Self { client, listings, pacer: Mutex::default() }
+        Self { client, listings, pacer: Mutex::default(), no_bar: Mutex::default() }
     }
 
     /// On the process-wide client and listings.
@@ -405,11 +474,21 @@ impl CloseSource for IbkrCloses {
             Lookup::Unknown => return Ok(None),
             Lookup::NotLoaded => return Err("IBKR listings not loaded yet".into()),
         };
+        let key = (l.con_id, session);
+        if self.no_bar.lock().unwrap().contains(&key) {
+            return Ok(None);
+        }
         let client = (self.client)().ok_or("no IBKR gateway connected")?;
         if let Err(wait) = self.pacer.lock().unwrap().admit((l.con_id, session), Instant::now()) {
             return Err(format!("IBKR history pacing: next request in {}s", wait.as_secs().max(1)));
         }
-        client.daily_close(l.con_id, l.sec_type, &l.exchange, session).await.map_err(|e| e.to_string())
+        let close = client.daily_close(l.con_id, l.sec_type, &l.exchange, session).await.map_err(|e| e.to_string())?;
+        if close.is_none() {
+            let mut no_bar = self.no_bar.lock().unwrap();
+            no_bar.retain(|(_, d)| (session - *d).num_days() <= NO_BAR_DAYS);
+            no_bar.insert(key);
+        }
+        Ok(close)
     }
 }
 
@@ -423,7 +502,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::connectors::ibkr_tws::client::{FakeTws, SecType, TickField, TwsClient, TwsTick};
+    use crate::connectors::ibkr_tws::client::{FakeTws, SecType, TickField, TwsClient, TwsEvent, TwsTick};
     use crate::md::closes::{CloseKind, CloseSource};
     use crate::md::MarketDataGateway;
     use crate::stream_health::{StreamHealthRegistry, StreamKind};
@@ -473,16 +552,125 @@ mod tests {
     }
 
     /// Runs `feed` on a market data gateway holding `held`: the held IBKR listings get lines.
+    /// Like the supervisor, a session that ends is run again (here at once).
     fn run_on_gateway(feed: Arc<IbkrQuotes>, held: Vec<InstrumentRef>) -> mpsc::Receiver<Quote> {
+        run_held(feed, held).1
+    }
+
+    fn run_held(feed: Arc<IbkrQuotes>, held: Vec<InstrumentRef>) -> (crate::md::MdHandle, mpsc::Receiver<Quote>) {
         let health = StreamHealthRegistry::new();
         let (md, quotes) = MarketDataGateway::new(health.clone());
-        md.handle().subscribe("held", held);
+        let handle = md.handle();
+        handle.subscribe("held", held);
         let mut session = md.session(feed, health.handle("IBKR_TWS", "QUOTES", StreamKind::Feed));
         tokio::spawn(async move {
             let _md = md;
-            session.run_once().await
+            loop {
+                let _ = session.run_once().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         });
-        quotes
+        (handle, quotes)
+    }
+
+    fn opened(fake: &FakeTws, con_id: i64) -> usize {
+        fake.subscribed.lock().unwrap().iter().filter(|c| **c == con_id).count()
+    }
+
+    async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never: {what}");
+    }
+
+    #[tokio::test]
+    async fn a_line_ended_by_a_reconnect_resubscribes_the_session() {
+        let (fake, feed, _) = rig(vec![(1, stk(AAPL)), (2, fut(ESZ6))]);
+        let mut quotes = run_on_gateway(feed, vec![inst(1, "AAPL", "SPOT", "XNAS"), inst(2, "ESZ6", "FUTURE", "XCME")]);
+        lines_open(&fake, 2).await;
+        // ibapi ends every subscription on a reconnect: the line just stops.
+        fake.lines.lock().unwrap().remove(&AAPL);
+        until("AAPL resubscribed", || opened(&fake, AAPL) == 2).await;
+        until("ESZ6 resubscribed", || opened(&fake, ESZ6) == 2).await;
+        fake.tick(AAPL, val(TickField::Bid, 189.5));
+        fake.tick(AAPL, val(TickField::Ask, 189.52));
+        assert_eq!(next(&mut quotes).await.instrument_id, 1, "quotes flow on the new line");
+    }
+
+    #[tokio::test]
+    async fn connectivity_restored_with_data_lost_resubscribes() {
+        let (fake, feed, _) = rig(vec![(1, stk(AAPL))]);
+        let _quotes = run_on_gateway(feed, vec![inst(1, "AAPL", "SPOT", "XNAS")]);
+        lines_open(&fake, 1).await;
+        let _ = fake.events_tx.send(TwsEvent::Error { order_id: None, code: 1102, message: "restored, data maintained".into() });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(opened(&fake, AAPL), 1, "1102 keeps the lines");
+        let _ = fake.events_tx.send(TwsEvent::Error { order_id: None, code: 1101, message: "restored, data lost".into() });
+        until("resubscribed after 1101", || opened(&fake, AAPL) == 2).await;
+        let _ = fake.events_tx.send(TwsEvent::Disconnected);
+        until("resubscribed after a disconnect", || opened(&fake, AAPL) == 3).await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_line_is_reported_and_frees_its_slot() {
+        let (fake, feed, _) = rig(vec![(1, stk(AAPL)), (2, fut(ESZ6))]);
+        let mut quotes = run_on_gateway(feed.clone(), vec![inst(1, "AAPL", "SPOT", "XNAS"), inst(2, "ESZ6", "FUTURE", "XCME")]);
+        lines_open(&fake, 2).await;
+        fake.tick(ESZ6, TwsTick::Ended { code: Some(354), message: "Requested market data is not subscribed".into() });
+        until("reported", || feed.unsubscribed_reason(2).is_some()).await;
+        assert_eq!(feed.unsubscribed_reason(2).as_deref(), Some("IBKR: no market data subscription"));
+        // The session goes on for the other line; nothing is resubscribed.
+        fake.tick(AAPL, val(TickField::Bid, 189.5));
+        fake.tick(AAPL, val(TickField::Ask, 189.52));
+        assert_eq!(next(&mut quotes).await.instrument_id, 1);
+        assert_eq!(opened(&fake, AAPL), 1);
+    }
+
+    #[tokio::test]
+    async fn released_listings_free_their_lines() {
+        let n = IBKR_MAX_LINES as i64;
+        let (fake, feed, _) = rig((1..=n + 1).map(|id| (id, stk(1000 + id))).collect());
+        let (md, _quotes) = run_held(feed.clone(), (1..=n).map(|id| inst(id, "S", "SPOT", "XNYS")).collect());
+        lines_open(&fake, IBKR_MAX_LINES).await;
+        md.unsubscribe("held", &(1..=10).collect::<Vec<_>>());
+        md.subscribe("held", vec![inst(n + 1, "S", "SPOT", "XNYS")]);
+        until("the new listing has a line", || opened(&fake, 1000 + n + 1) == 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(feed.unsubscribed_reason(n + 1), None);
+    }
+
+    #[test]
+    fn a_cleared_side_or_a_crossed_book_is_not_two_sided() {
+        let mut l = Line::default();
+        l.apply(val(TickField::Bid, 10.0));
+        l.apply(val(TickField::Ask, 10.2));
+        assert_eq!(l.quote(1).map(|q| (q.bid, q.ask)), Some((10.0, 10.2)));
+        // IBKR's -1: no bid now. The old bid must not linger.
+        assert!(l.apply(TwsTick::Cleared { field: TickField::Bid }));
+        assert!(l.quote(1).is_none(), "one side and no trade: no quote");
+        l.apply(val(TickField::Last, 10.1));
+        assert_eq!(l.quote(1).map(|q| (q.bid, q.ask, q.last)), Some((0.0, 0.0, Some(10.1))));
+        // Crossed: bid above ask is no book; the last trade still prices it.
+        l.apply(val(TickField::Bid, 10.5));
+        assert_eq!(l.quote(1).map(|q| (q.bid, q.ask, q.last)), Some((0.0, 0.0, Some(10.1))));
+        l.apply(val(TickField::Bid, 10.2));
+        assert_eq!(l.quote(1).map(|q| (q.bid, q.ask)), Some((10.2, 10.2)), "a locked book is two-sided");
+    }
+
+    #[tokio::test]
+    async fn a_no_bar_answer_is_remembered_for_the_session() {
+        let (fake, _, dir) = rig(vec![(5, IbkrListing { con_id: 700001, sec_type: SecType::Opt, exchange: "SMART".into() })]);
+        let src = closes(&fake, dir);
+        let opt = inst(5, "AAPL  261218C00200000", "OPTION", "XNAS");
+        assert_eq!(src.close(&opt, day(23)).await.unwrap(), None, "no trade that day: no bar");
+        assert_eq!(src.close(&opt, day(23)).await.unwrap(), None);
+        assert_eq!(fake.history_requests.load(std::sync::atomic::Ordering::SeqCst), 1, "asked IBKR once");
+        fake.daily_bars.lock().unwrap().insert(700001, vec![(day(24), 3.1)]);
+        assert_eq!(src.close(&opt, day(24)).await.unwrap(), Some((3.1, CloseKind::OfficialClose)), "another session is asked");
     }
 
     #[tokio::test]
