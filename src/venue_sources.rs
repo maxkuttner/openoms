@@ -1,0 +1,168 @@
+//! Per-venue source policy: which data products serve a venue, in what order,
+//! and whether each is enabled. Rows live in `venue_source`; the registry of
+//! products is `gateway::md::products` (no DB code there).
+
+use std::collections::HashMap;
+
+use gateway::md::products::{products, ProductKind};
+use sqlx::PgPool;
+
+/// The policy as loaded: per venue, products in rank order.
+#[derive(Default, Debug)]
+pub struct VenuePolicy {
+    venues: HashMap<String, Vec<Row>>,
+}
+
+#[derive(Debug)]
+struct Row {
+    product: String,
+    rank: i32,
+    enabled: bool,
+}
+
+impl VenuePolicy {
+    pub async fn load(pool: &PgPool) -> Result<VenuePolicy, sqlx::Error> {
+        let rows: Vec<(String, String, i32, bool)> =
+            sqlx::query_as("SELECT venue, product, rank, enabled FROM venue_source ORDER BY venue, rank, product")
+                .fetch_all(pool)
+                .await?;
+        let mut venues: HashMap<String, Vec<Row>> = HashMap::new();
+        for (venue, product, rank, enabled) in rows {
+            venues.entry(venue).or_default().push(Row { product, rank, enabled });
+        }
+        Ok(VenuePolicy { venues })
+    }
+
+    /// Rank of `product` for `venue` (lower is preferred). None = not listed,
+    /// disabled, or a product that prices a different market.
+    pub fn rank(&self, venue: &str, product: &str) -> Option<usize> {
+        let different_market = products().iter().any(|p| p.code == product && p.kind == ProductKind::DifferentMarket);
+        if different_market {
+            return None;
+        }
+        let row = self.venues.get(venue)?.iter().find(|r| r.product == product)?;
+        row.enabled.then(|| row.rank.max(0) as usize)
+    }
+
+    /// Every listed product for `venue` with its enabled flag, best first.
+    pub fn order(&self, venue: &str) -> Vec<(String, bool)> {
+        self.venues
+            .get(venue)
+            .map(|rows| rows.iter().map(|r| (r.product.clone(), r.enabled)).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Inserts, per venue, the covering products that have no row yet (default
+/// order: own feed, broker relay, vendor, different market last and disabled).
+/// Existing rows are never touched. Returns the rows inserted.
+pub async fn seed(pool: &PgPool, venues: &[String]) -> Result<u64, sqlx::Error> {
+    let registry = products();
+    let mut inserted = 0;
+    for venue in venues {
+        let mut missing: Vec<_> = registry.iter().filter(|p| (p.covers)(venue)).collect();
+        // Stable: registry order breaks ties within a kind. Enum order is the default order.
+        missing.sort_by_key(|p| match p.kind {
+            ProductKind::OwnFeed => 0,
+            ProductKind::BrokerRelay => 1,
+            ProductKind::Vendor => 2,
+            ProductKind::DifferentMarket => 3,
+        });
+        let mut next: i32 = sqlx::query_scalar("SELECT COALESCE(MAX(rank) + 1, 0) FROM venue_source WHERE venue = $1")
+            .bind(venue)
+            .fetch_one(pool)
+            .await?;
+        for p in missing {
+            let r = sqlx::query(
+                "INSERT INTO venue_source (venue, product, rank, enabled) VALUES ($1, $2, $3, $4) ON CONFLICT (venue, product) DO NOTHING",
+            )
+            .bind(venue)
+            .bind(p.code)
+            .bind(next)
+            .bind(p.kind != ProductKind::DifferentMarket)
+            .execute(pool)
+            .await?;
+            if r.rows_affected() > 0 {
+                next += 1;
+                inserted += 1;
+            }
+        }
+    }
+    Ok(inserted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::PgPool;
+
+    static DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn isolated_pool() -> PgPool {
+        let url = std::env::var("OMS_TEST_DATABASE_URL").expect("set OMS_TEST_DATABASE_URL to a disposable database");
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .expect("connect isolated test database")
+    }
+
+    async fn clear(pool: &PgPool) {
+        sqlx::query("DELETE FROM venue_source").execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn seed_orders_own_feed_then_broker_then_vendor() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        clear(&pool).await;
+        let n = seed(&pool, &["XNAS".into(), "OPRA".into(), "BINANCE".into()]).await.unwrap();
+        assert_eq!(n, 4);
+        let p = VenuePolicy::load(&pool).await.unwrap();
+        assert_eq!(p.order("XNAS"), vec![("IBKR_TWS".to_string(), true), ("ALPACA".to_string(), false)]);
+        assert_eq!(p.order("OPRA"), vec![("DATABENTO".to_string(), true)]);
+        assert_eq!(p.order("BINANCE"), vec![("BINANCE".to_string(), true)]);
+        assert_eq!(seed(&pool, &["XNAS".into()]).await.unwrap(), 0, "idempotent");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn seed_keeps_a_user_order() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        clear(&pool).await;
+        sqlx::query("INSERT INTO venue_source (venue, product, rank, enabled) VALUES ('XNAS','ALPACA',0,true),('XNAS','IBKR_TWS',1,false)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(seed(&pool, &["XNAS".into()]).await.unwrap(), 0);
+        let p = VenuePolicy::load(&pool).await.unwrap();
+        assert_eq!(p.order("XNAS"), vec![("ALPACA".to_string(), true), ("IBKR_TWS".to_string(), false)]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn disabled_and_different_market_have_no_rank() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        clear(&pool).await;
+        seed(&pool, &["XNAS".into()]).await.unwrap();
+        // Even a user-enabled DifferentMarket product never ranks.
+        sqlx::query("UPDATE venue_source SET enabled = true WHERE venue='XNAS' AND product='ALPACA'").execute(&pool).await.unwrap();
+        let p = VenuePolicy::load(&pool).await.unwrap();
+        assert_eq!(p.rank("XNAS", "IBKR_TWS"), Some(0));
+        assert_eq!(p.rank("XNAS", "ALPACA"), None);
+        assert_eq!(p.rank("XNAS", "NOPE"), None);
+        assert_eq!(p.rank("XXXX", "IBKR_TWS"), None);
+        sqlx::query("UPDATE venue_source SET enabled = false WHERE venue='XNAS' AND product='IBKR_TWS'").execute(&pool).await.unwrap();
+        let p = VenuePolicy::load(&pool).await.unwrap();
+        assert_eq!(p.rank("XNAS", "IBKR_TWS"), None);
+    }
+}

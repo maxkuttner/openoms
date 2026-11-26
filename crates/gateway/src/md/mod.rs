@@ -7,6 +7,7 @@
 
 pub mod daily_stats;
 pub mod opra;
+pub mod products;
 pub mod session;
 
 use std::collections::{BTreeMap, BTreeSet};

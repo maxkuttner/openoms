@@ -74,6 +74,7 @@ mod live_updates;
 mod order_engine;
 
 mod venues;
+mod venue_sources;
 mod marks;
 mod daily_stats;
 
@@ -1253,6 +1254,20 @@ async fn serve() {
     // `Unconfigured`) rather than silently loading an empty list.
     setup::bootstrap::ensure_broker_connections(&pool).await;
     setup::bootstrap::ensure_feed_connections(&pool).await;
+
+    // Default source order for every venue with live instruments; rows a user
+    // has changed are left alone.
+    match sqlx::query_scalar::<_, String>("SELECT DISTINCT venue FROM instrument WHERE status = 'ACTIVE'")
+        .fetch_all(&pool)
+        .await
+    {
+        Ok(venues) => match venue_sources::seed(&pool, &venues).await {
+            Ok(n) if n > 0 => info!("seeded {n} venue source rows"),
+            Ok(_) => {}
+            Err(e) => warn!("could not seed venue sources: {e}"),
+        },
+        Err(e) => warn!("could not list venues to seed sources: {e}"),
+    }
 
     // Any job still queued or running belonged to a process that is gone. Before
     // anything below can start a new one.

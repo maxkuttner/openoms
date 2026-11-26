@@ -27,6 +27,11 @@ pub fn to_mic(ibkr: &str) -> Option<&'static str> {
     TABLE.iter().find(|(i, _)| *i == ibkr).map(|(_, m)| *m)
 }
 
+/// Whether IBKR's exchange map knows this MIC (the venues it can quote and trade).
+pub fn knows_mic(mic: &str) -> bool {
+    from_mic(mic).is_some()
+}
+
 pub fn from_mic(mic: &str) -> Option<&'static str> {
     TABLE.iter().find(|(_, m)| *m == mic).map(|(i, _)| *i)
 }
