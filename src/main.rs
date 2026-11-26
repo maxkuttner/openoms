@@ -76,6 +76,8 @@ mod order_engine;
 mod venues;
 mod venue_sources;
 mod marks;
+mod venue_calendar;
+mod valuation;
 mod daily_stats;
 
 mod market_data;
