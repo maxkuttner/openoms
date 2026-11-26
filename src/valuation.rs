@@ -42,6 +42,8 @@ fn trading_day(cal: &VenueCalendar, d: NaiveDate) -> bool { is_weekday(d) && !ca
 /// to Monday's session and Friday evening to Saturday's (closed).
 pub fn venue_open(cal: Option<&VenueCalendar>, now: DateTime<Utc>) -> bool {
     let Some(cal) = cal else { return true };
+    if cal.closed { return false; }
+    if cal.is_24_7() { return true; }
     let local = now.with_timezone(&cal.tz);
     let (day, t) = (local.date_naive(), local.time());
     match (cal.open, cal.close) {
@@ -57,6 +59,7 @@ pub fn venue_open(cal: Option<&VenueCalendar>, now: DateTime<Utc>) -> bool {
 /// Number of venue sessions that have closed after `date`'s session, up to `now`.
 /// Without a calendar, calendar days.
 pub fn sessions_since(cal: Option<&VenueCalendar>, date: NaiveDate, now: DateTime<Utc>) -> u32 {
+    let cal = cal.filter(|c| !c.is_24_7());
     let Some(cal) = cal else {
         return (now.date_naive() - date).num_days().max(0) as u32;
     };
@@ -102,8 +105,11 @@ pub fn resolve(
     now: DateTime<Utc>,
 ) -> Valuation {
     if let Some(m) = mark {
-        let fresh = (now - m.ts).num_seconds() <= FRESH_SECS;
+        // a mark stamped in the future (clock skew beyond 5s) is not fresh
+        let age = (now - m.ts).num_seconds();
+        let fresh = (-5..=FRESH_SECS).contains(&age);
         if fresh && venue_open(cal, now) {
+            // a bid of 0 with ask > 0 is two-sided on purpose (deep OTM options), as in mark_router
             if m.is_two_sided() {
                 return Valuation::Priced { price: m.mid(), step: Step::Mid, source: m.source.to_string(), delayed: m.delayed, as_of: m.ts, close_date: None };
             }
@@ -112,6 +118,8 @@ pub fn resolve(
             }
         }
     }
+    // a non-finite or zero close is no close (negative is legal for futures)
+    let close = close.filter(|c| c.price.is_finite() && c.price != 0.0);
     match close {
         Some(c) if sessions_since(cal, c.session_date, now) > MAX_CLOSE_SESSIONS => {
             Valuation::NoPrice { reason: "close older than 5 sessions".into() }
@@ -140,10 +148,10 @@ mod tests {
     fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> { Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap() }
     fn date(y: i32, m: u32, d: u32) -> NaiveDate { NaiveDate::from_ymd_opt(y, m, d).unwrap() }
     fn nyse() -> VenueCalendar {
-        VenueCalendar { tz: chrono_tz::America::New_York, open: Some(t(9, 30)), close: Some(t(16, 0)), holidays: BTreeSet::new() }
+        VenueCalendar { tz: chrono_tz::America::New_York, open: Some(t(9, 30)), close: Some(t(16, 0)), holidays: BTreeSet::new(), closed: false }
     }
     fn cme() -> VenueCalendar {
-        VenueCalendar { tz: chrono_tz::America::Chicago, open: Some(t(17, 0)), close: Some(t(16, 0)), holidays: BTreeSet::new() }
+        VenueCalendar { tz: chrono_tz::America::Chicago, open: Some(t(17, 0)), close: Some(t(16, 0)), holidays: BTreeSet::new(), closed: false }
     }
     fn quote(bid: f64, ask: f64, last: Option<f64>, ts: DateTime<Utc>) -> Mark {
         Mark { bid, ask, last, ts, source: "TEST", delayed: false }
@@ -274,5 +282,55 @@ mod tests {
         let mut l = quote(0.0, 0.0, Some(5.0), now);
         l.delayed = true;
         assert!(matches!(resolve(Some(&l), None, None, true, now), Valuation::Priced { delayed: true, step: Step::Last, .. }));
+    }
+
+    #[test]
+    fn calendar_without_open_time_is_24_7() {
+        let cal = VenueCalendar { tz: chrono_tz::UTC, open: None, close: None, holidays: BTreeSet::new(), closed: false };
+        let sat = utc(2026, 11, 28, 12, 0);
+        assert!(venue_open(Some(&cal), sat));
+        assert_eq!(sessions_since(Some(&cal), date(2026, 11, 25), sat), 3);
+        let m = quote(10.0, 12.0, None, sat - Duration::seconds(1));
+        assert!(matches!(resolve(Some(&m), None, Some(&cal), true, sat), Valuation::Priced { step: Step::Mid, .. }));
+    }
+
+    #[test]
+    fn inconsistent_open_close_is_24_7() {
+        let sat = utc(2026, 11, 28, 12, 0);
+        let mut cal = nyse();
+        cal.close = None;
+        assert!(venue_open(Some(&cal), sat));
+        cal.open = Some(t(16, 0));
+        cal.close = Some(t(16, 0));
+        assert!(venue_open(Some(&cal), sat));
+    }
+
+    #[test]
+    fn unknown_timezone_venue_is_closed() {
+        let mut cal = nyse();
+        cal.closed = true;
+        assert!(!venue_open(Some(&cal), tue_open()));
+    }
+
+    #[test]
+    fn bad_close_price_is_no_close() {
+        let now = tue_open();
+        for p in [0.0, f64::NAN, f64::INFINITY] {
+            let mut c = close(date(2026, 11, 30));
+            c.price = p;
+            assert_eq!(resolve(None, Some(&c), Some(&nyse()), true, now), Valuation::NoPrice { reason: "no quote and no close".into() });
+        }
+        let mut c = close(date(2026, 11, 30));
+        c.price = -3.0;
+        assert!(matches!(resolve(None, Some(&c), Some(&nyse()), true, now), Valuation::Priced { step: Step::Close, price, .. } if price == -3.0));
+    }
+
+    #[test]
+    fn future_dated_mark_is_not_fresh() {
+        let now = tue_open();
+        let m = quote(100.0, 102.0, None, now + Duration::seconds(30));
+        assert!(matches!(resolve(Some(&m), None, Some(&nyse()), true, now), Valuation::NoPrice { .. }));
+        let ok = quote(100.0, 102.0, None, now + Duration::seconds(3));
+        assert!(matches!(resolve(Some(&ok), None, Some(&nyse()), true, now), Valuation::Priced { step: Step::Mid, .. }));
     }
 }

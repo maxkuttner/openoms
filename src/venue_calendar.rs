@@ -14,11 +14,33 @@ pub struct VenueCalendar {
     pub open: Option<NaiveTime>,
     pub close: Option<NaiveTime>,
     pub holidays: BTreeSet<NaiveDate>,
+    /// Set when the row's timezone could not be parsed: the venue is treated as
+    /// closed (never silently 24/7) until the row is fixed.
+    pub closed: bool,
+}
+
+impl VenueCalendar {
+    /// 24/7 venues (crypto): no `open_time`, per migration 0030. A row with
+    /// `open` set but `close` NULL, or `open == close`, is invalid and is also
+    /// treated as 24/7 (`load_all` warns about it).
+    pub fn is_24_7(&self) -> bool {
+        match (self.open, self.close) {
+            (None, _) | (_, None) => true,
+            (Some(o), Some(c)) => o == c,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match (self.open, self.close) {
+            (None, None) => true,
+            (Some(o), Some(c)) => o != c,
+            _ => false,
+        }
+    }
 }
 
 /// Every venue that has a calendar row, keyed by venue code (MIC). A venue
-/// absent from the map (crypto) is open 24/7. Rows with an unknown timezone are
-/// skipped with a warning.
+/// absent from the map (crypto) is open 24/7. A row with an unknown timezone is kept as closed, with a warning.
 pub async fn load_all(pool: &PgPool) -> Result<HashMap<String, VenueCalendar>, sqlx::Error> {
     let rows: Vec<(uuid::Uuid, String, String, Option<NaiveTime>, Option<NaiveTime>)> = sqlx::query_as(
         "SELECT c.id, v.code, c.timezone, c.open_time, c.close_time
@@ -36,12 +58,18 @@ pub async fn load_all(pool: &PgPool) -> Result<HashMap<String, VenueCalendar>, s
     }
     let mut out = HashMap::new();
     for (id, code, tz, open, close) in rows {
-        match tz.parse::<chrono_tz::Tz>() {
-            Ok(tz) => {
-                out.insert(code, VenueCalendar { tz, open, close, holidays: by_cal.remove(&id).unwrap_or_default() });
+        let holidays = by_cal.remove(&id).unwrap_or_default();
+        let cal = match tz.parse::<chrono_tz::Tz>() {
+            Ok(tz) => VenueCalendar { tz, open, close, holidays, closed: false },
+            Err(_) => {
+                tracing::warn!(venue = %code, timezone = %tz, "calendar has unknown timezone; venue treated as closed");
+                VenueCalendar { tz: chrono_tz::UTC, open, close, holidays, closed: true }
             }
-            Err(_) => tracing::warn!(venue = %code, timezone = %tz, "calendar has unknown timezone; ignored"),
+        };
+        if !cal.is_valid() {
+            tracing::warn!(venue = %code, "calendar has inconsistent open/close times; venue treated as 24/7");
         }
+        out.insert(code, cal);
     }
     Ok(out)
 }
