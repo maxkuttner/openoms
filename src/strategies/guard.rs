@@ -274,7 +274,10 @@ mod tests {
         let stale = Mark {
             bid: 99.0,
             ask: 101.0,
+            last: None,
             ts: chrono::Utc::now() - chrono::Duration::minutes(5),
+            source: "TEST",
+            delayed: false,
         };
         let fresh = Mark { ts: chrono::Utc::now(), ..stale };
 
@@ -331,7 +334,7 @@ mod tests {
 
     #[test]
     fn a_stale_mark_is_dropped_for_a_band_exempt_venue_and_refused_elsewhere() {
-        let stale = Mark { bid: 99.0, ask: 101.0, ts: chrono::Utc::now() - chrono::Duration::minutes(5) };
+        let stale = Mark { bid: 99.0, ask: 101.0, last: None, ts: chrono::Utc::now() - chrono::Duration::minutes(5), source: "TEST", delayed: false };
         assert_eq!(admission_mark(Some(stale), false).unwrap_err().code, "no_reference_price");
         assert!(admission_mark(Some(stale), true).unwrap().is_none());
     }
@@ -362,7 +365,7 @@ mod tests {
         let exempt = reference_or_skip(&marks, &md(), "strategy:s", &held(7), true, true, Duration::from_secs(30)).await;
         assert!(matches!(exempt, Ok(None)), "{exempt:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
-        marks.set(7, 99.0, 101.0);
+        marks.set(7, 99.0, 101.0, None, "TEST", false);
         let live = reference_or_skip(&marks, &md(), "strategy:s", &held(7), true, true, hold).await;
         assert_eq!(live.unwrap().map(|m| m.mid()), Some(100.0));
     }
@@ -389,7 +392,7 @@ mod tests {
         let later = marks.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            later.set(7, 99.0, 101.0);
+            later.set(7, 99.0, 101.0, None, "TEST", false);
         });
         match reference_mark(&marks, &md(), "strategy:s", &held(7), true, Duration::from_secs(2)).await {
             MarkLookup::Live(m) => assert_eq!(m.mid(), 100.0),

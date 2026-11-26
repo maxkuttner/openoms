@@ -32,6 +32,11 @@ pub struct Quote {
     /// Which feed produced this. A mark whose origin is unknown is not auditable,
     /// and failover cannot arbitrate between sources it cannot name.
     pub source_code: &'static str,
+    /// Last trade price, when the feed carries one. A last-only quote has
+    /// `bid == ask == 0.0` and `last: Some(..)`.
+    pub last: Option<f64>,
+    /// The feed knows this price is delayed (e.g. a 15-minute-delayed relay).
+    pub delayed: bool,
 }
 
 impl Quote {

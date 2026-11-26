@@ -181,6 +181,8 @@ impl LiveQuoteFeed for BybitFeed {
                 ask_size: ask_sz as u32,
                 ts_recv: Utc::now(),
                 source_code: SOURCE_CODE,
+                last: None,
+                delayed: false,
             };
             health.on_event();
             if out.send(quote).await.is_err() {

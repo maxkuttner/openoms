@@ -33,6 +33,20 @@ impl VenuePolicy {
         Ok(VenuePolicy { venues })
     }
 
+    /// Build a policy from `(venue, product, rank, enabled)` rows, no DB.
+    #[cfg(test)]
+    pub fn from_rows(rows: &[(&str, &str, i32, bool)]) -> VenuePolicy {
+        let mut venues: HashMap<String, Vec<Row>> = HashMap::new();
+        for (venue, product, rank, enabled) in rows {
+            venues.entry(venue.to_string()).or_default().push(Row {
+                product: product.to_string(),
+                rank: *rank,
+                enabled: *enabled,
+            });
+        }
+        VenuePolicy { venues }
+    }
+
     /// Rank of `product` for `venue` (lower is preferred). None = not listed,
     /// disabled, or a product that prices a different market.
     pub fn rank(&self, venue: &str, product: &str) -> Option<usize> {

@@ -174,6 +174,8 @@ impl LiveQuoteFeed for DatabentoOpraFeed {
                             ask_size: level.ask_sz,
                             ts_recv: chrono::Utc::now(),
                             source_code: SOURCE_CODE,
+                            last: None,
+                            delayed: false,
                         };
                         health.on_event();
                         if out.send(quote).await.is_err() {

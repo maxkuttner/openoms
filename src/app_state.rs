@@ -108,6 +108,9 @@ pub struct AppState {
     reload_lock: Arc<tokio::sync::Mutex<()>>,
     stream_health: StreamHealthRegistry,
     marks: MarkStore,
+    /// Venue source policy the mark router ranks by; after saving `venue_source`
+    /// rows call `venue_policy().reload(pool).await` to apply them live.
+    venue_policy: crate::mark_router::PolicyHandle,
     daily_stats: crate::daily_stats::DailyStatsStore,
     /// Handles for Databento and Alpaca/Binance REST execution tasks. Public
     /// Binance/Bybit market-data feeds are never registered here.
@@ -151,6 +154,7 @@ impl AppState {
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             stream_health,
             marks: MarkStore::new(),
+            venue_policy: crate::mark_router::PolicyHandle::new(),
             daily_stats: crate::daily_stats::DailyStatsStore::new(),
             streams: StreamRegistry::new(),
             event_bus,
@@ -199,6 +203,7 @@ impl AppState {
     }
 
     pub fn marks(&self) -> &MarkStore { &self.marks }
+    pub fn venue_policy(&self) -> &crate::mark_router::PolicyHandle { &self.venue_policy }
 
     pub fn daily_stats(&self) -> &crate::daily_stats::DailyStatsStore { &self.daily_stats }
 

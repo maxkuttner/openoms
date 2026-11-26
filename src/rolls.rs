@@ -824,8 +824,8 @@ mod tests {
     async fn a_risk_reject_on_one_leg_rejects_the_roll() {
         let w = world(4.0, false).await;
         // one ESH7 contract is 6010 x 50 = 300,500 notional
-        w.state.marks().set(w.near, 5999.0, 6001.0);
-        w.state.marks().set(w.far, 6009.0, 6011.0);
+        w.state.marks().set(w.near, 5999.0, 6001.0, None, "TEST", false);
+        w.state.marks().set(w.far, 6009.0, 6011.0, None, "TEST", false);
         sqlx::query("INSERT INTO risk_limits (portfolio_id, instrument_id, max_order_notional) VALUES ($1, $2, 100000)")
             .bind(w.pf)
             .bind(w.far.to_string())

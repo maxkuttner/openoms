@@ -1561,7 +1561,16 @@ async fn serve() {
     // Market data: feeds emit quotes onto one channel (created above, alongside
     // `AppState`); the router is the sole writer to MarkStore. Adding a vendor
     // means spawning another feed here — nothing downstream changes.
-    tokio::spawn(mark_router::run(quote_rx, state.marks().clone(), state.pool().clone(), state.event_bus().clone()));
+    if let Err(e) = state.venue_policy().reload(state.pool()).await {
+        tracing::warn!(error = %e, "venue policy load failed; no quote will rank until it reloads");
+    }
+    tokio::spawn(mark_router::run(
+        quote_rx,
+        state.marks().clone(),
+        state.pool().clone(),
+        state.event_bus().clone(),
+        state.venue_policy().clone(),
+    ));
 
     // Kafka bridge: publishes committed order events from the outbox, catching up
     // after an outage. Without Kafka, events still queue; say how many wait.

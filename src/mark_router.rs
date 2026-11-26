@@ -7,6 +7,11 @@
 //! quotes owns the mark; when it goes quiet, the next one takes over and the switch
 //! is logged.
 //!
+//! Ranking is per **venue** (the listing's own venue, `venue_source` rows): a quote
+//! is only ever a mark for a listing if its product relays that venue. A product
+//! with no rank for the listing's venue (not listed, disabled, or a different
+//! market) is dropped — never fall back to another venue's price.
+//!
 //! Staleness — rather than a health/disconnect signal — is the trigger because it
 //! catches the failure that a connection state cannot: a socket that is up and
 //! subscribed but silently no longer delivering. A feed that stops ticking is
@@ -18,58 +23,77 @@
 //! — Binance and Bybit quote the same pair but are not the same market.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use dataprovider::Quote;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::event_bus::{EventBus, MarkUpdate};
 use crate::marks::MarkStore;
+use crate::venue_sources::VenuePolicy;
 
 /// How long a source may go quiet before a worse-ranked source may take over.
 ///
 /// Must exceed the natural gap between quotes on the quietest instrument a feed
-/// covers, or the mark will flap between sources on an idle book. Safe today: the
-/// only multi-source class is crypto SPOT, which ticks continuously; options have a
-/// single source, so nothing can preempt them however long they sit quiet.
+/// covers, or the mark will flap between sources on an idle book.
 const STALE_AFTER_SECS: i64 = 10;
 
-/// Rank applied to a source with no policy row. Higher than any configured rank, so
-/// an unconfigured source is usable but never preferred over a configured one.
-const UNRANKED: i32 = 1000;
+/// The venue policy the running router ranks by, shared through `AppState`.
+///
+/// Whoever saves the policy (the admin API) calls
+/// [`reload`](PolicyHandle::reload) afterwards; the router picks the new policy
+/// up on its next quote.
+#[derive(Clone, Default)]
+pub struct PolicyHandle(Arc<ArcSwap<VenuePolicy>>);
+
+impl PolicyHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the policy in use.
+    pub fn set(&self, policy: VenuePolicy) {
+        self.0.store(Arc::new(policy));
+    }
+
+    /// Re-read `venue_source` and swap it in. On error the old policy stays.
+    pub async fn reload(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
+        self.set(VenuePolicy::load(pool).await?);
+        Ok(())
+    }
+
+    pub fn current(&self) -> Arc<VenuePolicy> {
+        self.0.load_full()
+    }
+}
 
 /// Who currently owns an instrument's mark.
 struct Active {
     source: &'static str,
-    rank: i32,
+    rank: usize,
     at: DateTime<Utc>,
 }
 
 /// Drain quotes into the store until every feed has dropped its sender.
-pub async fn run(mut quotes: mpsc::Receiver<Quote>, marks: MarkStore, pool: PgPool, bus: EventBus) {
-    let policy = match load_policy(&pool).await {
-        Ok(p) => {
-            info!(rules = p.len(), "mark router: loaded source policy");
-            p
-        }
-        Err(e) => {
-            // Not fatal: every source falls back to UNRANKED, so marks still flow
-            // first-come. Degrading to "some mark" beats no marks at all.
-            warn!(error = %e, "mark router: policy load failed, all sources unranked");
-            HashMap::new()
-        }
-    };
-
-    let mut classes: HashMap<i64, String> = HashMap::new();
+pub async fn run(
+    mut quotes: mpsc::Receiver<Quote>,
+    marks: MarkStore,
+    pool: PgPool,
+    bus: EventBus,
+    policy: PolicyHandle,
+) {
+    let mut venues: HashMap<i64, String> = HashMap::new();
     let mut active: HashMap<i64, Active> = HashMap::new();
     let mut count: u64 = 0;
 
     info!("mark router: started");
 
     while let Some(q) = quotes.recv().await {
-        if !is_usable(q.bid, q.ask) {
+        if !is_quote_usable(&q) {
             debug!(
                 instrument_id = q.instrument_id,
                 source = q.source_code,
@@ -80,32 +104,55 @@ pub async fn run(mut quotes: mpsc::Receiver<Quote>, marks: MarkStore, pool: PgPo
             continue;
         }
 
-        // instrument_class is immutable, so cache it forever after one lookup.
-        let class = match class_of(&pool, &mut classes, q.instrument_id).await {
-            Some(c) => c,
-            None => continue,
-        };
-        let rank = *policy.get(&(q.source_code.to_string(), class)).unwrap_or(&UNRANKED);
-
-        if !accept(&mut active, &q, rank) {
+        let Some(venue) = venue_of(&pool, &mut venues, q.instrument_id).await else {
+            debug!(instrument_id = q.instrument_id, "mark router: unknown instrument, dropping quote");
             continue;
-        }
+        };
 
-        apply_accepted(&marks, &bus, &q);
-        count += 1;
-        if count % 10_000 == 0 {
-            debug!(quotes = count, "mark router: throughput");
+        if route(&policy.current(), &venue, &mut active, &marks, &bus, &q) {
+            count += 1;
+            if count % 10_000 == 0 {
+                debug!(quotes = count, "mark router: throughput");
+            }
         }
     }
 
     info!(quotes = count, "mark router: all feeds closed, stopping");
 }
 
+/// Rank `q` by its listing's venue and, if accepted, set the mark. A product with
+/// no rank for the venue is dropped.
+fn route(
+    policy: &VenuePolicy,
+    venue: &str,
+    active: &mut HashMap<i64, Active>,
+    marks: &MarkStore,
+    bus: &EventBus,
+    q: &Quote,
+) -> bool {
+    let Some(rank) = policy.rank(venue, q.source_code) else {
+        debug!(
+            instrument_id = q.instrument_id,
+            source = q.source_code,
+            venue,
+            "mark router: product does not serve this venue, dropping quote"
+        );
+        return false;
+    };
+    if !accept(active, q, rank) {
+        return false;
+    }
+    apply_accepted(marks, bus, q);
+    true
+}
+
 /// Set the mark and mirror it on the bus's price lane, which carries every
-/// accepted mark and nothing else.
+/// accepted two-sided mark (a last-only mark has no bid/ask to publish).
 fn apply_accepted(marks: &MarkStore, bus: &EventBus, q: &Quote) {
-    marks.set(q.instrument_id, q.bid, q.ask);
-    bus.publish_mark(MarkUpdate::from(q));
+    marks.set(q.instrument_id, q.bid, q.ask, q.last, q.source_code, q.delayed);
+    if is_usable(q.bid, q.ask) {
+        bus.publish_mark(MarkUpdate::from(q));
+    }
 }
 
 /// Decide whether this quote may set the mark, updating ownership as a side effect.
@@ -113,7 +160,7 @@ fn apply_accepted(marks: &MarkStore, bus: &EventBus, q: &Quote) {
 /// Logs every ownership change at info: a silent failover is one you cannot
 /// diagnose afterwards, and "why is the mark 0.15% off" is exactly the question
 /// this answers.
-fn accept(active: &mut HashMap<i64, Active>, q: &Quote, rank: i32) -> bool {
+fn accept(active: &mut HashMap<i64, Active>, q: &Quote, rank: usize) -> bool {
     match active.get(&q.instrument_id) {
         None => {
             info!(
@@ -188,41 +235,23 @@ fn is_usable(bid: f64, ask: f64) -> bool {
     ask > 0.0 && bid >= 0.0 && bid <= ask
 }
 
-async fn class_of(
-    pool: &PgPool,
-    cache: &mut HashMap<i64, String>,
-    instrument_id: i64,
-) -> Option<String> {
-    if let Some(c) = cache.get(&instrument_id) {
-        return Some(c.clone());
+/// The listing's venue. Immutable, so cached forever after one lookup.
+async fn venue_of(pool: &PgPool, cache: &mut HashMap<i64, String>, instrument_id: i64) -> Option<String> {
+    if let Some(v) = cache.get(&instrument_id) {
+        return Some(v.clone());
     }
-    let row = sqlx::query("SELECT instrument_class FROM instrument WHERE id = $1")
+    let venue: String = sqlx::query_scalar("SELECT venue FROM instrument WHERE id = $1")
         .bind(instrument_id)
         .fetch_optional(pool)
         .await
         .ok()??;
-    let class: String = row.get("instrument_class");
-    cache.insert(instrument_id, class.clone());
-    Some(class)
+    cache.insert(instrument_id, venue.clone());
+    Some(venue)
 }
 
-async fn load_policy(pool: &PgPool) -> Result<HashMap<(String, String), i32>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT source_code, instrument_class, rank \
-         FROM oms.provider_feed_policy WHERE enabled",
-    )
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows
-        .iter()
-        .map(|r| {
-            (
-                (r.get::<String, _>("source_code"), r.get::<String, _>("instrument_class")),
-                r.get::<i32, _>("rank"),
-            )
-        })
-        .collect())
+/// A usable two-sided book, or a last-only quote (`bid == ask == 0`, `last > 0`).
+fn is_quote_usable(q: &Quote) -> bool {
+    is_usable(q.bid, q.ask) || (q.bid == 0.0 && q.ask == 0.0 && q.last.is_some_and(|l| l > 0.0))
 }
 
 #[cfg(test)]
@@ -238,7 +267,70 @@ mod tests {
             ask_size: 1,
             ts_recv: at,
             source_code: source,
+            last: None,
+            delayed: false,
         }
+    }
+
+    fn policy() -> VenuePolicy {
+        VenuePolicy::from_rows(&[
+            ("BINANCE", "BINANCE", 0, true),
+            ("XCME", "IBKR_TWS", 0, true),
+            ("XCME", "DATABENTO", 1, true),
+            ("XNAS", "IBKR_TWS", 0, false),
+        ])
+    }
+
+    fn routed(
+        venue: &str,
+        active: &mut HashMap<i64, Active>,
+        marks: &MarkStore,
+        q: &Quote,
+    ) -> bool {
+        route(&policy(), venue, active, marks, &EventBus::new(), q)
+    }
+
+    #[test]
+    fn quote_from_a_product_not_relaying_the_venue_is_ignored() {
+        let (mut a, marks) = (HashMap::new(), MarkStore::new());
+        // A Bybit-feed quote for a BINANCE listing: another venue's price.
+        assert!(!routed("BINANCE", &mut a, &marks, &quote("BYBIT", t(0))));
+        assert!(marks.get(1).is_none());
+        assert!(routed("BINANCE", &mut a, &marks, &quote("BINANCE", t(1))));
+        assert_eq!(marks.get(1).unwrap().source, "BINANCE");
+    }
+
+    #[test]
+    fn worse_ranked_relay_takes_over_once_primary_goes_quiet() {
+        let (mut a, marks) = (HashMap::new(), MarkStore::new());
+        assert!(routed("XCME", &mut a, &marks, &quote("IBKR_TWS", t(0))));
+        assert!(!routed("XCME", &mut a, &marks, &quote("DATABENTO", t(5))));
+        assert!(routed("XCME", &mut a, &marks, &quote("DATABENTO", t(STALE_AFTER_SECS))));
+        assert_eq!(marks.get(1).unwrap().source, "DATABENTO");
+        // Primary returns and preempts at once.
+        assert!(routed("XCME", &mut a, &marks, &quote("IBKR_TWS", t(STALE_AFTER_SECS + 1))));
+    }
+
+    #[test]
+    fn disabled_product_is_ignored() {
+        let (mut a, marks) = (HashMap::new(), MarkStore::new());
+        assert!(!routed("XNAS", &mut a, &marks, &quote("IBKR_TWS", t(0))));
+        assert!(marks.get(1).is_none());
+    }
+
+    #[test]
+    fn last_only_quote_is_kept_as_last() {
+        let (mut a, marks) = (HashMap::new(), MarkStore::new());
+        let mut q = quote("BINANCE", t(0));
+        q.bid = 0.0;
+        q.ask = 0.0;
+        q.last = Some(42.5);
+        q.delayed = true;
+        assert!(is_quote_usable(&q));
+        assert!(routed("BINANCE", &mut a, &marks, &q));
+        let m = marks.get(1).unwrap();
+        assert_eq!((m.bid, m.ask, m.last, m.delayed), (0.0, 0.0, Some(42.5), true));
+        assert_eq!(m.mid(), 42.5);
     }
 
     fn t(secs: i64) -> DateTime<Utc> {
@@ -261,45 +353,45 @@ mod tests {
     #[test]
     fn first_source_wins_the_instrument() {
         let mut a = HashMap::new();
-        assert!(accept(&mut a, &quote("BINANCE", t(0)), 10));
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0));
     }
 
     #[test]
     fn worse_ranked_source_is_ignored_while_primary_is_fresh() {
         let mut a = HashMap::new();
-        assert!(accept(&mut a, &quote("BINANCE", t(0)), 10));
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0));
         // Bybit ticks 1s later; Binance is healthy, so Bybit must not touch the mark.
-        assert!(!accept(&mut a, &quote("BYBIT", t(1)), 20));
+        assert!(!accept(&mut a, &quote("BYBIT", t(1)), 1));
     }
 
     #[test]
     fn worse_ranked_source_takes_over_once_primary_goes_quiet() {
         let mut a = HashMap::new();
-        assert!(accept(&mut a, &quote("BINANCE", t(0)), 10));
-        assert!(!accept(&mut a, &quote("BYBIT", t(5)), 20));
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0));
+        assert!(!accept(&mut a, &quote("BYBIT", t(5)), 1));
         // Binance silent for STALE_AFTER_SECS: Bybit is now the best live source.
-        assert!(accept(&mut a, &quote("BYBIT", t(STALE_AFTER_SECS)), 20));
+        assert!(accept(&mut a, &quote("BYBIT", t(STALE_AFTER_SECS)), 1));
     }
 
     #[test]
     fn primary_reclaims_immediately_when_it_returns() {
         let mut a = HashMap::new();
-        assert!(accept(&mut a, &quote("BINANCE", t(0)), 10));
-        assert!(accept(&mut a, &quote("BYBIT", t(20)), 20)); // failed over
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0));
+        assert!(accept(&mut a, &quote("BYBIT", t(20)), 1)); // failed over
         // No waiting: a better-ranked source preempts as soon as it ticks again.
-        assert!(accept(&mut a, &quote("BINANCE", t(21)), 10));
-        assert!(!accept(&mut a, &quote("BYBIT", t(22)), 20));
+        assert!(accept(&mut a, &quote("BINANCE", t(21)), 0));
+        assert!(!accept(&mut a, &quote("BYBIT", t(22)), 1));
     }
 
     #[test]
     fn incumbent_keeps_refreshing_its_own_clock() {
         let mut a = HashMap::new();
-        assert!(accept(&mut a, &quote("BINANCE", t(0)), 10));
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0));
         for s in 1..30 {
-            assert!(accept(&mut a, &quote("BINANCE", t(s)), 10));
+            assert!(accept(&mut a, &quote("BINANCE", t(s)), 0));
         }
         // Never went stale, so the fallback still cannot preempt.
-        assert!(!accept(&mut a, &quote("BYBIT", t(30)), 20));
+        assert!(!accept(&mut a, &quote("BYBIT", t(30)), 1));
     }
 
     #[test]

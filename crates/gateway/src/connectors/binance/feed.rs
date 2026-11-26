@@ -149,6 +149,8 @@ impl LiveQuoteFeed for BinanceFeed {
                 ask_size: num(&v["A"]).unwrap_or(0.0) as u32,
                 ts_recv: Utc::now(),
                 source_code: SOURCE_CODE,
+                last: None,
+                delayed: false,
             };
             health.on_event();
             if out.send(quote).await.is_err() {

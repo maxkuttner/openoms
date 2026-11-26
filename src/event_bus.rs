@@ -220,6 +220,8 @@ mod tests {
             ask_size: 4,
             ts_recv: Utc::now(),
             source_code: "BINANCE",
+            last: None,
+            delayed: false,
         };
         assert_eq!(MarkUpdate::from(&q), MarkUpdate { instrument_id: 42, bid: 100.5, ask: 101.0 });
     }
