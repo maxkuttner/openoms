@@ -16,8 +16,8 @@
 -- 21:00Z in winter, and Postgres applies the right one per date.
 --
 -- open_time is the session open (see 0030_CALENDAR_OPEN_TIME.sql): 09:30 ET for the
--- NYSE/Nasdaq cash sessions, 17:00 Chicago for CME Globex (which wraps overnight to
--- the 16:00 close). NULL means no stated open — treated as always open.
+-- US equity/option sessions, 17:00 Chicago for CME Globex (which wraps overnight to
+-- the 16:00 close). Every row with a close_time has an open_time; NULL on both (crypto) is 24/7.
 --
 -- close_time is NULL for the crypto venues — they trade 24/7, and spot pairs carry
 -- no expiry_date at all, so there is nothing to derive. NULL is the honest value; a
@@ -37,14 +37,14 @@ SET search_path TO public;
 INSERT INTO calendar (code, venue_id, timezone, open_time, close_time, description)
 SELECT c.code, v.id, c.timezone, c.open_time, c.close_time, c.description
 FROM (VALUES
-    ('OPRA',    'America/New_York', NULL,         TIME '16:00', 'US listed options (OPRA consolidated)'),
+    ('OPRA',    'America/New_York', TIME '09:30', TIME '16:00', 'US listed options (OPRA consolidated)'),
     ('XNAS',    'America/New_York', TIME '09:30', TIME '16:00', 'Nasdaq'),
     ('XNYS',    'America/New_York', TIME '09:30', TIME '16:00', 'New York Stock Exchange'),
-    ('ARCX',    'America/New_York', NULL,         TIME '16:00', 'NYSE Arca'),
-    ('XASE',    'America/New_York', NULL,         TIME '16:00', 'NYSE American'),
-    ('BATS',    'America/New_York', NULL,         TIME '16:00', 'Cboe BZX'),
-    ('IEXG',    'America/New_York', NULL,         TIME '16:00', 'IEX'),
-    ('OTCM',    'America/New_York', NULL,         TIME '16:00', 'OTC Markets'),
+    ('ARCX',    'America/New_York', TIME '09:30', TIME '16:00', 'NYSE Arca'),
+    ('XASE',    'America/New_York', TIME '09:30', TIME '16:00', 'NYSE American'),
+    ('BATS',    'America/New_York', TIME '09:30', TIME '16:00', 'Cboe BZX'),
+    ('IEXG',    'America/New_York', TIME '09:30', TIME '16:00', 'IEX'),
+    ('OTCM',    'America/New_York', TIME '09:30', TIME '16:00', 'OTC Markets'),
     ('XCME',    'America/Chicago',  TIME '17:00', TIME '16:00', 'CME Globex index futures'),
     ('BINANCE', 'UTC',              NULL,         NULL,         'Binance — 24/7, no close'),
     ('BYBIT',   'UTC',              NULL,         NULL,         'Bybit — 24/7, no close')

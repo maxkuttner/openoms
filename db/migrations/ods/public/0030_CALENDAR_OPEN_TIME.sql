@@ -11,5 +11,5 @@
 
 ALTER TABLE calendar ADD COLUMN open_time TIME;
 
-UPDATE calendar SET open_time = TIME '09:30' WHERE code IN ('XNYS', 'XNAS');
+UPDATE calendar SET open_time = TIME '09:30' WHERE code IN ('XNYS', 'XNAS', 'OPRA', 'ARCX', 'XASE', 'BATS', 'IEXG', 'OTCM');
 UPDATE calendar SET open_time = TIME '17:00' WHERE code = 'XCME';

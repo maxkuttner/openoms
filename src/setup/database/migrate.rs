@@ -276,5 +276,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(open, chrono::NaiveTime::from_hms_opt(17, 0, 0));
+
+        let orphans: Vec<String> = sqlx::query_scalar("SELECT code FROM public.calendar WHERE close_time IS NOT NULL AND open_time IS NULL")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(orphans.is_empty(), "calendars with a close but no open: {orphans:?}");
     }
 }
