@@ -34,7 +34,7 @@ pub enum Valuation {
 
 fn is_weekday(d: NaiveDate) -> bool { !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) }
 
-fn trading_day(cal: &VenueCalendar, d: NaiveDate) -> bool { is_weekday(d) && !cal.holidays.contains(&d) }
+pub(crate) fn trading_day(cal: &VenueCalendar, d: NaiveDate) -> bool { is_weekday(d) && !cal.holidays.contains(&d) }
 
 /// Is the venue trading at `now`? No calendar (crypto) = always open. Weekends
 /// (local) and holidays are closed. For an overnight session (open > close) the
@@ -83,8 +83,10 @@ pub fn sessions_since(cal: Option<&VenueCalendar>, date: NaiveDate, now: DateTim
 }
 
 /// Instant the given session closed, for `as_of` on a close.
-fn session_close_instant(cal: Option<&VenueCalendar>, date: NaiveDate) -> DateTime<Utc> {
-    if let Some(cal) = cal {
+pub(crate) fn session_close_instant(cal: Option<&VenueCalendar>, date: NaiveDate) -> DateTime<Utc> {
+    // a 24/7 calendar (or none) closes its UTC-day session at the next 00:00 UTC,
+    // whatever stray close time its row carries
+    if let Some(cal) = cal.filter(|c| !c.is_24_7()) {
         if let Some(c) = cal.close {
             if let Some(at) = cal.tz.from_local_datetime(&date.and_time(c)).earliest() {
                 return at.with_timezone(&Utc);
@@ -161,6 +163,14 @@ mod tests {
     }
     // Tue 2026-12-01 11:00 New York = 16:00 UTC
     fn tue_open() -> DateTime<Utc> { utc(2026, 12, 1, 16, 0) }
+
+    #[test]
+    fn a_24_7_calendar_closes_at_utc_midnight_whatever_its_close_time() {
+        let cal = VenueCalendar { tz: chrono_tz::America::New_York, open: None, close: Some(t(16, 0)), holidays: BTreeSet::new(), closed: false };
+        assert_eq!(session_close_instant(Some(&cal), date(2026, 12, 1)), utc(2026, 12, 2, 0, 0));
+        assert_eq!(session_close_instant(None, date(2026, 12, 1)), utc(2026, 12, 2, 0, 0));
+        assert_eq!(session_close_instant(Some(&nyse()), date(2026, 12, 1)), utc(2026, 12, 1, 21, 0));
+    }
 
     #[test]
     fn fresh_two_sided_quote_is_mid() {

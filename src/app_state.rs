@@ -112,6 +112,8 @@ pub struct AppState {
     /// rows call `venue_policy().reload(pool).await` to apply them live.
     venue_policy: crate::mark_router::PolicyHandle,
     daily_stats: crate::daily_stats::DailyStatsStore,
+    /// Sources of official daily closes, by product; connectors register theirs here.
+    close_sources: gateway::md::closes::CloseSources,
     /// Handles for Databento and Alpaca/Binance REST execution tasks. Public
     /// Binance/Bybit market-data feeds are never registered here.
     streams: StreamRegistry,
@@ -156,6 +158,7 @@ impl AppState {
             marks: MarkStore::new(),
             venue_policy: crate::mark_router::PolicyHandle::new(),
             daily_stats: crate::daily_stats::DailyStatsStore::new(),
+            close_sources: gateway::md::closes::CloseSources::new(),
             streams: StreamRegistry::new(),
             event_bus,
             engine,
@@ -204,6 +207,8 @@ impl AppState {
 
     pub fn marks(&self) -> &MarkStore { &self.marks }
     pub fn venue_policy(&self) -> &crate::mark_router::PolicyHandle { &self.venue_policy }
+
+    pub fn close_sources(&self) -> &gateway::md::closes::CloseSources { &self.close_sources }
 
     pub fn daily_stats(&self) -> &crate::daily_stats::DailyStatsStore { &self.daily_stats }
 

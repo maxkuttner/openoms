@@ -78,6 +78,7 @@ mod venue_sources;
 mod marks;
 mod venue_calendar;
 mod valuation;
+mod closes;
 mod daily_stats;
 
 mod market_data;
@@ -1687,7 +1688,15 @@ async fn serve() {
     // for the life of the process. What they price is what is held: the core
     // keeps the gateway's subscriptions in step with the position table.
     state.market_data().start_public_feeds();
-    tokio::spawn(market_data::run(state.pool().clone(), state.market_data().handle(), state.event_bus().subscribe_order()));
+    tokio::spawn(market_data::run(
+        state.pool().clone(),
+        state.market_data().handle(),
+        state.event_bus().subscribe_order(),
+        state.close_sources().clone(),
+        state.venue_policy().clone(),
+    ));
+    // Official daily closes: fetched after each venue's session ends (providers fill `close_sources`).
+    tokio::spawn(closes::run(state.pool().clone(), state.close_sources().clone(), state.venue_policy().clone()));
 
     // Load each credentialed broker's never-loaded instrument universe as a
     // background job, after everything above so the load never delays the server

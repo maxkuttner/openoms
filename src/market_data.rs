@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use dataprovider::InstrumentRef;
+use gateway::md::closes::CloseSources;
 use gateway::md::MdHandle;
 use sqlx::PgPool;
 use tokio::sync::broadcast;
@@ -15,6 +16,7 @@ use tokio::time::{sleep, Duration};
 use tracing::{info, warn};
 
 use crate::event_bus::OrderLaneEvent;
+use crate::mark_router::PolicyHandle;
 
 /// This loop's owner name on the market data gateway.
 const HELD: &str = "held";
@@ -51,7 +53,16 @@ pub fn diff(sent: &BTreeSet<i64>, held: &[InstrumentRef]) -> (Vec<InstrumentRef>
 
 /// Keep the gateway's subscriptions equal to the held set, for the life of the
 /// process. A failed read keeps the last set.
-pub async fn run(pool: PgPool, md: MdHandle, mut order_rx: broadcast::Receiver<OrderLaneEvent>) -> ! {
+///
+/// An instrument that newly enters the held set also gets its previous session's
+/// close backfilled (in the background, so it never holds the subscription up).
+pub async fn run(
+    pool: PgPool,
+    md: MdHandle,
+    mut order_rx: broadcast::Receiver<OrderLaneEvent>,
+    close_sources: CloseSources,
+    policy: PolicyHandle,
+) -> ! {
     let mut sent = BTreeSet::new();
     loop {
         match held_instruments(&pool).await {
@@ -60,6 +71,13 @@ pub async fn run(pool: PgPool, md: MdHandle, mut order_rx: broadcast::Receiver<O
                 if !subscribe.is_empty() {
                     info!(count = subscribe.len(), "market data: subscribing held instruments");
                     sent.extend(subscribe.iter().map(|i| i.id));
+                    tokio::spawn(crate::closes::backfill(
+                        pool.clone(),
+                        close_sources.clone(),
+                        policy.clone(),
+                        subscribe.iter().map(|i| i.id).collect(),
+                        chrono::Utc::now(),
+                    ));
                     md.subscribe(HELD, subscribe);
                 }
                 if !unsubscribe.is_empty() {
