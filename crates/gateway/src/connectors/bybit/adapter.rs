@@ -639,6 +639,57 @@ impl InstrumentProvider for BybitAdapter {
     }
 }
 
+/// Bybit's public REST host for daily candles (production: closes are market data).
+const CLOSES_URL: &str = "https://api.bybit.com";
+
+/// The spot daily kline that opens at `session` 00:00 UTC.
+pub(crate) fn daily_close_url(symbol: &str, session: chrono::NaiveDate) -> String {
+    let start = crate::md::closes::utc_day_ms(session);
+    format!("{CLOSES_URL}/v5/market/kline?category=spot&symbol={symbol}&interval=D&start={start}&end={start}&limit=1")
+}
+
+/// The close of `session`'s daily kline (rows are `[start, open, high, low, close, …]`).
+pub(crate) fn parse_daily_close(body: &serde_json::Value, session: chrono::NaiveDate) -> Result<Option<f64>, String> {
+    if body["retCode"].as_i64() != Some(0) {
+        return Err(format!("kline: {}", body["retMsg"].as_str().unwrap_or("unexpected answer")));
+    }
+    let want = crate::md::closes::utc_day_ms(session);
+    let rows = body["result"]["list"].as_array().cloned().unwrap_or_default();
+    Ok(rows
+        .iter()
+        .find(|r| r.get(0).and_then(crate::md::closes::json_f64) == Some(want as f64))
+        .and_then(|r| r.get(4).and_then(crate::md::closes::json_f64)))
+}
+
+/// Bybit's official daily close: the 00:00 UTC spot daily kline (public, no key).
+pub struct BybitCloses {
+    http: reqwest::Client,
+}
+
+impl BybitCloses {
+    pub fn new() -> Self {
+        Self { http: crate::md::closes::http_client() }
+    }
+}
+
+impl Default for BybitCloses {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::md::closes::CloseSource for BybitCloses {
+    fn product(&self) -> &'static str {
+        "BYBIT"
+    }
+
+    async fn close(&self, inst: &dataprovider::InstrumentRef, session: chrono::NaiveDate) -> Result<Option<(f64, crate::md::closes::CloseKind)>, String> {
+        let body = crate::md::closes::get_json(&self.http, &daily_close_url(&inst.symbol, session)).await?;
+        Ok(parse_daily_close(&body, session)?.map(|px| (px, crate::md::closes::CloseKind::UtcClose)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,6 +980,31 @@ mod tests {
         assert_eq!(
             ExecutionSource::hints(&BybitAdapter::new("k".into(), "s".into(), "PAPER")),
             PullHints { intraday_secs: 60, max_history: Some(chrono::Duration::days(730)), per_symbol: false }
+        );
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, d).unwrap()
+    }
+
+    #[test]
+    fn bybit_daily_close_parses() {
+        let body: serde_json::Value = serde_json::from_str(include_str!("testdata/kline_1d.json")).unwrap();
+        assert_eq!(parse_daily_close(&body, day(24)).unwrap(), Some(97405.6));
+        assert_eq!(parse_daily_close(&body, day(23)).unwrap(), None, "another day's bar is not this day's close");
+        let empty = serde_json::json!({"retCode": 0, "retMsg": "OK", "result": {"list": []}});
+        assert_eq!(parse_daily_close(&empty, day(24)).unwrap(), None, "no bar for the date");
+        assert!(parse_daily_close(&serde_json::json!({"retCode": 10001, "retMsg": "Not supported symbols"}), day(24)).is_err());
+        let url = daily_close_url("BTCUSDT", day(24));
+        assert!(
+            url.ends_with("/v5/market/kline?category=spot&symbol=BTCUSDT&interval=D&start=1795478400000&end=1795478400000&limit=1"),
+            "{url}"
         );
     }
 }

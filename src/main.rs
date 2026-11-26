@@ -1677,6 +1677,7 @@ async fn serve() {
                     state.market_data(),
                     state.stream_health(),
                     state.streams(),
+                    state.close_sources(),
                 ).await;
                 info!(code = %conn.code, "registered DATABENTO/OPRA feed");
             }
@@ -1688,6 +1689,14 @@ async fn serve() {
     // for the life of the process. What they price is what is held: the core
     // keeps the gateway's subscriptions in step with the position table.
     state.market_data().start_public_feeds();
+    // Quotes and closes served over a connector's sessions, while one of its connections is registered.
+    reload::sync_connection_feeds(&state).await;
+    // The same venues' public daily candles are their official closes.
+    for connector in gateway::connectors::all() {
+        if let Some(source) = connector.public_closes() {
+            state.close_sources().set(source);
+        }
+    }
     tokio::spawn(market_data::run(
         state.pool().clone(),
         state.market_data().handle(),

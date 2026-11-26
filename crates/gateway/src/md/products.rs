@@ -75,7 +75,7 @@ pub fn products() -> Vec<Product> {
         own("OKX", "OKX", "OKX", okx),
         own("COINBASE", "Coinbase", "Coinbase", coinbase),
         Product { code: "IBKR_TWS", provider: "Interactive Brokers", label: "IBKR (TWS)", covers: ibkr, quotes: true, closes: true, kind: ProductKind::BrokerRelay },
-        Product { code: "DATABENTO", provider: "Databento", label: "Databento OPRA", covers: opra, quotes: true, closes: false, kind: ProductKind::Vendor },
+        Product { code: "DATABENTO", provider: "Databento", label: "Databento OPRA", covers: opra, quotes: true, closes: true, kind: ProductKind::Vendor },
         // No Alpaca data-feed setting exists in the credentials; free IEX is the default.
         alpaca("iex"),
     ]
@@ -103,6 +103,16 @@ mod tests {
         assert!((p.covers)("XCME") && (p.covers)("XNYS"));
         assert!(!(p.covers)("BINANCE"));
         assert_eq!(p.kind, ProductKind::BrokerRelay);
+    }
+
+    /// Every product with a close source built for it says so; Alpaca has none.
+    #[test]
+    fn products_with_close_sources_offer_closes() {
+        for code in ["BINANCE", "BYBIT", "OKX", "COINBASE", "IBKR_TWS", "DATABENTO"] {
+            assert!(get(code).closes, "{code}");
+        }
+        assert!(get("IBKR_TWS").quotes, "IBKR TWS streams quotes");
+        assert!(!get("ALPACA").closes);
     }
 
     #[test]

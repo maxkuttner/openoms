@@ -22,6 +22,8 @@ use ibapi::subscriptions::SubscriptionItem;
 use ibapi::Client;
 use tokio::sync::broadcast;
 
+use crate::md::closes::CloseKind;
+
 /// How long a one-shot snapshot or list request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENT_CAPACITY: usize = 1024;
@@ -189,6 +191,92 @@ pub enum TwsEvent {
     Disconnected,
 }
 
+/// What a market-data tick moves on a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickField {
+    Bid,
+    Ask,
+    Last,
+    BidSize,
+    AskSize,
+}
+
+/// One market-data tick of a line (`reqMktData`), reduced to what a quote needs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TwsTick {
+    /// A price or size. `delayed`: IBKR sent it as a delayed tick type (66-71).
+    Value { field: TickField, value: f64, delayed: bool },
+    /// The market data type IBKR reports for the line (`marketDataType`):
+    /// delayed (3, delayed-frozen 4) or not (1 real-time, 2 frozen).
+    DataType { delayed: bool },
+}
+
+/// One line's ticks. Ends when IBKR ends the line or the socket drops;
+/// dropping it cancels the line at IBKR.
+pub type TickStream = futures_util::stream::BoxStream<'static, TwsTick>;
+
+/// What a session close is for this security type. A future's daily TRADES bar
+/// at IBKR closes at the exchange settlement price (CME daily bars settle), so
+/// its close is a settlement: an assumption on IBKR's bar construction, not a
+/// separate settlement request. Stocks and options close officially.
+pub fn close_kind(sec_type: SecType) -> CloseKind {
+    match sec_type {
+        SecType::Fut => CloseKind::Settlement,
+        _ => CloseKind::OfficialClose,
+    }
+}
+
+/// The close of the daily bar dated exactly `session`, or `None`: another
+/// day's bar is never passed off as this session's.
+pub(crate) fn session_bar(bars: &[(NaiveDate, f64)], session: NaiveDate) -> Option<f64> {
+    bars.iter().find(|(d, c)| *d == session && c.is_finite() && *c > 0.0).map(|(_, c)| *c)
+}
+
+/// An `ibapi` market-data tick as [`TwsTick`]s: bid/ask/last and their sizes,
+/// live or delayed, and the line's market data type. IBKR's "no price" (-1 or
+/// 0) and every other tick type are dropped.
+pub(crate) fn to_tws_ticks(t: &TickTypes) -> Vec<TwsTick> {
+    use ibapi::contracts::tick_types::TickType as T;
+    let field = |tt: &T| -> Option<(TickField, bool)> {
+        Some(match tt {
+            T::Bid => (TickField::Bid, false),
+            T::Ask => (TickField::Ask, false),
+            T::Last => (TickField::Last, false),
+            T::BidSize => (TickField::BidSize, false),
+            T::AskSize => (TickField::AskSize, false),
+            T::DelayedBid => (TickField::Bid, true),
+            T::DelayedAsk => (TickField::Ask, true),
+            T::DelayedLast => (TickField::Last, true),
+            T::DelayedBidSize => (TickField::BidSize, true),
+            T::DelayedAskSize => (TickField::AskSize, true),
+            _ => return None,
+        })
+    };
+    let price = |tt: &T, value: f64| {
+        field(tt)
+            .filter(|(f, _)| matches!(f, TickField::Bid | TickField::Ask | TickField::Last))
+            .filter(|_| value.is_finite() && value > 0.0)
+            .map(|(field, delayed)| TwsTick::Value { field, value, delayed })
+    };
+    let size = |tt: &T, value: f64| {
+        field(tt)
+            .filter(|(f, _)| matches!(f, TickField::BidSize | TickField::AskSize))
+            .filter(|_| value.is_finite() && value >= 0.0)
+            .map(|(field, delayed)| TwsTick::Value { field, value, delayed })
+    };
+    match t {
+        TickTypes::Price(p) => price(&p.tick_type, p.price).into_iter().collect(),
+        TickTypes::Size(s) => size(&s.tick_type, s.size).into_iter().collect(),
+        TickTypes::PriceSize(ps) => price(&ps.price_tick_type, ps.price).into_iter().chain(size(&ps.size_tick_type, ps.size)).collect(),
+        TickTypes::MarketDataType(m) => match m {
+            MarketDataType::Delayed | MarketDataType::DelayedFrozen => vec![TwsTick::DataType { delayed: true }],
+            MarketDataType::Realtime | MarketDataType::Frozen => vec![TwsTick::DataType { delayed: false }],
+            _ => vec![],
+        },
+        _ => vec![],
+    }
+}
+
 /// One execution as IBKR reports it (`execDetails` / `reqExecutions`).
 /// `account` is the IBKR account number it booked to.
 #[derive(Debug, Clone, PartialEq)]
@@ -261,6 +349,18 @@ pub trait TwsClient: Send + Sync {
     /// Delayed snapshot close, else the last daily bar's close, else `None`.
     async fn prev_close(&self, con_id: i64, sec_type: SecType, exchange: &str) -> Result<Option<f64>, TwsError>;
     async fn managed_accounts(&self) -> Result<Vec<String>, TwsError>;
+    /// The close of the daily bar dated `session` (exchange date) from IBKR's
+    /// history, with its kind ([`close_kind`]); `None` when IBKR has no bar
+    /// for that date (no session, or no trade). One historical request.
+    async fn daily_close(&self, _con_id: i64, _sec_type: SecType, _exchange: &str, _session: NaiveDate) -> Result<Option<(f64, CloseKind)>, TwsError> {
+        Err(TwsError::Other("daily closes are not supported by this client".into()))
+    }
+    /// Stream one contract's bid, ask, last and sizes (`reqMktData`), live
+    /// where the account is subscribed and delayed otherwise (the client asks
+    /// for market data type 3 at connect). Takes one IBKR market-data line.
+    async fn quote_stream(&self, _con_id: i64, _sec_type: SecType, _exchange: &str) -> Result<TickStream, TwsError> {
+        Err(TwsError::Other("quote streams are not supported by this client".into()))
+    }
     /// A round trip to IB Gateway (the server-time request): the session's
     /// heartbeat. The default only checks the socket.
     async fn ping(&self) -> Result<(), TwsError> {
@@ -812,6 +912,41 @@ impl TwsClient for IbapiClient {
         Ok(self.client.managed_accounts().await?)
     }
 
+    async fn daily_close(&self, con_id: i64, sec_type: SecType, exchange: &str, session: NaiveDate) -> Result<Option<(f64, CloseKind)>, TwsError> {
+        self.ensure_connected()?;
+        let contract = ib_contract(con_id, sec_type, exchange, "", "")?;
+        // Back from now to a little before `session` (IBKR counts trading days;
+        // a few extra cover weekends). Capped at a year: older is not asked for.
+        let back = (Utc::now().date_naive() - session).num_days().clamp(0, 365) as i32 + 3;
+        let data = self
+            .client
+            .historical_data(&contract, BarSize::Day)
+            .duration(ibapi::market_data::historical::Duration::days(back))
+            .what_to_show(WhatToShow::Trades)
+            .fetch()
+            .await?;
+        let bars: Vec<(NaiveDate, f64)> = data.bars.iter().map(|b| (bar_date(&b.date), b.close)).collect();
+        Ok(session_bar(&bars, session).map(|c| (c, close_kind(sec_type))))
+    }
+
+    async fn quote_stream(&self, con_id: i64, sec_type: SecType, exchange: &str) -> Result<TickStream, TwsError> {
+        self.ensure_connected()?;
+        let contract = ib_contract(con_id, sec_type, exchange, "", "")?;
+        let sub = self.client.market_data(&contract).subscribe().await?;
+        // Notices (e.g. 10167 "displaying delayed data") are not ticks; an
+        // error ends the line.
+        let ticks = sub
+            .take_while(|item| std::future::ready(item.is_ok()))
+            .filter_map(|item| {
+                std::future::ready(match item {
+                    Ok(SubscriptionItem::Data(t)) => Some(futures_util::stream::iter(to_tws_ticks(&t))),
+                    _ => None,
+                })
+            })
+            .flatten();
+        Ok(Box::pin(ticks))
+    }
+
     async fn ping(&self) -> Result<(), TwsError> {
         self.ensure_connected()?;
         self.client.server_time().await?;
@@ -865,6 +1000,14 @@ pub(crate) struct FakeTws {
     pub ping_error: Mutex<Option<String>>,
     /// Set: every heartbeat hangs.
     pub ping_hangs: AtomicBool,
+    /// Daily bars by conId, for `daily_close`.
+    pub daily_bars: Mutex<HashMap<i64, Vec<(NaiveDate, f64)>>>,
+    /// Historical requests answered (`daily_close` calls).
+    pub history_requests: std::sync::atomic::AtomicUsize,
+    /// Open market-data lines by conId: send ticks into a line with [`FakeTws::tick`].
+    pub lines: Mutex<HashMap<i64, tokio::sync::mpsc::UnboundedSender<TwsTick>>>,
+    /// conIds asked for a line, in order.
+    pub subscribed: Mutex<Vec<i64>>,
 }
 
 #[cfg(test)]
@@ -888,7 +1031,16 @@ impl FakeTws {
             pings: Default::default(),
             ping_error: Mutex::default(),
             ping_hangs: AtomicBool::new(false),
+            daily_bars: Mutex::default(),
+            history_requests: Default::default(),
+            lines: Mutex::default(),
+            subscribed: Mutex::default(),
         }
+    }
+
+    /// Send `tick` on `con_id`'s open line; false when no line is open.
+    pub fn tick(&self, con_id: i64, tick: TwsTick) -> bool {
+        self.lines.lock().unwrap().get(&con_id).is_some_and(|tx| tx.send(tick).is_ok())
     }
 
     pub fn add_contract(&self, c: TwsContract) {
@@ -982,6 +1134,21 @@ impl TwsClient for FakeTws {
         Ok(self.accounts.lock().unwrap().clone())
     }
 
+    async fn daily_close(&self, con_id: i64, sec_type: SecType, _exchange: &str, session: NaiveDate) -> Result<Option<(f64, CloseKind)>, TwsError> {
+        self.up()?;
+        self.history_requests.fetch_add(1, Ordering::SeqCst);
+        let bars = self.daily_bars.lock().unwrap().get(&con_id).cloned().unwrap_or_default();
+        Ok(session_bar(&bars, session).map(|c| (c, close_kind(sec_type))))
+    }
+
+    async fn quote_stream(&self, con_id: i64, _sec_type: SecType, _exchange: &str) -> Result<TickStream, TwsError> {
+        self.up()?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.lines.lock().unwrap().insert(con_id, tx);
+        self.subscribed.lock().unwrap().push(con_id);
+        Ok(Box::pin(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|t| (t, rx)) })))
+    }
+
     async fn ping(&self) -> Result<(), TwsError> {
         if self.ping_hangs.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
@@ -1041,6 +1208,33 @@ mod tests {
         // Garbage and unknown zones are None (the caller warns and falls back).
         assert_eq!(parse_exec_time("soon"), None);
         assert_eq!(parse_exec_time("20261110  14:30:05 Mars/Olympus"), None);
+    }
+
+    #[test]
+    fn delayed_tick_types_map_as_delayed() {
+        use ibapi::contracts::tick_types::TickType as T;
+        use ibapi::market_data::realtime::{TickPrice, TickSize};
+        let price = |tick_type, price| TickTypes::Price(TickPrice { tick_type, price, ..Default::default() });
+        let v = |field, value, delayed| vec![TwsTick::Value { field, value, delayed }];
+        assert_eq!(to_tws_ticks(&price(T::Bid, 10.5)), v(TickField::Bid, 10.5, false));
+        assert_eq!(to_tws_ticks(&price(T::DelayedAsk, 10.6)), v(TickField::Ask, 10.6, true));
+        assert_eq!(to_tws_ticks(&price(T::DelayedLast, 10.55)), v(TickField::Last, 10.55, true));
+        assert_eq!(to_tws_ticks(&TickTypes::Size(TickSize { tick_type: T::DelayedBidSize, size: 300.0 })), v(TickField::BidSize, 300.0, true));
+        assert!(to_tws_ticks(&price(T::Bid, -1.0)).is_empty(), "IBKR's -1 is no price");
+        assert!(to_tws_ticks(&price(T::High, 11.0)).is_empty());
+        assert_eq!(to_tws_ticks(&TickTypes::MarketDataType(MarketDataType::Delayed)), vec![TwsTick::DataType { delayed: true }]);
+        assert_eq!(to_tws_ticks(&TickTypes::MarketDataType(MarketDataType::Realtime)), vec![TwsTick::DataType { delayed: false }]);
+    }
+
+    #[test]
+    fn a_daily_close_is_only_the_sessions_own_bar() {
+        let d = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        let bars = [(d(20), 100.0), (d(23), 101.5)];
+        assert_eq!(session_bar(&bars, d(23)), Some(101.5));
+        assert_eq!(session_bar(&bars, d(22)), None, "a Sunday has no bar; Friday's is not its close");
+        assert_eq!(close_kind(SecType::Fut), CloseKind::Settlement);
+        assert_eq!(close_kind(SecType::Stk), CloseKind::OfficialClose);
+        assert_eq!(close_kind(SecType::Opt), CloseKind::OfficialClose);
     }
 
     #[test]

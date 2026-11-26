@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use dataprovider::{covers, FeedSymbology, InstrumentRef, Quote, SymbolAdds};
+use dataprovider::{FeedSymbology, InstrumentRef, Quote, SymbolAdds};
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
@@ -45,10 +45,7 @@ impl FeedSession {
 /// The mapping is 1:n (one feed symbol may price instruments on several venues),
 /// so a `feed_symbol` collision keeps the last instrument id, in id order.
 fn covered(feed: &dyn FeedSymbology, held: &BTreeMap<i64, InstrumentRef>) -> HashMap<String, i64> {
-    held.values()
-        .filter(|i| covers(feed, i))
-        .filter_map(|i| feed.to_feed_symbol(&i.symbol).map(|s| (s, i.id)))
-        .collect()
+    held.values().filter_map(|i| feed.feed_symbol_of(i).map(|s| (s, i.id))).collect()
 }
 
 /// Wait for the held set to change. The sender lives as long as the gateway,

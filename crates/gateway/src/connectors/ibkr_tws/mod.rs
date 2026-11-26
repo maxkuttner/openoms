@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod client;
 pub mod exchanges;
+pub mod feed;
 pub mod probe;
 pub mod resolve;
 pub mod stream;
@@ -17,7 +18,7 @@ use crate::credentials::Shown::Clear;
 use crate::venue::{environments, field, Venue, DOCS};
 use crate::verify::TestOutcome;
 
-use super::{typed, Connected, Connector, Manifest, QuoteScope};
+use super::{typed, Connected, ConnectionFeed, Connector, Manifest, QuoteScope};
 
 pub struct IbkrTws;
 
@@ -195,6 +196,17 @@ impl Connector for IbkrTws {
 
     fn universe_provider(&self, _: &str, _: &BrokerCredentials) -> Result<Box<dyn crate::adapter::InstrumentProvider>, String> {
         Err("IBKR instruments are imported from a CSV or search".into())
+    }
+
+    /// Live quotes and daily-bar closes over whichever IBKR session is up.
+    fn connection_feed(&self) -> Option<ConnectionFeed> {
+        Some(ConnectionFeed {
+            label: feed::LABEL,
+            stream_code: feed::STREAM_CODE,
+            scope: "QUOTES",
+            quotes: || Arc::new(feed::IbkrQuotes::process_wide()),
+            closes: || Arc::new(feed::IbkrCloses::process_wide()),
+        })
     }
 
     /// Says whether IB Gateway is up and logged in, and whether the OMS can

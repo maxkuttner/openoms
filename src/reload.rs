@@ -294,12 +294,47 @@ pub async fn restart_databento_feed(
     md: &MarketDataGateway,
     stream_health: &StreamHealthRegistry,
     streams: &StreamRegistry,
+    closes: &gateway::md::closes::CloseSources,
 ) {
     streams.abort_and_remove(opra::STREAM_CODE).await;
+    // The same credential fetches OPRA closes from Databento's historical API.
+    closes.set(Arc::new(opra::DatabentoCloses::new(api_key.clone())));
     let health = stream_health.handle("DATABENTO", "OPRA", StreamKind::Feed);
     health.set_connecting();
     let handle = md.start_vendor_feed(Arc::new(DatabentoOpraFeed::new(api_key)), opra::LABEL, health);
     streams.insert(opra::STREAM_CODE, handle);
+}
+
+/// Run each connector's connection-served market data (its quote feed on the
+/// market data gateway and its close source, see `ConnectionFeed`) while any
+/// of its connections is registered, and stop both when none is. The feed uses
+/// whichever of the connector's sessions is up, so a connection rebuilt on
+/// reload needs no restart here. Boot and every reload call this after
+/// swapping the registry.
+pub async fn sync_connection_feeds(state: &AppState) {
+    for connector in connectors::all() {
+        let Some(feed) = connector.connection_feed() else { continue };
+        let code = connector.manifest().code;
+        let registry = state.registry();
+        let any = ["PAPER", "LIVE"].iter().any(|env| registry.get(code, env).is_some());
+        drop(registry);
+        if any {
+            if state.close_sources().get(code).is_none() {
+                state.close_sources().set((feed.closes)());
+            }
+            if !state.streams().contains(feed.stream_code) {
+                let health = state.stream_health().handle(code, feed.scope, StreamKind::Feed);
+                health.set_connecting();
+                let handle = state.market_data().start_vendor_feed((feed.quotes)(), feed.label, health);
+                state.streams().insert(feed.stream_code, handle);
+            }
+        } else {
+            state.close_sources().remove(code);
+            if state.streams().abort_and_remove(feed.stream_code).await {
+                state.stream_health().remove(code, feed.scope, StreamKind::Feed);
+            }
+        }
+    }
 }
 
 pub(crate) use gateway::connectors::exec_stream_code;
@@ -323,7 +358,7 @@ impl ReloadStreams for LiveReloadStreams {
     }
 
     async fn databento(&self, api_key: String, state: &AppState) {
-        restart_databento_feed(api_key, state.market_data(), state.stream_health(), state.streams()).await;
+        restart_databento_feed(api_key, state.market_data(), state.stream_health(), state.streams(), state.close_sources()).await;
     }
 }
 
@@ -621,6 +656,50 @@ mod tests {
     /// Any concrete `BrokerAdapter` stands in for "an adapter is already running"
     /// — `build_registry` only ever moves the `Arc` around for the carry-forward
     /// path, it never inspects what is inside it.
+    /// A connector's connection-served feed and close source run while one of
+    /// its connections is registered, and stop when none is left.
+    #[tokio::test]
+    async fn connection_feeds_follow_the_registry() {
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://x@localhost/x").unwrap();
+        let health = StreamHealthRegistry::new();
+        let state = AppState::new(
+            pool,
+            BrokerRegistry::new(),
+            health.clone(),
+            crate::event_bus::EventBus::new(),
+            gateway::contract::EngineHandle::new().0,
+            Arc::new(MarketDataGateway::new(health.clone()).0),
+            crate::sessions::SessionConfig {
+                cookie_policy: crate::sessions::cookie_policy("localhost:3001", None),
+                ttl: crate::sessions::SessionTtl::default(),
+                public_base_url: None,
+            },
+        );
+        let served: Vec<_> = connectors::all().iter().filter_map(|c| Some((c.manifest().code, c.connection_feed()?))).collect();
+        assert!(!served.is_empty());
+
+        let mut registry = BrokerRegistry::new();
+        for (code, _) in &served {
+            registry.register(code, "PAPER", stub_adapter());
+        }
+        state.swap_registries(registry, DailyStatsRegistry::new());
+        sync_connection_feeds(&state).await;
+        for (code, feed) in &served {
+            assert!(state.close_sources().get(code).is_some(), "{code}: close source registered");
+            assert!(state.streams().contains(feed.stream_code), "{code}: quote feed running");
+        }
+        sync_connection_feeds(&state).await; // idempotent: no second feed
+        assert!(health.snapshot().iter().filter(|h| h.kind == StreamKind::Feed).count() == served.len());
+
+        state.swap_registries(BrokerRegistry::new(), DailyStatsRegistry::new());
+        sync_connection_feeds(&state).await;
+        for (code, feed) in &served {
+            assert!(state.close_sources().get(code).is_none(), "{code}: close source removed");
+            assert!(!state.streams().contains(feed.stream_code), "{code}: quote feed stopped");
+        }
+        assert!(health.snapshot().iter().all(|h| h.kind != StreamKind::Feed), "its health entry goes too");
+    }
+
     fn stub_adapter() -> Arc<AlpacaAdapter> {
         Arc::new(AlpacaAdapter::new("k".into(), "s".into(), "PAPER"))
     }

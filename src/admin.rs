@@ -1320,6 +1320,7 @@ async fn apply_reload(
     drop(current);
 
     state.swap_registries(registry, daily_stats);
+    reload::sync_connection_feeds(&state).await;
 
     // `build_registry` pushes exactly one report entry per input connection,
     // in order (verified by reading every branch), which is what makes the
@@ -1423,6 +1424,7 @@ async fn stop_execution_stream(state: &AppState, broker: &str, environment: &str
 
 async fn stop_databento_feed(state: &AppState) {
     state.streams().abort_and_remove("databento-opra").await;
+    state.close_sources().remove("DATABENTO");
     state.stream_health().remove("DATABENTO", "OPRA", gateway::stream_health::StreamKind::Feed);
 }
 

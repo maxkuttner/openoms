@@ -59,6 +59,10 @@ impl Connector for Coinbase {
         })
     }
 
+    fn public_closes(&self) -> Option<Arc<dyn crate::md::closes::CloseSource>> {
+        Some(Arc::new(crate::connectors::coinbase::adapter::CoinbaseCloses::new()))
+    }
+
     fn public_feed(&self) -> Option<PublicFeed> {
         Some(PublicFeed {
             symbology: &crate::connectors::coinbase::feed::CoinbaseFeed,

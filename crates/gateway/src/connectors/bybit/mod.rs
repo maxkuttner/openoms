@@ -57,6 +57,10 @@ impl Connector for Bybit {
         })
     }
 
+    fn public_closes(&self) -> Option<Arc<dyn crate::md::closes::CloseSource>> {
+        Some(Arc::new(crate::connectors::bybit::adapter::BybitCloses::new()))
+    }
+
     fn public_feed(&self) -> Option<PublicFeed> {
         Some(PublicFeed {
             symbology: &crate::connectors::bybit::feed::BybitFeed,

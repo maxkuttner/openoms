@@ -5,9 +5,10 @@
 //! change on the bus's order lane, and at least every minute. Which feed covers
 //! what, and the sessions themselves, are the gateway's (`gateway::md`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use dataprovider::InstrumentRef;
+use gateway::connectors::ibkr_tws::feed::IbkrListing;
 use gateway::md::closes::CloseSources;
 use gateway::md::MdHandle;
 use sqlx::PgPool;
@@ -43,6 +44,24 @@ pub async fn held_instruments(pool: &PgPool) -> Result<Vec<InstrumentRef>, sqlx:
         .collect())
 }
 
+/// The IBKR contracts of `ids` (`broker_instrument` rows of IBKR_TWS with a
+/// conId), for the IBKR quote and close sources.
+pub async fn ibkr_listings(pool: &PgPool, ids: &[i64]) -> Result<HashMap<i64, IbkrListing>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (i64, String, Option<String>, Option<String>)>(
+        "SELECT bi.instrument_id, bi.native_id, i.instrument_class, bi.broker_exchange \
+         FROM broker_instrument bi \
+         JOIN instrument i ON i.id = bi.instrument_id \
+         WHERE bi.broker_code = 'IBKR_TWS' AND bi.native_id IS NOT NULL AND bi.instrument_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, native, class, exchange)| Some((id, IbkrListing::from_row(&native, class.as_deref(), exchange.as_deref())?)))
+        .collect())
+}
+
 /// What to tell the gateway, given what it was last told: (to subscribe, to unsubscribe).
 pub fn diff(sent: &BTreeSet<i64>, held: &[InstrumentRef]) -> (Vec<InstrumentRef>, Vec<i64>) {
     let now: BTreeSet<i64> = held.iter().map(|i| i.id).collect();
@@ -67,6 +86,12 @@ pub async fn run(
     loop {
         match held_instruments(&pool).await {
             Ok(held) => {
+                // Before subscribing: the IBKR feed covers a listing by its conId.
+                let ids: Vec<i64> = held.iter().map(|i| i.id).collect();
+                match ibkr_listings(&pool, &ids).await {
+                    Ok(l) => gateway::connectors::ibkr_tws::feed::listings().replace(l),
+                    Err(e) => warn!(error = %e, "market data: could not read IBKR listings, keeping the last"),
+                }
                 let (subscribe, unsubscribe) = diff(&sent, &held);
                 if !subscribe.is_empty() {
                     info!(count = subscribe.len(), "market data: subscribing held instruments");
@@ -187,6 +212,42 @@ mod tests {
 
     fn held(id: i64) -> InstrumentRef {
         InstrumentRef { id, symbol: format!("S{id}"), instrument_class: None, asset_class: None, venue: None }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn ibkr_listings_read_the_con_id_and_exchange() {
+        let url = std::env::var("OMS_TEST_DATABASE_URL").expect("set OMS_TEST_DATABASE_URL to a disposable database");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (class, native, exchange) in [("FUTURE", Some("495512563"), "CME"), ("SPOT", None, "NASDAQ")] {
+            let symbol = format!("T{}", &Uuid::new_v4().simple().to_string()[..10]);
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO instrument (symbol, venue, name, asset_class, instrument_class, currency, status, price_precision, price_increment) \
+                 VALUES ($1, 'XCME', $1, 'EQUITY', $2, 'USD', 'ACTIVE', 2, 0.01) RETURNING id",
+            )
+            .bind(&symbol).bind(class).fetch_one(&pool).await.unwrap();
+            sqlx::query("INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, broker_exchange, native_id, is_tradeable) VALUES ($1, 'IBKR_TWS', $2, $3, $4, true)")
+                .bind(id).bind(&symbol).bind(exchange).bind(native).execute(&pool).await.unwrap();
+            ids.push(id);
+        }
+        let got = ibkr_listings(&pool, &ids).await.unwrap();
+        for id in &ids {
+            sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+        }
+        assert_eq!(got.len(), 1, "a row without a conId is no IBKR listing");
+        let l = &got[&ids[0]];
+        assert_eq!((l.con_id, l.exchange.as_str()), (495512563, "CME"));
     }
 
     #[test]

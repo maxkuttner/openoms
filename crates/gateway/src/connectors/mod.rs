@@ -124,6 +124,20 @@ pub struct PublicFeed {
     pub source: fn() -> Arc<dyn QuoteSource>,
 }
 
+/// Market data a connector serves while any of its connections is
+/// registered, over whichever of its sessions is up (not one per connection):
+/// a quote feed run on the market data gateway and a close source.
+pub struct ConnectionFeed {
+    /// Its supervisor's name in the stream registry and logs.
+    pub label: &'static str,
+    /// The `StreamRegistry` key of the running feed.
+    pub stream_code: &'static str,
+    /// The stream-health scope beside the connector's code (e.g. "QUOTES").
+    pub scope: &'static str,
+    pub quotes: fn() -> Arc<dyn QuoteSource>,
+    pub closes: fn() -> Arc<dyn crate::md::closes::CloseSource>,
+}
+
 /// What connecting one configured connection produced.
 pub struct Connected {
     pub adapter: Arc<dyn BrokerAdapter>,
@@ -161,6 +175,17 @@ pub trait Connector: Send + Sync {
 
     /// Its public quote feed, if the venue has one.
     fn public_feed(&self) -> Option<PublicFeed> {
+        None
+    }
+
+    /// Its venue's official daily closes from public data (no credential), if
+    /// it has them: registered once at boot, for the life of the process.
+    fn public_closes(&self) -> Option<Arc<dyn crate::md::closes::CloseSource>> {
+        None
+    }
+
+    /// Its market data served over its connections' sessions, if any (see [`ConnectionFeed`]).
+    fn connection_feed(&self) -> Option<ConnectionFeed> {
         None
     }
 }
@@ -219,6 +244,19 @@ pub fn by_credential_kind(kind: &str) -> Option<&'static dyn Connector> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each crypto exchange's public daily candles are its closes, under its own product code.
+    #[test]
+    fn every_public_feed_venue_has_public_closes_under_its_code() {
+        for c in all() {
+            let m = c.manifest();
+            match (c.public_feed(), c.public_closes()) {
+                (Some(_), Some(closes)) => assert_eq!(closes.product(), m.code),
+                (None, None) => {}
+                _ => panic!("{}: a public feed and public closes go together", m.code),
+            }
+        }
+    }
 
     #[test]
     fn manifest_multi_account_only_ibkr() {

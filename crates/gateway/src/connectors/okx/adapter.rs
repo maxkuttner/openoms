@@ -667,6 +667,56 @@ impl InstrumentProvider for OkxAdapter {
     }
 }
 
+/// The UTC-aligned daily candle opening at `session` 00:00 UTC: `1Dutc` (plain
+/// `1D` is aligned to Hong Kong time), the newest one before the next day.
+pub(crate) fn daily_close_url(symbol: &str, session: chrono::NaiveDate) -> String {
+    let next = crate::md::closes::utc_day_ms(session) + 86_400_000;
+    format!("{REST_URL}/api/v5/market/history-candles?instId={symbol}&bar=1Dutc&after={next}&limit=1")
+}
+
+/// The close of `session`'s confirmed daily candle (rows are
+/// `[ts, open, high, low, close, …, confirm]`).
+pub(crate) fn parse_daily_close(body: &serde_json::Value, session: chrono::NaiveDate) -> Result<Option<f64>, String> {
+    if body["code"].as_str() != Some("0") {
+        return Err(format!("candles: {}", body["msg"].as_str().unwrap_or("unexpected answer")));
+    }
+    let want = crate::md::closes::utc_day_ms(session) as f64;
+    let rows = body["data"].as_array().cloned().unwrap_or_default();
+    Ok(rows
+        .iter()
+        .find(|r| r.get(0).and_then(crate::md::closes::json_f64) == Some(want) && r.get(8).and_then(|c| c.as_str()) == Some("1"))
+        .and_then(|r| r.get(4).and_then(crate::md::closes::json_f64)))
+}
+
+/// OKX's official daily close: the 00:00 UTC daily candle (public, no key).
+pub struct OkxCloses {
+    http: reqwest::Client,
+}
+
+impl OkxCloses {
+    pub fn new() -> Self {
+        Self { http: crate::md::closes::http_client() }
+    }
+}
+
+impl Default for OkxCloses {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::md::closes::CloseSource for OkxCloses {
+    fn product(&self) -> &'static str {
+        "OKX"
+    }
+
+    async fn close(&self, inst: &dataprovider::InstrumentRef, session: chrono::NaiveDate) -> Result<Option<(f64, crate::md::closes::CloseKind)>, String> {
+        let body = crate::md::closes::get_json(&self.http, &daily_close_url(&inst.symbol, session)).await?;
+        Ok(parse_daily_close(&body, session)?.map(|px| (px, crate::md::closes::CloseKind::UtcClose)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,5 +1046,29 @@ mod tests {
     fn decimal_drops_float_noise_and_trailing_zeros() {
         assert_eq!(decimal(0.1 + 0.2), "0.3");
         assert_eq!(decimal(2.0), "2");
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, d).unwrap()
+    }
+
+    #[test]
+    fn okx_daily_close_parses() {
+        let body: serde_json::Value = serde_json::from_str(include_str!("testdata/candles_1dutc.json")).unwrap();
+        assert_eq!(parse_daily_close(&body, day(24)).unwrap(), Some(97409.9));
+        assert_eq!(parse_daily_close(&body, day(25)).unwrap(), None, "another day's bar is not this day's close");
+        let unconfirmed = serde_json::json!({"code": "0", "data": [["1795478400000", "1", "2", "0.5", "1.5", "1", "1", "1", "0"]]});
+        assert_eq!(parse_daily_close(&unconfirmed, day(24)).unwrap(), None, "an unfinished candle is no close");
+        assert_eq!(parse_daily_close(&serde_json::json!({"code": "0", "data": []}), day(24)).unwrap(), None);
+        assert!(parse_daily_close(&serde_json::json!({"code": "51001", "msg": "Instrument ID does not exist", "data": []}), day(24)).is_err());
+        // UTC-aligned daily candles (`1Dutc`; plain `1D` is Hong Kong time), the newest before the next day.
+        let url = daily_close_url("BTC-USDT", day(24));
+        assert!(url.ends_with("/api/v5/market/history-candles?instId=BTC-USDT&bar=1Dutc&after=1795564800000&limit=1"), "{url}");
     }
 }

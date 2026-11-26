@@ -45,6 +45,11 @@ impl StreamRegistry {
         self.handles.lock().unwrap().insert(code.into(), handle);
     }
 
+    /// Whether a task is registered under `code`.
+    pub fn contains(&self, code: &str) -> bool {
+        self.handles.lock().unwrap().contains_key(code)
+    }
+
     /// Stop, join and forget the task registered under `code`, if any. Returns
     /// whether a task was removed. A no-op when
     /// nothing is registered there — e.g. first boot, or a feed that never

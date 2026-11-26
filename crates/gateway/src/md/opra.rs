@@ -209,6 +209,114 @@ fn px(v: i64) -> Option<f64> {
     (v != UNDEF_PRICE).then_some(v as f64 / 1e9)
 }
 
+// ---------------------------------------------------------------------------
+// Official closes from Databento's historical API
+// ---------------------------------------------------------------------------
+
+/// Databento's historical timeseries endpoint (HTTP, basic auth with the key).
+const HIST_URL: &str = "https://hist.databento.com/v0/timeseries.get_range";
+
+/// One option's `ohlcv-1d` bar for `session`, as JSON lines.
+///
+/// Why `ohlcv-1d` and not `statistics`: OPRA's statistics carry open interest,
+/// not a closing price, and OPRA has no settlement. The daily bar's close is
+/// the last consolidated trade of the session, which is what an option's
+/// "close" is (what IBKR's daily bar reports too). Bars are dated by UTC day,
+/// which holds OPRA's whole session. No trade that day = no bar = no close.
+pub(crate) fn daily_close_query(raw_symbol: &str, session: chrono::NaiveDate) -> Vec<(&'static str, String)> {
+    vec![
+        ("dataset", OPRA_DATASET.to_string()),
+        ("schema", "ohlcv-1d".to_string()),
+        ("stype_in", "raw_symbol".to_string()),
+        ("symbols", raw_symbol.to_string()),
+        ("start", session.to_string()),
+        ("end", (session + chrono::Duration::days(1)).to_string()),
+        ("encoding", "json".to_string()),
+    ]
+}
+
+/// [`daily_close_query`] on [`HIST_URL`], percent-encoded (OSI roots are space-padded).
+fn daily_close_url(raw_symbol: &str, session: chrono::NaiveDate) -> String {
+    let enc = |v: &str| {
+        v.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect::<String>()
+    };
+    let q: Vec<String> = daily_close_query(raw_symbol, session).iter().map(|(k, v)| format!("{k}={}", enc(v))).collect();
+    format!("{HIST_URL}?{}", q.join("&"))
+}
+
+/// The close of the bar dated `session` in a JSON-lines answer (64-bit fields
+/// come as strings; prices are fixed-point 1e-9). A non-record line (an error
+/// `{"detail": …}`) is an error.
+pub(crate) fn parse_daily_close(body: &str, session: chrono::NaiveDate) -> Result<Option<f64>, String> {
+    let want = (crate::md::closes::utc_day_ms(session) as i128) * 1_000_000;
+    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let rec: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("Databento answer unreadable: {e}"))?;
+        if let Some(detail) = rec.get("detail") {
+            return Err(format!("Databento: {detail}"));
+        }
+        let ts = |v: &serde_json::Value| match v {
+            serde_json::Value::String(s) => s.parse::<i128>().ok(),
+            other => other.as_i64().map(i128::from),
+        };
+        if rec["hd"].get("ts_event").and_then(ts) != Some(want) {
+            continue;
+        }
+        let close = ts(&rec["close"]).filter(|c| *c != UNDEF_PRICE as i128).map(|c| c as f64 / 1e9);
+        return Ok(close);
+    }
+    Ok(None)
+}
+
+/// OPRA option closes from Databento's historical API, on the OPRA feed's own credential.
+pub struct DatabentoCloses {
+    api_key: String,
+    http: reqwest::Client,
+}
+
+impl DatabentoCloses {
+    pub fn new(api_key: String) -> Self {
+        Self { api_key, http: crate::md::closes::http_client() }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::md::closes::CloseSource for DatabentoCloses {
+    fn product(&self) -> &'static str {
+        SOURCE_CODE
+    }
+
+    async fn close(&self, inst: &dataprovider::InstrumentRef, session: chrono::NaiveDate) -> Result<Option<(f64, crate::md::closes::CloseKind)>, String> {
+        let feed = DatabentoOpraFeed::new(String::new());
+        if !dataprovider::covers(&feed, inst) {
+            return Ok(None);
+        }
+        let Some(raw) = feed.to_feed_symbol(&inst.symbol) else { return Ok(None) };
+        let resp = self
+            .http
+            .get(daily_close_url(&raw, session))
+            .basic_auth(&self.api_key, Some(""))
+            .send()
+            .await
+            .map_err(|e| format!("Databento close request failed: {e}"))?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err("Databento rate limited (429); retrying later".into());
+        }
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| format!("Databento answer unreadable: {e}"))?;
+        if !status.is_success() {
+            // The body is `{"detail": …}`; never echo the key (it is not in it).
+            return Err(format!("Databento answered {status}: {}", parse_daily_close(&body, session).err().unwrap_or_default()));
+        }
+        Ok(parse_daily_close(&body, session)?.map(|px| (px, crate::md::closes::CloseKind::OfficialClose)))
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +379,33 @@ mod tests {
         assert_eq!(f.instrument_class, Some("OPTION"));
         assert_eq!(f.venue, Some("OPRA"));
         assert_eq!(f.asset_class, None);
+    }
+
+    #[test]
+    fn databento_daily_close_parses() {
+        let body = include_str!("testdata/opra_ohlcv_1d.json");
+        assert_eq!(parse_daily_close(body, day(24)).unwrap(), Some(2.37));
+        // A bar dated another day is not this day's close; no trade, no bar.
+        assert_eq!(parse_daily_close(body, day(23)).unwrap(), None);
+        assert_eq!(parse_daily_close("", day(24)).unwrap(), None, "no bar for the date");
+        assert!(parse_daily_close(r#"{"detail":"Authentication failed."}"#, day(24)).is_err());
+    }
+
+    #[test]
+    fn the_close_request_asks_one_symbols_daily_bar() {
+        let q = daily_close_query("SPY   260724P00739000", day(24));
+        let get = |k: &str| q.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("dataset"), Some("OPRA.PILLAR"));
+        assert_eq!(get("schema"), Some("ohlcv-1d"));
+        assert_eq!(get("stype_in"), Some("raw_symbol"));
+        assert_eq!(get("symbols"), Some("SPY   260724P00739000"));
+        assert_eq!(get("start"), Some("2026-11-24"));
+        assert_eq!(get("end"), Some("2026-11-25"));
+        assert_eq!(get("encoding"), Some("json"));
+        assert!(daily_close_url("SPY   260724P00739000", day(24)).contains("symbols=SPY%20%20%20260724P00739000&"));
+    }
+
+    fn day(d: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(2026, 11, d).unwrap()
     }
 }

@@ -667,6 +667,57 @@ pub(crate) fn nonzero_assets(body: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// Binance's public REST host for daily candles (production: closes are market data).
+const CLOSES_URL: &str = "https://api.binance.com";
+
+/// The 1d kline that opens at `session` 00:00 UTC.
+pub(crate) fn daily_close_url(symbol: &str, session: chrono::NaiveDate) -> String {
+    let start = crate::md::closes::utc_day_ms(session);
+    format!("{CLOSES_URL}/api/v3/klines?symbol={symbol}&interval=1d&startTime={start}&limit=1")
+}
+
+/// The close of `session`'s daily kline. `startTime` returns the first bar at
+/// or after it, so a bar opening on another day means none for `session`.
+pub(crate) fn parse_daily_close(body: &serde_json::Value, session: chrono::NaiveDate) -> Result<Option<f64>, String> {
+    let Some(rows) = body.as_array() else {
+        return Err(format!("klines: {}", body.get("msg").and_then(|m| m.as_str()).unwrap_or("unexpected answer")));
+    };
+    let want = crate::md::closes::utc_day_ms(session);
+    Ok(rows
+        .iter()
+        .find(|r| r.get(0).and_then(|t| t.as_i64()) == Some(want))
+        .and_then(|r| r.get(4).and_then(crate::md::closes::json_f64)))
+}
+
+/// Binance's official daily close: the 00:00 UTC daily kline (public, no key).
+pub struct BinanceCloses {
+    http: Client,
+}
+
+impl BinanceCloses {
+    pub fn new() -> Self {
+        Self { http: crate::md::closes::http_client() }
+    }
+}
+
+impl Default for BinanceCloses {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl crate::md::closes::CloseSource for BinanceCloses {
+    fn product(&self) -> &'static str {
+        "BINANCE"
+    }
+
+    async fn close(&self, inst: &dataprovider::InstrumentRef, session: chrono::NaiveDate) -> Result<Option<(f64, crate::md::closes::CloseKind)>, String> {
+        let body = crate::md::closes::get_json(&self.http, &daily_close_url(&inst.symbol, session)).await?;
+        Ok(parse_daily_close(&body, session)?.map(|px| (px, crate::md::closes::CloseKind::UtcClose)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -899,5 +950,27 @@ mod tests {
         let o = &parse_open_order_snapshot(&body, "a")[0];
         assert_eq!(o.created_at, Utc.timestamp_millis_opt(1700000001000).single());
         assert_eq!(o.ts, Utc.timestamp_millis_opt(1700000007000).single());
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, d).unwrap()
+    }
+
+    #[test]
+    fn binance_daily_close_parses() {
+        let body: serde_json::Value = serde_json::from_str(include_str!("testdata/klines_1d.json")).unwrap();
+        assert_eq!(parse_daily_close(&body, day(24)).unwrap(), Some(97412.35));
+        // Asked for the 23rd, Binance answered the next bar it has: not the 23rd's close.
+        assert_eq!(parse_daily_close(&body, day(23)).unwrap(), None);
+        assert_eq!(parse_daily_close(&serde_json::json!([]), day(24)).unwrap(), None, "no bar for the date");
+        assert!(parse_daily_close(&serde_json::json!({"code": -1121, "msg": "Invalid symbol."}), day(24)).is_err());
+        let url = daily_close_url("BTCUSDT", day(24));
+        assert!(url.ends_with("/api/v3/klines?symbol=BTCUSDT&interval=1d&startTime=1795478400000&limit=1"), "{url}");
     }
 }

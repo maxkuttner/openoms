@@ -64,6 +64,10 @@ impl Connector for Okx {
         })
     }
 
+    fn public_closes(&self) -> Option<Arc<dyn crate::md::closes::CloseSource>> {
+        Some(Arc::new(crate::connectors::okx::adapter::OkxCloses::new()))
+    }
+
     fn public_feed(&self) -> Option<PublicFeed> {
         Some(PublicFeed {
             symbology: &crate::connectors::okx::feed::OkxFeed,

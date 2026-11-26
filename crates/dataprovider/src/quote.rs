@@ -91,6 +91,17 @@ pub struct InstrumentFilter {
 }
 
 impl InstrumentFilter {
+    /// Whether `i` passes every `Some` field. A field the instrument has no
+    /// value for does not match a constraint on it.
+    pub fn matches(&self, i: &InstrumentRef) -> bool {
+        let m = |want: Option<&str>, have: &Option<String>| match (want, have) {
+            (None, _) => true,
+            (Some(w), Some(h)) => w == h,
+            (Some(_), None) => false,
+        };
+        m(self.instrument_class, &i.instrument_class) && m(self.asset_class, &i.asset_class) && m(self.venue, &i.venue)
+    }
+
     /// Append this filter to a `WHERE` clause already in progress, returning the
     /// values to bind in the order they must be bound.
     ///
@@ -139,6 +150,19 @@ pub trait FeedSymbology: DataProvider {
     /// passed [`candidates`](FeedSymbology::candidates) but is malformed for its
     /// symbology.
     fn to_feed_symbol(&self, symbol: &str) -> Option<String>;
+
+    /// What this feed calls `i`, when it prices it: `i` matches every `Some`
+    /// field of [`candidates`](FeedSymbology::candidates) *and*
+    /// [`to_feed_symbol`](FeedSymbology::to_feed_symbol) accepts its symbol.
+    ///
+    /// A feed whose wire identity is not a function of the symbol alone (a
+    /// broker routing by its own contract id) overrides this.
+    fn feed_symbol_of(&self, i: &InstrumentRef) -> Option<String> {
+        if !self.candidates().matches(i) {
+            return None;
+        }
+        self.to_feed_symbol(&i.symbol)
+    }
 }
 
 /// What the core tells a market data gateway about one held instrument: enough
@@ -157,18 +181,7 @@ pub struct InstrumentRef {
 /// [`FeedSymbology::to_feed_symbol`] must accept the symbol. Checking only some
 /// of the filter would over-report coverage.
 pub fn covers(feed: &dyn FeedSymbology, i: &InstrumentRef) -> bool {
-    let f = feed.candidates();
-    let matches = |want: Option<&str>, have: &Option<String>| match (want, have) {
-        (None, _) => true,
-        (Some(w), Some(h)) => w == h,
-        // The filter constrains a column the instrument has no value for: not a match.
-        (Some(_), None) => false,
-    };
-
-    matches(f.instrument_class, &i.instrument_class)
-        && matches(f.asset_class, &i.asset_class)
-        && matches(f.venue, &i.venue)
-        && feed.to_feed_symbol(&i.symbol).is_some()
+    feed.feed_symbol_of(i).is_some()
 }
 
 /// A source of live quotes.

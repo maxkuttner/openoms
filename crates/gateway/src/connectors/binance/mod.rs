@@ -128,6 +128,10 @@ impl Connector for Binance {
         }
     }
 
+    fn public_closes(&self) -> Option<Arc<dyn crate::md::closes::CloseSource>> {
+        Some(Arc::new(crate::connectors::binance::adapter::BinanceCloses::new()))
+    }
+
     fn public_feed(&self) -> Option<PublicFeed> {
         Some(PublicFeed {
             symbology: &crate::connectors::binance::feed::BinanceFeed,

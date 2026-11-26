@@ -650,6 +650,54 @@ impl InstrumentProvider for CoinbaseAdapter {
     }
 }
 
+/// The public ONE_DAY candle covering `session` (00:00 to 23:59:59 UTC).
+pub(crate) fn daily_close_url(symbol: &str, session: chrono::NaiveDate) -> String {
+    let start = crate::md::closes::utc_day_ms(session) / 1000;
+    let end = start + 86_399;
+    format!("https://{HOST}{BASE}/market/products/{symbol}/candles?start={start}&end={end}&granularity=ONE_DAY&limit=1")
+}
+
+/// The close of `session`'s daily candle (`start` is in seconds).
+pub(crate) fn parse_daily_close(body: &serde_json::Value, session: chrono::NaiveDate) -> Result<Option<f64>, String> {
+    let Some(candles) = body["candles"].as_array() else {
+        return Err(format!("candles: {}", body["message"].as_str().or(body["error"].as_str()).unwrap_or("unexpected answer")));
+    };
+    let want = (crate::md::closes::utc_day_ms(session) / 1000) as f64;
+    Ok(candles
+        .iter()
+        .find(|c| crate::md::closes::json_f64(&c["start"]) == Some(want))
+        .and_then(|c| crate::md::closes::json_f64(&c["close"])))
+}
+
+/// Coinbase's official daily close: the 00:00 UTC daily candle (public, no key).
+pub struct CoinbaseCloses {
+    http: reqwest::Client,
+}
+
+impl CoinbaseCloses {
+    pub fn new() -> Self {
+        Self { http: crate::md::closes::http_client() }
+    }
+}
+
+impl Default for CoinbaseCloses {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::md::closes::CloseSource for CoinbaseCloses {
+    fn product(&self) -> &'static str {
+        "COINBASE"
+    }
+
+    async fn close(&self, inst: &dataprovider::InstrumentRef, session: chrono::NaiveDate) -> Result<Option<(f64, crate::md::closes::CloseKind)>, String> {
+        let body = crate::md::closes::get_json(&self.http, &daily_close_url(&inst.symbol, session)).await?;
+        Ok(parse_daily_close(&body, session)?.map(|px| (px, crate::md::closes::CloseKind::UtcClose)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,5 +1042,29 @@ mod tests {
         body["orders"][0]["created_time"] = serde_json::json!("2026-11-03T11:59:00Z");
         let snap = parse_open_order_snapshot(&body, "acct");
         assert_eq!(snap[0].created_at, Some("2026-11-03T11:59:00Z".parse().unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, d).unwrap()
+    }
+
+    #[test]
+    fn coinbase_daily_close_parses() {
+        let body: serde_json::Value = serde_json::from_str(include_str!("testdata/candles_one_day.json")).unwrap();
+        assert_eq!(parse_daily_close(&body, day(24)).unwrap(), Some(97401.27));
+        assert_eq!(parse_daily_close(&body, day(23)).unwrap(), None, "another day's bar is not this day's close");
+        assert_eq!(parse_daily_close(&serde_json::json!({"candles": []}), day(24)).unwrap(), None, "no bar for the date");
+        assert!(parse_daily_close(&serde_json::json!({"error": "NOT_FOUND", "message": "product not found"}), day(24)).is_err());
+        let url = daily_close_url("BTC-USD", day(24));
+        assert!(
+            url.ends_with("/api/v3/brokerage/market/products/BTC-USD/candles?start=1795478400&end=1795564799&granularity=ONE_DAY&limit=1"),
+            "{url}"
+        );
     }
 }
