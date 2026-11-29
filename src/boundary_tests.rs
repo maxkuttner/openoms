@@ -112,6 +112,15 @@ fn central_files_name_no_connector() {
     }
 }
 
+/// The order side carries no prices: marks and closes come from `gateway::md`.
+#[test]
+fn order_adapter_carries_no_prices() {
+    let adapter = include_str!("../crates/gateway/src/adapter.rs").to_ascii_lowercase();
+    for word in ["prev_close", "previous close", "quote", "daily_stats", "dailystats", "close_source"] {
+        assert!(!adapter.contains(word), "BrokerAdapter mentions {word:?}: prices belong to gateway::md");
+    }
+}
+
 /// The pricing service has one source: no OMS file and no order-side gateway
 /// file holds a quote sender; only `gateway::md` does. A connector's `feed.rs`
 /// is its price side, which runs under `gateway::md` and is handed the sender.

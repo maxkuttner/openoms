@@ -611,7 +611,7 @@ async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<Vec<Posi
         .collect();
     let priced = crate::pricing::price_all(state, &instruments, Utc::now())
         .await
-        .map_err(|err| internal("failed to price positions", err))?;
+        .map_err(pricing_error)?;
     let mut other_fees = crate::fees::other_fees_by_instrument(state.pool(), portfolio_id)
         .await
         .map_err(|err| ApiError {
@@ -1493,6 +1493,17 @@ pub struct MarksQuery {
     pub instrument_ids: String, // comma-separated, e.g. "1,2,3"
 }
 
+/// 503 while no venue calendar has ever loaded; 500 for any other DB failure.
+pub(crate) fn pricing_error(err: crate::pricing::PricingError) -> ApiError {
+    match err {
+        crate::pricing::PricingError::CalendarsUnavailable(e) => {
+            tracing::warn!(error = %e, "venue calendars have never loaded; refusing to price");
+            ApiError { status: StatusCode::SERVICE_UNAVAILABLE, message: "venue calendars unavailable; try again shortly".into() }
+        }
+        crate::pricing::PricingError::Db(e) => internal("failed to price", e),
+    }
+}
+
 /// One instrument's price as the valuation ladder sees it. `bid`/`ask`/`mid`
 /// are the raw two-sided quote (None without one); `price` is what positions
 /// are valued at (mid, last trade or the last official close).
@@ -1567,10 +1578,14 @@ pub async fn get_marks(
     let instruments: Vec<(i64, Option<String>)> = ids.iter().map(|id| (*id, venues.get(id).cloned().flatten())).collect();
     let priced = crate::pricing::price_all(&state, &instruments, Utc::now())
         .await
-        .map_err(|err| internal("failed to price instruments", err))?;
+        .map_err(pricing_error)?;
+    let unknown = crate::pricing::Priced {
+        valuation: crate::valuation::Valuation::NoPrice { reason: "unknown instrument".into() },
+        prev_close: None,
+    };
     let rows = ids
         .into_iter()
-        .map(|id| MarkRow::new(id, state.marks().get(id), &priced[&id]))
+        .map(|id| MarkRow::new(id, state.marks().get(id), priced.get(&id).unwrap_or(&unknown)))
         .collect();
     Ok(Json(rows))
 }
@@ -2221,6 +2236,7 @@ pub(crate) mod tests {
 
     /// The previous-session close comes from `daily_close`, whether or not a
     /// live mark exists; with no quote, the latest close is also the price.
+    /// (On a 24/7 venue, or one in session, that close is the baseline itself.)
     #[tokio::test]
     #[ignore = "needs a live Postgres; run with --ignored"]
     async fn marks_reports_prev_close_with_no_live_mark() {
@@ -2245,12 +2261,39 @@ pub(crate) mod tests {
         assert_eq!(result.len(), 1, "{venue:?}");
         let row = &result[0];
         assert!(row.bid.is_none() && row.ask.is_none() && row.mid.is_none());
-        assert_eq!(row.prev_close, Some(100.0));
         assert_eq!(row.step, Some("close"));
         assert_eq!(row.close_date, Some(last));
-        let want = if last != prev { 110.0 } else { 100.0 };
-        assert_eq!(row.price, Some(want));
-        assert!((row.pct_change.unwrap() - (want - 100.0)).abs() < 1e-9);
+        if last != prev {
+            // venue closed: the last session's close against the one before
+            assert_eq!((row.price, row.prev_close), (Some(110.0), Some(100.0)));
+            assert!((row.pct_change.unwrap() - 10.0).abs() < 1e-9);
+        } else {
+            // venue open, no quote: valued at the baseline itself, so no day change
+            assert_eq!((row.price, row.prev_close, row.pct_change), (Some(100.0), None, None));
+        }
+    }
+
+    /// Valued at the baseline's own close (today's not stored yet): no change, not 0%.
+    #[test]
+    fn a_close_no_newer_than_the_baseline_has_no_pct_change() {
+        use crate::valuation::{Step, Valuation};
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let priced = crate::pricing::Priced {
+            valuation: Valuation::Priced { price: 100.0, step: Step::Close, source: "T".into(), delayed: false, as_of: Utc::now(), close_date: Some(d) },
+            prev_close: None,
+        };
+        let row = MarkRow::new(1, None, &priced);
+        assert_eq!((row.price, row.prev_close, row.pct_change), (Some(100.0), None, None));
+    }
+
+    /// With no calendar ever loaded, pricing answers 503, not 500.
+    #[test]
+    fn unavailable_calendars_are_a_503() {
+        let e = pricing_error(crate::pricing::PricingError::CalendarsUnavailable(sqlx::Error::PoolTimedOut));
+        assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(e.message.contains("venue calendars unavailable"));
+        let e = pricing_error(crate::pricing::PricingError::Db(sqlx::Error::PoolTimedOut));
+        assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// A held position with no quote is valued at the latest stored close and

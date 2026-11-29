@@ -105,7 +105,13 @@ pub fn price(
         Valuation::NoPrice { reason } => Valuation::NoPrice { reason: unsubscribed.unwrap_or(reason) },
         priced => priced,
     };
-    let prev_close = closes.previous.as_ref().map(|c| c.price).filter(|p| p.is_finite() && *p != 0.0);
+    let prev_close = closes.previous.as_ref().filter(|prev| match &valuation {
+        // valued at a close no newer than the baseline (today's close not stored
+        // yet): price minus baseline is not a day's change, so no baseline at all
+        Valuation::Priced { step: Step::Close, close_date: Some(d), .. } => *d > prev.session_date,
+        _ => true,
+    });
+    let prev_close = prev_close.map(|c| c.price).filter(|p| p.is_finite() && *p != 0.0);
     Priced { valuation, prev_close }
 }
 
@@ -135,7 +141,7 @@ pub async fn price_all(
     state: &crate::app_state::AppState,
     instruments: &[(i64, Option<String>)],
     now: DateTime<Utc>,
-) -> Result<HashMap<i64, Priced>, sqlx::Error> {
+) -> Result<HashMap<i64, Priced>, PricingError> {
     let ids: Vec<i64> = instruments.iter().map(|(id, _)| *id).collect();
     let cals = state.calendars().get(state.pool()).await?;
     let stored = load_closes(state.pool(), &ids).await?;
@@ -159,18 +165,35 @@ pub async fn price_all(
         .collect())
 }
 
+/// Why request-time pricing failed.
+#[derive(Debug)]
+pub enum PricingError {
+    /// No venue calendars have ever loaded: without them every venue would read as open 24/7.
+    CalendarsUnavailable(sqlx::Error),
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for PricingError {
+    fn from(e: sqlx::Error) -> Self { PricingError::Db(e) }
+}
+
 /// The venue calendars, read from the DB at most every 10 minutes.
 #[derive(Clone, Default)]
-pub struct CalendarCache(Arc<tokio::sync::Mutex<Option<(Instant, Arc<HashMap<String, VenueCalendar>>)>>>);
+pub struct CalendarCache {
+    slot: Arc<tokio::sync::Mutex<Option<(Instant, Arc<HashMap<String, VenueCalendar>>)>>>,
+    /// Set by `invalidate`: the next `get` reloads whatever the TTL says.
+    dirty: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl CalendarCache {
     /// The cached calendars, reloaded when older than the TTL. A failed reload
     /// keeps serving the previous set; with none, the error is returned (an
     /// empty set would read every venue as open 24/7).
-    pub async fn get(&self, pool: &PgPool) -> Result<Arc<HashMap<String, VenueCalendar>>, sqlx::Error> {
-        let mut slot = self.0.lock().await;
+    pub async fn get(&self, pool: &PgPool) -> Result<Arc<HashMap<String, VenueCalendar>>, PricingError> {
+        let mut slot = self.slot.lock().await;
+        let dirty = self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst);
         if let Some((at, cals)) = slot.as_ref() {
-            if at.elapsed() < CALENDAR_TTL {
+            if !dirty && at.elapsed() < CALENDAR_TTL {
                 return Ok(cals.clone());
             }
         }
@@ -185,9 +208,22 @@ impl CalendarCache {
                     tracing::warn!(error = %e, "venue calendars: reload failed; using the previous set");
                     Ok(stale.clone())
                 }
-                None => Err(e),
+                None => Err(PricingError::CalendarsUnavailable(e)),
             },
         }
+    }
+
+    /// Make the next `get` reload (after an admin edits a calendar). Until a
+    /// reload succeeds the previous set is still served.
+    // no admin calendar editor calls this yet
+    #[allow(dead_code)]
+    pub fn invalidate(&self) {
+        self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn set_for_test(&self, cals: HashMap<String, VenueCalendar>) {
+        *self.slot.try_lock().unwrap() = Some((Instant::now(), Arc::new(cals)));
     }
 }
 
@@ -271,6 +307,25 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_current_close_is_no_day_pnl_baseline_not_zero() {
+        // Tue 16:05 NY: Tuesday's session has closed but its close is not stored yet
+        let now = utc(2026, 12, 1, 21, 5);
+        let rows = [close(date(2026, 11, 30), 100.0)];
+        let closes = pick_closes(&rows, Some(&nyse()), now);
+        let p = price(None, &closes, Some(&nyse()), true, None, now);
+        // the price still falls back to Monday's close
+        assert_eq!(p.price(), Some(100.0));
+        // but Monday vs Monday is not a day's change
+        assert_eq!(p.prev_close, None);
+        let m = crate::positions::mark_position(crate::positions::InstrumentClass::Spot, 3.0, 90.0, 1.0, &p);
+        assert_eq!((m.mark, m.day_pnl), (Some(100.0), None));
+        // a live quote during the session keeps the baseline
+        let m = quote(104.0, 106.0, tue_open());
+        let p = price(Some(&m), &pick_closes(&rows, Some(&nyse()), tue_open()), Some(&nyse()), true, None, tue_open());
+        assert_eq!(p.prev_close, Some(100.0));
+    }
+
+    #[test]
     fn the_fallback_close_never_comes_from_an_unfinished_session() {
         // a row dated today while today's session is still running is not a close yet
         let rows = [close(date(2026, 12, 1), 120.0), close(date(2026, 11, 30), 100.0)];
@@ -301,6 +356,21 @@ mod tests {
         let m = quote(9.0, 11.0, tue_open());
         let p = price(Some(&m), &none, Some(&nyse()), true, Some("IBKR line limit".into()), tue_open());
         assert_eq!(p.price(), Some(10.0));
+    }
+
+    #[tokio::test]
+    async fn calendars_never_loaded_is_unavailable_and_invalidate_forces_a_reload() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(StdDuration::from_millis(200))
+            .connect_lazy("postgres://x:y@127.0.0.1:1/x")
+            .unwrap();
+        let cache = CalendarCache::default();
+        assert!(matches!(cache.get(&pool).await, Err(PricingError::CalendarsUnavailable(_))));
+        cache.set_for_test(HashMap::from([("XNYS".to_string(), nyse())]));
+        assert!(cache.get(&pool).await.unwrap().contains_key("XNYS"));
+        // after invalidate the next read reloads; that fails here, so the last good set is served
+        cache.invalidate();
+        assert!(cache.get(&pool).await.unwrap().contains_key("XNYS"));
     }
 
     #[test]
