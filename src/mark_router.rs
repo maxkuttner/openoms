@@ -22,16 +22,17 @@
 //! granularity. This is cross-vendor, at seconds, between genuinely different books
 //! — Binance and Bybit quote the same pair but are not the same market.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use dataprovider::Quote;
 use gateway::md::products::products;
 use sqlx::PgPool;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Mutex};
 use tracing::{debug, info, warn};
 
 use crate::event_bus::{EventBus, MarkUpdate};
@@ -47,29 +48,84 @@ const STALE_AFTER_SECS: i64 = 10;
 /// The venue policy the running router ranks by, shared through `AppState`.
 ///
 /// Whoever saves the policy (the admin API) calls
-/// [`reload`](PolicyHandle::reload) afterwards; the router picks the new policy
-/// up on its next quote.
-#[derive(Clone, Default)]
-pub struct PolicyHandle(Arc<ArcSwap<VenuePolicy>>);
+/// [`reload`](PolicyHandle::reload) afterwards. Every change is signalled to
+/// whoever [subscribed](PolicyHandle::subscribe), so the router sweeps marks the
+/// new policy no longer allows at once, not on its next quote.
+#[derive(Clone)]
+pub struct PolicyHandle(Arc<Shared>);
+
+struct Shared {
+    policy: ArcSwap<VenuePolicy>,
+    changed: watch::Sender<()>,
+    /// Serialises reloads: a reload that finishes later also read the table
+    /// later, so it can never put an older policy over a newer one.
+    reloading: Mutex<()>,
+}
+
+impl Default for PolicyHandle {
+    fn default() -> Self {
+        Self(Arc::new(Shared {
+            policy: ArcSwap::from_pointee(VenuePolicy::default()),
+            changed: watch::Sender::new(()),
+            reloading: Mutex::new(()),
+        }))
+    }
+}
 
 impl PolicyHandle {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Replace the policy in use.
+    /// Replace the policy in use and signal the change.
     pub fn set(&self, policy: VenuePolicy) {
-        self.0.store(Arc::new(policy));
+        self.0.policy.store(Arc::new(policy));
+        self.0.changed.send_replace(());
     }
 
     /// Re-read `venue_source` and swap it in. On error the old policy stays.
     pub async fn reload(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
-        self.set(VenuePolicy::load(pool).await?);
+        self.reload_with(VenuePolicy::load(pool)).await
+    }
+
+    /// [`reload`](PolicyHandle::reload) with the read supplied: `load` runs
+    /// under the reload lock, so concurrent reloads apply in the order they read.
+    pub async fn reload_with<E>(&self, load: impl Future<Output = Result<VenuePolicy, E>>) -> Result<(), E> {
+        let _one_at_a_time = self.0.reloading.lock().await;
+        let policy = load.await?;
+        self.set(policy);
         Ok(())
     }
 
     pub fn current(&self) -> Arc<VenuePolicy> {
-        self.0.load_full()
+        self.0.policy.load_full()
+    }
+
+    /// Notified on every policy change after this call.
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        self.0.changed.subscribe()
+    }
+
+    #[cfg(test)]
+    async fn hold_reload_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.reloading.lock().await
+    }
+}
+
+/// A venue whose seed failed is tried again after this long.
+const SEED_RETRY: Duration = Duration::from_secs(300);
+
+/// Which venues the router has seeded (`None`) or failed to seed, and when.
+#[derive(Default)]
+struct SeedBook(HashMap<String, Option<Instant>>);
+
+impl SeedBook {
+    fn due(&self, venue: &str, now: Instant) -> bool {
+        match self.0.get(venue) {
+            None => true,
+            Some(None) => false,
+            Some(Some(failed_at)) => now.saturating_duration_since(*failed_at) >= SEED_RETRY,
+        }
     }
 }
 
@@ -80,7 +136,8 @@ struct Active {
     at: DateTime<Utc>,
 }
 
-/// Drain quotes into the store until every feed has dropped its sender.
+/// Drain quotes into the store until every feed has dropped its sender. A
+/// policy change sweeps marks right away, also while no quote arrives.
 pub async fn run(
     mut quotes: mpsc::Receiver<Quote>,
     marks: MarkStore,
@@ -90,13 +147,24 @@ pub async fn run(
 ) {
     let mut venues: HashMap<i64, String> = HashMap::new();
     let mut active: HashMap<i64, Active> = HashMap::new();
-    let mut seeded: HashSet<String> = HashSet::new();
+    let mut seeded = SeedBook::default();
     let mut seen_policy = policy.current();
+    let mut changes = policy.subscribe();
     let mut count: u64 = 0;
 
     info!("mark router: started");
 
-    while let Some(q) = quotes.recv().await {
+    loop {
+        let q = tokio::select! {
+            Ok(()) = changes.changed() => {
+                refresh(&policy, &mut seen_policy, &venues, &mut active, &marks);
+                continue;
+            }
+            q = quotes.recv() => match q {
+                Some(q) => q,
+                None => break,
+            },
+        };
         if !is_quote_usable(&q) {
             debug!(
                 instrument_id = q.instrument_id,
@@ -114,25 +182,24 @@ pub async fn run(
         };
 
         // A listing created after boot on a new venue has no venue_source rows yet.
-        ensure_seeded(&policy, &venue, &mut seeded, |v| {
-            let pool = pool.clone();
-            async move {
-                if let Err(e) = crate::venue_sources::seed(&pool, &[v]).await {
-                    warn!(error = %e, "mark router: could not seed venue sources");
-                    return None;
-                }
-                VenuePolicy::load(&pool).await.ok()
-            }
-        })
+        ensure_seeded(
+            &policy,
+            &venue,
+            &mut seeded,
+            Instant::now(),
+            |v| {
+                let pool = pool.clone();
+                async move { crate::venue_sources::seed(&pool, &[v]).await.map(|_| ()) }
+            },
+            || {
+                let pool = pool.clone();
+                async move { VenuePolicy::load(&pool).await }
+            },
+        )
         .await;
 
-        let current = policy.current();
-        if !Arc::ptr_eq(&current, &seen_policy) {
-            sweep(&current, &venues, &mut active, &marks);
-            seen_policy = current.clone();
-        }
-
-        if route(&current, &venue, &mut active, &marks, &bus, &q) {
+        refresh(&policy, &mut seen_policy, &venues, &mut active, &marks);
+        if route(&seen_policy, &venue, &mut active, &marks, &bus, &q) {
             count += 1;
             if count % 10_000 == 0 {
                 debug!(quotes = count, "mark router: throughput");
@@ -143,27 +210,57 @@ pub async fn run(
     info!(quotes = count, "mark router: all feeds closed, stopping");
 }
 
-/// First quote for a venue with no policy rows that some product covers: seed its
-/// default rows and swap the reloaded policy in. Attempted at most once per venue
-/// per process. `seed_and_load` seeds the venue and returns the reloaded policy.
-async fn ensure_seeded<F, Fut>(
+/// Pick up a changed policy: sweep what it no longer allows.
+fn refresh(
+    policy: &PolicyHandle,
+    seen: &mut Arc<VenuePolicy>,
+    venues: &HashMap<i64, String>,
+    active: &mut HashMap<i64, Active>,
+    marks: &MarkStore,
+) {
+    let current = policy.current();
+    if !Arc::ptr_eq(&current, seen) {
+        sweep(&current, venues, active, marks);
+        *seen = current;
+    }
+}
+
+/// First quote for a venue with no policy rows that some product covers: seed
+/// its default rows, then reload through the handle's shared reload path (the
+/// same one the admin API uses, so a newer saved policy is never overwritten).
+/// A failed attempt is retried after [`SEED_RETRY`]; a successful one never.
+async fn ensure_seeded<S, SF, L, LF>(
     policy: &PolicyHandle,
     venue: &str,
-    seeded: &mut HashSet<String>,
-    seed_and_load: F,
+    book: &mut SeedBook,
+    now: Instant,
+    seed: S,
+    load: L,
 ) where
-    F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Option<VenuePolicy>>,
+    S: FnOnce(String) -> SF,
+    SF: Future<Output = Result<(), sqlx::Error>>,
+    L: FnOnce() -> LF,
+    LF: Future<Output = Result<VenuePolicy, sqlx::Error>>,
 {
     if !policy.current().order(venue).is_empty()
         || !products().iter().any(|p| (p.covers)(venue))
-        || !seeded.insert(venue.to_string())
+        || !book.due(venue, now)
     {
         return;
     }
     info!(venue, "mark router: venue has no source policy, seeding defaults");
-    if let Some(p) = seed_and_load(venue.to_string()).await {
-        policy.set(p);
+    let outcome = match seed(venue.to_string()).await {
+        Ok(()) => policy.reload_with(load()).await,
+        Err(e) => Err(e),
+    };
+    match outcome {
+        Ok(()) => {
+            book.0.insert(venue.to_string(), None);
+        }
+        Err(e) => {
+            warn!(error = %e, venue, retry_in_secs = SEED_RETRY.as_secs(), "mark router: could not seed venue sources");
+            book.0.insert(venue.to_string(), Some(now));
+        }
     }
 }
 
@@ -505,21 +602,126 @@ mod tests {
         assert!(a.is_empty());
     }
 
+    fn ok_seed(_: String) -> std::future::Ready<Result<(), sqlx::Error>> {
+        std::future::ready(Ok(()))
+    }
+
+    fn loads(p: VenuePolicy) -> impl FnOnce() -> std::future::Ready<Result<VenuePolicy, sqlx::Error>> {
+        move || std::future::ready(Ok(p))
+    }
+
     #[tokio::test]
     async fn first_quote_for_an_unseeded_covered_venue_seeds_once_then_is_marked() {
         let handle = PolicyHandle::new();
-        let mut seeded = HashSet::new();
+        let mut seeded = SeedBook::default();
         let (mut a, marks) = (HashMap::new(), MarkStore::new());
         let q = quote("BINANCE", t(0));
         assert!(!route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q));
 
-        ensure_seeded(&handle, "BINANCE", &mut seeded, |_| async { Some(policy()) }).await;
+        let now = Instant::now();
+        ensure_seeded(&handle, "BINANCE", &mut seeded, now, ok_seed, loads(policy())).await;
         assert!(route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q));
 
         // Not attempted again, even if the policy is empty again.
         handle.set(VenuePolicy::default());
-        ensure_seeded(&handle, "BINANCE", &mut seeded, |_| async { panic!("seeded twice") }).await;
+        let later = now + SEED_RETRY * 2;
+        ensure_seeded(&handle, "BINANCE", &mut seeded, later, |_| async { panic!("seeded twice") }, loads(policy())).await;
         // A venue no product covers is never seeded.
-        ensure_seeded(&handle, "NOWHERE", &mut seeded, |_| async { panic!("uncovered") }).await;
+        ensure_seeded(&handle, "NOWHERE", &mut seeded, later, |_| async { panic!("uncovered") }, loads(policy())).await;
+    }
+
+    /// The router reloads through the handle (under its reload lock), never by
+    /// storing a policy it read earlier: an admin reload in progress finishes
+    /// first, and the router's own reload then reads the table after it.
+    #[tokio::test]
+    async fn router_seed_uses_the_shared_reload_path() {
+        let handle = PolicyHandle::new();
+        let changes = handle.subscribe();
+        let admin_reloading = handle.hold_reload_lock().await;
+        let router = {
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                let mut seeded = SeedBook::default();
+                ensure_seeded(&handle, "BINANCE", &mut seeded, Instant::now(), ok_seed, loads(policy())).await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!router.is_finished(), "waits for the reload in progress");
+        assert!(handle.current().order("BINANCE").is_empty());
+        drop(admin_reloading);
+        router.await.unwrap();
+        assert_eq!(handle.current().rank("BINANCE", "BINANCE"), Some(0));
+        assert!(changes.has_changed().unwrap(), "subscribers are told");
+    }
+
+    #[tokio::test]
+    async fn a_failed_router_seed_is_retried() {
+        let handle = PolicyHandle::new();
+        let mut seeded = SeedBook::default();
+        let now = Instant::now();
+        let failing = |_: String| async { Err::<(), _>(sqlx::Error::PoolClosed) };
+        ensure_seeded(&handle, "BINANCE", &mut seeded, now, failing, loads(policy())).await;
+        assert!(handle.current().order("BINANCE").is_empty());
+
+        // Not hammered: nothing within the backoff.
+        let soon = now + SEED_RETRY - Duration::from_secs(1);
+        ensure_seeded(&handle, "BINANCE", &mut seeded, soon, |_| async { panic!("retried too soon") }, loads(policy())).await;
+
+        // A failed reload after a good seed also counts as a failure.
+        let failed_load = || async { Err::<VenuePolicy, _>(sqlx::Error::PoolClosed) };
+        ensure_seeded(&handle, "BINANCE", &mut seeded, now + SEED_RETRY, ok_seed, failed_load).await;
+        assert!(handle.current().order("BINANCE").is_empty());
+
+        ensure_seeded(&handle, "BINANCE", &mut seeded, now + SEED_RETRY * 2, ok_seed, loads(policy())).await;
+        assert_eq!(handle.current().rank("BINANCE", "BINANCE"), Some(0));
+    }
+
+    /// Disabling a product clears its mark through the reload signal alone: no
+    /// quote arrives after the reload.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_reload_clears_a_disabled_products_mark_without_new_quotes() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        sqlx::query("INSERT INTO venue (code, name, status) VALUES ('BINANCE', 'Binance', 'ACTIVE') ON CONFLICT (code) DO NOTHING")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO currency (code, name) VALUES ('USDT', 'Tether') ON CONFLICT (code) DO NOTHING")
+            .execute(&pool).await.unwrap();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO instrument (symbol, venue, name, asset_class, instrument_class, currency, status, price_precision, price_increment) \
+             VALUES ('BTCUSDT', 'BINANCE', 'BTC/USDT', 'CRYPTO', 'SPOT', 'USDT', 'ACTIVE', 2, 0.01) RETURNING id",
+        )
+        .fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO venue_source (venue, product, rank, enabled) VALUES ('BINANCE', 'BINANCE', 0, true)")
+            .execute(&pool).await.unwrap();
+
+        let handle = PolicyHandle::new();
+        handle.reload(&pool).await.unwrap();
+        let marks = MarkStore::new();
+        let (tx, rx) = mpsc::channel(8);
+        let router = tokio::spawn(run(rx, marks.clone(), pool.clone(), EventBus::new(), handle.clone()));
+
+        let mut q = quote("BINANCE", Utc::now());
+        q.instrument_id = id;
+        tx.send(q).await.unwrap();
+        let marked = wait_until(|| marks.get_any(id).is_some()).await;
+        assert!(marked, "the quote is marked");
+
+        sqlx::query("UPDATE venue_source SET enabled = false WHERE venue = 'BINANCE'").execute(&pool).await.unwrap();
+        handle.reload(&pool).await.unwrap();
+        let cleared = wait_until(|| marks.get_any(id).is_none()).await;
+        assert!(cleared, "the disabled product's mark is cleared without another quote");
+
+        drop(tx);
+        router.await.unwrap();
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cond()
     }
 }

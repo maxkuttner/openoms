@@ -11,7 +11,7 @@ A connector is one broker or venue the OMS can trade through. Its code lives in 
 
    The price side runs under the market data gateway (`crates/gateway/src/md/`): the connector only supplies the feed (its symbology and wire protocol), and `gateway::md` decides what it subscribes, runs the session and emits its quotes. A price-only vendor with no order side, like Databento OPRA, lives in `crates/gateway/src/md/` rather than under `connectors/`.
 2. **Two lines in `crates/gateway/src/connectors/mod.rs`**: `pub mod <name>;` and its entry in `all()`. The order in `all()` is the order the Admin Panel lists venues.
-3. **A migration** under `db/migrations/ods/oms/`: the venue row, and a `provider_feed_policy` row if its public feed marks instruments (see `0032_INSERT_OKX_FEED_POLICY.sql`).
+3. **A migration** under `db/migrations/ods/oms/`: the venue row. A public feed that marks instruments also needs a product in `gateway::md::products` (its code is the feed's `Quote.source_code`); `venue_source` rows for its venue are seeded from that registry, and the order is changed on the admin Data feeds board (`PUT /admin/venue-sources/{venue}`).
 4. **A docs page** under `docs-site/src/content/docs/integrations/`. The manifest's `docs_url` points at it. What each credential field means and where to get it goes there, not in the UI.
 
 The gateway has no database and no Kafka: a connector reports what the venue did to the order engine over `gateway::contract` and never books anything itself. Code that needs either belongs in the OMS. `boundary_tests::gateway_depends_on_no_database_or_kafka` keeps it that way.

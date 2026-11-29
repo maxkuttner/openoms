@@ -2,8 +2,8 @@
 //!
 //! The live path does not need this: `gateway::md`'s `FeedSession` is generic over its feed,
 //! so it reaches [`dataprovider::FeedSymbology`] through the concrete type. This
-//! registry exists for the callers that only hold a *code* — a `provider_feed_policy`
-//! row, a preflight report — and must find the symbology behind it.
+//! registry exists for the callers that only hold a *code* — a product on the
+//! venue sources board, a preflight report — and must find the symbology behind it.
 //!
 //! Unit structs, so these are `'static` references to promoted constants: no
 //! allocation, no state, nothing to initialise at boot.

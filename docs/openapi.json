@@ -1041,36 +1041,6 @@
         ]
       }
     },
-    "/admin/feeds": {
-      "get": {
-        "tags": [
-          "admin"
-        ],
-        "summary": "The configured data feeds: the ranked market-data source policy plus how many",
-        "description": "instruments each currently prices. Distinct from broker connections (execution).",
-        "operationId": "list_feeds",
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/FeedSummary"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_token": []
-          }
-        ]
-      }
-    },
     "/admin/fix-acceptor/restart": {
       "post": {
         "tags": [
@@ -2500,6 +2470,140 @@
           },
           "404": {
             "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/venue-sources": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "The Data feeds board: one row per venue with active or held listings,",
+        "description": "each with its products in policy order and their status.",
+        "operationId": "list_venue_sources",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/VenueSources"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/venue-sources/check": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Explain which product prices a listing, which would take over, and why",
+        "description": "every other product of its venue is skipped.",
+        "operationId": "check_instrument",
+        "parameters": [
+          {
+            "name": "symbol",
+            "in": "path",
+            "description": "The listing's symbol (`instrument.symbol`), e.g. `ESZ6`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "venue",
+            "in": "path",
+            "description": "The listing's venue; needed when the symbol trades on several.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceCheck"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active or held listing with that symbol"
+          },
+          "409": {
+            "description": "The symbol trades on several venues; pass venue"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/venue-sources/{venue}": {
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Save a venue's product order and which products are disabled; the mark",
+        "description": "router uses the new order at once.",
+        "operationId": "save_venue_sources",
+        "parameters": [
+          {
+            "name": "venue",
+            "in": "path",
+            "description": "Venue code (instrument.venue)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveVenueSources"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Saved; the mark router reloaded"
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "No data product covers the venue"
+          },
+          "422": {
+            "description": "The order is not every covering product once, or names a product that does not cover the venue"
           }
         },
         "security": [
@@ -4458,6 +4562,86 @@
           }
         }
       },
+      "CheckPricing": {
+        "type": "object",
+        "required": [
+          "delayed"
+        ],
+        "properties": {
+          "delayed": {
+            "type": "boolean"
+          },
+          "no_price_reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "price": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "source": {
+            "type": "string",
+            "nullable": true
+          },
+          "step": {
+            "type": "string",
+            "description": "\"mid\" | \"last\" | \"close\"; null without a price.",
+            "nullable": true
+          }
+        }
+      },
+      "CheckedListing": {
+        "type": "object",
+        "required": [
+          "instrument_id",
+          "symbol",
+          "venue",
+          "held"
+        ],
+        "properties": {
+          "held": {
+            "type": "boolean"
+          },
+          "instrument_class": {
+            "type": "string",
+            "nullable": true
+          },
+          "instrument_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string",
+            "nullable": true
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "venue": {
+            "type": "string"
+          }
+        }
+      },
+      "CheckedProduct": {
+        "type": "object",
+        "required": [
+          "code",
+          "label",
+          "status"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SourceStatus"
+          }
+        }
+      },
       "CodeBody": {
         "type": "object",
         "required": [
@@ -4960,37 +5144,6 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
-          }
-        }
-      },
-      "FeedSummary": {
-        "type": "object",
-        "required": [
-          "feed_code",
-          "instrument_class",
-          "rank",
-          "enabled",
-          "mapped_instruments"
-        ],
-        "properties": {
-          "enabled": {
-            "type": "boolean"
-          },
-          "feed_code": {
-            "type": "string"
-          },
-          "instrument_class": {
-            "type": "string"
-          },
-          "mapped_instruments": {
-            "type": "integer",
-            "format": "int64",
-            "description": "How many active instruments this feed's symbology covers, for the class.\nDerived from the feed's own `candidates()` filter at request time."
-          },
-          "rank": {
-            "type": "integer",
-            "format": "int32",
-            "description": "Ranked failover preference within the class; lower wins."
           }
         }
       },
@@ -6268,6 +6421,28 @@
           }
         }
       },
+      "SaveVenueSources": {
+        "type": "object",
+        "description": "A venue's new order: every product covering the venue, best first.",
+        "required": [
+          "order"
+        ],
+        "properties": {
+          "disabled": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Products of `order` to keep but not use."
+          },
+          "order": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "SetupStatus": {
         "type": "object",
         "required": [
@@ -6330,6 +6505,91 @@
             "description": "`admin` (the first account), `user` or `pending`."
           }
         }
+      },
+      "SkippedProduct": {
+        "type": "object",
+        "required": [
+          "code",
+          "label",
+          "reason"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "SourceCheck": {
+        "type": "object",
+        "description": "Which product prices one listing, which would take over, and why the\nothers do not.",
+        "required": [
+          "listing",
+          "backups",
+          "skipped"
+        ],
+        "properties": {
+          "backups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CheckedProduct"
+            },
+            "description": "Usable products after the winner, in order."
+          },
+          "listing": {
+            "$ref": "#/components/schemas/CheckedListing"
+          },
+          "pricing": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CheckPricing"
+              }
+            ],
+            "nullable": true
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkippedProduct"
+            }
+          },
+          "winner": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CheckedProduct"
+              }
+            ],
+            "nullable": true
+          }
+        }
+      },
+      "SourceKind": {
+        "type": "string",
+        "description": "What kind of source a product is for its venues.",
+        "enum": [
+          "own_feed",
+          "broker_relay",
+          "vendor",
+          "different_market"
+        ]
+      },
+      "SourceStatus": {
+        "type": "string",
+        "description": "A product's state for one venue, as the board shows it.",
+        "enum": [
+          "live",
+          "delayed",
+          "down",
+          "off",
+          "not_set_up",
+          "not_subscribed",
+          "different_market"
+        ]
       },
       "StrategyRow": {
         "type": "object",
@@ -6930,6 +7190,102 @@
           "reason": {
             "type": "string",
             "nullable": true
+          }
+        }
+      },
+      "VenueProduct": {
+        "type": "object",
+        "description": "One product (chip) on a venue's row.",
+        "required": [
+          "code",
+          "provider",
+          "label",
+          "kind",
+          "status",
+          "covers",
+          "enabled"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "covers": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The venue's active or held listings this product can price.",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SourceKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string",
+            "description": "Why the status is what it is, or what to do about it.",
+            "nullable": true
+          },
+          "provider": {
+            "type": "string"
+          },
+          "rank": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1 = used first. Null when it does not rank for the venue (disabled,\na different market, or no policy row yet).",
+            "nullable": true,
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/SourceStatus"
+          }
+        }
+      },
+      "VenueSources": {
+        "type": "object",
+        "description": "One venue's row on the board.",
+        "required": [
+          "venue",
+          "label",
+          "listings",
+          "listings_held",
+          "exclusive",
+          "products"
+        ],
+        "properties": {
+          "exclusive": {
+            "type": "boolean",
+            "description": "Only the venue's own feed can price it (crypto venues)."
+          },
+          "label": {
+            "type": "string",
+            "description": "The venue's name, or its code when the venue table has none."
+          },
+          "listings": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Active or held listings on the venue.",
+            "minimum": 0
+          },
+          "listings_held": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Listings with an open position.",
+            "minimum": 0
+          },
+          "products": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VenueProduct"
+            },
+            "description": "The products covering the venue, in policy order."
+          },
+          "venue": {
+            "type": "string",
+            "description": "The venue code (`instrument.venue`, a MIC or a crypto venue code)."
           }
         }
       }

@@ -590,77 +590,6 @@ pub async fn list_stream_health(State(state): State<AppState>) -> Json<Vec<Strea
     Json(state.stream_health().snapshot())
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct FeedSummary {
-    pub feed_code: String,
-    pub instrument_class: String,
-    /// Ranked failover preference within the class; lower wins.
-    pub rank: i32,
-    pub enabled: bool,
-    /// How many active instruments this feed's symbology covers, for the class.
-    /// Derived from the feed's own `candidates()` filter at request time.
-    pub mapped_instruments: i64,
-}
-
-/// The configured data feeds: the ranked market-data source policy plus how many
-/// instruments each currently prices. Distinct from broker connections (execution).
-#[utoipa::path(
-    get, path = "/admin/feeds", tag = "admin",
-    responses((status = 200, description = "OK", body = [FeedSummary])),
-    security(("bearer_token" = []))
-)]
-pub async fn list_feeds(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<FeedSummary>>, AdminError> {
-    let policies = sqlx::query_as::<_, (String, String, i32, bool)>(
-        "SELECT source_code, instrument_class, rank, enabled \
-         FROM oms.provider_feed_policy \
-         ORDER BY source_code, rank",
-    )
-    .fetch_all(state.pool())
-    .await
-    // The table is dropped by oms 0081 (replaced by `venue_source`); an empty list
-    // beats a 500 until this endpoint reads the new table.
-    .unwrap_or_default();
-
-    // `mapped_instruments` is derived, not stored: count the catalog slice this
-    // feed's symbology covers, narrowed to the policy row's instrument_class. A
-    // policy naming a feed this build doesn't ship counts zero rather than 404ing —
-    // the row is still real and the operator should see it.
-    let mut rows = Vec::with_capacity(policies.len());
-    for (feed_code, instrument_class, rank, enabled) in policies {
-        let mapped_instruments = match crate::feeds::by_code(&feed_code) {
-            Some(feed) => count_priceable(state.pool(), feed, &instrument_class)
-                .await
-                .map_err(map_db_error)?,
-            None => 0,
-        };
-        rows.push(FeedSummary { feed_code, instrument_class, rank, enabled, mapped_instruments });
-    }
-    Ok(Json(rows))
-}
-
-/// How many active instruments of `instrument_class` this feed's symbology covers.
-///
-/// Counts what `candidates()` selects; it does not run `to_feed_symbol` over the
-/// catalog, so an instrument the feed would decline is still counted. That keeps
-/// this a single `COUNT` rather than a full scan into Rust, and the two only differ
-/// for malformed symbols — which `preflight` reports separately.
-async fn count_priceable(
-    pool: &sqlx::PgPool,
-    feed: &dyn dataprovider::FeedSymbology,
-    instrument_class: &str,
-) -> Result<i64, sqlx::Error> {
-    let mut sql = String::from("SELECT count(*) FROM instrument WHERE status = 'ACTIVE' AND instrument_class = $1");
-    let binds = feed.candidates().push_conditions(&mut sql, 2);
-
-    let mut query = sqlx::query_scalar::<_, i64>(&sql).bind(instrument_class);
-    for b in &binds {
-        query = query.bind(*b);
-    }
-    query.fetch_one(pool).await
-}
-
 #[utoipa::path(
     get, path = "/admin/broker-connections", tag = "admin",
     responses(
@@ -2248,6 +2177,11 @@ impl AdminError {
     #[cfg(test)]
     pub(crate) fn status(&self) -> StatusCode {
         self.status
+    }
+
+    #[cfg(test)]
+    pub(crate) fn message(&self) -> &str {
+        &self.message
     }
 
     pub(crate) fn not_found(resource: &str) -> Self {

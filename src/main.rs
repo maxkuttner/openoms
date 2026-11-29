@@ -74,6 +74,7 @@ mod order_engine;
 
 mod venues;
 mod venue_sources;
+mod venue_sources_api;
 mod marks;
 mod venue_calendar;
 mod valuation;
@@ -174,7 +175,9 @@ mod first_run_tests;
         futures::api::list_roll_targets,
         alerts::list_alerts,
         alerts::ack_alert,
-        admin::list_feeds,
+        venue_sources_api::list_venue_sources,
+        venue_sources_api::save_venue_sources,
+        venue_sources_api::check_instrument,
         admin::expiry_sweep,
         users_api::setup_status,
         strategies::admin::list_strategies,
@@ -226,7 +229,10 @@ mod first_run_tests;
         CreateKey, ApiKeyRecord,
         admin::CreateTradingToken, admin::TradingTokenCreated, admin::TradingTokenRow,
         admin::RiskLimit, admin::CreateRiskLimit, admin::UpdateRiskLimit,
-        admin::InstrumentSummary, admin::FeedSummary, admin::FeedConnectionSummary,
+        admin::InstrumentSummary, admin::FeedConnectionSummary,
+        venue_sources_api::VenueSources, venue_sources_api::VenueProduct, venue_sources_api::SourceStatus, venue_sources_api::SourceKind,
+        venue_sources_api::SaveVenueSources, venue_sources_api::SourceCheck, venue_sources_api::CheckedListing,
+        venue_sources_api::CheckedProduct, venue_sources_api::SkippedProduct, venue_sources_api::CheckPricing,
         instruments_api::ChainLeg, instruments_api::ChainRow,
         admin::ExpirySweepResult,
         users_api::SetupStatus,
@@ -1114,7 +1120,7 @@ fn build_app(
         .route("/admin/instruments", get(admin::list_instruments))
         .merge(instruments_import::routes())
         .route("/admin/futures/sync", post(futures::sync::sync_now))
-        .route("/admin/feeds", get(admin::list_feeds))
+        .merge(venue_sources_api::routes())
         .route("/admin/instruments/expiry-sweep", post(admin::expiry_sweep))
         .layer(middleware::from_fn_with_state(state.clone(), auth::admin_middleware));
 
