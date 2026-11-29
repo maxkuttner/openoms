@@ -5,7 +5,10 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
+
+use crate::pricing::{step_str, Priced};
+use crate::valuation::Valuation as Ladder;
 use serde::Serialize;
 
 use crate::fees::FeeAmount;
@@ -150,11 +153,11 @@ pub struct Valuation {
 
 /// A position row as returned by the API.
 ///
-/// `realized_pnl` comes from the projection; the mark-dependent fields are joined
-/// in from the in-memory [`crate::marks::MarkStore`] at request time. They are
-/// `None` when no live mark exists for the instrument — a position we can hold but
-/// not value (no market-data source, or the feed is down) is a first-class state,
-/// not an error, so it renders as a gap rather than a misleading zero.
+/// `realized_pnl` comes from the projection; the mark-dependent fields come from
+/// the valuation ladder at request time (see [`crate::pricing`]): mid, last
+/// trade, or the last official close. They are `None` when the ladder finds no
+/// price — a position we can hold but not value is a first-class state, not an
+/// error, so it renders as a gap with `no_price_reason` rather than a zero.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct Position {
     pub portfolio_id: Uuid,
@@ -169,17 +172,132 @@ pub struct Position {
     pub avg_cost: f64,
     pub realized_pnl: f64,
     pub updated_at: DateTime<Utc>,
-    /// Mid of the current top-of-book quote.
+    #[serde(flatten)]
+    pub marked: Marked,
+    /// Fees in currencies that don't touch the position (e.g. BNB on a USDT pair),
+    /// summed per currency. Empty when none.
+    pub other_fees: Vec<FeeAmount>,
+}
+
+/// The mark-dependent fields of a position row.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, utoipa::ToSchema)]
+pub struct Marked {
+    /// The price the position is valued at; None = no price.
     pub mark: Option<f64>,
     /// `net_qty * mark * contract_size` — signed, so shorts are negative.
     pub market_value: Option<f64>,
     /// `(mark - avg_cost) * net_qty * contract_size` — signed-correct for shorts.
     pub unrealized_pnl: Option<f64>,
-    /// When the mark was received; lets a caller judge staleness.
+    /// As-of time of the price: the quote's receipt, or the session's close.
     pub mark_ts: Option<DateTime<Utc>>,
-    /// Fees in currencies that don't touch the position (e.g. BNB on a USDT pair),
-    /// summed per currency. Empty when none.
-    pub other_fees: Vec<FeeAmount>,
+    /// Which rung of the ladder priced it: `mid`, `last` or `close`.
+    pub mark_step: Option<String>,
+    /// Product code of the source (feed for mid/last, close source for close).
+    pub mark_source: Option<String>,
+    /// The quote is exchange-delayed data.
+    pub mark_delayed: bool,
+    /// Session date of the close, when `mark_step` is `close`.
+    pub mark_close_date: Option<NaiveDate>,
+    /// Why there is no price (e.g. "no data source set up", "IBKR line limit").
+    pub no_price_reason: Option<String>,
+    /// Official close of the previous session (Day P&L's baseline).
+    pub prev_close: Option<f64>,
+    /// Value now minus value at `prev_close`; None without a price or a baseline.
+    pub day_pnl: Option<f64>,
+}
+
+/// Value a holding at its ladder price.
+pub fn mark_position(class: InstrumentClass, net_qty: f64, avg_cost: f64, contract_size: f64, priced: &Priced) -> Marked {
+    let prev_close = priced.prev_close;
+    match &priced.valuation {
+        Ladder::NoPrice { reason } => Marked { no_price_reason: Some(reason.clone()), prev_close, ..Marked::default() },
+        Ladder::Priced { price, step, source, delayed, as_of, close_date } => {
+            let now = value(class, net_qty, avg_cost, contract_size, *price);
+            // value now minus value at the previous session's close
+            let day_pnl = prev_close.map(|prev| now.market_value - value(class, net_qty, avg_cost, contract_size, prev).market_value);
+            Marked {
+                mark: Some(*price),
+                market_value: Some(now.market_value),
+                unrealized_pnl: Some(now.unrealized_pnl),
+                mark_ts: Some(*as_of),
+                mark_step: Some(step_str(*step).to_string()),
+                mark_source: Some(source.clone()),
+                mark_delayed: *delayed,
+                mark_close_date: *close_date,
+                no_price_reason: None,
+                prev_close,
+                day_pnl,
+            }
+        }
+    }
+}
+
+/// Totals of one currency's positions. Mark-dependent sums cover priced
+/// positions only; `unpriced` counts the open positions left out.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, utoipa::ToSchema)]
+pub struct CurrencyTotals {
+    pub currency: String,
+    /// Position rows in this currency (open and flat).
+    pub positions: u32,
+    /// Open positions without a price, left out of the mark-dependent sums.
+    pub unpriced: u32,
+    pub realized_pnl: f64,
+    pub unrealized_pnl: f64,
+    pub market_value: f64,
+    /// Sum of |market_value|.
+    pub gross_exposure: f64,
+    pub day_pnl: f64,
+    /// Open positions left out of `day_pnl` (no price or no previous close).
+    pub day_pnl_missing: u32,
+}
+
+/// Portfolio totals: per currency (amounts of different currencies are never
+/// added), plus how many open positions have no price.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, utoipa::ToSchema)]
+pub struct PortfolioTotals {
+    /// Position rows (open and flat).
+    pub positions: u32,
+    /// Open positions without a price.
+    pub unpriced: u32,
+    /// In first-seen currency order.
+    pub currencies: Vec<CurrencyTotals>,
+}
+
+/// Sum positions into [`PortfolioTotals`]. A flat position counts toward
+/// realized P&L only; it is never "unpriced".
+pub fn totals(positions: &[Position]) -> PortfolioTotals {
+    let mut out = PortfolioTotals::default();
+    for p in positions {
+        let i = match out.currencies.iter().position(|c| c.currency == p.currency) {
+            Some(i) => i,
+            None => {
+                out.currencies.push(CurrencyTotals { currency: p.currency.clone(), ..CurrencyTotals::default() });
+                out.currencies.len() - 1
+            }
+        };
+        let t = &mut out.currencies[i];
+        t.positions += 1;
+        t.realized_pnl += p.realized_pnl;
+        if p.net_qty == 0.0 {
+            continue;
+        }
+        let m = &p.marked;
+        match (m.market_value, m.unrealized_pnl) {
+            (Some(mv), Some(u)) => {
+                t.market_value += mv;
+                t.gross_exposure += mv.abs();
+                t.unrealized_pnl += u;
+            }
+            _ => t.unpriced += 1,
+        }
+        match m.day_pnl {
+            Some(d) => t.day_pnl += d,
+            None => t.day_pnl_missing += 1,
+        }
+    }
+    out.positions = out.currencies.iter().map(|c| c.positions).sum();
+    out.unpriced = out.currencies.iter().map(|c| c.unpriced).sum();
+    out
 }
 
 /// Read the current position (FOR UPDATE), or FLAT if none.
@@ -743,6 +861,8 @@ pub async fn rebuild_positions_scoped(pool: &PgPool, portfolio: Option<Uuid>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::valuation::Step;
+    use chrono::TimeZone;
 
     fn approx(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "expected {b}, got {a}");
@@ -760,14 +880,93 @@ mod tests {
             avg_cost: 2.0,
             realized_pnl: 0.0,
             updated_at: Utc::now(),
-            mark: None,
-            market_value: None,
-            unrealized_pnl: None,
-            mark_ts: None,
+            marked: Marked::default(),
             other_fees: vec![],
         };
         let json = serde_json::to_value(&p).unwrap();
         assert_eq!(json["currency"], "EUR");
+        // the marked fields sit on the row itself
+        assert!(json["mark"].is_null() && json["mark_delayed"] == false && json.get("marked").is_none());
+    }
+
+    fn priced(price: f64, step: Step, prev_close: Option<f64>) -> Priced {
+        Priced {
+            valuation: Ladder::Priced {
+                price,
+                step,
+                source: "DATABENTO".into(),
+                delayed: false,
+                as_of: Utc.with_ymd_and_hms(2026, 12, 4, 21, 0, 0).unwrap(),
+                close_date: (step == Step::Close).then(|| NaiveDate::from_ymd_opt(2026, 12, 4).unwrap()),
+            },
+            prev_close,
+        }
+    }
+
+    fn row(currency: &str, net_qty: f64, marked: Marked, realized: f64) -> Position {
+        Position {
+            portfolio_id: Uuid::nil(),
+            instrument_id: "1".into(),
+            instrument_symbol: None,
+            instrument_name: None,
+            currency: currency.into(),
+            net_qty,
+            avg_cost: 10.0,
+            realized_pnl: realized,
+            updated_at: Utc::now(),
+            marked,
+            other_fees: vec![],
+        }
+    }
+
+    #[test]
+    fn position_valued_from_close_carries_its_step_and_date() {
+        // 2 futures at 6000, multiplier 50, Friday's close 6010, Thursday's 6005
+        let m = mark_position(InstrumentClass::Future, 2.0, 6000.0, 50.0, &priced(6010.0, Step::Close, Some(6005.0)));
+        assert_eq!(m.mark, Some(6010.0));
+        approx(m.market_value.unwrap(), 601000.0);
+        approx(m.unrealized_pnl.unwrap(), 1000.0);
+        approx(m.day_pnl.unwrap(), 500.0); // 5 points x 2 x 50
+        assert_eq!(m.mark_step.as_deref(), Some("close"));
+        assert_eq!(m.mark_source.as_deref(), Some("DATABENTO"));
+        assert_eq!(m.mark_close_date, NaiveDate::from_ymd_opt(2026, 12, 4));
+        assert_eq!(m.prev_close, Some(6005.0));
+        assert!(m.no_price_reason.is_none());
+    }
+
+    #[test]
+    fn no_price_position_has_no_value_and_a_reason() {
+        let none = Priced { valuation: Ladder::NoPrice { reason: "no data source set up".into() }, prev_close: Some(9.0) };
+        let m = mark_position(InstrumentClass::Spot, 3.0, 10.0, 1.0, &none);
+        assert_eq!((m.mark, m.market_value, m.unrealized_pnl, m.day_pnl, m.mark_ts), (None, None, None, None, None));
+        assert_eq!((m.mark_step, m.mark_source, m.mark_close_date), (None, None, None));
+        assert_eq!(m.no_price_reason.as_deref(), Some("no data source set up"));
+        // the baseline is still reported
+        assert_eq!(m.prev_close, Some(9.0));
+    }
+
+    #[test]
+    fn totals_skip_unpriced_and_count_them() {
+        let a = mark_position(InstrumentClass::Spot, 2.0, 10.0, 1.0, &priced(12.0, Step::Mid, Some(11.0)));
+        let b = mark_position(InstrumentClass::Spot, -1.0, 10.0, 1.0, &priced(8.0, Step::Last, None));
+        let none = Priced { valuation: Ladder::NoPrice { reason: "no quote and no close".into() }, prev_close: None };
+        let c = mark_position(InstrumentClass::Spot, 5.0, 10.0, 1.0, &none);
+        let flat = mark_position(InstrumentClass::Spot, 0.0, 0.0, 1.0, &none);
+        let eur = mark_position(InstrumentClass::Spot, 1.0, 10.0, 1.0, &priced(20.0, Step::Close, Some(19.0)));
+        let rows = [row("USD", 2.0, a, 1.0), row("USD", -1.0, b, 0.0), row("USD", 5.0, c, 2.0), row("USD", 0.0, flat, 4.0), row("EUR", 1.0, eur, 0.0)];
+        let t = totals(&rows);
+        assert_eq!((t.positions, t.unpriced), (5, 1));
+        let usd = &t.currencies[0];
+        assert_eq!((usd.currency.as_str(), usd.positions, usd.unpriced, usd.day_pnl_missing), ("USD", 4, 1, 2));
+        approx(usd.realized_pnl, 7.0);
+        approx(usd.market_value, 24.0 - 8.0);
+        approx(usd.gross_exposure, 32.0);
+        approx(usd.unrealized_pnl, 4.0 + 2.0);
+        approx(usd.day_pnl, 2.0);
+        let eur = &t.currencies[1];
+        assert_eq!((eur.currency.as_str(), eur.positions, eur.unpriced), ("EUR", 1, 0));
+        approx(eur.market_value, 20.0);
+        approx(eur.day_pnl, 1.0);
     }
 
     #[test] fn quote_fee_reduces_realized() { let p = PositionMath { net_qty: 1.0, avg_cost: 100.0, realized_pnl: 5.0 }.apply_fee(1.5, FeeEffect::Quote); approx(p.realized_pnl, 3.5); approx(p.net_qty, 1.0); }

@@ -15,7 +15,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use futures_util::StreamExt;
 use ibapi::contracts::{ComboLeg, Contract, Currency, Exchange, LegAction, SecurityType, Symbol};
 use ibapi::market_data::historical::{BarSize, BarTimestamp, WhatToShow};
-use ibapi::market_data::realtime::{Quote, TickTypes};
+use ibapi::market_data::realtime::TickTypes;
 use ibapi::market_data::MarketDataType;
 use ibapi::orders::{order_builder, Action, ExecutionFilter, Executions, OrderData, OrderUpdate, Orders, TimeInForce};
 use ibapi::subscriptions::SubscriptionItem;
@@ -360,8 +360,6 @@ pub trait TwsClient: Send + Sync {
     /// Symbol search. Results carry `min_tick: 0.0`, no lot size and no ISIN:
     /// follow up with `contract_details` for the tradable facts.
     async fn matching_symbols(&self, pattern: &str) -> Result<Vec<TwsContract>, TwsError>;
-    /// Delayed snapshot close, else the last daily bar's close, else `None`.
-    async fn prev_close(&self, con_id: i64, sec_type: SecType, exchange: &str) -> Result<Option<f64>, TwsError>;
     async fn managed_accounts(&self) -> Result<Vec<String>, TwsError>;
     /// The close of the daily bar dated `session` (exchange date) from IBKR's
     /// history, with its kind ([`close_kind`]); `None` when IBKR has no bar
@@ -435,22 +433,6 @@ impl IbapiClient {
             drop(client.auto_open_orders(true).await?);
         }
         Ok(Self { client, events, order_refs, pump })
-    }
-
-    /// Today's date on the instrument's exchange (from its contract details'
-    /// timezone id); UTC's date, with a warning, if that can't be determined.
-    async fn exchange_today(&self, contract: &Contract) -> NaiveDate {
-        let zone = match self.client.contract_details(contract).await {
-            Ok(d) => d.first().and_then(|d| d.time_zone_id.parse::<chrono_tz::Tz>().ok()),
-            Err(_) => None,
-        };
-        match zone {
-            Some(tz) => Utc::now().with_timezone(&tz).date_naive(),
-            None => {
-                tracing::warn!(con_id = contract.contract_id, "exchange timezone unknown; using the UTC date for prev_close");
-                Utc::now().date_naive()
-            }
-        }
     }
 
     fn ensure_connected(&self) -> Result<(), TwsError> {
@@ -605,12 +587,6 @@ fn exec_time_or_now(s: &str) -> DateTime<Utc> {
         tracing::warn!(time = s, "unparseable TWS execution time; using receive time");
         Utc::now()
     })
-}
-
-/// The last daily bar strictly before `today` (the exchange's date): the bar
-/// for today, if present, is a partial session and not a previous close.
-fn pick_prev_close(bars: &[(NaiveDate, f64)], today: NaiveDate) -> Option<f64> {
-    bars.iter().filter(|(d, _)| *d < today).max_by_key(|(d, _)| *d).map(|(_, c)| *c)
 }
 
 fn bar_date(ts: &BarTimestamp) -> NaiveDate {
@@ -915,26 +891,6 @@ impl TwsClient for IbapiClient {
             .collect())
     }
 
-    async fn prev_close(&self, con_id: i64, sec_type: SecType, exchange: &str) -> Result<Option<f64>, TwsError> {
-        self.ensure_connected()?;
-        let contract = ib_contract(con_id, sec_type, exchange, "", "")?;
-        if let Ok(ticks) = self.client.market_data(&contract).snapshot_once(REQUEST_TIMEOUT).await {
-            if let Some(close) = Quote::from_ticks(ticks.iter().filter(|t| matches!(t, TickTypes::Price(_)))).close {
-                return Ok(Some(close));
-            }
-        }
-        // Two daily bars: the newest may be today's partial session.
-        let data = self
-            .client
-            .historical_data(&contract, BarSize::Day)
-            .duration(ibapi::market_data::historical::Duration::days(2))
-            .what_to_show(WhatToShow::Trades)
-            .fetch()
-            .await?;
-        let bars: Vec<(NaiveDate, f64)> = data.bars.iter().map(|b| (bar_date(&b.date), b.close)).collect();
-        Ok(pick_prev_close(&bars, self.exchange_today(&contract).await))
-    }
-
     async fn managed_accounts(&self) -> Result<Vec<String>, TwsError> {
         self.ensure_connected()?;
         Ok(self.client.managed_accounts().await?)
@@ -1031,9 +987,6 @@ pub(crate) struct FakeTws {
     /// Contracts registered with `add_contract`; answer any query they match.
     pub contracts: Mutex<Vec<TwsContract>>,
     pub symbols: Mutex<HashMap<String, Vec<TwsContract>>>,
-    pub prev_closes: Mutex<HashMap<i64, f64>>,
-    /// conIds whose previous-close request fails (say no market data permission).
-    pub prev_close_errors: Mutex<Vec<i64>>,
     pub accounts: Mutex<Vec<String>>,
     pub open: Mutex<Vec<(i32, String, TwsOrderState)>>,
     pub completed: Mutex<Vec<(i32, String, TwsOrderState)>>,
@@ -1066,8 +1019,6 @@ impl FakeTws {
             details: Mutex::default(),
             contracts: Mutex::default(),
             symbols: Mutex::default(),
-            prev_closes: Mutex::default(),
-            prev_close_errors: Mutex::default(),
             accounts: Mutex::default(),
             open: Mutex::default(),
             completed: Mutex::default(),
@@ -1166,14 +1117,6 @@ impl TwsClient for FakeTws {
     async fn matching_symbols(&self, pattern: &str) -> Result<Vec<TwsContract>, TwsError> {
         self.up()?;
         Ok(self.symbols.lock().unwrap().get(pattern).cloned().unwrap_or_default())
-    }
-
-    async fn prev_close(&self, con_id: i64, _sec_type: SecType, _exchange: &str) -> Result<Option<f64>, TwsError> {
-        self.up()?;
-        if self.prev_close_errors.lock().unwrap().contains(&con_id) {
-            return Err(TwsError::Other(format!("no market data permissions for {con_id}")));
-        }
-        Ok(self.prev_closes.lock().unwrap().get(&con_id).copied())
     }
 
     async fn managed_accounts(&self) -> Result<Vec<String>, TwsError> {
@@ -1289,17 +1232,6 @@ mod tests {
         assert_eq!(close_kind(SecType::Fut), CloseKind::Settlement);
         assert_eq!(close_kind(SecType::Stk), CloseKind::OfficialClose);
         assert_eq!(close_kind(SecType::Opt), CloseKind::OfficialClose);
-    }
-
-    #[test]
-    fn prev_close_skips_todays_partial_bar() {
-        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
-        let bars = [(d(11, 9), 100.0), (d(11, 10), 101.5)];
-        assert_eq!(pick_prev_close(&bars, d(11, 10)), Some(100.0));
-        // Market not yet open today: the newest bar is yesterday's.
-        assert_eq!(pick_prev_close(&bars, d(11, 11)), Some(101.5));
-        assert_eq!(pick_prev_close(&bars[1..], d(11, 10)), None);
-        assert_eq!(pick_prev_close(&[], d(11, 10)), None);
     }
 
     #[test]

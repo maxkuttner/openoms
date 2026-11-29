@@ -1000,7 +1000,7 @@ mod tests {
         let mut registry = BrokerRegistry::new();
         registry.register("BINANCE", "PAPER", recorder.clone());
         let st = test_app_state(w.pool.clone());
-        st.swap_registries(registry, Default::default());
+        st.swap_registry(registry);
 
         let pm = principal(&w, Some("pm")).await;
         sqlx::query("INSERT INTO principal_portfolio_grant (id, principal_id, portfolio_id, can_trade, can_view) VALUES ($1, $2, $3, true, true)")

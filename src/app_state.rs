@@ -5,7 +5,6 @@ use sqlx::PgPool;
 use tokio::task::JoinHandle;
 
 use gateway::adapter::BrokerRegistry;
-use gateway::md::daily_stats::DailyStatsRegistry;
 use gateway::md::MarketDataGateway;
 use crate::event_bus::EventBus;
 use gateway::contract::EngineHandle;
@@ -105,9 +104,6 @@ pub struct AppState {
     /// already routing holds its own `Arc` and finishes against the adapter it
     /// started with. A `Mutex` here would put a lock on every order.
     registry: Arc<ArcSwap<BrokerRegistry>>,
-    /// Previous-close sources, swapped together with `registry` so a reload
-    /// never publishes one without the other.
-    daily_stats_sources: Arc<ArcSwap<DailyStatsRegistry>>,
     /// Serialize the entire reload, including store reads and stream joins.
     /// Order readers still use ArcSwap and never acquire this lock.
     reload_lock: Arc<tokio::sync::Mutex<()>>,
@@ -116,7 +112,8 @@ pub struct AppState {
     /// Venue source policy the mark router ranks by; after saving `venue_source`
     /// rows call `venue_policy().reload(pool).await` to apply them live.
     venue_policy: crate::mark_router::PolicyHandle,
-    daily_stats: crate::daily_stats::DailyStatsStore,
+    /// Venue calendars for request-time pricing, reloaded every 10 minutes.
+    calendars: crate::pricing::CalendarCache,
     /// Sources of official daily closes, by product; connectors register theirs here.
     close_sources: gateway::md::closes::CloseSources,
     /// Handles for Databento and Alpaca/Binance REST execution tasks. Public
@@ -157,12 +154,11 @@ impl AppState {
             session_config,
             oidc_status: Arc::new(std::sync::RwLock::new(OidcStatus::default())),
             registry: Arc::new(ArcSwap::from_pointee(registry)),
-            daily_stats_sources: Arc::new(ArcSwap::from_pointee(DailyStatsRegistry::new())),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             stream_health,
             marks: MarkStore::new(),
             venue_policy: crate::mark_router::PolicyHandle::new(),
-            daily_stats: crate::daily_stats::DailyStatsStore::new(),
+            calendars: crate::pricing::CalendarCache::default(),
             close_sources: gateway::md::closes::CloseSources::new(),
             streams: StreamRegistry::new(),
             event_bus,
@@ -191,14 +187,13 @@ impl AppState {
         self.registry.load()
     }
 
-    /// Publish a new registry and its previous-close sources. Readers see them
+    /// Publish a new registry. Readers see it
     /// on their next load; anything already holding an adapter is unaffected.
     /// Called by the `/admin/connections/reload` handler in `admin.rs`, and by
     /// boot itself (see `serve()`) so the very first publish exercises the same
     /// path.
-    pub fn swap_registries(&self, registry: BrokerRegistry, daily_stats: DailyStatsRegistry) {
+    pub fn swap_registry(&self, registry: BrokerRegistry) {
         self.registry.store(Arc::new(registry));
-        self.daily_stats_sources.store(Arc::new(daily_stats));
     }
 
     pub async fn lock_reload(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -213,16 +208,8 @@ impl AppState {
     pub fn marks(&self) -> &MarkStore { &self.marks }
     pub fn venue_policy(&self) -> &crate::mark_router::PolicyHandle { &self.venue_policy }
 
+    pub fn calendars(&self) -> &crate::pricing::CalendarCache { &self.calendars }
     pub fn close_sources(&self) -> &gateway::md::closes::CloseSources { &self.close_sources }
-
-    pub fn daily_stats(&self) -> &crate::daily_stats::DailyStatsStore { &self.daily_stats }
-
-    /// The previous-close sources' swappable handle, for a long-running task
-    /// (`daily_stats_poller::run`) that needs to `.load()` fresh on every
-    /// iteration rather than holding one `Guard` for its whole lifetime.
-    pub fn daily_stats_handle(&self) -> Arc<ArcSwap<DailyStatsRegistry>> {
-        self.daily_stats_sources.clone()
-    }
 
     pub fn streams(&self) -> &StreamRegistry {
         &self.streams
@@ -305,7 +292,7 @@ mod tests {
         let before = state.registry();
         let had_alpaca = before.get("ALPACA", "PAPER").is_some();
 
-        state.swap_registries(BrokerRegistry::new(), DailyStatsRegistry::new()); // empty: everything removed
+        state.swap_registry(BrokerRegistry::new()); // empty: everything removed
 
         // The guard taken before the swap still sees the old registry.
         assert_eq!(before.get("ALPACA", "PAPER").is_some(), had_alpaca);
@@ -318,25 +305,11 @@ mod tests {
     #[tokio::test]
     async fn the_last_swap_wins() {
         let state = sample_state();
-        state.swap_registries(BrokerRegistry::new(), DailyStatsRegistry::new());
+        state.swap_registry(BrokerRegistry::new());
         let mut second = BrokerRegistry::new();
         second.register("ALPACA", "LIVE", sample_alpaca_adapter());
-        state.swap_registries(second, DailyStatsRegistry::new());
+        state.swap_registry(second);
         assert!(state.registry().get("ALPACA", "LIVE").is_some());
-    }
-
-    /// A reload publishes both registries together: a connection removed from
-    /// the order side stops being asked for previous closes in the same step.
-    #[tokio::test]
-    async fn swapping_registries_replaces_daily_stats_too() {
-        let state = sample_state();
-        let mut stats = DailyStatsRegistry::new();
-        stats.register("ALPACA", "PAPER", sample_alpaca_adapter());
-        state.swap_registries(BrokerRegistry::new(), stats);
-        assert!(state.daily_stats_handle().load().get("ALPACA", "PAPER").is_some());
-
-        state.swap_registries(BrokerRegistry::new(), DailyStatsRegistry::new());
-        assert!(state.daily_stats_handle().load().get("ALPACA", "PAPER").is_none());
     }
 
     /// Aborting a feed must actually stop it, and re-inserting under the same

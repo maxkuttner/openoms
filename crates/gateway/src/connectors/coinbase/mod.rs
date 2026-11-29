@@ -54,7 +54,6 @@ impl Connector for Coinbase {
             venue_stream: Some(Arc::new(move |health, tx| {
                 Box::pin(crate::connectors::coinbase::stream::run(env, stream_adapter.clone(), health, tx))
             })),
-            daily_stats: Some(adapter.clone()),
             adapter,
         })
     }

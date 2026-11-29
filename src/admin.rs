@@ -1315,11 +1315,10 @@ async fn apply_reload(
         // classifies `RestartRequired` on reload and is carried forward, so it
         // never appears here outside of boot.
         exec_streams,
-        daily_stats,
-    } = reload::build_registry(&broker_connections, false, &current, &state.daily_stats_handle().load(), &deps).await;
+    } = reload::build_registry(&broker_connections, false, &current, &deps).await;
     drop(current);
 
-    state.swap_registries(registry, daily_stats);
+    state.swap_registry(registry);
     reload::sync_connection_feeds(&state).await;
 
     // `build_registry` pushes exactly one report entry per input connection,

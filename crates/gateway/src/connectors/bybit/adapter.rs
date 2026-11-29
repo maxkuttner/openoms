@@ -25,7 +25,6 @@ use tracing::{info, warn};
 use crate::venue_event::{Cursor, ExecutionSource, PullHints, PullPage, VenueFill, VenueOrderStatus, VenueOrderUpdate};
 
 use crate::adapter::{BrokerAdapter, BrokerError, BrokerInstrument, BrokerOrderRequest, BrokerOrderResponse, InstrumentProvider};
-use crate::md::daily_stats::DailyStats;
 use crate::contract::{BrokerOpenOrder, BrokerOrderOutcome, BrokerOrderState};
 
 /// Bybit's default; how long after `X-BAPI-TIMESTAMP` the request stays valid.
@@ -309,21 +308,6 @@ pub(crate) fn parse_order_state(order: &serde_json::Value) -> BrokerOrderState {
         executed_qty: num(&order["cumExecQty"]).unwrap_or(0.0),
         avg_px: num(&order["avgPrice"]).unwrap_or(0.0),
     }
-}
-
-/// `prevPrice24h` per wanted symbol from a tickers `result`; an unparseable price
-/// is skipped, never reported as a zero previous close.
-pub(crate) fn parse_prev_prices(result: &serde_json::Value, wanted: &[String]) -> Vec<(String, f64)> {
-    let list = result["list"].as_array().cloned().unwrap_or_default();
-    list.iter()
-        .filter_map(|t| {
-            let symbol = t["symbol"].as_str()?;
-            if !wanted.iter().any(|w| w == symbol) {
-                return None;
-            }
-            Some((symbol.to_string(), num(&t["prevPrice24h"])?))
-        })
-        .collect()
 }
 
 /// Quote coins Bybit spot lists; the base is what precedes the quote in the
@@ -620,18 +604,6 @@ impl BrokerAdapter for BybitAdapter {
 }
 
 #[async_trait::async_trait]
-impl DailyStats for BybitAdapter {
-    /// GET /v5/market/tickers?category=spot — public; one call covers every pair.
-    async fn daily_stats(&self, symbols: &[String]) -> Result<Vec<(String, f64)>, BrokerError> {
-        if symbols.is_empty() {
-            return Ok(Vec::new());
-        }
-        let result = self.get("/v5/market/tickers", "category=spot", false).await?;
-        Ok(parse_prev_prices(&result, symbols))
-    }
-}
-
-#[async_trait::async_trait]
 impl InstrumentProvider for BybitAdapter {
     /// Spot only: `option_underlyings` is ignored.
     async fn list_instruments(&self, _option_underlyings: &[String]) -> Result<Vec<BrokerInstrument>, BrokerError> {
@@ -741,7 +713,6 @@ mod tests {
         let text = match name {
             "open_orders" => include_str!("testdata/open_orders.json"),
             "order_history" => include_str!("testdata/order_history.json"),
-            "tickers_spot" => include_str!("testdata/tickers_spot.json"),
             other => panic!("no sample {other}"),
         };
         envelope(serde_json::from_str(text).unwrap()).unwrap()
@@ -814,9 +785,6 @@ mod tests {
         let cancelled = parse_order_state(&history["list"][1]);
         assert_eq!(cancelled.outcome, BrokerOrderOutcome::Canceled);
         assert_eq!(cancelled.avg_px, 0.0); // avgPrice "" when nothing filled
-
-        let prev = parse_prev_prices(&sample("tickers_spot"), &["BTCUSDT".to_string(), "BADUSDT".to_string()]);
-        assert_eq!(prev, vec![("BTCUSDT".to_string(), 64000.0)]);
     }
 
     #[test]

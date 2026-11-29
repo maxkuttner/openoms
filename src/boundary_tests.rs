@@ -49,7 +49,6 @@ fn central_files_name_no_connector() {
         ("credentials_api.rs", include_str!("credentials_api.rs")),
         ("setup/brokers.rs", include_str!("setup/brokers.rs")),
         ("jobs/api.rs", include_str!("jobs/api.rs")),
-        ("daily_stats_poller.rs", include_str!("daily_stats_poller.rs")),
         ("feeds.rs", include_str!("feeds.rs")),
         ("gateway/lib.rs", include_str!("../crates/gateway/src/lib.rs")),
         ("gateway/contract.rs", include_str!("../crates/gateway/src/contract.rs")),
@@ -111,13 +110,6 @@ fn central_files_name_no_connector() {
             }
         }
     }
-}
-
-/// The order side carries no prices: previous closes come from `gateway::md`.
-#[test]
-fn order_adapter_carries_no_prices() {
-    let adapter = include_str!("../crates/gateway/src/adapter.rs");
-    assert!(!adapter.contains("daily_stats"), "BrokerAdapter still serves prices");
 }
 
 /// The pricing service has one source: no OMS file and no order-side gateway

@@ -52,7 +52,6 @@ impl Connector for Bybit {
             venue_stream: Some(Arc::new(move |health, tx| {
                 Box::pin(crate::connectors::bybit::stream::run(env, stream_adapter.clone(), health, tx))
             })),
-            daily_stats: Some(adapter.clone()),
             adapter,
         })
     }

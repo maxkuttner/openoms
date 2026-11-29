@@ -12,7 +12,6 @@ use futures_util::future::BoxFuture;
 
 use crate::adapter::{BrokerAdapter, InstrumentProvider};
 use crate::credentials::{BrokerCredentials, Shown};
-use crate::md::daily_stats::DailyStats;
 use crate::verify::TestOutcome;
 use crate::contract::EngineHandle;
 use crate::stream_health::StreamHealthRegistry;
@@ -141,9 +140,6 @@ pub struct ConnectionFeed {
 /// What connecting one configured connection produced.
 pub struct Connected {
     pub adapter: Arc<dyn BrokerAdapter>,
-    /// Its previous-close source for the market-data side; `None` when the
-    /// connection has no snapshot endpoint (FIX).
-    pub daily_stats: Option<Arc<dyn DailyStats>>,
     /// Pull side of execution reconciliation; `None` until a connector has one.
     pub source: Option<Arc<dyn crate::venue_event::ExecutionSource>>,
     /// The sink-based stream that goes with `source`.

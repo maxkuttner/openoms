@@ -3857,6 +3857,51 @@
         ]
       }
     },
+    "/portfolios/{id}/totals": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Totals of a portfolio's positions",
+        "description": "Per currency (never added across currencies). Mark-dependent sums cover only\npositions with a price; `unpriced` says how many open positions were left out.",
+        "operationId": "get_portfolio_totals",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Portfolio ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortfolioTotals"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No view grant for principal/portfolio"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/portfolios/{id}/venues": {
       "get": {
         "tags": [
@@ -4787,6 +4832,65 @@
           "type": "string"
         }
       },
+      "CurrencyTotals": {
+        "type": "object",
+        "description": "Totals of one currency's positions. Mark-dependent sums cover priced\npositions only; `unpriced` counts the open positions left out.",
+        "required": [
+          "currency",
+          "positions",
+          "unpriced",
+          "realized_pnl",
+          "unrealized_pnl",
+          "market_value",
+          "gross_exposure",
+          "day_pnl",
+          "day_pnl_missing"
+        ],
+        "properties": {
+          "currency": {
+            "type": "string"
+          },
+          "day_pnl": {
+            "type": "number",
+            "format": "double"
+          },
+          "day_pnl_missing": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Open positions left out of `day_pnl` (no price or no previous close).",
+            "minimum": 0
+          },
+          "gross_exposure": {
+            "type": "number",
+            "format": "double",
+            "description": "Sum of |market_value|."
+          },
+          "market_value": {
+            "type": "number",
+            "format": "double"
+          },
+          "positions": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Position rows in this currency (open and flat).",
+            "minimum": 0
+          },
+          "realized_pnl": {
+            "type": "number",
+            "format": "double"
+          },
+          "unpriced": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Open positions without a price, left out of the mark-dependent sums.",
+            "minimum": 0
+          },
+          "unrealized_pnl": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
       "ExpirySweepResult": {
         "type": "object",
         "required": [
@@ -5237,6 +5341,76 @@
           }
         }
       },
+      "Marked": {
+        "type": "object",
+        "description": "The mark-dependent fields of a position row.",
+        "required": [
+          "mark_delayed"
+        ],
+        "properties": {
+          "day_pnl": {
+            "type": "number",
+            "format": "double",
+            "description": "Value now minus value at `prev_close`; None without a price or a baseline.",
+            "nullable": true
+          },
+          "mark": {
+            "type": "number",
+            "format": "double",
+            "description": "The price the position is valued at; None = no price.",
+            "nullable": true
+          },
+          "mark_close_date": {
+            "type": "string",
+            "format": "date",
+            "description": "Session date of the close, when `mark_step` is `close`.",
+            "nullable": true
+          },
+          "mark_delayed": {
+            "type": "boolean",
+            "description": "The quote is exchange-delayed data."
+          },
+          "mark_source": {
+            "type": "string",
+            "description": "Product code of the source (feed for mid/last, close source for close).",
+            "nullable": true
+          },
+          "mark_step": {
+            "type": "string",
+            "description": "Which rung of the ladder priced it: `mid`, `last` or `close`.",
+            "nullable": true
+          },
+          "mark_ts": {
+            "type": "string",
+            "format": "date-time",
+            "description": "As-of time of the price: the quote's receipt, or the session's close.",
+            "nullable": true
+          },
+          "market_value": {
+            "type": "number",
+            "format": "double",
+            "description": "`net_qty * mark * contract_size` — signed, so shorts are negative.",
+            "nullable": true
+          },
+          "no_price_reason": {
+            "type": "string",
+            "description": "Why there is no price (e.g. \"no data source set up\", \"IBKR line limit\").",
+            "nullable": true
+          },
+          "prev_close": {
+            "type": "number",
+            "format": "double",
+            "description": "Official close of the previous session (Day P&L's baseline).",
+            "nullable": true
+          },
+          "unrealized_pnl": {
+            "type": "number",
+            "format": "double",
+            "description": "`(mark - avg_cost) * net_qty * contract_size` — signed-correct for shorts.",
+            "nullable": true
+          }
+        }
+      },
       "MeResponse": {
         "type": "object",
         "description": "The signed-in principal plus its granted portfolios — the shape a\nfront end needs to render itself without a second round trip.",
@@ -5612,89 +5786,102 @@
           }
         }
       },
-      "Position": {
+      "PortfolioTotals": {
         "type": "object",
-        "description": "A position row as returned by the API.\n\n`realized_pnl` comes from the projection; the mark-dependent fields are joined\nin from the in-memory [`crate::marks::MarkStore`] at request time. They are\n`None` when no live mark exists for the instrument — a position we can hold but\nnot value (no market-data source, or the feed is down) is a first-class state,\nnot an error, so it renders as a gap rather than a misleading zero.",
+        "description": "Portfolio totals: per currency (amounts of different currencies are never\nadded), plus how many open positions have no price.",
         "required": [
-          "portfolio_id",
-          "instrument_id",
-          "currency",
-          "net_qty",
-          "avg_cost",
-          "realized_pnl",
-          "updated_at",
-          "other_fees"
+          "positions",
+          "unpriced",
+          "currencies"
         ],
         "properties": {
-          "avg_cost": {
-            "type": "number",
-            "format": "double"
-          },
-          "currency": {
-            "type": "string",
-            "description": "The instrument's own currency; every amount on this row is in it (no FX)."
-          },
-          "instrument_id": {
-            "type": "string"
-          },
-          "instrument_name": {
-            "type": "string",
-            "description": "Display name of the instrument; None when the master row is missing.",
-            "nullable": true
-          },
-          "instrument_symbol": {
-            "type": "string",
-            "description": "Ticker of the instrument; None when the master row is missing.",
-            "nullable": true
-          },
-          "mark": {
-            "type": "number",
-            "format": "double",
-            "description": "Mid of the current top-of-book quote.",
-            "nullable": true
-          },
-          "mark_ts": {
-            "type": "string",
-            "format": "date-time",
-            "description": "When the mark was received; lets a caller judge staleness.",
-            "nullable": true
-          },
-          "market_value": {
-            "type": "number",
-            "format": "double",
-            "description": "`net_qty * mark * contract_size` — signed, so shorts are negative.",
-            "nullable": true
-          },
-          "net_qty": {
-            "type": "number",
-            "format": "double"
-          },
-          "other_fees": {
+          "currencies": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/FeeAmount"
+              "$ref": "#/components/schemas/CurrencyTotals"
             },
-            "description": "Fees in currencies that don't touch the position (e.g. BNB on a USDT pair),\nsummed per currency. Empty when none."
+            "description": "In first-seen currency order."
           },
-          "portfolio_id": {
-            "type": "string",
-            "format": "uuid"
+          "positions": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Position rows (open and flat).",
+            "minimum": 0
           },
-          "realized_pnl": {
-            "type": "number",
-            "format": "double"
-          },
-          "unrealized_pnl": {
-            "type": "number",
-            "format": "double",
-            "description": "`(mark - avg_cost) * net_qty * contract_size` — signed-correct for shorts.",
-            "nullable": true
-          },
-          "updated_at": {
-            "type": "string",
-            "format": "date-time"
+          "unpriced": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Open positions without a price.",
+            "minimum": 0
           }
         }
+      },
+      "Position": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Marked"
+          },
+          {
+            "type": "object",
+            "required": [
+              "portfolio_id",
+              "instrument_id",
+              "currency",
+              "net_qty",
+              "avg_cost",
+              "realized_pnl",
+              "updated_at",
+              "other_fees"
+            ],
+            "properties": {
+              "avg_cost": {
+                "type": "number",
+                "format": "double"
+              },
+              "currency": {
+                "type": "string",
+                "description": "The instrument's own currency; every amount on this row is in it (no FX)."
+              },
+              "instrument_id": {
+                "type": "string"
+              },
+              "instrument_name": {
+                "type": "string",
+                "description": "Display name of the instrument; None when the master row is missing.",
+                "nullable": true
+              },
+              "instrument_symbol": {
+                "type": "string",
+                "description": "Ticker of the instrument; None when the master row is missing.",
+                "nullable": true
+              },
+              "net_qty": {
+                "type": "number",
+                "format": "double"
+              },
+              "other_fees": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/FeeAmount"
+                },
+                "description": "Fees in currencies that don't touch the position (e.g. BNB on a USDT pair),\nsummed per currency. Empty when none."
+              },
+              "portfolio_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "realized_pnl": {
+                "type": "number",
+                "format": "double"
+              },
+              "updated_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          }
+        ],
+        "description": "A position row as returned by the API.\n\n`realized_pnl` comes from the projection; the mark-dependent fields come from\nthe valuation ladder at request time (see [`crate::pricing`]): mid, last\ntrade, or the last official close. They are `None` when the ladder finds no\nprice — a position we can hold but not value is a first-class state, not an\nerror, so it renders as a gap with `no_price_reason` rather than a zero."
       },
       "Principal": {
         "type": "object",

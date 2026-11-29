@@ -147,7 +147,6 @@ mod tests {
         async fn completed_orders(&self) -> Result<Vec<(i32, String, gateway::connectors::ibkr_tws::client::TwsOrderState)>, TwsError> { unimplemented!() }
         async fn executions(&self, _: &str, _: DateTime<Utc>) -> Result<Vec<gateway::connectors::ibkr_tws::client::TwsEvent>, TwsError> { unimplemented!() }
         async fn matching_symbols(&self, _: &str) -> Result<Vec<TwsContract>, TwsError> { unimplemented!() }
-        async fn prev_close(&self, _: i64, _: SecType, _: &str) -> Result<Option<f64>, TwsError> { unimplemented!() }
         async fn managed_accounts(&self) -> Result<Vec<String>, TwsError> { unimplemented!() }
         fn events(&self) -> tokio::sync::broadcast::Receiver<gateway::connectors::ibkr_tws::client::TwsEvent> { unimplemented!() }
         fn connected(&self) -> bool { true }

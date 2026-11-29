@@ -22,7 +22,7 @@ use crate::domain::orders::errors::{CommandRejection, RejectionCode};
 use crate::domain::orders::events::OrderDomainEvent;
 use crate::auth::AuthContext;
 use crate::authz::{self, Permission};
-use crate::positions::{value as value_position, InstrumentClass, Position};
+use crate::positions::{mark_position, totals, InstrumentClass, PortfolioTotals, Position};
 use crate::domain::orders::state::{OrderAggregateState, OrderSide, OrderStatus, OrderType, TimeInForce};
 use crate::event_store::NewOrderEvent;
 
@@ -592,7 +592,7 @@ async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<Vec<Posi
                 COALESCE(i.contract_size, 1)::double precision AS contract_size, \
                 COALESCE(i.instrument_class, '') AS instrument_class, \
                 COALESCE(i.currency, 'XXX') AS currency, \
-                i.symbol AS instrument_symbol, i.name AS instrument_name \
+                i.symbol AS instrument_symbol, i.name AS instrument_name, i.venue \
          FROM position p \
          LEFT JOIN instrument i ON i.id::text = p.instrument_id \
          WHERE p.portfolio_id = $1 ORDER BY p.instrument_id",
@@ -605,11 +605,13 @@ async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<Vec<Posi
         message: format!("failed to load positions: {:?}", err),
     })?;
 
-    // Look up per row rather than snapshotting the whole store: a portfolio holds a
-    // handful of instruments, while the store carries every marked instrument in the
-    // universe, so a clone would cost O(all marks) per request and hold the read
-    // lock against the router's writes for the duration.
-    let marks = state.marks();
+    let instruments: Vec<(i64, Option<String>)> = rows
+        .iter()
+        .filter_map(|r| Some((r.get::<String, _>("instrument_id").parse::<i64>().ok()?, r.get::<Option<String>, _>("venue"))))
+        .collect();
+    let priced = crate::pricing::price_all(state, &instruments, Utc::now())
+        .await
+        .map_err(|err| internal("failed to price positions", err))?;
     let mut other_fees = crate::fees::other_fees_by_instrument(state.pool(), portfolio_id)
         .await
         .map_err(|err| ApiError {
@@ -617,6 +619,10 @@ async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<Vec<Posi
             message: format!("failed to load position fees: {:?}", err),
         })?;
 
+    let unknown = crate::pricing::Priced {
+        valuation: crate::valuation::Valuation::NoPrice { reason: "unknown instrument".into() },
+        prev_close: None,
+    };
     let positions = rows
         .iter()
         .map(|r| {
@@ -625,10 +631,7 @@ async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<Vec<Posi
             let avg_cost: f64 = r.get("avg_cost");
             let contract_size: f64 = r.get("contract_size");
             let class = InstrumentClass::from_db(&r.get::<String, _>("instrument_class"));
-
-            let mark = instrument_id.parse::<i64>().ok().and_then(|id| marks.get(id));
-            let mid = mark.map(|m| m.mid());
-            let valuation = mid.map(|mid| value_position(class, net_qty, avg_cost, contract_size, mid));
+            let p = instrument_id.parse::<i64>().ok().and_then(|id| priced.get(&id)).unwrap_or(&unknown);
 
             Position {
                 portfolio_id: r.get("portfolio_id"),
@@ -641,14 +644,34 @@ async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<Vec<Posi
                 avg_cost,
                 realized_pnl: r.get("realized_pnl"),
                 updated_at: r.get("updated_at"),
-                mark: mid,
-                market_value: valuation.map(|v| v.market_value),
-                unrealized_pnl: valuation.map(|v| v.unrealized_pnl),
-                mark_ts: mark.map(|m| m.ts),
+                marked: mark_position(class, net_qty, avg_cost, contract_size, p),
             }
         })
         .collect();
     Ok(positions)
+}
+
+/// Totals of a portfolio's positions
+///
+/// Per currency (never added across currencies). Mark-dependent sums cover only
+/// positions with a price; `unpriced` says how many open positions were left out.
+#[utoipa::path(
+    get, path = "/portfolios/{id}/totals", tag = "orders",
+    params(("id" = Uuid, Path, description = "Portfolio ID")),
+    responses(
+        (status = 200, description = "OK", body = PortfolioTotals),
+        (status = 403, description = "No view grant for principal/portfolio"),
+    ),
+    security(("basic_auth" = []), ("bearer_token" = []))
+)]
+pub async fn get_portfolio_totals(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(portfolio_id): Path<Uuid>,
+) -> Result<Json<PortfolioTotals>, ApiError> {
+    authz::require(state.pool(), auth.principal_id, Permission::PositionsView, portfolio_id).await?;
+    let positions = load_positions(&state, portfolio_id).await?;
+    Ok(Json(totals(&positions)))
 }
 
 /// One (broker_instrument, broker_connection) pair's usability for a
@@ -1470,14 +1493,59 @@ pub struct MarksQuery {
     pub instrument_ids: String, // comma-separated, e.g. "1,2,3"
 }
 
-#[derive(serde::Serialize)]
+/// One instrument's price as the valuation ladder sees it. `bid`/`ask`/`mid`
+/// are the raw two-sided quote (None without one); `price` is what positions
+/// are valued at (mid, last trade or the last official close).
+#[derive(serde::Serialize, Debug)]
 pub struct MarkRow {
     pub instrument_id: i64,
     pub bid: Option<f64>,
     pub ask: Option<f64>,
     pub mid: Option<f64>,
+    pub price: Option<f64>,
+    /// `mid`, `last` or `close`; None = no price.
+    pub step: Option<&'static str>,
+    pub source: Option<String>,
+    pub delayed: bool,
+    pub as_of: Option<DateTime<Utc>>,
+    pub close_date: Option<chrono::NaiveDate>,
+    pub no_price_reason: Option<String>,
+    /// Official close of the previous session, from `daily_close`.
     pub prev_close: Option<f64>,
+    /// `(price - prev_close) / prev_close * 100`.
     pub pct_change: Option<f64>,
+}
+
+impl MarkRow {
+    fn new(instrument_id: i64, quote: Option<crate::marks::Mark>, priced: &crate::pricing::Priced) -> MarkRow {
+        use crate::valuation::Valuation;
+        let price = priced.price();
+        let (step, source, delayed, as_of, close_date, no_price_reason) = match &priced.valuation {
+            Valuation::Priced { step, source, delayed, as_of, close_date, .. } => {
+                (Some(crate::pricing::step_str(*step)), Some(source.clone()), *delayed, Some(*as_of), *close_date, None)
+            }
+            Valuation::NoPrice { reason } => (None, None, false, None, None, Some(reason.clone())),
+        };
+        let pct_change = match (price, priced.prev_close) {
+            (Some(p), Some(prev)) if prev != 0.0 => Some((p - prev) / prev * 100.0),
+            _ => None,
+        };
+        MarkRow {
+            instrument_id,
+            bid: quote.map(|m| m.bid),
+            ask: quote.map(|m| m.ask),
+            mid: quote.map(|m| m.mid()),
+            price,
+            step,
+            source,
+            delayed,
+            as_of,
+            close_date,
+            no_price_reason,
+            prev_close: priced.prev_close,
+            pct_change,
+        }
+    }
 }
 
 pub async fn get_marks(
@@ -1489,28 +1557,20 @@ pub async fn get_marks(
         .split(',')
         .filter_map(|s| s.trim().parse().ok())
         .collect();
-
+    let venues: std::collections::HashMap<i64, Option<String>> = sqlx::query_as("SELECT id, venue FROM instrument WHERE id = ANY($1)")
+        .bind(&ids)
+        .fetch_all(state.pool())
+        .await
+        .map_err(|err| internal("failed to load instruments", err))?
+        .into_iter()
+        .collect();
+    let instruments: Vec<(i64, Option<String>)> = ids.iter().map(|id| (*id, venues.get(id).cloned().flatten())).collect();
+    let priced = crate::pricing::price_all(&state, &instruments, Utc::now())
+        .await
+        .map_err(|err| internal("failed to price instruments", err))?;
     let rows = ids
         .into_iter()
-        .map(|instrument_id| {
-            let mark = state.marks().get(instrument_id);
-            let daily = state.daily_stats().get(instrument_id);
-            let mid = mark.map(|m| m.mid());
-            let pct_change = match (mid, daily) {
-                (Some(mid), Some(d)) if d.prev_close != 0.0 => {
-                    Some((mid - d.prev_close) / d.prev_close * 100.0)
-                }
-                _ => None,
-            };
-            MarkRow {
-                instrument_id,
-                bid: mark.map(|m| m.bid),
-                ask: mark.map(|m| m.ask),
-                mid,
-                prev_close: daily.map(|d| d.prev_close),
-                pct_change,
-            }
-        })
+        .map(|id| MarkRow::new(id, state.marks().get(id), &priced[&id]))
         .collect();
     Ok(Json(rows))
 }
@@ -2145,7 +2205,7 @@ pub(crate) mod tests {
         let pool = test_pool().await;
         let instrument_id = seed_instrument(&pool, "UNPRICED").await;
         let state = test_app_state(pool);
-        // Deliberately: no MarkStore.set, no DailyStatsStore.set for this id.
+        // Deliberately: no MarkStore.set and no stored close for this id.
 
         let result = get_marks(State(state), Query(MarksQuery { instrument_ids: instrument_id.to_string() }))
             .await
@@ -2155,31 +2215,93 @@ pub(crate) mod tests {
         assert_eq!(result.len(), 1);
         assert!(result[0].bid.is_none());
         assert!(result[0].prev_close.is_none());
+        assert!(result[0].price.is_none() && result[0].step.is_none());
+        assert!(result[0].no_price_reason.is_some());
     }
 
-    /// `daily_stats` and marks are populated independently (different feeds,
-    /// different cadences) — one being present must never depend on, or be
-    /// blocked by, the other. Here only `daily_stats` has data.
+    /// The previous-session close comes from `daily_close`, whether or not a
+    /// live mark exists; with no quote, the latest close is also the price.
     #[tokio::test]
     #[ignore = "needs a live Postgres; run with --ignored"]
     async fn marks_reports_prev_close_with_no_live_mark() {
         let pool = test_pool().await;
         let instrument_id = seed_instrument(&pool, "NOMARK").await;
+        let (venue, cal) = venue_calendar_of(&pool, instrument_id).await;
+        let now = Utc::now();
+        let last = crate::closes::closed_session(cal.as_ref(), now, chrono::Duration::zero()).unwrap();
+        let prev = crate::pricing::previous_session(cal.as_ref(), now).unwrap();
+        insert_close(&pool, instrument_id, prev, 100.0).await;
+        if last != prev {
+            insert_close(&pool, instrument_id, last, 110.0).await;
+        }
         let state = test_app_state(pool);
-        state.daily_stats().set(instrument_id, 100.0);
         // Deliberately: no MarkStore.set for this id.
 
         let result = get_marks(State(state), Query(MarksQuery { instrument_ids: instrument_id.to_string() }))
             .await
-            .expect("should succeed with only daily_stats populated")
+            .expect("should succeed with only a stored close")
             .0;
 
-        assert_eq!(result.len(), 1);
-        assert!(result[0].bid.is_none());
-        assert!(result[0].ask.is_none());
-        assert!(result[0].mid.is_none());
-        assert_eq!(result[0].prev_close, Some(100.0));
-        assert!(result[0].pct_change.is_none());
+        assert_eq!(result.len(), 1, "{venue:?}");
+        let row = &result[0];
+        assert!(row.bid.is_none() && row.ask.is_none() && row.mid.is_none());
+        assert_eq!(row.prev_close, Some(100.0));
+        assert_eq!(row.step, Some("close"));
+        assert_eq!(row.close_date, Some(last));
+        let want = if last != prev { 110.0 } else { 100.0 };
+        assert_eq!(row.price, Some(want));
+        assert!((row.pct_change.unwrap() - (want - 100.0)).abs() < 1e-9);
+    }
+
+    /// A held position with no quote is valued at the latest stored close and
+    /// says so; totals count it as priced.
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn positions_are_valued_from_the_stored_close() {
+        let pool = test_pool().await;
+        let (principal_id, _) = seed_principal(&pool, "pos-close").await;
+        let instrument_id = seed_instrument(&pool, "POSCLOSE").await;
+        let order = seed_order_state(&pool, principal_id, instrument_id, "pos-close").await;
+        let portfolio_id: Uuid = sqlx::query_scalar("SELECT portfolio_id FROM order_state WHERE order_id = $1")
+            .bind(order).fetch_one(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO position (portfolio_id, instrument_id, net_qty, avg_cost, realized_pnl) \
+             VALUES ($1, $2, 2, 10, 0), ($1, '999999998', 1, 10, 0)",
+        )
+        .bind(portfolio_id).bind(instrument_id.to_string())
+        .execute(&pool).await.unwrap();
+        let (_, cal) = venue_calendar_of(&pool, instrument_id).await;
+        let last = crate::closes::closed_session(cal.as_ref(), Utc::now(), chrono::Duration::zero()).unwrap();
+        insert_close(&pool, instrument_id, last, 12.5).await;
+
+        let state = test_app_state(pool);
+        let rows = load_positions(&state, portfolio_id).await.expect("positions");
+        let p = rows.iter().find(|p| p.instrument_id == instrument_id.to_string()).unwrap();
+        assert_eq!(p.marked.mark, Some(12.5));
+        assert_eq!(p.marked.market_value, Some(25.0));
+        assert_eq!(p.marked.mark_step.as_deref(), Some("close"));
+        assert_eq!(p.marked.mark_close_date, Some(last));
+        let orphan = rows.iter().find(|p| p.instrument_id == "999999998").unwrap();
+        assert!(orphan.marked.mark.is_none() && orphan.marked.no_price_reason.is_some());
+        let t = totals(&rows);
+        assert_eq!((t.positions, t.unpriced), (2, 1));
+    }
+
+    async fn venue_calendar_of(pool: &sqlx::PgPool, instrument_id: i64) -> (Option<String>, Option<crate::venue_calendar::VenueCalendar>) {
+        let venue: Option<String> = sqlx::query_scalar("SELECT venue FROM instrument WHERE id = $1")
+            .bind(instrument_id).fetch_one(pool).await.unwrap();
+        let cals = crate::venue_calendar::load_all(pool).await.unwrap();
+        let cal = venue.as_deref().and_then(|v| cals.get(v)).cloned();
+        (venue, cal)
+    }
+
+    async fn insert_close(pool: &sqlx::PgPool, instrument_id: i64, session: chrono::NaiveDate, price: f64) {
+        sqlx::query(
+            "INSERT INTO daily_close (instrument_id, session_date, price, kind, source) \
+             VALUES ($1, $2, $3::float8::numeric, 'official_close', 'TEST')",
+        )
+        .bind(instrument_id).bind(session).bind(price)
+        .execute(pool).await.unwrap();
     }
 
     // ── test plumbing ────────────────────────────────────────────────────────

@@ -53,7 +53,6 @@ impl Connector for Alpaca {
         // Venue events only: the reconciler books every fill (exactly once,
         // through ingest) and pulls what the stream missed.
         Ok(Connected {
-            daily_stats: Some(adapter.clone()),
             source: Some(adapter.clone()),
             adapter,
             venue_stream: Some(Arc::new(move |health, tx| {

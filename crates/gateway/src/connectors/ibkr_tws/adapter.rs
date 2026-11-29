@@ -13,7 +13,6 @@ use tracing::{debug, info, warn};
 
 use crate::adapter::{BrokerAdapter, BrokerError, BrokerOrderRequest, BrokerOrderResponse};
 use crate::contract::{BrokerOpenOrder, BrokerOrderOutcome, BrokerOrderState};
-use crate::md::daily_stats::DailyStats;
 use crate::venue_event::{Cursor, ExecutionSource, PullHints, PullPage, VenueFill, VenueOrderStatus, VenueOrderUpdate};
 
 use super::client::{pick_local, ContractQuery, OrderKind, SecType, Side, Tif, TwsClient, TwsContract, TwsError, TwsEvent, TwsExecution, TwsLeg, TwsOrder, TwsOrderState};
@@ -77,8 +76,6 @@ pub struct IbkrTwsAdapter {
     client: ClientSlot,
     /// Contract details per conId: routing facts don't change intraday.
     contracts: Mutex<HashMap<i64, TwsContract>>,
-    /// Ticker -> conId, learned from orders and lookups, for previous closes.
-    symbols: Mutex<HashMap<String, i64>>,
     /// IBKR order id -> OMS order id (the order ref), for events that carry only the id.
     refs: Mutex<HashMap<i32, String>>,
     /// IBKR ids whose reject `submit_order` already returned: the streamed copy is not booked again.
@@ -95,7 +92,6 @@ impl IbkrTwsAdapter {
         Self {
             client,
             contracts: Mutex::default(),
-            symbols: Mutex::default(),
             refs: Mutex::default(),
             rejected_on_submit: Mutex::default(),
             placed: Mutex::default(),
@@ -157,9 +153,6 @@ impl IbkrTwsAdapter {
             .find(|c| c.con_id == con_id)
             .ok_or_else(|| BrokerError::BrokerRejected(format!("IBKR knows no contract {con_id}")))?;
         self.contracts.lock().unwrap().insert(con_id, c.clone());
-        // Keyed by localSymbol (`ESZ6`): `symbol` is only the root of a future.
-        let key = pick_local(&c.local_symbol, &c.symbol);
-        self.symbols.lock().unwrap().insert(key, con_id);
         Ok(c)
     }
 
@@ -261,26 +254,6 @@ impl IbkrTwsAdapter {
         Ok(all)
     }
 
-    /// One unambiguous conId for a ticker, or `None`.
-    async fn con_id_for(&self, client: &dyn TwsClient, symbol: &str) -> Option<i64> {
-        if let Some(id) = self.symbols.lock().unwrap().get(symbol) {
-            return Some(*id);
-        }
-        let q = ContractQuery { symbol: Some(symbol.to_string()), ..ContractQuery::default() };
-        let mut found = client.contract_details(&q).await.ok()?;
-        if found.is_empty() {
-            // Not a stock: a derivative's local symbol (`ESZ6`) names one contract of any type.
-            let q = ContractQuery { local_symbol: Some(symbol.to_string()), ..ContractQuery::default() };
-            found = client.contract_details(&q).await.ok()?;
-        }
-        let first = found.first()?.con_id;
-        if found.iter().any(|c| c.con_id != first) {
-            debug!(symbol, "ticker is ambiguous at IBKR; no previous close");
-            return None;
-        }
-        self.symbols.lock().unwrap().insert(symbol.to_string(), first);
-        Some(first)
-    }
 }
 
 fn parse_side(s: &str) -> Result<Side, BrokerError> {
@@ -600,37 +573,6 @@ impl ExecutionSource for IbkrTwsAdapter {
     }
 }
 
-#[async_trait::async_trait]
-impl DailyStats for IbkrTwsAdapter {
-    /// Previous closes from delayed data. Tickers IBKR can't pin to one conId are left out.
-    async fn daily_stats(&self, symbols: &[String]) -> Result<Vec<(String, f64)>, BrokerError> {
-        if symbols.is_empty() {
-            return Ok(Vec::new());
-        }
-        let client = self.client()?;
-        let mut out = Vec::new();
-        for s in symbols {
-            let Some(con_id) = self.con_id_for(client.as_ref(), s).await else { continue };
-            let contract = match self.contract(client.as_ref(), con_id).await {
-                Ok(c) => c,
-                Err(e) => {
-                    debug!(symbol = %s, error = %e, "no contract for previous close; skipping");
-                    continue;
-                }
-            };
-            let exchange = if contract.sec_type == SecType::Stk { "SMART".to_string() } else { contract.exchange.clone() };
-            // One symbol's failure (say a future without a CME data
-            // subscription) must not cost the rest of the batch their close.
-            match client.prev_close(con_id, contract.sec_type, &exchange).await {
-                Ok(Some(px)) => out.push((s.clone(), px)),
-                Ok(None) => {}
-                Err(e) => warn!(symbol = %s, error = %e, "previous close failed; skipping"),
-            }
-        }
-        Ok(out)
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::super::client::FakeTws;
@@ -942,42 +884,6 @@ pub(crate) mod tests {
         let client = adapter.client().unwrap();
         let c = adapter.contract(client.as_ref(), 111).await.unwrap();
         assert_eq!(c.local_symbol, "ESZ6");
-        // The cache is keyed by localSymbol, not the root.
-        assert_eq!(adapter.con_id_for(client.as_ref(), "ESZ6").await, Some(111));
-        assert_eq!(adapter.con_id_for(client.as_ref(), "ES").await, None);
-    }
-
-    #[tokio::test]
-    async fn daily_stats_skips_a_symbol_whose_previous_close_fails() {
-        let (fake, adapter) = rig();
-        fake.add_contract(aapl());
-        let es = TwsContract { con_id: 111, symbol: "ES".into(), exchange: "CME".into(), primary_exchange: String::new(), sec_type: SecType::Fut, local_symbol: "ESZ6".into(), multiplier: 50.0, ..aapl() };
-        fake.add_contract(es);
-        fake.prev_closes.lock().unwrap().insert(265598, 190.0);
-        fake.prev_close_errors.lock().unwrap().push(111);
-        let out = adapter.daily_stats(&["ESZ6".to_string(), "AAPL".to_string()]).await.unwrap();
-        assert_eq!(out, vec![("AAPL".to_string(), 190.0)]);
-    }
-
-    #[tokio::test]
-    async fn a_cold_adapter_prices_a_future_by_its_local_symbol() {
-        let (fake, adapter) = rig();
-        let es = TwsContract { con_id: 111, symbol: "ES".into(), exchange: "CME".into(), primary_exchange: String::new(), sec_type: SecType::Fut, local_symbol: "ESZ6".into(), multiplier: 50.0, ..aapl() };
-        fake.add_contract(es);
-        fake.prev_closes.lock().unwrap().insert(111, 5000.25);
-        let out = adapter.daily_stats(&["ESZ6".to_string()]).await.unwrap();
-        assert_eq!(out, vec![("ESZ6".to_string(), 5000.25)]);
-    }
-
-    #[tokio::test]
-    async fn daily_stats_skips_a_symbol_it_cannot_resolve() {
-        let (fake, adapter) = rig();
-        fake.add_contract(aapl());
-        fake.prev_closes.lock().unwrap().insert(265598, 190.0);
-        // GONE maps to a conId IBKR no longer knows: the lookup fails, the batch goes on.
-        adapter.symbols.lock().unwrap().insert("GONE".into(), 999);
-        let out = adapter.daily_stats(&["GONE".to_string(), "AAPL".to_string()]).await.unwrap();
-        assert_eq!(out, vec![("AAPL".to_string(), 190.0)]);
     }
 
     #[test]

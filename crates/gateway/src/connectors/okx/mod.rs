@@ -59,7 +59,6 @@ impl Connector for Okx {
             venue_stream: Some(Arc::new(move |health, tx| {
                 Box::pin(crate::connectors::okx::stream::run(env, stream_adapter.clone(), health, tx))
             })),
-            daily_stats: Some(adapter.clone()),
             adapter,
         })
     }

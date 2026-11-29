@@ -32,7 +32,6 @@ mod grants;
 mod access_grants;
 
 use gateway::adapter::BrokerRegistry;
-use gateway::md::daily_stats::DailyStatsRegistry;
 use crate::app_state::AppState;
 use crate::credentials::{CredentialState, FeedCredentials};
 use gateway::connectors::RegistrationDeps;
@@ -79,13 +78,12 @@ mod marks;
 mod venue_calendar;
 mod valuation;
 mod closes;
-mod daily_stats;
+mod pricing;
 
 mod market_data;
 mod order_entry;
 mod strategies;
 mod mark_router;
-mod daily_stats_poller;
 mod feeds;
 mod preflight;
 mod config;
@@ -122,6 +120,7 @@ mod first_run_tests;
         handlers::list_orders,
         handlers::list_portfolios,
         handlers::get_portfolio_positions,
+        handlers::get_portfolio_totals,
         handlers::get_portfolio_venues,
         handlers::create_allocations,
         handlers::list_allocations,
@@ -208,7 +207,8 @@ mod first_run_tests;
     components(schemas(
         SubmitOrderRequest, CancelOrder, OrderSide, OrderType, TimeInForce, OrderAggregateState, handlers::OrderDetail, handlers::OrderTimes,
         crate::domain::orders::state::OrderStatus,
-        crate::positions::Position,
+        crate::positions::Position, crate::positions::Marked,
+        crate::positions::PortfolioTotals, crate::positions::CurrencyTotals,
         handlers::VenueOption,
         Allocation, CreateAllocations, AllocationSplit, BlotterRow, crate::fees::FeeAmount,
         order_events::OrderEventView,
@@ -951,6 +951,7 @@ fn build_app(
         .route("/marks", get(handlers::get_marks))
         .route("/updates", get(live_updates::ws_updates))
         .route("/portfolios/:id/positions", get(handlers::get_portfolio_positions))
+        .route("/portfolios/:id/totals", get(handlers::get_portfolio_totals))
         .route("/portfolios/:id/venues", get(handlers::get_portfolio_venues))
         .route("/portfolios/:id/limits", get(limits_api::list_limits))
         .route(
@@ -1457,11 +1458,10 @@ async fn serve() {
         // `build_registry`, so there is nothing left to do with it here.
         report: _report,
         exec_streams,
-        daily_stats,
-    } = reload::build_registry(&broker_connections, true, &BrokerRegistry::new(), &DailyStatsRegistry::new(), &registration_deps).await;
+    } = reload::build_registry(&broker_connections, true, &BrokerRegistry::new(), &registration_deps).await;
 
     // AppState. Constructed with an empty registry and immediately swapped to the
-    // one `build_registry` just produced — the same `swap_registries` call a
+    // one `build_registry` just produced — the same `swap_registry` call a
     // runtime reload will use — so boot itself exercises that path rather than
     // being the one caller that bypasses it. `event_bus` and the market data
     // gateway are handed in (not just kept as `serve()` locals) so the
@@ -1535,7 +1535,7 @@ async fn serve() {
         Ok(hash) => state.host_token_hash = Some(hash),
         Err(e) => warn!(path = %token_path.display(), error = %e, "could not write the host token; host CLI admin calls will be refused"),
     }
-    state.swap_registries(registry, daily_stats);
+    state.swap_registry(registry);
     if let Err(e) = state.strategies().reload(state.pool()).await {
         error!(error = %e, "strategies: could not load the registry; no strategy can log on or trade");
     }
@@ -1592,15 +1592,6 @@ async fn serve() {
             Err(e) => warn!(error = %e, "kafka outbox: could not count pending events"),
         },
     }
-
-    // Periodically refresh previous-close data for the interesting set (held
-    // positions + watchlist) so Day P&L has a baseline even before a live quote
-    // arrives. See `daily_stats_poller` for cadence and selection.
-    tokio::spawn(daily_stats_poller::run(
-        state.pool().clone(),
-        state.daily_stats_handle(),
-        state.daily_stats().clone(),
-    ));
 
     // Retire dated contracts once their expiry instant passes, so the feeds below
     // stop resubscribing to them and the order path stops accepting them. Not

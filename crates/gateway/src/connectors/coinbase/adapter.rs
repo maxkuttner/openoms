@@ -22,7 +22,6 @@ use tracing::{info, warn};
 use crate::venue_event::{Cursor, ExecutionSource, PullHints, PullPage, VenueFill, VenueOrderStatus, VenueOrderUpdate};
 
 use crate::adapter::{BrokerAdapter, BrokerError, BrokerInstrument, BrokerOrderRequest, BrokerOrderResponse, InstrumentProvider};
-use crate::md::daily_stats::DailyStats;
 use crate::contract::{BrokerOpenOrder, BrokerOrderOutcome, BrokerOrderState};
 
 /// Quantities and prices as plain decimals without float noise — Bybit's rule.
@@ -295,25 +294,6 @@ pub(crate) fn parse_open_orders(body: &serde_json::Value) -> Vec<BrokerOpenOrder
                 symbol: o["product_id"].as_str()?.to_string(),
                 executed_qty: num(&o["filled_size"]).unwrap_or(0.0),
             })
-        })
-        .collect()
-}
-
-/// Previous close per wanted product, from the price and its 24h change:
-/// `price / (1 + change% / 100)`. A product missing either is skipped, never
-/// reported as a zero previous close.
-pub(crate) fn parse_prev_prices(body: &serde_json::Value, wanted: &[String]) -> Vec<(String, f64)> {
-    let list = body["products"].as_array().cloned().unwrap_or_default();
-    list.iter()
-        .filter_map(|p| {
-            let id = p["product_id"].as_str()?;
-            if !wanted.iter().any(|w| w == id) {
-                return None;
-            }
-            let price = num(&p["price"])?;
-            let change = num(&p["price_percentage_change_24h"])?;
-            let prev = price / (1.0 + change / 100.0);
-            prev.is_finite().then(|| (id.to_string(), prev))
         })
         .collect()
 }
@@ -620,18 +600,6 @@ impl BrokerAdapter for CoinbaseAdapter {
     }
 }
 
-#[async_trait::async_trait]
-impl DailyStats for CoinbaseAdapter {
-    /// Public GET /market/products?product_type=SPOT — one call covers every product.
-    async fn daily_stats(&self, symbols: &[String]) -> Result<Vec<(String, f64)>, BrokerError> {
-        if symbols.is_empty() {
-            return Ok(Vec::new());
-        }
-        let body = self.get("/market/products", "product_type=SPOT", false).await?;
-        Ok(parse_prev_prices(&body, symbols))
-    }
-}
-
 /// Percent-encode a page cursor for a query string (alphanumerics and `-_.~` pass).
 fn urlencoding_minimal(s: &str) -> String {
     s.bytes()
@@ -934,18 +902,6 @@ mod tests {
         assert_eq!(st.outcome, BrokerOrderOutcome::Filled);
         assert_eq!(st.executed_qty, 0.001);
         assert_eq!(st.avg_px, 65000.0);
-    }
-
-    #[test]
-    fn previous_close_comes_from_the_24h_change() {
-        let body = serde_json::json!({"products": [
-            {"product_id": "BTC-USD", "price": "102", "price_percentage_change_24h": "2"},
-            {"product_id": "ETH-EUR", "price": "50", "price_percentage_change_24h": ""},
-        ]});
-        let prev = parse_prev_prices(&body, &["BTC-USD".to_string(), "ETH-EUR".to_string()]);
-        assert_eq!(prev.len(), 1);
-        assert_eq!(prev[0].0, "BTC-USD");
-        assert!((prev[0].1 - 100.0).abs() < 1e-9);
     }
 
     fn key_pair() -> (String, VerifyingKey) {

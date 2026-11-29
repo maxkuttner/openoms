@@ -30,7 +30,6 @@ use crate::venue_event::{Cursor, ExecutionSource, PullHints, PullPage, VenueFill
 use uuid::Uuid;
 
 use crate::adapter::{BrokerAdapter, BrokerError, BrokerInstrument, BrokerOrderRequest, BrokerOrderResponse, InstrumentProvider};
-use crate::md::daily_stats::DailyStats;
 use crate::contract::{BrokerOpenOrder, BrokerOrderOutcome, BrokerOrderState};
 
 const REST_URL: &str = "https://openapi.okx.com";
@@ -335,21 +334,6 @@ pub(crate) fn parse_order_state(order: &serde_json::Value) -> BrokerOrderState {
     }
 }
 
-/// `open24h` (the price 24 hours ago, as Bybit's `prevPrice24h`) per wanted
-/// symbol; an unparseable price is skipped, never reported as zero.
-pub(crate) fn parse_prev_prices(data: &serde_json::Value, wanted: &[String]) -> Vec<(String, f64)> {
-    let list = data.as_array().cloned().unwrap_or_default();
-    list.iter()
-        .filter_map(|t| {
-            let symbol = t["instId"].as_str()?;
-            if !wanted.iter().any(|w| w == symbol) {
-                return None;
-            }
-            Some((symbol.to_string(), num(&t["open24h"])?))
-        })
-        .collect()
-}
-
 /// The client id an order carries into the OMS: its UUID for an order the OMS
 /// placed, the venue's own `clOrdId` otherwise; `None` when empty.
 pub(crate) fn venue_client_id(cl_ord_id: &str) -> Option<String> {
@@ -648,18 +632,6 @@ impl BrokerAdapter for OkxAdapter {
 }
 
 #[async_trait::async_trait]
-impl DailyStats for OkxAdapter {
-    /// GET /api/v5/market/tickers?instType=SPOT — public; one call covers every pair.
-    async fn daily_stats(&self, symbols: &[String]) -> Result<Vec<(String, f64)>, BrokerError> {
-        if symbols.is_empty() {
-            return Ok(Vec::new());
-        }
-        let data = self.get("/api/v5/market/tickers?instType=SPOT", false).await?;
-        Ok(parse_prev_prices(&data, symbols))
-    }
-}
-
-#[async_trait::async_trait]
 impl InstrumentProvider for OkxAdapter {
     /// Spot only: `option_underlyings` is ignored.
     async fn list_instruments(&self, _option_underlyings: &[String]) -> Result<Vec<BrokerInstrument>, BrokerError> {
@@ -773,7 +745,6 @@ mod tests {
             "place_failed" => include_str!("testdata/place_failed.json"),
             "orders_pending" => include_str!("testdata/orders_pending.json"),
             "order_filled" => include_str!("testdata/order_filled.json"),
-            "tickers_spot" => include_str!("testdata/tickers_spot.json"),
             other => panic!("no sample {other}"),
         };
         serde_json::from_str(text).unwrap()
@@ -1027,12 +998,6 @@ mod tests {
         assert_eq!(st.avg_px, 65000.0);
         let none = parse_order_state(&serde_json::json!({"state":"canceled","accFillSz":"0","avgPx":""}));
         assert_eq!((none.outcome, none.executed_qty, none.avg_px), (BrokerOrderOutcome::Canceled, 0.0, 0.0));
-    }
-
-    #[test]
-    fn previous_price_is_open24h_and_a_blank_one_is_skipped() {
-        let prev = parse_prev_prices(&sample("tickers_spot"), &["BTC-USDT".to_string(), "BAD-USDT".to_string()]);
-        assert_eq!(prev, vec![("BTC-USDT".to_string(), 64000.0)]);
     }
 
     // OKX keeps a cancelled order with no fills queryable for about 2 hours; after

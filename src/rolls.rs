@@ -568,7 +568,7 @@ mod tests {
         let bag = Arc::new(Bag { sent: Mutex::default(), legs: Mutex::default(), fail });
         let mut registry = BrokerRegistry::new();
         registry.register("IBKR_TWS", "PAPER", bag.clone());
-        state.swap_registries(registry, Default::default());
+        state.swap_registry(registry);
         World { pool, state, pf, me, near, far, bag }
     }
 
