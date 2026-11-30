@@ -13,10 +13,11 @@ import { positionLabel } from "../../tradeTimes";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { usePortfolioTotals, useRollTargets } from "../../api/hooks";
+import { positionsRefetchMs } from "../../api/liveUpdatesCore";
 import { daysUntil, rollOffer, venueToday } from "../../futures";
 import { RollDialog, type RollTarget } from "../../components/trading/RollDialog";
 import type { PositionRow } from "../../positions";
-import { DAY_PNL_NOTE, priceLabel, unpricedText } from "../../venueSources";
+import { DAY_PNL_NOTE, dayPnlTotal, priceLabel, unpricedText } from "../../venueSources";
 import { cn } from "@/lib/utils";
 import { useNow } from "@/hooks/use-now";
 
@@ -40,7 +41,8 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
     queryKey: ["/portfolios", portfolioId, "positions"],
     queryFn: () => api.get<PositionRow[]>(`/portfolios/${portfolioId}/positions`),
     enabled: portfolioId !== null,
-    refetchInterval: live ? false : 5000,
+    // live notices cover moves and fills; the timer covers the clock (feeds going quiet, the bell)
+    refetchInterval: positionsRefetchMs(live),
   });
 
   const rows = positions.data ?? [];
@@ -58,6 +60,7 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
   const totals = usePortfolioTotals(portfolioId, live).data;
   const unpriced = totals ? unpricedText(totals) : null;
   const dayMissing = totals?.currencies.reduce((n, c) => n + c.day_pnl_missing, 0) ?? 0;
+  const open = totals?.currencies.reduce((n, c) => n + c.open, 0) ?? 0;
   const now = useNow(1000); // price ages ("12 s") tick
 
   const tone = (v: number) => (v < 0 ? "neg" : v > 0 ? "pos" : undefined);
@@ -100,8 +103,8 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
               <Stat label={`Market value · ${t.currency}`} value={t.market_value.toFixed(2)} />
               <Stat
                 label={dayPnlLabel(`Day P&L · ${t.currency}`)}
-                value={t.day_pnl_missing === t.positions ? "—" : t.day_pnl.toFixed(2)}
-                tone={t.day_pnl_missing === t.positions ? undefined : tone(t.day_pnl)}
+                value={dayPnlTotal(t)}
+                tone={dayPnlTotal(t) === "—" ? undefined : tone(t.day_pnl)}
               />
               <Stat label={`Gross exposure · ${t.currency}`} value={t.gross_exposure.toFixed(2)} />
             </div>
@@ -109,7 +112,7 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
           {unpriced && <p className="text-xs text-muted-foreground">{unpriced}; they are left out of these totals.</p>}
           {dayMissing > 0 && (
             <p className="text-xs text-muted-foreground">
-              {dayMissing} of {totals.positions} position{totals.positions === 1 ? "" : "s"} without Day P&L (no price or no
+              {dayMissing} of {open} open position{open === 1 ? "" : "s"} without Day P&L (no price or no
               previous close) {dayMissing === 1 ? "is" : "are"} left out of it.
             </p>
           )}

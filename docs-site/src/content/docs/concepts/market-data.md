@@ -21,20 +21,46 @@ never uses it for a mark; the board shows it as **different market**.
 ## Priority per venue
 
 Each venue has an ordered list of products. The first one that works wins. If it goes
-silent for 10 seconds, the next takes over, and the first resumes when its data returns.
-You set the order on the Data feeds board (below).
+silent for 10 seconds **and its stream is no longer live**, the next takes over, and the
+first resumes when its data returns. A quiet book on a live stream (an illiquid listing
+that simply isn't trading) keeps its product: the OMS does not flap to a backup just
+because nothing happened. You set the order on the Data feeds board (below).
+
+A venue that appears after the OMS started (an instrument import, a universe load) gets
+its default product order within a minute.
 
 ## The mark ladder
 
 The mark of a listing is the first rung that has a price:
 
-1. The **mid** of a fresh two-sided quote: not older than 60 seconds, and the venue is open.
-2. The **last trade**.
+1. The **mid** of a fresh two-sided quote while the venue is open.
+2. The **last trade**, under the same rule: fresh, and the venue open.
 3. The **official close**, labelled with its date. A close older than 5 sessions gives
    no price.
-4. **No price**, with the reason shown (for example "IBKR line limit" or "not subscribed").
+4. **No price**, with the reason shown (for example "IBKR line limit", "not subscribed",
+   "no data source set up" or "no IBKR contract (conId) for this listing").
+
+A quote is **fresh** when it is at most 60 seconds old, or when its product's stream has
+been live (heartbeat fresh) without a break since the quote arrived. So a quiet book
+during trading hours keeps its mid or last; a dead stream falls to the close after 60
+seconds.
+
+**At close.** After the venue closes, until the official close of that session is
+stored, the listing is priced at the session's last quote, labelled **at close** (its mid
+when two-sided). Only a quote from that session counts (after the previous session's
+close, up to two minutes after this one's), and it must have been fresh at the bell. Once
+the official close is stored, it takes over. A quote from an earlier session is never
+used.
 
 Delayed data is labelled **delayed** wherever it is shown.
+
+### Venue calendars
+
+Open and close times come from each venue's calendar: US equities and options 09:30–16:00
+New York, CME Globex 17:00–16:00 Chicago, Xetra and SIX 09:00–17:30 local, Eurex
+08:00–22:00 Berlin, London 08:00–16:30 London. A venue without a calendar, such as the
+crypto exchanges or another IBKR venue not listed here, is treated as open 24/7 with
+sessions that end at 00:00 UTC.
 
 ## Official closes
 
@@ -49,14 +75,21 @@ The close is the figure the venue itself publishes:
 
 The OMS fetches each venue's closes about 15 minutes after its session closes (crypto at
 00:05 UTC) and retries every 10 minutes until they arrive. When you first hold a listing,
-its recent closes are backfilled.
+its recent closes are backfilled: the last session's, and while the venue is closed the
+one before it too, so Day P&L shows from the start (on a Saturday, Friday against
+Thursday).
+
+Alpaca has no close source. A stock held only through Alpaca, with no IBKR connection
+for its venue, has no previous close and so no Day P&L.
 
 ## Day P&L
 
 Day P&L = today's quantity × (price − previous session's close).
 
-It shows "—" while the current session's close is not stored yet, because the previous
-close cannot be told apart from a stale one before then.
+After the bell, an **at close** price is compared with the previous session's close as
+usual. A position valued at a close that is not newer than the previous session's (its
+own session's close not stored yet) shows "—": the difference would not be a day's change.
+Totals show "—", never 0.00, when no open position has Day P&L.
 
 ## The Data feeds board
 
@@ -67,12 +100,14 @@ in priority order. A chip shows one status:
 | --- | --- |
 | live | Quotes are arriving in real time |
 | delayed | Quotes arrive, but delayed |
-| down | The feed is configured but not delivering |
-| stopped | You stopped it |
-| off | You turned the product off for this venue |
+| down | The feed is connecting, or not delivering; it retries on its own |
+| stopped | It won't retry until you change its configuration or credentials |
+| off | A public feed that is not running |
 | not set up | The product needs credentials you have not entered |
 | not subscribed | The provider refused the data (no subscription) |
 | different market | Not the venue's own market; never used |
+
+A product you turned off for this venue is drawn dimmed, whatever its status.
 
 You can reorder the chips, and turn a product on or off. A change shows a preview of what
 it does to your listings, and takes effect when you press **Save**. **Check an

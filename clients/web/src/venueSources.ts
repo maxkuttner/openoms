@@ -187,6 +187,8 @@ export interface PriceFields {
   mark_source: string | null;
   mark_delayed: boolean;
   mark_close_date: string | null;
+  /** Priced at the session's last mark after the venue closed (mark_step "last"). */
+  mark_at_close?: boolean;
   no_price_reason: string | null;
 }
 
@@ -197,6 +199,12 @@ export function priceLabel(p: PriceFields, now: Date): { text: string; sub: stri
     return { text: String(p.mark), sub: p.mark_close_date ? `close ${p.mark_close_date}` : "close", tone: "muted" };
   }
   const parts = [p.mark_source ? sourceName(p.mark_source) : "unknown source"];
+  if (p.mark_at_close) {
+    // the session's last price until its official close is stored: no ticking age
+    if (p.mark_delayed) parts.push("delayed");
+    parts.push("at close");
+    return { text: String(p.mark), sub: parts.join(" · "), tone: p.mark_delayed ? "warn" : "muted" };
+  }
   if (p.mark_step === "last") parts.push("last");
   if (p.mark_delayed) parts.push("delayed");
   if (p.mark_ts) parts.push(age(now.getTime() - new Date(p.mark_ts).getTime()));
@@ -207,6 +215,11 @@ export function priceLabel(p: PriceFields, now: Date): { text: string; sub: stri
 export function unpricedText(t: { positions: number; unpriced: number }): string | null {
   if (t.unpriced <= 0) return null;
   return `${t.unpriced} of ${t.positions} position${t.positions === 1 ? "" : "s"} without a price`;
+}
+
+/** A currency's Day P&L total: a dash, never 0.00, unless some open position has one. */
+export function dayPnlTotal(t: { day_pnl: number; day_pnl_missing: number; open: number }): string {
+  return t.day_pnl_missing >= t.open ? "—" : t.day_pnl.toFixed(2);
 }
 
 export const DAY_PNL_NOTE = "Day P&L uses today's quantity × (price − previous close)";

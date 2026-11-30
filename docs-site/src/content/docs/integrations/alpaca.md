@@ -84,6 +84,9 @@ An admin grants a portfolio the Alpaca connection under **Portfolios → Venues*
   priced from another product for their venue, such as
   [IBKR](/integrations/interactive-brokers/) or [Databento OPRA](/integrations/databento/).
   See [Market data](/concepts/market-data/).
+- **No Alpaca closes.** The OMS has no Alpaca close source, so a stock you hold only
+  through Alpaca, with no other product for its venue, has no previous close and no
+  Day P&L.
 - A handful of Alpaca assets on exchanges the OMS has no venue code for (for example
   `TXSE`) are skipped during sync, with a warning naming them.
 - Market orders outside US market hours wait at Alpaca for the open (`day`) — they show

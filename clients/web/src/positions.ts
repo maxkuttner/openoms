@@ -31,6 +31,8 @@ export interface PositionRow {
   mark_delayed: boolean;
   /** YYYY-MM-DD of the close, when mark_step is "close". */
   mark_close_date: string | null;
+  /** Priced at the session's last mark after the venue closed, before its official close is stored. */
+  mark_at_close: boolean;
   /** Why there is no price ("no data source set up", …); null when priced. */
   no_price_reason: string | null;
   /** Previous session's close; null when unknown or when the price is that close. */

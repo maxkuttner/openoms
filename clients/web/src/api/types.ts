@@ -340,6 +340,8 @@ export interface VenueCheck {
   pricing: {
     price: number | null;
     step: "mid" | "last" | "close" | null;
+    /** The session's last mark after the close (step "last"). */
+    at_close: boolean;
     source: string | null;
     delayed: boolean;
     no_price_reason: string | null;
@@ -350,6 +352,8 @@ export interface VenueCheck {
 export interface CurrencyTotals {
   currency: string;
   positions: number;
+  /** Open (non-flat) positions. */
+  open: number;
   unpriced: number;
   realized_pnl: number;
   unrealized_pnl: number;

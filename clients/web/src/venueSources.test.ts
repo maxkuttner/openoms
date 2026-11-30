@@ -14,6 +14,7 @@ import {
   toggleProduct,
   withDisabled,
   unpricedText,
+  dayPnlTotal,
   winner,
 } from "./venueSources.ts";
 import type { VenueProduct, VenueSources } from "./api/types.ts";
@@ -268,6 +269,11 @@ test("priceLabel: a close shows its session date", () => {
   assert.equal(l.sub, "close 2026-11-21");
 });
 
+test("priceLabel: the session's last mark after the bell says at close", () => {
+  const l = priceLabel({ ...priced, mark_step: "last", mark_at_close: true, mark_ts: "2026-11-26T14:59:58Z" }, now);
+  assert.deepEqual(l, { text: "101.5", sub: "IBKR · at close", tone: "muted" });
+});
+
 test("priceLabel: no price shows why", () => {
   const l = priceLabel(
     { ...priced, mark: null, mark_ts: null, mark_step: null, mark_source: null, no_price_reason: "no data source set up" },
@@ -282,6 +288,13 @@ test("unpricedText counts positions without a price, or is null", () => {
   assert.equal(unpricedText({ positions: 42, unpriced: 3 }), "3 of 42 positions without a price");
   assert.equal(unpricedText({ positions: 1, unpriced: 1 }), "1 of 1 position without a price");
   assert.equal(unpricedText({ positions: 42, unpriced: 0 }), null);
+});
+
+test("dayPnlTotal: a dash unless an open position has Day P&L", () => {
+  // three rows, one flat: the two open ones have none, so the sum is not 0.00
+  assert.equal(dayPnlTotal({ day_pnl: 0, day_pnl_missing: 2, open: 2 }), "—");
+  assert.equal(dayPnlTotal({ day_pnl: 0, day_pnl_missing: 0, open: 0 }), "—");
+  assert.equal(dayPnlTotal({ day_pnl: 12.345, day_pnl_missing: 1, open: 2 }), "12.35");
 });
 
 // --- chip and details text -----------------------------------------------

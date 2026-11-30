@@ -206,7 +206,8 @@ mod tests {
         assert!(pending(&pool).await.expect("pending").is_empty());
     }
 
-    /// Per-venue sources, daily closes and the calendar open time (oms 0081, public 0030).
+    /// Per-venue sources, daily closes, the calendar open time and the European
+    /// calendars (oms 0081, public 0030–0031).
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn venue_sources_and_closes_exist() {
@@ -282,5 +283,23 @@ mod tests {
             .await
             .unwrap();
         assert!(orphans.is_empty(), "calendars with a close but no open: {orphans:?}");
+
+        // European venues IBKR relays have their own hours, not 24/7
+        let eu: Vec<(String, String, Option<chrono::NaiveTime>, Option<chrono::NaiveTime>)> = sqlx::query_as(
+            "SELECT code, timezone, open_time, close_time FROM public.calendar WHERE code IN ('XETR', 'XEUR', 'XSWX', 'XLON') ORDER BY code",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let t = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0);
+        assert_eq!(
+            eu,
+            vec![
+                ("XETR".to_string(), "Europe/Berlin".to_string(), t(9, 0), t(17, 30)),
+                ("XEUR".to_string(), "Europe/Berlin".to_string(), t(8, 0), t(22, 0)),
+                ("XLON".to_string(), "Europe/London".to_string(), t(8, 0), t(16, 30)),
+                ("XSWX".to_string(), "Europe/Zurich".to_string(), t(9, 0), t(17, 30)),
+            ]
+        );
     }
 }

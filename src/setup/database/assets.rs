@@ -92,7 +92,7 @@ mod tests {
     /// `init` report success having created no schema at all.
     #[test]
     fn embeds_every_migration() {
-        assert_eq!(migrations(&TARGETS[0]).len(), 30, "public migrations");
+        assert_eq!(migrations(&TARGETS[0]).len(), 31, "public migrations");
         assert_eq!(migrations(&TARGETS[1]).len(), 82, "oms migrations");
         for t in &TARGETS {
             for (name, sql) in migrations(t) {

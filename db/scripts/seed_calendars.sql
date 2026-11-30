@@ -17,7 +17,9 @@
 --
 -- open_time is the session open (see 0030_CALENDAR_OPEN_TIME.sql): 09:30 ET for the
 -- US equity/option sessions, 17:00 Chicago for CME Globex (which wraps overnight to
--- the 16:00 close). Every row with a close_time has an open_time; NULL on both (crypto) is 24/7.
+-- the 16:00 close), and the European venues IBKR relays at their own local hours
+-- (0031_EUROPEAN_CALENDARS.sql). Every row with a close_time has an open_time; NULL on
+-- both (crypto) is 24/7, as is any venue without a row.
 --
 -- close_time is NULL for the crypto venues — they trade 24/7, and spot pairs carry
 -- no expiry_date at all, so there is nothing to derive. NULL is the honest value; a
@@ -46,6 +48,10 @@ FROM (VALUES
     ('IEXG',    'America/New_York', TIME '09:30', TIME '16:00', 'IEX'),
     ('OTCM',    'America/New_York', TIME '09:30', TIME '16:00', 'OTC Markets'),
     ('XCME',    'America/Chicago',  TIME '17:00', TIME '16:00', 'CME Globex index futures'),
+    ('XETR',    'Europe/Berlin',    TIME '09:00', TIME '17:30', 'Xetra'),
+    ('XEUR',    'Europe/Berlin',    TIME '08:00', TIME '22:00', 'Eurex'),
+    ('XSWX',    'Europe/Zurich',    TIME '09:00', TIME '17:30', 'SIX Swiss Exchange'),
+    ('XLON',    'Europe/London',    TIME '08:00', TIME '16:30', 'London Stock Exchange'),
     ('BINANCE', 'UTC',              NULL,         NULL,         'Binance — 24/7, no close'),
     ('BYBIT',   'UTC',              NULL,         NULL,         'Bybit — 24/7, no close')
 ) AS c(code, timezone, open_time, close_time, description)

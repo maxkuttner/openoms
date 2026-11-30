@@ -191,7 +191,7 @@ function CheckInstrument({ rows }: { rows: VenueSources[] }) {
         : { text: `no price: ${d.pricing?.no_price_reason ?? "no source set up"}`, className: "rounded bg-warn/15 px-2 py-0.5" },
     ];
     if (d.pricing?.price != null) {
-      trace.push({ text: `${d.pricing.price} (${d.pricing.step}${d.pricing.delayed ? ", delayed" : ""})`, className: `num ${muted}` });
+      trace.push({ text: `${d.pricing.price} (${d.pricing.at_close ? "at close" : d.pricing.step}${d.pricing.delayed ? ", delayed" : ""})`, className: `num ${muted}` });
     }
     if (row?.exclusive) trace.push({ text: "only the exchange itself", className: muted });
     else if (d.backups.length) trace.push({ text: `backup relay: ${d.backups.map((b) => b.label).join(", ")}`, className: muted });
@@ -303,7 +303,7 @@ export function DataFeedsPage() {
                 save.mutate(dirtyRows.map((r) => ({ venue: r.venue, body: saveBody(edited.get(r.venue)!, current[r.venue].order) })))
               }
             >
-              Save order
+              Save
             </Button>
           </div>
         </div>
