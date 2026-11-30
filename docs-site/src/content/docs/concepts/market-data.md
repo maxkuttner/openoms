@@ -41,16 +41,18 @@ The mark of a listing is the first rung that has a price:
    "no data source set up" or "no IBKR contract (conId) for this listing").
 
 A quote is **fresh** when it is at most 60 seconds old, or when its product's stream has
-been live (heartbeat fresh) without a break since the quote arrived. So a quiet book
-during trading hours keeps its mid or last; a dead stream falls to the close after 60
-seconds.
+been live (heartbeat fresh) without a break since the quote arrived, and the quote is from
+the current session. So a quiet book during trading hours keeps its mid or last; a dead
+stream falls to the close after 60 seconds; and at the open, yesterday's last quote is not
+shown as current. For IBKR, a broken market data farm (IBKR message 2103) counts as a
+stream that is not live, until IBKR reports the farm OK again.
 
 **At close.** After the venue closes, until the official close of that session is
 stored, the listing is priced at the session's last quote, labelled **at close** (its mid
-when two-sided). Only a quote from that session counts (after the previous session's
-close, up to two minutes after this one's), and it must have been fresh at the bell. Once
-the official close is stored, it takes over. A quote from an earlier session is never
-used.
+when two-sided). Only a quote from that session counts: from its open up to ten minutes
+after its close, which takes in closing auctions such as London's and Xetra's. A later
+after-hours quote does not replace it. The quote must have been fresh at the bell. Once
+the official close is stored, it takes over. A quote from another session is never used.
 
 Delayed data is labelled **delayed** wherever it is shown.
 
@@ -107,7 +109,8 @@ in priority order. A chip shows one status:
 | not subscribed | The provider refused the data (no subscription) |
 | different market | Not the venue's own market; never used |
 
-A product you turned off for this venue is drawn dimmed, whatever its status.
+A product you turned off for this venue is drawn dimmed and its chip reads **disabled**
+instead of its status. Turn it back on to see its status again.
 
 You can reorder the chips, and turn a product on or off. A change shows a preview of what
 it does to your listings, and takes effect when you press **Save**. **Check an
