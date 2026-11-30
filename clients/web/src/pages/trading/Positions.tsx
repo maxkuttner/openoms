@@ -8,23 +8,24 @@ import { useLive } from "../../api/liveUpdates";
 import { numeric } from "../../components/trading/table";
 import { formatFees } from "../../fees";
 import type { Me } from "../../access";
-import type { MarkRow } from "../../components/trading/types";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { positionLabel } from "../../tradeTimes";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { useRollTargets } from "../../api/hooks";
+import { usePortfolioTotals, useRollTargets } from "../../api/hooks";
 import { daysUntil, rollOffer, venueToday } from "../../futures";
 import { RollDialog, type RollTarget } from "../../components/trading/RollDialog";
-import { totalsByCurrency } from "../../positions";
 import type { PositionRow } from "../../positions";
+import { DAY_PNL_NOTE, priceLabel, unpricedText } from "../../venueSources";
+import { cn } from "@/lib/utils";
 
 export type { PositionRow };
 
-// mark, market_value, unrealized_pnl and mark_ts are null when no live quote
-// exists — an unpriceable or expired contract, or a feed that is down. Render
-// them as "—", NEVER as 0: a zero mark silently misstates P&L, and unrealized
-// P&L is exactly the number someone glances at before deciding something.
+// mark, market_value, unrealized_pnl and day_pnl are null when the price
+// ladder finds no price (or, for Day P&L, no previous close). Render them as
+// "—" (the price cell as "no price" and why), NEVER as 0: a zero silently
+// misstates P&L, and P&L is exactly the number someone glances at before
+// deciding something.
 const num = (v: number | null | undefined) => (v === null || v === undefined ? "—" : v);
 
 /** Positions of one portfolio. Pass `portfolioId` to control it from outside (the picker then hides). */
@@ -51,31 +52,24 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
   const offerFor = (p: PositionRow) => rollOffer(p, targets.data ?? [], today);
   const portfolioCode = me.portfolios.find((x) => x.portfolio_id === portfolioId)?.code ?? "";
 
-  const heldInstrumentIds = rows.map((p) => p.instrument_id);
-  const marks = useQuery<MarkRow[]>({
-    queryKey: ["/marks", heldInstrumentIds],
-    queryFn: () => api.get<MarkRow[]>(`/marks?instrument_ids=${heldInstrumentIds.join(",")}`),
-    enabled: heldInstrumentIds.length > 0,
-    refetchInterval: live ? false : 3000,
-  });
-  const markByInstrument = new Map((marks.data ?? []).map((m) => [String(m.instrument_id), m]));
-
-  // Totals are per currency (no FX). realized_pnl is never null; unrealized_pnl
-  // and market_value are null for a position with no live mark, and Day P&L
-  // needs a mark AND a previous close — those rows are excluded from their sums
-  // rather than treated as zero, and the counts are surfaced below.
-  const totals = totalsByCurrency(rows, markByInstrument);
-  const unpriced = rows.filter((p) => p.unrealized_pnl === null).length;
-  const dayPnlUnpriced = rows.filter((p) => {
-    const mark = markByInstrument.get(p.instrument_id);
-    return mark?.mid == null || mark?.prev_close == null;
-  }).length;
+  // Totals are per currency (no FX) and priced by the server, contract size
+  // included; unpriced positions are left out of the mark-dependent sums.
+  const totals = usePortfolioTotals(portfolioId, live).data;
+  const unpriced = totals ? unpricedText(totals) : null;
+  const dayMissing = totals?.currencies.reduce((n, c) => n + c.day_pnl_missing, 0) ?? 0;
+  const now = new Date();
 
   const tone = (v: number) => (v < 0 ? "neg" : v > 0 ? "pos" : undefined);
   const COLS: [string, boolean][] = [
-    ["Instrument", false], ["Net qty", true], ["Avg cost", true], ["Mark", true], ["Market value", true],
-    ["Unrealized P&L", true], ["Realized P&L", true], ["Other fees", true], ["Mark time", false], ["", false],
+    ["Instrument", false], ["Net qty", true], ["Avg cost", true], ["Price", true], ["Market value", true],
+    ["Unrealized P&L", true], ["Day P&L", true], ["Realized P&L", true], ["Other fees", true], ["", false],
   ];
+  const dayPnlLabel = (text: string) => (
+    <Tooltip>
+      <TooltipTrigger asChild><span className="cursor-help underline decoration-dotted underline-offset-2">{text}</span></TooltipTrigger>
+      <TooltipContent>{DAY_PNL_NOTE}</TooltipContent>
+    </Tooltip>
+  );
 
   return (
     <div className="flex flex-col gap-3">
@@ -92,29 +86,29 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
         )}
       </div>
 
-      {rows.length > 0 && (
+      {rows.length > 0 && totals && (
         <div className="flex flex-col gap-1">
-          {[...totals].map(([ccy, t]) => (
-            <div key={ccy} className="grid grid-cols-1 gap-2 sm:grid-cols-5">
-              <Stat label={`Unrealized P&L · ${ccy}`} value={t.unrealized.toFixed(2)} tone={tone(t.unrealized)} />
-              <Stat label={`Realized P&L · ${ccy}`} value={t.realized.toFixed(2)} tone={tone(t.realized)} />
-              <Stat label={`Market value · ${ccy}`} value={t.marketValue.toFixed(2)} />
-              <Stat label={`Day P&L · ${ccy}`} value={t.day.toFixed(2)} tone={tone(t.day)} />
-              <Stat label={`Gross exposure · ${ccy}`} value={t.grossExposure.toFixed(2)} />
+          {totals.currencies.map((t) => (
+            <div key={t.currency} className="grid grid-cols-1 gap-2 sm:grid-cols-5">
+              <Stat label={`Unrealized P&L · ${t.currency}`} value={t.unrealized_pnl.toFixed(2)} tone={tone(t.unrealized_pnl)} />
+              <Stat label={`Realized P&L · ${t.currency}`} value={t.realized_pnl.toFixed(2)} tone={tone(t.realized_pnl)} />
+              <Stat label={`Market value · ${t.currency}`} value={t.market_value.toFixed(2)} />
+              <Stat
+                label={dayPnlLabel(`Day P&L · ${t.currency}`)}
+                value={t.day_pnl_missing === t.positions ? "—" : t.day_pnl.toFixed(2)}
+                tone={t.day_pnl_missing === t.positions ? undefined : tone(t.day_pnl)}
+              />
+              <Stat label={`Gross exposure · ${t.currency}`} value={t.gross_exposure.toFixed(2)} />
             </div>
           ))}
-          {unpriced > 0 && (
+          {unpriced && <p className="text-xs text-muted-foreground">{unpriced}; they are left out of these totals.</p>}
+          {dayMissing > 0 && (
             <p className="text-xs text-muted-foreground">
-              {unpriced} of {rows.length} position{rows.length === 1 ? "" : "s"} {unpriced === 1 ? "has" : "have"} no
-              live mark and {unpriced === 1 ? "is" : "are"} excluded from these totals.
+              {dayMissing} of {totals.positions} position{totals.positions === 1 ? "" : "s"} without Day P&L (no price or no
+              previous close) {dayMissing === 1 ? "is" : "are"} left out of it.
             </p>
           )}
-          {dayPnlUnpriced > 0 && (
-            <p className="text-xs text-muted-foreground">
-              {dayPnlUnpriced} of {rows.length} position{rows.length === 1 ? "" : "s"} {dayPnlUnpriced === 1 ? "is" : "are"} missing
-              a live mark or a previous close and {dayPnlUnpriced === 1 ? "is" : "are"} excluded from Day P&L.
-            </p>
-          )}
+          <p className="text-xs text-muted-foreground">{DAY_PNL_NOTE}.</p>
         </div>
       )}
 
@@ -127,7 +121,9 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
           <Table>
             <TableHeader>
               <TableRow>
-                {COLS.map(([h, n]) => <TableHead key={h} className={n ? "text-right" : undefined}>{h}</TableHead>)}
+                {COLS.map(([h, n]) => (
+                  <TableHead key={h} className={n ? "text-right" : undefined}>{h === "Day P&L" ? dayPnlLabel(h) : h}</TableHead>
+                ))}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -158,12 +154,29 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
                   </TableCell>
                   <TableCell className={numeric}>{p.net_qty}</TableCell>
                   <TableCell className={numeric}>{p.avg_cost}</TableCell>
-                  <TableCell className={numeric}>{num(p.mark)}</TableCell>
+                  <TableCell className={numeric}>
+                    {(() => {
+                      const l = priceLabel(p, now);
+                      return (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="inline-flex flex-col items-end leading-tight">
+                              <span className={cn(p.mark === null && "text-sell")}>{l.text}</span>
+                              <span className={cn("text-[11px]", l.tone === "warn" ? "text-warn" : "text-muted-foreground")}>{l.sub}</span>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {p.mark === null ? `No price: ${l.sub}` : p.mark_ts ? `${l.sub} · as of ${new Date(p.mark_ts).toLocaleString()}` : l.sub}
+                          </TooltipContent>
+                        </Tooltip>
+                      );
+                    })()}
+                  </TableCell>
                   <TableCell className={numeric}>{num(p.market_value)}</TableCell>
                   <TableCell className={numeric}>{num(p.unrealized_pnl)}</TableCell>
+                  <TableCell className={numeric}>{num(p.day_pnl)}</TableCell>
                   <TableCell className={numeric}>{p.realized_pnl}</TableCell>
                   <TableCell className={numeric}>{formatFees(p.other_fees)}</TableCell>
-                  <TableCell className="num">{p.mark_ts ? new Date(p.mark_ts).toLocaleString() : "—"}</TableCell>
                   <TableCell className="text-right">
                     {(() => {
                       const o = offerFor(p);

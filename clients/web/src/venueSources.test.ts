@@ -1,0 +1,244 @@
+// Run with `npm test` (node --test; Node strips the types itself).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  changeSummary,
+  coverText,
+  initialOrder,
+  moveProduct,
+  priceLabel,
+  pricesNow,
+  rowWarnings,
+  saveBody,
+  unpricedText,
+  winner,
+} from "./venueSources.ts";
+import type { VenueProduct, VenueSources } from "./api/types.ts";
+
+const product = (over: Partial<VenueProduct>): VenueProduct => ({
+  code: "IBKR_TWS",
+  provider: "Interactive Brokers",
+  label: "IBKR (TWS)",
+  kind: "broker_relay",
+  status: "live",
+  covers: 6,
+  rank: 1,
+  enabled: true,
+  note: null,
+  ...over,
+});
+
+const venue = (over: Partial<VenueSources>): VenueSources => ({
+  venue: "XCME",
+  label: "CME",
+  listings: 6,
+  listings_held: 2,
+  exclusive: false,
+  products: [],
+  ...over,
+});
+
+const cme = venue({
+  products: [
+    product({ code: "IBKR_TWS", status: "delayed", rank: 1 }),
+    product({ code: "DATABENTO", provider: "Databento", label: "Databento GLBX", kind: "vendor", rank: 2 }),
+  ],
+});
+
+// --- moveProduct ---------------------------------------------------------
+
+test("moveProduct moves a product one place up or down", () => {
+  assert.deepEqual(moveProduct(["A", "B", "C"], "B", -1), ["B", "A", "C"]);
+  assert.deepEqual(moveProduct(["A", "B", "C"], "B", 1), ["A", "C", "B"]);
+});
+
+test("moveProduct leaves the order alone at either end or for an unknown code", () => {
+  assert.deepEqual(moveProduct(["A", "B"], "A", -1), ["A", "B"]);
+  assert.deepEqual(moveProduct(["A", "B"], "B", 1), ["A", "B"]);
+  assert.deepEqual(moveProduct(["A", "B"], "Z", 1), ["A", "B"]);
+});
+
+test("moveProduct does not change the order it was given", () => {
+  const order = ["A", "B"];
+  moveProduct(order, "B", -1);
+  assert.deepEqual(order, ["A", "B"]);
+});
+
+// --- order, winner and save body -----------------------------------------
+
+test("initialOrder is by rank, with unranked products last in server order", () => {
+  const row = venue({
+    products: [
+      product({ code: "ALPACA", rank: null, kind: "different_market", status: "different_market", covers: 0 }),
+      product({ code: "DATABENTO", rank: 2 }),
+      product({ code: "IBKR_TWS", rank: 1 }),
+      product({ code: "OKX", rank: null }),
+    ],
+  });
+  assert.deepEqual(initialOrder(row), ["IBKR_TWS", "DATABENTO", "ALPACA", "OKX"]);
+});
+
+test("winner is the first enabled live or delayed product that covers something", () => {
+  const row = venue({
+    products: [
+      product({ code: "A", status: "down", rank: 1 }),
+      product({ code: "B", enabled: false, rank: 2 }),
+      product({ code: "C", covers: 0, rank: 3 }),
+      product({ code: "D", status: "delayed", rank: 4 }),
+    ],
+  });
+  assert.equal(winner(row, initialOrder(row))?.code, "D");
+  assert.equal(winner(venue({ products: [] }), []), null);
+});
+
+test("saveBody sends every product once and the disabled ones as on the row", () => {
+  const row = venue({
+    products: [
+      product({ code: "IBKR_TWS", rank: 1 }),
+      product({ code: "DATABENTO", rank: 2, enabled: false }),
+      product({ code: "ALPACA", rank: null, kind: "different_market", status: "different_market", covers: 0 }),
+    ],
+  });
+  assert.deepEqual(saveBody(row, ["DATABENTO", "IBKR_TWS", "ALPACA"]), {
+    order: ["DATABENTO", "IBKR_TWS", "ALPACA"],
+    disabled: ["DATABENTO"],
+  });
+});
+
+// --- changeSummary -------------------------------------------------------
+
+test("changeSummary names the listings that move to a new source", () => {
+  const before = { XCME: ["IBKR_TWS", "DATABENTO"] };
+  const after = { XCME: ["DATABENTO", "IBKR_TWS"] };
+  assert.deepEqual(changeSummary(before, after, [cme]), ["CME: 6 listings move from IBKR to Databento"]);
+});
+
+test("changeSummary says when only the backup order changes", () => {
+  const row = venue({
+    products: [
+      product({ code: "IBKR_TWS", rank: 1 }),
+      product({ code: "DATABENTO", provider: "Databento", rank: 2 }),
+      product({ code: "ALPACA", provider: "Alpaca", rank: 3, status: "different_market", kind: "different_market", covers: 0 }),
+    ],
+  });
+  assert.deepEqual(
+    changeSummary({ XCME: ["IBKR_TWS", "DATABENTO", "ALPACA"] }, { XCME: ["IBKR_TWS", "ALPACA", "DATABENTO"] }, [row]),
+    ["CME: backup order changes, prices stay with IBKR"],
+  );
+});
+
+test("changeSummary is empty when nothing changed, and singular for one listing", () => {
+  const before = { XCME: ["IBKR_TWS", "DATABENTO"] };
+  assert.deepEqual(changeSummary(before, before, [cme]), []);
+  const one = venue({ ...cme, listings: 1, products: cme.products.map((p) => ({ ...p, covers: 1 })) });
+  assert.deepEqual(changeSummary(before, { XCME: ["DATABENTO", "IBKR_TWS"] }, [one]), [
+    "CME: 1 listing moves from IBKR to Databento",
+  ]);
+});
+
+// --- rowWarnings ---------------------------------------------------------
+
+const texts = (row: VenueSources) => rowWarnings(row).map((w) => w.text);
+
+test("rowWarnings: a venue priced only by its own feed", () => {
+  const binance = venue({
+    venue: "BINANCE",
+    label: "Binance",
+    exclusive: true,
+    products: [product({ code: "BINANCE", provider: "Binance", kind: "own_feed" })],
+  });
+  assert.deepEqual(texts(binance), ["exchange's own feed only"]);
+});
+
+test("rowWarnings: one usable relay has no backup", () => {
+  const row = venue({ products: [product({ code: "IBKR_TWS" }), product({ code: "DATABENTO", status: "not_set_up" })] });
+  assert.deepEqual(texts(row), ["⚠ no backup relay"]);
+});
+
+test("rowWarnings: no usable source means no price", () => {
+  assert.deepEqual(texts(venue({ products: [] })), ["● no price: set up a source"]);
+  const row = venue({
+    products: [
+      product({ code: "IBKR_TWS", status: "not_subscribed" }),
+      product({ code: "DATABENTO", covers: 0 }),
+      product({ code: "ALPACA", enabled: false }),
+    ],
+  });
+  assert.deepEqual(texts(row), ["● no price: set up a source"]);
+  const okx = venue({ exclusive: true, products: [product({ code: "OKX", kind: "own_feed", status: "off" })] });
+  assert.deepEqual(texts(okx), ["exchange's own feed only", "● no price: set up a source"]);
+});
+
+test("rowWarnings: two usable sources need no warning", () => {
+  assert.deepEqual(texts(cme), []);
+});
+
+// --- priceLabel ----------------------------------------------------------
+
+const now = new Date("2026-11-26T15:00:12Z");
+const priced = {
+  mark: 101.5,
+  mark_ts: "2026-11-26T15:00:00Z",
+  mark_step: "mid" as const,
+  mark_source: "IBKR_TWS",
+  mark_delayed: false,
+  mark_close_date: null,
+  no_price_reason: null,
+};
+
+test("priceLabel: a mid names its source and age", () => {
+  assert.deepEqual(priceLabel(priced, now), { text: "101.5", sub: "IBKR · 12 s", tone: "muted" });
+});
+
+test("priceLabel: a last trade says so", () => {
+  const l = priceLabel({ ...priced, mark_step: "last", mark_source: "BINANCE", mark_ts: "2026-11-26T14:55:12Z" }, now);
+  assert.equal(l.sub, "Binance · last · 5 min");
+});
+
+test("priceLabel: a delayed quote is flagged", () => {
+  const l = priceLabel({ ...priced, mark_delayed: true }, now);
+  assert.equal(l.sub, "IBKR · delayed · 12 s");
+  assert.equal(l.tone, "warn");
+});
+
+test("priceLabel: a close shows its session date", () => {
+  const l = priceLabel(
+    { ...priced, mark_step: "close", mark_ts: "2026-11-21T21:00:00Z", mark_close_date: "2026-11-21" },
+    now,
+  );
+  assert.equal(l.sub, "close 2026-11-21");
+});
+
+test("priceLabel: no price shows why", () => {
+  const l = priceLabel(
+    { ...priced, mark: null, mark_ts: null, mark_step: null, mark_source: null, no_price_reason: "no data source set up" },
+    now,
+  );
+  assert.deepEqual(l, { text: "no price", sub: "no data source set up", tone: "sell" });
+});
+
+// --- totals footnote -----------------------------------------------------
+
+test("unpricedText counts positions without a price, or is null", () => {
+  assert.equal(unpricedText({ positions: 42, unpriced: 3 }), "3 of 42 positions without a price");
+  assert.equal(unpricedText({ positions: 1, unpriced: 1 }), "1 of 1 position without a price");
+  assert.equal(unpricedText({ positions: 42, unpriced: 0 }), null);
+});
+
+// --- chip and details text -----------------------------------------------
+
+test("coverText: a share of the venue's listings, or all of them for its own feed", () => {
+  assert.equal(coverText(cme, cme.products[0]), "6/6");
+  assert.equal(coverText(cme, { ...cme.products[0], covers: 0 }), "covers none");
+  const own = venue({ exclusive: true, listings: 264, products: [product({ code: "BINANCE", covers: 264 })] });
+  assert.equal(coverText(own, own.products[0]), "264 listings");
+});
+
+test("pricesNow: the winner prices its listings, the rest are backups or never", () => {
+  const order = initialOrder(cme);
+  assert.equal(pricesNow(cme, order, cme.products[0]), "6 listings");
+  assert.equal(pricesNow(cme, order, cme.products[1]), "backup relay");
+  const dm = product({ code: "ALPACA", status: "different_market", kind: "different_market", covers: 0 });
+  assert.equal(pricesNow(cme, order, dm), "never (different market)");
+  assert.equal(pricesNow(cme, order, product({ code: "DATABENTO", status: "not_set_up" })), "no (not set up)");
+});

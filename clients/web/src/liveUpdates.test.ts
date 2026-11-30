@@ -6,6 +6,7 @@ import { reconnectDelayMs, staleFor, updatesUrl, WATCHDOG_MS, type UiNotice } fr
 const blotter = ["/orders", { portfolioId: "p", limit: 200 }];
 const followed = ["/orders", "o-1", "state"];
 const positions = ["/portfolios", "p", "positions"];
+const totals = ["/portfolios", "p", "totals"];
 const marks = (ids: string[]) => ["/marks", ids];
 
 test("orders notice stales blotter queries only", () => {
@@ -21,6 +22,12 @@ test("positions notice stales positions queries only", () => {
   assert.equal(stale(positions), true);
   assert.equal(stale(blotter), false);
   assert.equal(stale(marks(["1"])), false);
+});
+
+test("positions and marks notices stale portfolio totals too", () => {
+  assert.equal(staleFor({ type: "positions" })(totals), true);
+  assert.equal(staleFor({ type: "marks", instrument_ids: [3] })(totals), true);
+  assert.equal(staleFor({ type: "orders" })(totals), false);
 });
 
 test("marks notice stales intersecting marks and all positions", () => {

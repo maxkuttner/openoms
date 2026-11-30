@@ -21,11 +21,13 @@ export const WATCHDOG_MS = 40_000;
 // Query keys as the trade screens build them today:
 //   ["/orders", …]                    blotter list and the followed order
 //   ["/portfolios", id, "positions"]  positions
+//   ["/portfolios", id, "totals"]     portfolio totals (follow positions and marks)
 //   ["/marks", ids[]]                 watchlist and positions marks (ids as strings)
 //   ["/futures/roll-targets", id]     what each held future rolls into (follows positions)
 const isOrders = (key: readonly unknown[]) => key[0] === "/orders";
 const isAlerts = (key: readonly unknown[]) => key[0] === "/alerts";
-const isPositions = (key: readonly unknown[]) => key[0] === "/portfolios" && key[2] === "positions";
+const isPositions = (key: readonly unknown[]) =>
+  key[0] === "/portfolios" && (key[2] === "positions" || key[2] === "totals");
 const isRollTargets = (key: readonly unknown[]) => key[0] === "/futures/roll-targets";
 
 export function staleFor(n: UiNotice): (queryKey: readonly unknown[]) => boolean {

@@ -42,14 +42,6 @@ export interface StreamHealth {
   heartbeat_secs: number;
 }
 
-export interface FeedSummary {
-  feed_code: string;
-  instrument_class: string;
-  rank: number;
-  enabled: boolean;
-  mapped_instruments: number;
-}
-
 export interface BrokerConnection {
   code: string;
   broker_code: string;
@@ -59,9 +51,7 @@ export interface BrokerConnection {
   updated_at: string;
 }
 
-// A configured feed connection row (distinct from FeedSummary, which is the
-// ranked provider/instrument-class policy). Mirrors admin.rs's
-// FeedConnectionSummary.
+// A configured feed connection row. Mirrors admin.rs's FeedConnectionSummary.
 export interface FeedConnectionSummary {
   code: string;
   provider: string;
@@ -285,4 +275,95 @@ export interface RollRequest {
 export interface RollIds {
   parent_order_id: string;
   child_order_ids: string[];
+}
+
+// --- Data sources per venue (src/venue_sources_api.rs) ---------------------
+
+/** Can price right now: live or delayed. Everything else cannot. */
+export type SourceStatus =
+  | "live"
+  | "delayed"
+  | "down"
+  | "stopped"
+  | "off"
+  | "not_set_up"
+  | "not_subscribed"
+  | "different_market";
+
+/** One data product on one venue's row (GET /admin/venue-sources). */
+export interface VenueProduct {
+  /** BINANCE, BYBIT, OKX, COINBASE, IBKR_TWS, DATABENTO, ALPACA. */
+  code: string;
+  provider: string;
+  label: string;
+  kind: "own_feed" | "broker_relay" | "vendor" | "different_market";
+  status: SourceStatus;
+  /** Listings of the venue it can price; always 0 for different_market. */
+  covers: number;
+  /** 1 = used first; null = not in the venue's order yet. */
+  rank: number | null;
+  enabled: boolean;
+  /** Why it is not live, or "no listings it can price" when covers is 0. */
+  note: string | null;
+}
+
+/** One venue's row on the Data feeds board. */
+export interface VenueSources {
+  venue: string;
+  label: string;
+  listings: number;
+  listings_held: number;
+  /** Every covering product is the venue's own feed. */
+  exclusive: boolean;
+  products: VenueProduct[];
+}
+
+/** PUT /admin/venue-sources/{venue}: every product of the row exactly once. */
+export interface SaveVenueSources {
+  order: string[];
+  disabled?: string[];
+}
+
+/** GET /admin/venue-sources/check?symbol=… */
+export interface VenueCheck {
+  listing: {
+    instrument_id: number;
+    symbol: string;
+    name: string | null;
+    venue: string;
+    instrument_class: string | null;
+    held: boolean;
+  };
+  winner: { code: string; label: string; status: SourceStatus } | null;
+  backups: { code: string; label: string; status: SourceStatus }[];
+  skipped: { code: string; label: string; reason: string }[];
+  pricing: {
+    price: number | null;
+    step: "mid" | "last" | "close" | null;
+    source: string | null;
+    delayed: boolean;
+    no_price_reason: string | null;
+  } | null;
+}
+
+/** One currency of GET /portfolios/{id}/totals. Mark-dependent sums cover priced open positions only. */
+export interface CurrencyTotals {
+  currency: string;
+  positions: number;
+  unpriced: number;
+  realized_pnl: number;
+  unrealized_pnl: number;
+  market_value: number;
+  gross_exposure: number;
+  day_pnl: number;
+  /** Positions with no Day P&L (no price, or no previous close) left out of day_pnl. */
+  day_pnl_missing: number;
+}
+
+/** GET /portfolios/{id}/totals */
+export interface PortfolioTotals {
+  positions: number;
+  unpriced: number;
+  /** In the order currencies first appear; never summed across currencies. */
+  currencies: CurrencyTotals[];
 }

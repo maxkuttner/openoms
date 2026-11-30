@@ -1,7 +1,9 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "./client";
 import { notify } from "../components/notify";
-import type { AlertRow, FutureRoot, RollIds, RollRequest, RollTargetRow } from "./types";
+import type {
+  AlertRow, FutureRoot, PortfolioTotals, RollIds, RollRequest, RollTargetRow, SaveVenueSources, VenueCheck, VenueSources,
+} from "./types";
 
 export function useList<T>(path: string, enabled = true) {
   return useQuery<T[]>({ queryKey: [path], queryFn: () => api.get<T[]>(path), enabled });
@@ -69,5 +71,57 @@ export function useSubmitRoll(onDone?: () => void) {
     invalidate: ["/orders", "/portfolios", "/alerts", "/futures/roll-targets"],
     success: "Roll submitted",
     onDone,
+  });
+}
+
+/** Per-currency totals of one portfolio, priced by the server; follows the live `positions` and `marks` notices. */
+export function usePortfolioTotals(portfolioId: string | null, live: boolean) {
+  return useQuery<PortfolioTotals>({
+    queryKey: ["/portfolios", portfolioId, "totals"],
+    queryFn: () => api.get<PortfolioTotals>(`/portfolios/${portfolioId}/totals`),
+    enabled: portfolioId !== null,
+    refetchInterval: live ? false : 5000,
+  });
+}
+
+/** The Data feeds board: each venue and the products that can price it. Status moves with streams, so poll. */
+export function useVenueSources() {
+  return useQuery<VenueSources[]>({
+    queryKey: ["/admin/venue-sources"],
+    queryFn: () => api.get<VenueSources[]>("/admin/venue-sources"),
+    refetchInterval: 15_000,
+  });
+}
+
+/** Save the product order of several venues, one after another; refetches the board afterwards. */
+export function useSaveVenueSources(onDone?: () => void) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (saves: { venue: string; body: SaveVenueSources }[]) => {
+      for (const { venue, body } of saves) await api.put(`/admin/venue-sources/${encodeURIComponent(venue)}`, body);
+    },
+    onSuccess: () => {
+      notifyOk("Source order saved");
+      onDone?.();
+    },
+    onError: notifyError,
+    // A failed save may still have saved earlier venues.
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ["/admin/venue-sources"] });
+      qc.invalidateQueries({ queryKey: ["/admin/venue-sources/check"] });
+    },
+  });
+}
+
+/** Which source prices one listing, and why the others do not. 404 unknown, 409 on several venues. */
+export function useVenueCheck(symbol: string, venue: string | null) {
+  return useQuery<VenueCheck>({
+    queryKey: ["/admin/venue-sources/check", symbol, venue],
+    queryFn: () =>
+      api.get<VenueCheck>(
+        `/admin/venue-sources/check?symbol=${encodeURIComponent(symbol)}${venue ? `&venue=${encodeURIComponent(venue)}` : ""}`,
+      ),
+    enabled: symbol.length > 0,
+    retry: false,
   });
 }

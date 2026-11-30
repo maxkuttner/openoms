@@ -1,11 +1,11 @@
-// Pure position maths for the Positions page. Amounts are in each instrument's
-// own currency and are never converted, so every total is kept per currency.
+// The position row of GET /portfolios/{id}/positions. Amounts are in each
+// instrument's own currency; totals come from GET /portfolios/{id}/totals.
 
 import type { FeeAmount } from "./fees.ts";
 
 // Mirrors src/positions.rs Position. mark, market_value, unrealized_pnl and
-// mark_ts are None when no live mark exists for the instrument — an
-// unpriceable/expired contract, or a feed that's down — and MUST stay
+// mark_ts are None when the price ladder finds no price (no_price_reason says
+// why) — no source set up, no quote and no recent close — and MUST stay
 // nullable here. Defaulting them (in the type, or with `?? 0`) would turn an
 // honest "we don't know" into a lie that reads as a real, zero-valued P&L.
 export interface PositionRow {
@@ -21,40 +21,20 @@ export interface PositionRow {
   mark: number | null;
   market_value: number | null;
   unrealized_pnl: number | null;
+  /** As-of time; for a close, the instant the session closed. */
   mark_ts: string | null;
   other_fees: FeeAmount[];
-}
-
-export interface CurrencyTotals {
-  realized: number;
-  unrealized: number;
-  day: number;
-  marketValue: number;
-  grossExposure: number;
-}
-
-/// Quote fields Day P&L needs, keyed by instrument_id.
-export type DayMarks = Map<string, { mid?: number | null; prev_close?: number | null }>;
-
-/// Totals per currency, in first-seen order. Rows without a live mark are left
-/// out of the mark-dependent sums (not zeroed); Day P&L additionally needs a
-/// previous close. Amounts of different currencies are never added together.
-export function totalsByCurrency(rows: PositionRow[], marks: DayMarks = new Map()): Map<string, CurrencyTotals> {
-  const out = new Map<string, CurrencyTotals>();
-  for (const p of rows) {
-    let t = out.get(p.currency);
-    if (!t) {
-      t = { realized: 0, unrealized: 0, day: 0, marketValue: 0, grossExposure: 0 };
-      out.set(p.currency, t);
-    }
-    t.realized += p.realized_pnl;
-    if (p.unrealized_pnl !== null) t.unrealized += p.unrealized_pnl;
-    if (p.market_value !== null) {
-      t.marketValue += p.market_value;
-      t.grossExposure += Math.abs(p.market_value);
-    }
-    const m = marks.get(p.instrument_id);
-    if (m?.mid != null && m?.prev_close != null) t.day += p.net_qty * (m.mid - m.prev_close);
-  }
-  return out;
+  /** Which rung of the price ladder priced it; null without a price. */
+  mark_step: "mid" | "last" | "close" | null;
+  /** Product code of the source (IBKR_TWS, BINANCE, …); null without a price. */
+  mark_source: string | null;
+  mark_delayed: boolean;
+  /** YYYY-MM-DD of the close, when mark_step is "close". */
+  mark_close_date: string | null;
+  /** Why there is no price ("no data source set up", …); null when priced. */
+  no_price_reason: string | null;
+  /** Previous session's close; null when unknown or when the price is that close. */
+  prev_close: number | null;
+  /** today's quantity × (price − previous close) × contract size; null, never 0, when unknown. */
+  day_pnl: number | null;
 }

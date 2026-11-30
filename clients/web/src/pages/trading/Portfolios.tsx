@@ -14,6 +14,9 @@ import { fmtLocal } from "../../tradeTimes";
 import { exposureShares, pickDefaultPortfolio, samplePnl } from "../../portfolioView";
 import { PortfolioPicker } from "../../components/PortfolioPicker";
 import { PositionsPage } from "./Positions";
+import { usePortfolioTotals } from "../../api/hooks";
+import { useLive } from "../../api/liveUpdates";
+import { unpricedText } from "../../venueSources";
 
 const RECENT = 10;
 const pnlConfig = { pnl: { label: "P&L", color: "var(--primary)" } } satisfies ChartConfig;
@@ -25,6 +28,9 @@ function Exposure({ portfolioId }: { portfolioId: string }) {
     queryFn: () => api.get<PositionRow[]>(`/portfolios/${portfolioId}/positions`),
   });
   const shares = exposureShares(positions.data ?? [], 5);
+  // Same query key as the positions totals, so this is one request too.
+  const totals = usePortfolioTotals(portfolioId, useLive()).data;
+  const unpriced = totals ? unpricedText(totals) : null;
   return (
     <Section title="Exposure by instrument">
       {shares.length === 0 ? (
@@ -39,6 +45,7 @@ function Exposure({ portfolioId }: { portfolioId: string }) {
           ))}
         </ul>
       )}
+      {unpriced && <p className="mt-3 text-xs text-muted-foreground">{unpriced}; not in these shares.</p>}
     </Section>
   );
 }
