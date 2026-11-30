@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.23.0 (2026-11-30)
+
+### Feat
+
+- **market-data**: list Databento's datasets on their venue rows
+
 ## v0.22.0 (2026-11-30)
 
 ### Feat
