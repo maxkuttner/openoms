@@ -74,7 +74,7 @@ pub async fn seed(pool: &PgPool, venues: &[String]) -> Result<u64, sqlx::Error> 
     let registry = products();
     let mut inserted = 0;
     for venue in venues {
-        let mut missing: Vec<_> = registry.iter().filter(|p| (p.covers)(venue)).collect();
+        let mut missing: Vec<_> = registry.iter().filter(|p| p.covers.venue(venue)).collect();
         // Stable: registry order breaks ties within a kind. Enum order is the default order.
         missing.sort_by_key(|p| match p.kind {
             ProductKind::OwnFeed => 0,
@@ -118,7 +118,7 @@ pub async fn seed_new_venues(pool: &PgPool, policy: &crate::mark_router::PolicyH
     let registry = products();
     let new: Vec<String> = venues
         .into_iter()
-        .filter(|v| current.order(v).is_empty() && registry.iter().any(|p| (p.covers)(v)))
+        .filter(|v| current.order(v).is_empty() && registry.iter().any(|p| p.covers.venue(v)))
         .collect();
     if new.is_empty() {
         return Ok(0);
@@ -163,9 +163,21 @@ mod tests {
         let pool = isolated_pool().await;
         clear(&pool).await;
         let n = seed(&pool, &["XNAS".into(), "OPRA".into(), "BINANCE".into()]).await.unwrap();
-        assert_eq!(n, 4);
+        assert_eq!(n, 8);
         let p = VenuePolicy::load(&pool).await.unwrap();
-        assert_eq!(p.order("XNAS"), vec![("IBKR_TWS".to_string(), true), ("ALPACA".to_string(), false)]);
+        // broker relay, vendors, then different markets (disabled)
+        let t = |c: &str, on: bool| (c.to_string(), on);
+        assert_eq!(
+            p.order("XNAS"),
+            vec![
+                t("IBKR_TWS", true),
+                t("DATABENTO_EQUS_MINI", true),
+                t("DATABENTO_EQUS_SUMMARY", true),
+                t("ALPACA", false),
+                t("DATABENTO_XNAS_ITCH", false),
+                t("DATABENTO_XNAS_BASIC", false),
+            ]
+        );
         assert_eq!(p.order("OPRA"), vec![("DATABENTO".to_string(), true)]);
         assert_eq!(p.order("BINANCE"), vec![("BINANCE".to_string(), true)]);
         assert_eq!(seed(&pool, &["XNAS".into()]).await.unwrap(), 0, "idempotent");
@@ -207,9 +219,10 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(seed(&pool, &["XNAS".into()]).await.unwrap(), 0);
+        // only the products without a row (the Databento datasets) are added, after them
+        assert_eq!(seed(&pool, &["XNAS".into()]).await.unwrap(), 4);
         let p = VenuePolicy::load(&pool).await.unwrap();
-        assert_eq!(p.order("XNAS"), vec![("ALPACA".to_string(), true), ("IBKR_TWS".to_string(), false)]);
+        assert_eq!(p.order("XNAS")[..2], [("ALPACA".to_string(), true), ("IBKR_TWS".to_string(), false)]);
     }
 
     #[tokio::test]

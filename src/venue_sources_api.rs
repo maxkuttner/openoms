@@ -243,7 +243,7 @@ pub(crate) fn status_of(i: &StatusInputs, p: Option<&Product>) -> (SourceStatus,
         return (SourceStatus::DifferentMarket, Some("Prices a different market than this venue: never used for its marks or closes.".into()));
     }
     if !i.quotes {
-        return (SourceStatus::NotSetUp, Some("No quote feed for this product in this build.".into()));
+        return (SourceStatus::NotSetUp, Some("Listed only: this OMS version has no feed for this product yet.".into()));
     }
     let Some((state, reason)) = i.stream else {
         if i.public {
@@ -331,7 +331,7 @@ struct ListingFacts<'a> {
 /// the listing (IBKR: a known conId; a feed with symbology: its candidates, and
 /// the symbol when one is given).
 fn product_covers(p: &Product, l: &ListingFacts) -> bool {
-    if !(p.covers)(l.venue) {
+    if !p.covers.venue(l.venue) {
         return false;
     }
     if p.code == IBKR_TWS {
@@ -436,7 +436,7 @@ fn venue_products(policy: &VenuePolicy, venue: &str) -> Vec<(Product, bool, bool
             out.push((p.clone(), enabled, true));
         }
     }
-    for p in registry.iter().filter(|p| (p.covers)(venue) && !seen.contains(p.code)) {
+    for p in registry.iter().filter(|p| p.covers.venue(venue) && !seen.contains(p.code)) {
         out.push((p.clone(), false, false));
     }
     out
@@ -535,7 +535,7 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                     }
                 })
                 .collect();
-            let covering: Vec<&(Product, bool, bool)> = listed.iter().filter(|(p, _, _)| (p.covers)(venue)).collect();
+            let covering: Vec<&(Product, bool, bool)> = listed.iter().filter(|(p, _, _)| p.covers.venue(venue)).collect();
             VenueSources {
                 venue: venue.to_string(),
                 label: labels.get(venue).cloned().unwrap_or_else(|| venue.to_string()),
@@ -562,7 +562,7 @@ fn unprocessable(message: String) -> AdminError {
 /// products of `order`.
 pub(crate) fn validate(venue: &str, body: &SaveVenueSources) -> Result<Vec<(String, bool)>, AdminError> {
     let registry = products();
-    let covering: Vec<&str> = registry.iter().filter(|p| (p.covers)(venue)).map(|p| p.code).collect();
+    let covering: Vec<&str> = registry.iter().filter(|p| p.covers.venue(venue)).map(|p| p.code).collect();
     if covering.is_empty() {
         return Err(AdminError::new(StatusCode::NOT_FOUND, format!("no data product covers venue {venue}")));
     }
@@ -964,6 +964,14 @@ mod tests {
 
     // ── saving ────────────────────────────────────────────────────────────
 
+    /// The Databento datasets on the XNAS row (listed only), in registry order.
+    const XNAS_DATABENTO: [&str; 4] = ["DATABENTO_EQUS_MINI", "DATABENTO_EQUS_SUMMARY", "DATABENTO_XNAS_ITCH", "DATABENTO_XNAS_BASIC"];
+
+    /// A full XNAS order: `first`, then the Databento datasets.
+    fn xnas(first: &[&'static str]) -> Vec<&'static str> {
+        first.iter().copied().chain(XNAS_DATABENTO).collect()
+    }
+
     fn body(order: &[&str], disabled: &[&str]) -> SaveVenueSources {
         SaveVenueSources { order: order.iter().map(|s| s.to_string()).collect(), disabled: disabled.iter().map(|s| s.to_string()).collect() }
     }
@@ -985,12 +993,12 @@ mod tests {
         assert!(m.contains("ALPACA") && m.contains("missing"), "{m}");
         let (_, m) = refused("XNAS", body(&["IBKR_TWS", "ALPACA", "IBKR_TWS"], &[]));
         assert!(m.contains("twice"), "{m}");
-        let (_, m) = refused("XNAS", body(&["IBKR_TWS", "ALPACA"], &["OKX"]));
+        let (_, m) = refused("XNAS", body(&xnas(&["IBKR_TWS", "ALPACA"]), &["OKX"]));
         assert!(m.contains("OKX"), "{m}");
         assert_eq!(refused("NOWHERE", body(&[], &[])).0, StatusCode::NOT_FOUND);
         assert_eq!(
-            validate("XNAS", &body(&["ALPACA", "IBKR_TWS"], &["ALPACA"])).unwrap(),
-            vec![("ALPACA".to_string(), false), ("IBKR_TWS".to_string(), true)]
+            validate("XNAS", &body(&xnas(&["ALPACA", "IBKR_TWS"]), &["ALPACA"])).unwrap()[..2],
+            [("ALPACA".to_string(), false), ("IBKR_TWS".to_string(), true)]
         );
 
         // The handler refuses before it touches the store.
@@ -1065,7 +1073,10 @@ mod tests {
         let xnas = row(&rows, "XNAS");
         assert_eq!((xnas.label.as_str(), xnas.listings, xnas.listings_held, xnas.exclusive), ("Nasdaq", 3, 1, false));
         let codes: Vec<&str> = xnas.products.iter().map(|p| p.code.as_str()).collect();
-        assert_eq!(codes, ["ALPACA", "IBKR_TWS"], "policy order, not registry order");
+        assert_eq!(codes[..2], ["ALPACA", "IBKR_TWS"], "policy order, not registry order");
+        assert_eq!(codes[2..], XNAS_DATABENTO, "products without a row follow, listed only");
+        let equs = product(xnas, "DATABENTO_EQUS_MINI");
+        assert_eq!((equs.status, equs.label.as_str()), (SourceStatus::NotSetUp, "Databento EQUS.MINI"));
         let alpaca = product(xnas, "ALPACA");
         assert_eq!((alpaca.status, alpaca.rank, alpaca.enabled, alpaca.covers), (SourceStatus::DifferentMarket, None, false, 0), "never prices anything");
         assert_eq!(alpaca.kind, SourceKind::DifferentMarket);
@@ -1076,7 +1087,7 @@ mod tests {
         // No rows yet: covering products in registry order, not ranking.
         let xnys = row(&rows, "XNYS");
         let codes: Vec<(&str, Option<u32>, bool)> = xnys.products.iter().map(|p| (p.code.as_str(), p.rank, p.enabled)).collect();
-        assert_eq!(codes, [("IBKR_TWS", None, false), ("ALPACA", None, false)]);
+        assert_eq!(codes[..2], [("IBKR_TWS", None, false), ("ALPACA", None, false)]);
         let ibkr_xnys = product(xnys, IBKR_TWS);
         assert_eq!(ibkr_xnys.covers, 0, "DUP on XNYS has no conId");
         assert!(ibkr_xnys.note.as_deref().unwrap().starts_with("no listings it can price"), "{:?}", ibkr_xnys.note);
@@ -1104,18 +1115,18 @@ mod tests {
         st.venue_policy().reload(&pool).await.unwrap();
         let changes = st.venue_policy().subscribe();
 
-        let saved = save_venue_sources(State(st.clone()), Path("XNAS".into()), Json(body(&["IBKR_TWS", "ALPACA"], &["ALPACA"])))
+        let saved = save_venue_sources(State(st.clone()), Path("XNAS".into()), Json(body(&xnas(&["IBKR_TWS", "ALPACA"]), &["ALPACA"])))
             .await
             .unwrap();
         assert_eq!(saved, StatusCode::NO_CONTENT);
         assert!(changes.has_changed().unwrap(), "the router is signalled");
         let policy = st.venue_policy().current();
-        assert_eq!(policy.order("XNAS"), vec![("IBKR_TWS".to_string(), true), ("ALPACA".to_string(), false)]);
+        assert_eq!(policy.order("XNAS")[..2], [("IBKR_TWS".to_string(), true), ("ALPACA".to_string(), false)]);
         assert_eq!(policy.rank("XNAS", IBKR_TWS), Some(0));
         assert_eq!(policy.order("BINANCE"), vec![("BINANCE".to_string(), true)], "other venues untouched");
 
         // Disabling the only XNAS source leaves it unranked.
-        save_venue_sources(State(st.clone()), Path("XNAS".into()), Json(body(&["IBKR_TWS", "ALPACA"], &["IBKR_TWS", "ALPACA"])))
+        save_venue_sources(State(st.clone()), Path("XNAS".into()), Json(body(&xnas(&["IBKR_TWS", "ALPACA"]), &xnas(&["IBKR_TWS", "ALPACA"]))))
             .await
             .unwrap();
         assert_eq!(st.venue_policy().current().rank("XNAS", IBKR_TWS), None);
@@ -1133,7 +1144,7 @@ mod tests {
         let st = state(pool.clone());
         let save = |order: &'static [&'static str]| {
             let st = st.clone();
-            tokio::spawn(async move { save_venue_sources(State(st), Path("XNAS".into()), Json(body(order, &[]))).await })
+            tokio::spawn(async move { save_venue_sources(State(st), Path("XNAS".into()), Json(body(&xnas(order), &[]))).await })
         };
         for _ in 0..10 {
             let (a, b) = (save(&["IBKR_TWS", "ALPACA"]), save(&["ALPACA", "IBKR_TWS"]));
@@ -1142,7 +1153,7 @@ mod tests {
             let rows: Vec<(String, i32)> = sqlx::query_as("SELECT product, rank FROM venue_source WHERE venue = 'XNAS' ORDER BY rank")
                 .fetch_all(&pool).await.unwrap();
             let order: Vec<&str> = rows.iter().map(|(p, _)| p.as_str()).collect();
-            assert!(order == ["IBKR_TWS", "ALPACA"] || order == ["ALPACA", "IBKR_TWS"], "{rows:?}");
+            assert!(order == xnas(&["IBKR_TWS", "ALPACA"]) || order == xnas(&["ALPACA", "IBKR_TWS"]), "{rows:?}");
             let policy = st.venue_policy().current();
             let loaded: Vec<String> = policy.order("XNAS").into_iter().map(|(p, _)| p).collect();
             assert_eq!(loaded, order, "the router holds the last write");
@@ -1166,7 +1177,8 @@ mod tests {
         assert_eq!((aapl.listing.instrument_id, aapl.listing.venue.as_str(), aapl.listing.held), (f.aapl, "XNAS", true));
         assert_eq!(aapl.winner.unwrap().code, IBKR_TWS);
         assert!(aapl.backups.is_empty());
-        assert_eq!(aapl.skipped, vec![SkippedProduct { code: "ALPACA".into(), label: "Alpaca".into(), reason: "prices a different market".into() }]);
+        assert_eq!(aapl.skipped[0], SkippedProduct { code: "ALPACA".into(), label: "Alpaca".into(), reason: "prices a different market".into() });
+        assert!(aapl.skipped[1..].iter().all(|s| s.code.starts_with("DATABENTO_")), "{:?}", aapl.skipped);
 
         let Json(msft) = check("MSFT", Some("XNAS")).await.unwrap();
         assert!(msft.winner.is_none());

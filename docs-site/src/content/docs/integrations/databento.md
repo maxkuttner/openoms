@@ -19,6 +19,22 @@ Databento is one data product for the OPRA venue; its order against others is se
 Data feeds board (see [Market data](/concepts/market-data/)). For options, its official
 close is the last trade of the day (`ohlcv-1d`).
 
+## Other Databento datasets
+
+Databento sells one dataset per venue. The Data feeds board lists each one on the venue
+rows it covers, so you can see what is available, but only OPRA is streamed today; the
+others show **not set up** ("Listed only").
+
+| Venue rows | Dataset | On the board |
+|---|---|---|
+| XCME, XCBT, XNYM, XCEC (CME Group) | `GLBX.MDP3` | the venue's data |
+| XEUR (Eurex) | `XEUR.EOBI` | the venue's data |
+| XEEE (EEX) | `XEEE.EOBI` | the venue's data |
+| IFEU, IFLL, IFUS, NDEX (ICE) | `IFEU.IMPACT`, `IFLL.IMPACT`, `IFUS.IMPACT`, `NDEX.IMPACT` | the venue's data |
+| XCBF (Cboe futures) | `XCBF.PITCH` | the venue's data |
+| US stocks (XNAS, XNYS, ARCX, XASE, BATS, IEXG) | `EQUS.MINI`, `EQUS.SUMMARY` | consolidated across US exchanges |
+| One US exchange each (XNAS, XNYS, ARCX, Cboe, IEX, MEMX, …) | `XNAS.ITCH`, `XNAS.BASIC`, `XNYS.PILLAR`, `ARCX.PILLAR`, `BATS.PITCH`, … | **different market**: one exchange's book, never used for a US listing's price |
+
 ## Credentials
 
 One API key. Enter it in the Admin Panel under **Connectivity → Data feeds → databento-opra →

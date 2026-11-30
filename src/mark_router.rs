@@ -263,7 +263,7 @@ async fn ensure_seeded<S, SF, L, LF>(
     LF: Future<Output = Result<VenuePolicy, sqlx::Error>>,
 {
     if !policy.current().order(venue).is_empty()
-        || !products().iter().any(|p| (p.covers)(venue))
+        || !products().iter().any(|p| p.covers.venue(venue))
         || !book.due(venue, now)
     {
         return;
