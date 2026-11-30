@@ -4,11 +4,9 @@
 //! signing. Like the Binance feed this is production data used to mark positions
 //! held on a paper venue: a real price is the only useful one.
 //!
-//! Bybit exists here as a *second* source for the same crypto instruments, so a
-//! Binance outage does not leave positions unmarked. It is ranked below Binance
-//! (see `provider_feed_policy`) because we trade on Binance — its book is the one
-//! our fills actually print against. Bybit's price for the same pair is a close
-//! proxy (arbitrage holds them within a few bps), not the same book.
+//! A listing on the BYBIT venue is priced from this feed (the venue's product, see
+//! `venue_source`); Binance's book is never used for it, and this feed never marks a
+//! Binance listing.
 
 use std::collections::HashMap;
 

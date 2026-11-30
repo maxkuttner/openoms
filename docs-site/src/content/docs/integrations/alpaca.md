@@ -79,9 +79,11 @@ An admin grants a portfolio the Alpaca connection under **Portfolios → Venues*
 
 ## Limits
 
-- **No live equity prices.** The OMS has no equity price feed, so equity and ETF
-  positions are not marked to market. Option positions can be marked through
-  [Databento OPRA](/integrations/databento/).
+- **No Alpaca prices.** Alpaca's IEX feed is a different market from the exchange you
+  trade on, so the OMS never uses it for a mark. Equity, ETF and option positions are
+  priced from another product for their venue, such as
+  [IBKR](/integrations/interactive-brokers/) or [Databento OPRA](/integrations/databento/).
+  See [Market data](/concepts/market-data/).
 - A handful of Alpaca assets on exchanges the OMS has no venue code for (for example
   `TXSE`) are skipped during sync, with a warning naming them.
 - Market orders outside US market hours wait at Alpaca for the open (`day`) — they show

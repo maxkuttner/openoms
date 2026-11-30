@@ -3,7 +3,7 @@ flowchart TB
     direction LR
     LF["Live feeds<br/>Databento · Binance · Bybit"]:::feed
     QF["subscribe held<br/>via FeedSymbology"]:::feed
-    MR["mark_router<br/>ranked by provider_feed_policy"]:::feed
+    MR["mark_router<br/>per-venue products, by priority"]:::feed
     MS[("MarkStore")]:::feed
     PL["positions · M2M P/L"]:::core
     LF --> QF --> MR --> MS --> PL

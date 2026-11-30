@@ -98,8 +98,8 @@ knows the other exists.
 Foreign keys are shown. `broker_instrument` references the master
 `instrument`. There is no feed table: the pricing mapping is derived in code.
 Two links are soft, by code rather than foreign key: `broker_code` →
-`broker_connection`, and `feed_code`, which is ranked for failover in
-`provider_feed_policy`.
+`broker_connection`, and the venue's data products, ordered per venue in
+`venue_source` (see [Market data](/concepts/market-data/)).
 
 <Mermaid name="er" code={er} caption="Tables and foreign keys, with instrument at the centre." />
 

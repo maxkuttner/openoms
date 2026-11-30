@@ -25,7 +25,7 @@
 --
 -- The equity/option venues are the MICs alpaca_exchange_to_mic() can emit
 -- (src/adapters/alpaca.rs), plus OPRA for the listed options themselves. All US,
--- all 16:00 ET.
+-- all 09:30-16:00 ET. close_time also schedules the official-close fetch (~15 min after).
 --
 -- Run as oms (owner of public), matching seed_currencies.sql. Depends on
 -- venue being seeded first — a missing venue silently seeds no calendar, which

@@ -15,6 +15,10 @@ positions are marked to market and show unrealized P&L. It is a **price source o
 
 You need a Databento account with live OPRA access, which is a paid subscription.
 
+Databento is one data product for the OPRA venue; its order against others is set on the
+Data feeds board (see [Market data](/concepts/market-data/)). For options, its official
+close is the last trade of the day (`ohlcv-1d`).
+
 ## Credentials
 
 One API key. Enter it in the Admin Panel under **Connectivity → Data feeds → databento-opra →

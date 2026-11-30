@@ -63,8 +63,8 @@ portfolio the `bybit-paper` (or `bybit-live`) connection under **Portfolios → 
 ## Prices
 
 The OMS subscribes to Bybit's public spot top-of-book (no account, no key) and uses it to
-mark Bybit positions. For pairs held on Binance it is a backup, used when Binance's feed
-is down.
+mark Bybit positions. A Bybit listing is priced from Bybit's feed only; Binance prices
+are never used for it.
 
 ## Limits
 

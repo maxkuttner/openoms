@@ -131,8 +131,17 @@ as untradeable.
 
 ### Prices
 
-Prices are delayed (IBKR market data type 3). A subscription for real-time data is not
-used.
+The TWS connection streams live quotes for the listings you hold, within IBKR's limits.
+It is one data product among those a venue can have; see
+[Market data](/concepts/market-data/).
+
+- **Line limit.** The OMS opens up to 90 market-data lines. Listings beyond that have no
+  quote and show "IBKR line limit".
+- **Delayed data.** Without a market-data subscription for a venue, IBKR sends delayed
+  data. The OMS uses it and labels it delayed.
+- **Refused lines.** When IBKR refuses a line, the board shows IBKR's own reason.
+- **Pacing.** TWS messages are paced at 40 per second. Rebuilding the lines can delay an
+  order send by up to about 2 seconds. Cancels are never delayed.
 
 ### Futures
 
@@ -164,7 +173,7 @@ never automatic; you start it.
 
 Limits:
 
-- Market data is IBKR's delayed feed; live CME data needs an IBKR subscription.
+- Live CME data needs an IBKR subscription; without one the data is delayed.
 - The [FIX session](#fix-session-experimental) refuses futures.
 - When IBKR gives no last-trade time, the expiry instant is approximated from the
   venue's calendar.
