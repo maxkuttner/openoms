@@ -130,6 +130,9 @@ pub struct VenueProduct {
     /// a different market, or no policy row yet).
     pub rank: Option<u32>,
     pub enabled: bool,
+    /// This OMS version has a quote or close source for it. False: listed
+    /// only (e.g. a Databento dataset with no feed yet); it cannot be used.
+    pub available: bool,
     /// Why the status is what it is, or what to do about it.
     pub note: Option<String>,
 }
@@ -531,6 +534,7 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                         covers,
                         rank,
                         enabled: *enabled,
+                        available: p.quotes || p.closes,
                         note,
                     }
                 })

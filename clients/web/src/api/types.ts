@@ -303,6 +303,8 @@ export interface VenueProduct {
   /** 1 = used first; null = not in the venue's order yet. */
   rank: number | null;
   enabled: boolean;
+  /** This OMS version has a source for it; false = listed only, cannot be used. */
+  available: boolean;
   /** Why it is not live, or "no listings it can price" when covers is 0. */
   note: string | null;
 }

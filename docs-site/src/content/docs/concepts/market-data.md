@@ -95,8 +95,9 @@ Totals show "—", never 0.00, when no open position has Day P&L.
 
 ## The Data feeds board
 
-**Admin → Connectivity → Data feeds** has one row per venue, with its products as chips
-in priority order. A chip shows one status:
+**Admin → Connectivity → Data feeds** has one row per venue. The row shows the sources the
+venue uses, as chips in priority order; the first that works prices the venue. A chip shows
+one status:
 
 | Status | Meaning |
 | --- | --- |
@@ -109,11 +110,15 @@ in priority order. A chip shows one status:
 | not subscribed | The provider refused the data (no subscription) |
 | different market | Not the venue's own market; never used |
 
-A product you turned off for this venue is drawn dimmed and its chip reads **disabled**
-instead of its status. Turn it back on to see its status again.
+- **Reorder:** drag a chip by its handle (or focus the handle and use the arrow keys).
+- **Remove:** **×** takes a source off the venue; it goes back to the picker.
+- **Add:** **+ Add source** lists the venue's other sources in three groups: **Ready** (can
+  be added; new ones are marked), **Listed only** (no feed for it in this OMS version yet,
+  such as most Databento datasets) and **Different market** (never used for prices). Only
+  Ready sources can be added.
 
-You can reorder the chips, and turn a product on or off. A change shows a preview of what
-it does to your listings, and takes effect when you press **Save**. **Check an
+A change shows a preview of what it does to your listings, and takes effect when you press
+**Save**. **Check an
 instrument** shows which product prices a listing right now, and why.
 
 Credentials for a product are entered in its own panel; see the

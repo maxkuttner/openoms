@@ -2,6 +2,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  addSource,
+  inUse,
+  removeSource,
+  reorderSource,
+  spareGroups,
   changeSummary,
   coverText,
   initialOrder,
@@ -29,6 +34,7 @@ const product = (over: Partial<VenueProduct>): VenueProduct => ({
   covers: 6,
   rank: 1,
   enabled: true,
+  available: true,
   note: null,
   ...over,
 });
@@ -323,4 +329,45 @@ test("pricesNow: the winner prices its listings, the rest are backups or never",
   const dm = product({ code: "ALPACA", status: "different_market", kind: "different_market", covers: 0 });
   assert.equal(pricesNow(cme, order, dm), "never (different market)");
   assert.equal(pricesNow(cme, order, product({ code: "DATABENTO", status: "not_set_up" })), "no (not set up)");
+});
+
+// --- in use and the picker ----------------------------------------------
+
+const xnas = venue({
+  venue: "XNAS",
+  products: [
+    product({ code: "IBKR_TWS", rank: 1 }),
+    product({ code: "ALPACA", kind: "different_market", status: "different_market", rank: null, enabled: false, covers: 0 }),
+    product({ code: "DATABENTO_EQUS_MINI", kind: "vendor", status: "not_set_up", rank: 2, available: false }),
+    product({ code: "ALPACA_SIP", kind: "broker_relay", status: "not_set_up", rank: null, enabled: false }),
+  ],
+});
+
+test("a listed-only source is never in use, even when stored on", () => {
+  const e = savedState(xnas);
+  assert.deepEqual(inUse(e), ["IBKR_TWS"]);
+  const g = spareGroups(xnas, e);
+  assert.deepEqual(g.ready.map((p) => p.code), ["ALPACA_SIP"]);
+  assert.deepEqual(g.listed.map((p) => p.code), ["DATABENTO_EQUS_MINI"]);
+  assert.deepEqual(g.other.map((p) => p.code), ["ALPACA"]);
+});
+
+test("adding puts a source last in use; removing turns it off and returns it to the picker", () => {
+  const added = addSource(savedState(xnas), "ALPACA_SIP");
+  assert.deepEqual(inUse(added), ["IBKR_TWS", "ALPACA_SIP"]);
+  assert.ok(!added.disabled.includes("ALPACA_SIP"));
+  assert.deepEqual(added.order.slice(0, 2), ["IBKR_TWS", "ALPACA_SIP"]);
+  assert.equal(added.order.length, 4, "every product stays in the order");
+
+  const removed = removeSource(added, "IBKR_TWS");
+  assert.deepEqual(inUse(removed), ["ALPACA_SIP"]);
+  assert.ok(removed.disabled.includes("IBKR_TWS"));
+  assert.deepEqual(spareGroups(xnas, removed).ready.map((p) => p.code), ["IBKR_TWS"]);
+});
+
+test("dragging reorders only the sources in use", () => {
+  const e = addSource(savedState(xnas), "ALPACA_SIP");
+  const r = reorderSource(e, 1, 0);
+  assert.deepEqual(inUse(r), ["ALPACA_SIP", "IBKR_TWS"]);
+  assert.deepEqual(reorderSource(e, 0, 5), e, "out of range is a no-op");
 });

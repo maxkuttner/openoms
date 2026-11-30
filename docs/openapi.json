@@ -7221,9 +7221,14 @@
           "kind",
           "status",
           "covers",
-          "enabled"
+          "enabled",
+          "available"
         ],
         "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "This OMS version has a quote or close source for it. False: listed\nonly (e.g. a Databento dataset with no feed yet); it cannot be used."
+          },
           "code": {
             "type": "string"
           },

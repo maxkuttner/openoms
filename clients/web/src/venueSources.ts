@@ -74,9 +74,55 @@ export interface RowEdit {
   disabled: string[];
 }
 
-/** The row as saved. */
+/** Can be put in use: a source exists for it and it prices this market. */
+export function addable(p: VenueProduct): boolean {
+  return p.available !== false && p.status !== "different_market";
+}
+
+/** The row as saved. A product that cannot be used counts as off, whatever its stored flag. */
 export function savedState(row: VenueSources): RowEdit {
-  return { order: initialOrder(row), disabled: row.products.filter((p) => !p.enabled).map((p) => p.code) };
+  return { order: initialOrder(row), disabled: row.products.filter((p) => !p.enabled || !addable(p)).map((p) => p.code) };
+}
+
+/** The sources a venue uses, best first: its order without the ones turned off. */
+export function inUse(e: RowEdit): string[] {
+  return e.order.filter((c) => !e.disabled.includes(c));
+}
+
+/** In-use first (in `used` order), then everything else in its current order. */
+function withUsed(e: RowEdit, used: string[]): RowEdit {
+  return { order: [...used, ...e.order.filter((c) => !used.includes(c))], disabled: e.disabled.filter((c) => !used.includes(c)).concat(e.order.filter((c) => !used.includes(c) && !e.disabled.includes(c))) };
+}
+
+/** Put `code` in use, last. */
+export function addSource(e: RowEdit, code: string): RowEdit {
+  return withUsed(e, [...inUse(e).filter((c) => c !== code), code]);
+}
+
+/** Take `code` out of use: it is turned off and goes back to the picker. */
+export function removeSource(e: RowEdit, code: string): RowEdit {
+  return withUsed(e, inUse(e).filter((c) => c !== code));
+}
+
+/** Move the in-use source at `from` to `to` (drag and drop). */
+export function reorderSource(e: RowEdit, from: number, to: number): RowEdit {
+  const used = inUse(e);
+  if (from < 0 || from >= used.length || to < 0 || to >= used.length) return e;
+  const next = used.slice();
+  const [m] = next.splice(from, 1);
+  next.splice(to, 0, m);
+  return withUsed(e, next);
+}
+
+/** The picker's groups for a venue: what can be added now, what is listed only, and different markets. */
+export function spareGroups(row: VenueSources, e: RowEdit): { ready: VenueProduct[]; listed: VenueProduct[]; other: VenueProduct[] } {
+  const used = inUse(e);
+  const spare = row.products.filter((p) => !used.includes(p.code));
+  return {
+    ready: spare.filter(addable),
+    listed: spare.filter((p) => p.available === false && p.status !== "different_market"),
+    other: spare.filter((p) => p.status === "different_market"),
+  };
 }
 
 /** `disabled` with `code` turned on (removed) or off (added). */

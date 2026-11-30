@@ -68,7 +68,8 @@ impl VenuePolicy {
 }
 
 /// Inserts, per venue, the covering products that have no row yet (default
-/// order: own feed, broker relay, vendor, different market last and disabled).
+/// order: own feed, broker relay, vendor, different market last and disabled;
+/// a product with no quote or close source yet is disabled too).
 /// Existing rows are never touched. Returns the rows inserted.
 pub async fn seed(pool: &PgPool, venues: &[String]) -> Result<u64, sqlx::Error> {
     let registry = products();
@@ -93,7 +94,8 @@ pub async fn seed(pool: &PgPool, venues: &[String]) -> Result<u64, sqlx::Error> 
             .bind(venue)
             .bind(p.code)
             .bind(next)
-            .bind(p.kind != ProductKind::DifferentMarket)
+            // a different market, or a product with no source built yet, starts off
+            .bind(p.kind != ProductKind::DifferentMarket && (p.quotes || p.closes))
             .execute(pool)
             .await?;
             if r.rows_affected() > 0 {
@@ -171,8 +173,8 @@ mod tests {
             p.order("XNAS"),
             vec![
                 t("IBKR_TWS", true),
-                t("DATABENTO_EQUS_MINI", true),
-                t("DATABENTO_EQUS_SUMMARY", true),
+                t("DATABENTO_EQUS_MINI", false),
+                t("DATABENTO_EQUS_SUMMARY", false),
                 t("ALPACA", false),
                 t("DATABENTO_XNAS_ITCH", false),
                 t("DATABENTO_XNAS_BASIC", false),

@@ -1,7 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, Info, Power } from "lucide-react";
+import { GripVertical, Info, Plus, X } from "lucide-react";
+import {
+  closestCenter,
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from "@dnd-kit/core";
+import { rectSortingStrategy, SortableContext, sortableKeyboardCoordinates, useSortable } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { Button } from "@/components/ui/button";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -15,18 +28,22 @@ import { StreamHealthStrip } from "../../components/StreamHealthStrip";
 import { CredentialsPanel } from "../../components/CredentialsPanel";
 import type { FeedConnectionSummary, SourceStatus, VenueProduct, VenueSources } from "../../api/types";
 import {
+  addable,
+  addSource,
   changeSummary,
   coverText,
   dimmed,
+  inUse,
   isNew,
-  moveProduct,
   pricesNow,
+  removeSource,
+  reorderSource,
   rowWarnings,
   saveBody,
   savedState,
+  spareGroups,
   sourceName,
   STATUS_TEXT,
-  toggleProduct,
   winner,
   withDisabled,
   type Edits,
@@ -59,26 +76,41 @@ function editOf(row: VenueSources, edits: Edits): RowEdit {
   return savedState(row);
 }
 
-const statusOf = (p: VenueProduct) => (p.enabled ? STATUS_TEXT[p.status] : "disabled");
+const statusOf = (p: VenueProduct) => (p.available === false ? "listed only" : p.enabled ? STATUS_TEXT[p.status] : "not in use");
 
-function Chip({ row, p, rank, active, selected, first, last, onPick, onMove, onToggle }: {
-  row: VenueSources; p: VenueProduct; rank: number; active: boolean; selected: boolean; first: boolean; last: boolean;
-  onPick: () => void; onMove: (dir: -1 | 1) => void; onToggle: () => void;
+function Chip({ row, p, rank, active, selected, onPick, onRemove }: {
+  row: VenueSources; p: VenueProduct; rank: number; active: boolean; selected: boolean;
+  onPick: () => void; onRemove: () => void;
 }) {
   const name = sourceName(p.code, p.provider);
   const stopped = p.status === "stopped";
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id: p.code });
   return (
     <div
+      ref={setNodeRef}
+      role="listitem"
+      style={{ transform: CSS.Transform.toString(transform), transition }}
       className={cn(
-        "flex min-h-[52px] items-center gap-2 rounded-md border bg-background px-2 py-1.5",
+        "flex min-h-[48px] items-center gap-1.5 rounded-md border bg-background py-1 pl-1 pr-0.5",
         dimmed(p) && "border-dashed opacity-75",
         stopped && "border-sell/60",
         selected && "border-primary",
+        isDragging && "z-10 opacity-60 shadow-md",
       )}
     >
+      <button
+        type="button"
+        ref={setActivatorNodeRef}
+        {...attributes}
+        {...listeners}
+        aria-label={`Drag ${name} to reorder; ${rank} of the sources in use`}
+        className="flex h-8 w-5 cursor-grab touch-none items-center justify-center rounded text-muted-foreground hover:text-foreground active:cursor-grabbing"
+      >
+        <GripVertical className="size-4" aria-hidden="true" />
+      </button>
       <span
         className={cn(
-          "inline-flex size-5 items-center justify-center rounded-full text-[11px] font-bold",
+          "inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold",
           active ? "bg-primary text-primary-foreground" : "bg-accent text-muted-foreground",
         )}
         title={active ? "Prices this venue" : undefined}
@@ -89,35 +121,81 @@ function Chip({ row, p, rank, active, selected, first, last, onPick, onMove, onT
         <span className="text-sm font-medium">{p.label}</span>
         <span className={cn("flex items-center gap-1.5 text-xs text-muted-foreground", stopped && "font-semibold text-sell")}>
           <span className={cn("size-2 rounded-full", DOT[p.status])} aria-hidden="true" />
-          {statusOf(p)} · {coverText(row, p)}
+          {STATUS_TEXT[p.status]} · {coverText(row, p)}
         </span>
-        {isNew(p) && !p.enabled && <span className="text-[11px] text-warn">new — turn on to use it</span>}
       </button>
-      <span className="ml-1 flex gap-0.5">
-        <Button
-          size="icon-xs"
-          variant="ghost"
-          aria-label={`Turn ${name} ${p.enabled ? "off" : "on"}`}
-          aria-pressed={p.enabled}
-          title={p.enabled ? "Turn off" : "Turn on"}
-          className={cn(p.enabled ? "text-buy" : "text-muted-foreground")}
-          onClick={onToggle}
-        >
-          <Power />
-        </Button>
-        <Button size="icon-xs" variant="ghost" aria-label={`Move ${name} up`} disabled={first} onClick={() => onMove(-1)}>
-          <ChevronLeft />
-        </Button>
-        <Button size="icon-xs" variant="ghost" aria-label={`Move ${name} down`} disabled={last} onClick={() => onMove(1)}>
-          <ChevronRight />
-        </Button>
-      </span>
+      <Button size="icon-xs" variant="ghost" aria-label={`Remove ${name} from ${row.label}`} title="Remove from this venue" onClick={onRemove}>
+        <X />
+      </Button>
     </div>
   );
 }
 
-function Details({ row, order, p, onConnection, onToggle }: {
-  row: VenueSources; order: string[]; p: VenueProduct; onConnection: () => void; onToggle: () => void;
+/** "+ Add source": the venue's other products, grouped; only the ready ones can be picked. */
+function AddSource({ row, edit, onAdd, onPick }: {
+  row: VenueSources; edit: RowEdit; onAdd: (code: string) => void; onPick: (code: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const g = spareGroups(row, edit);
+  const total = g.ready.length + g.listed.length + g.other.length;
+  if (total === 0) return null;
+  const fresh = g.ready.some(isNew);
+  const item = (p: VenueProduct, hint: string, enabled: boolean) => (
+    <CommandItem
+      key={p.code}
+      value={`${p.label} ${p.code}`}
+      disabled={!enabled}
+      onSelect={() => {
+        if (!enabled) return;
+        onAdd(p.code);
+        onPick(p.code);
+        setOpen(false);
+      }}
+      className="flex items-start gap-2"
+    >
+      <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", DOT[p.status])} aria-hidden="true" />
+      <span className="flex flex-1 flex-col">
+        <span className="font-medium">{p.label}</span>
+        <span className="text-xs text-muted-foreground">{hint}</span>
+      </span>
+      {enabled && isNew(p) && <span className="rounded-full bg-primary/15 px-1.5 text-[10px] text-primary">new</span>}
+    </CommandItem>
+  );
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button size="sm" variant="outline" className="min-h-[48px] border-dashed text-muted-foreground">
+          <Plus /> Add source
+          <span className={cn("text-xs", fresh ? "text-primary" : "text-muted-foreground")}>({total})</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-80 p-0">
+        <Command>
+          <CommandInput placeholder={`Search sources for ${row.label}…`} />
+          <CommandList>
+            <CommandEmpty>No other sources match.</CommandEmpty>
+            {g.ready.length > 0 && (
+              <CommandGroup heading="Ready">{g.ready.map((p) => item(p, STATUS_TEXT[p.status], true))}</CommandGroup>
+            )}
+            {g.listed.length > 0 && (
+              <CommandGroup heading="Listed only: not supported yet">
+                {g.listed.map((p) => item(p, "no feed for it in this OMS version", false))}
+              </CommandGroup>
+            )}
+            {g.other.length > 0 && (
+              <CommandGroup heading="Different market: never used for prices">
+                {g.other.map((p) => item(p, "prices another market than this venue", false))}
+              </CommandGroup>
+            )}
+          </CommandList>
+        </Command>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function Details({ row, order, used, p, onConnection, onToggle }: {
+  row: VenueSources; order: string[]; used: boolean; p: VenueProduct; onConnection: () => void; onToggle: () => void;
 }) {
   const action = p.status === "not_set_up" ? "Add API key" : p.status === "different_market" ? null : "Edit connection";
   return (
@@ -129,7 +207,7 @@ function Details({ row, order, p, onConnection, onToggle }: {
       </div>
       <dl className="grid grid-cols-2 gap-3 text-sm">
         <div><dt className="text-xs text-muted-foreground">Status</dt><dd>{statusOf(p)}</dd></div>
-        <div><dt className="text-xs text-muted-foreground">Rank</dt><dd>{order.indexOf(p.code) + 1} of {order.length}</dd></div>
+        <div><dt className="text-xs text-muted-foreground">Rank</dt><dd>{used ? `${order.indexOf(p.code) + 1} of ${order.length}` : "not in use"}</dd></div>
         <div>
           <dt className="text-xs text-muted-foreground">Covers</dt>
           <dd>
@@ -141,10 +219,11 @@ function Details({ row, order, p, onConnection, onToggle }: {
         <div><dt className="text-xs text-muted-foreground">Prices now</dt><dd>{pricesNow(row, order, p)}</dd></div>
       </dl>
       <div className="text-xs text-muted-foreground">Provider: {p.provider}</div>
-      {isNew(p) && !p.enabled && <p className="text-sm text-warn">New — not in this venue's order yet. Turn it on to use it.</p>}
       {p.note && <p className="text-sm text-muted-foreground">{p.note}</p>}
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" variant={p.enabled ? "secondary" : "default"} onClick={onToggle}>{p.enabled ? "Turn off" : "Turn on"}</Button>
+        {(used || addable(p)) && (
+          <Button size="sm" variant={used ? "secondary" : "default"} onClick={onToggle}>{used ? "Remove from venue" : "Add to venue"}</Button>
+        )}
         {action && <Button size="sm" variant="secondary" onClick={onConnection}>{action}</Button>}
       </div>
     </section>
@@ -246,10 +325,21 @@ export function DataFeedsPage() {
 
   const update = (row: VenueSources, f: (e: RowEdit) => RowEdit) =>
     setEdits((e) => ({ ...e, [row.venue]: f(editOf(row, e)) }));
-  const move = (row: VenueSources, code: string, dir: -1 | 1) =>
-    update(row, (e) => ({ ...e, order: moveProduct(e.order, code, dir) }));
+  const add = (row: VenueSources, code: string) => update(row, (e) => addSource(e, code));
+  const remove = (row: VenueSources, code: string) => update(row, (e) => removeSource(e, code));
   const toggle = (row: VenueSources, code: string) =>
-    update(row, (e) => ({ ...e, disabled: toggleProduct(e.disabled, code) }));
+    update(row, (e) => (inUse(e).includes(code) ? removeSource(e, code) : addSource(e, code)));
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+  const onDragEnd = (row: VenueSources) => (ev: DragEndEvent) => {
+    if (!ev.over || ev.active.id === ev.over.id) return;
+    update(row, (e) => {
+      const used = inUse(e);
+      return reorderSource(e, used.indexOf(String(ev.active.id)), used.indexOf(String(ev.over!.id)));
+    });
+  };
 
   // The picked chip; before any pick, the source that prices the first venue.
   const [selVenue, selCode] = sel?.split(":") ?? [];
@@ -284,7 +374,7 @@ export function DataFeedsPage() {
           <p className="text-muted-foreground">
             Each venue's prices come from that venue: its own feed, or a source that relays exactly that venue's data.
             Another exchange's price is never used. Where several sources relay the same venue, the first wins and the
-            next takes over when it is down. Use the arrows to reorder.
+            next takes over when it is down. Drag to reorder, × to remove, + Add source for the rest.
           </p>
         </div>
         <Button size="sm" variant="secondary" onClick={showConnections}>+ Connect a feed</Button>
@@ -319,6 +409,7 @@ export function DataFeedsPage() {
             {rows.map((r) => {
               const row = edited.get(r.venue)!;
               const order = current[row.venue].order;
+              const used = inUse(current[row.venue]);
               const win = winner(row, order);
               return (
                 <div key={row.venue} className="flex flex-col gap-2 border-b pb-3 last:border-b-0 last:pb-0 md:flex-row md:gap-4">
@@ -331,26 +422,28 @@ export function DataFeedsPage() {
                       <div key={w.text} className={cn("text-xs", WARN_TEXT[w.tone])}>{w.text}</div>
                     ))}
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    {order.map((code, i) => {
-                      const p = row.products.find((x) => x.code === code)!;
-                      return (
-                        <Chip
-                          key={code}
-                          row={row}
-                          p={p}
-                          rank={i + 1}
-                          active={win?.code === code}
-                          selected={detailRow?.venue === row.venue && detailProduct?.code === code}
-                          first={i === 0}
-                          last={i === order.length - 1}
-                          onPick={() => setSel(`${row.venue}:${code}`)}
-                          onMove={(dir) => move(row, code, dir)}
-                          onToggle={() => toggle(row, code)}
-                        />
-                      );
-                    })}
-                  </div>
+                  <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd(row)}>
+                    <SortableContext items={used} strategy={rectSortingStrategy}>
+                      <div role="list" aria-label={`${row.label} sources, best first`} className="flex flex-wrap items-center gap-2">
+                        {used.map((code, i) => {
+                          const p = row.products.find((x) => x.code === code)!;
+                          return (
+                            <Chip
+                              key={code}
+                              row={row}
+                              p={p}
+                              rank={i + 1}
+                              active={win?.code === code}
+                              selected={detailRow?.venue === row.venue && detailProduct?.code === code}
+                              onPick={() => setSel(`${row.venue}:${code}`)}
+                              onRemove={() => remove(row, code)}
+                            />
+                          );
+                        })}
+                        <AddSource row={row} edit={current[row.venue]} onAdd={(code) => add(row, code)} onPick={(code) => setSel(`${row.venue}:${code}`)} />
+                      </div>
+                    </SortableContext>
+                  </DndContext>
                 </div>
               );
             })}
@@ -359,7 +452,8 @@ export function DataFeedsPage() {
           {detailRow && detailProduct ? (
             <Details
               row={detailRow}
-              order={detailOrder}
+              order={inUse(current[detailRow.venue])}
+              used={inUse(current[detailRow.venue]).includes(detailProduct.code)}
               p={detailProduct}
               onConnection={() => openConnection(detailProduct)}
               onToggle={() => toggle(detailRow, detailProduct.code)}
