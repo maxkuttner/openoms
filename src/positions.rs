@@ -192,6 +192,9 @@ pub struct Marked {
     pub mark_ts: Option<DateTime<Utc>>,
     /// Which rung of the ladder priced it: `mid`, `last` or `close`.
     pub mark_step: Option<String>,
+    /// Priced at the session's last mark after the venue closed, before its
+    /// official close is stored (`mark_step` is `last`): "at close".
+    pub mark_at_close: bool,
     /// Product code of the source (feed for mid/last, close source for close).
     pub mark_source: Option<String>,
     /// The quote is exchange-delayed data.
@@ -211,7 +214,7 @@ pub fn mark_position(class: InstrumentClass, net_qty: f64, avg_cost: f64, contra
     let prev_close = priced.prev_close;
     match &priced.valuation {
         Ladder::NoPrice { reason } => Marked { no_price_reason: Some(reason.clone()), prev_close, ..Marked::default() },
-        Ladder::Priced { price, step, source, delayed, as_of, close_date } => {
+        Ladder::Priced { price, step, source, delayed, as_of, close_date, at_close } => {
             let now = value(class, net_qty, avg_cost, contract_size, *price);
             // value now minus value at the previous session's close
             let day_pnl = prev_close.map(|prev| now.market_value - value(class, net_qty, avg_cost, contract_size, prev).market_value);
@@ -221,6 +224,7 @@ pub fn mark_position(class: InstrumentClass, net_qty: f64, avg_cost: f64, contra
                 unrealized_pnl: Some(now.unrealized_pnl),
                 mark_ts: Some(*as_of),
                 mark_step: Some(step_str(*step).to_string()),
+                mark_at_close: *at_close,
                 mark_source: Some(source.clone()),
                 mark_delayed: *delayed,
                 mark_close_date: *close_date,
@@ -239,6 +243,8 @@ pub struct CurrencyTotals {
     pub currency: String,
     /// Position rows in this currency (open and flat).
     pub positions: u32,
+    /// Open (non-flat) positions in this currency.
+    pub open: u32,
     /// Open positions without a price, left out of the mark-dependent sums.
     pub unpriced: u32,
     pub realized_pnl: f64,
@@ -281,6 +287,7 @@ pub fn totals(positions: &[Position]) -> PortfolioTotals {
         if p.net_qty == 0.0 {
             continue;
         }
+        t.open += 1;
         let m = &p.marked;
         match (m.market_value, m.unrealized_pnl) {
             (Some(mv), Some(u)) => {
@@ -898,6 +905,7 @@ mod tests {
                 delayed: false,
                 as_of: Utc.with_ymd_and_hms(2026, 12, 4, 21, 0, 0).unwrap(),
                 close_date: (step == Step::Close).then(|| NaiveDate::from_ymd_opt(2026, 12, 4).unwrap()),
+                at_close: false,
             },
             prev_close,
         }
@@ -957,14 +965,14 @@ mod tests {
         let t = totals(&rows);
         assert_eq!((t.positions, t.unpriced), (5, 1));
         let usd = &t.currencies[0];
-        assert_eq!((usd.currency.as_str(), usd.positions, usd.unpriced, usd.day_pnl_missing), ("USD", 4, 1, 2));
+        assert_eq!((usd.currency.as_str(), usd.positions, usd.open, usd.unpriced, usd.day_pnl_missing), ("USD", 4, 3, 1, 2));
         approx(usd.realized_pnl, 7.0);
         approx(usd.market_value, 24.0 - 8.0);
         approx(usd.gross_exposure, 32.0);
         approx(usd.unrealized_pnl, 4.0 + 2.0);
         approx(usd.day_pnl, 2.0);
         let eur = &t.currencies[1];
-        assert_eq!((eur.currency.as_str(), eur.positions, eur.unpriced), ("EUR", 1, 0));
+        assert_eq!((eur.currency.as_str(), eur.positions, eur.open, eur.unpriced), ("EUR", 1, 1, 0));
         approx(eur.market_value, 20.0);
         approx(eur.day_pnl, 1.0);
     }

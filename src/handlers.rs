@@ -1516,6 +1516,9 @@ pub struct MarkRow {
     pub price: Option<f64>,
     /// `mid`, `last` or `close`; None = no price.
     pub step: Option<&'static str>,
+    /// The session's last mark after the venue closed, before its official
+    /// close is stored (`step` is `last`).
+    pub at_close: bool,
     pub source: Option<String>,
     pub delayed: bool,
     pub as_of: Option<DateTime<Utc>>,
@@ -1531,11 +1534,11 @@ impl MarkRow {
     fn new(instrument_id: i64, quote: Option<crate::marks::Mark>, priced: &crate::pricing::Priced) -> MarkRow {
         use crate::valuation::Valuation;
         let price = priced.price();
-        let (step, source, delayed, as_of, close_date, no_price_reason) = match &priced.valuation {
-            Valuation::Priced { step, source, delayed, as_of, close_date, .. } => {
-                (Some(crate::pricing::step_str(*step)), Some(source.clone()), *delayed, Some(*as_of), *close_date, None)
+        let (step, at_close, source, delayed, as_of, close_date, no_price_reason) = match &priced.valuation {
+            Valuation::Priced { step, source, delayed, as_of, close_date, at_close, .. } => {
+                (Some(crate::pricing::step_str(*step)), *at_close, Some(source.clone()), *delayed, Some(*as_of), *close_date, None)
             }
-            Valuation::NoPrice { reason } => (None, None, false, None, None, Some(reason.clone())),
+            Valuation::NoPrice { reason } => (None, false, None, false, None, None, Some(reason.clone())),
         };
         let pct_change = match (price, priced.prev_close) {
             (Some(p), Some(prev)) if prev != 0.0 => Some((p - prev) / prev * 100.0),
@@ -1548,6 +1551,7 @@ impl MarkRow {
             mid: quote.map(|m| m.mid()),
             price,
             step,
+            at_close,
             source,
             delayed,
             as_of,
@@ -2279,7 +2283,7 @@ pub(crate) mod tests {
         use crate::valuation::{Step, Valuation};
         let d = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         let priced = crate::pricing::Priced {
-            valuation: Valuation::Priced { price: 100.0, step: Step::Close, source: "T".into(), delayed: false, as_of: Utc::now(), close_date: Some(d) },
+            valuation: Valuation::Priced { price: 100.0, step: Step::Close, source: "T".into(), delayed: false, as_of: Utc::now(), close_date: Some(d), at_close: false },
             prev_close: None,
         };
         let row = MarkRow::new(1, None, &priced);

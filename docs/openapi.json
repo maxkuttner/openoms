@@ -4565,9 +4565,14 @@
       "CheckPricing": {
         "type": "object",
         "required": [
+          "at_close",
           "delayed"
         ],
         "properties": {
+          "at_close": {
+            "type": "boolean",
+            "description": "Priced at the session's last mark after the close (step \"last\")."
+          },
           "delayed": {
             "type": "boolean"
           },
@@ -5022,6 +5027,7 @@
         "required": [
           "currency",
           "positions",
+          "open",
           "unpriced",
           "realized_pnl",
           "unrealized_pnl",
@@ -5052,6 +5058,12 @@
           "market_value": {
             "type": "number",
             "format": "double"
+          },
+          "open": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Open (non-flat) positions in this currency.",
+            "minimum": 0
           },
           "positions": {
             "type": "integer",
@@ -5498,6 +5510,7 @@
         "type": "object",
         "description": "The mark-dependent fields of a position row.",
         "required": [
+          "mark_at_close",
           "mark_delayed"
         ],
         "properties": {
@@ -5512,6 +5525,10 @@
             "format": "double",
             "description": "The price the position is valued at; None = no price.",
             "nullable": true
+          },
+          "mark_at_close": {
+            "type": "boolean",
+            "description": "Priced at the session's last mark after the venue closed, before its\nofficial close is stored (`mark_step` is `last`): \"at close\"."
           },
           "mark_close_date": {
             "type": "string",

@@ -31,6 +31,7 @@ use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use dataprovider::Quote;
 use gateway::md::products::products;
+use gateway::stream_health::StreamHealthRegistry;
 use sqlx::PgPool;
 use tokio::sync::{mpsc, watch, Mutex};
 use tracing::{debug, info, warn};
@@ -144,6 +145,7 @@ pub async fn run(
     pool: PgPool,
     bus: EventBus,
     policy: PolicyHandle,
+    health: StreamHealthRegistry,
 ) {
     let mut venues: HashMap<i64, String> = HashMap::new();
     let mut active: HashMap<i64, Active> = HashMap::new();
@@ -200,7 +202,8 @@ pub async fn run(
         .await;
 
         refresh(&policy, &mut seen_policy, &venues, &mut active, &marks);
-        if route(&seen_policy, &venue, &mut active, &marks, &bus, &q) {
+        let incumbent_live = |source: &str, since: DateTime<Utc>| incumbent_still_live(&health, q.instrument_id, source, since);
+        if route(&seen_policy, &venue, &mut active, &marks, &bus, &q, &incumbent_live) {
             count += 1;
             if count % 10_000 == 0 {
                 debug!(quotes = count, "mark router: throughput");
@@ -294,6 +297,7 @@ fn route(
     marks: &MarkStore,
     bus: &EventBus,
     q: &Quote,
+    incumbent_live: &dyn Fn(&str, DateTime<Utc>) -> bool,
 ) -> bool {
     let Some(rank) = policy.rank(venue, q.source_code) else {
         debug!(
@@ -304,7 +308,7 @@ fn route(
         );
         return false;
     };
-    if !accept(active, q, rank) {
+    if !accept(active, q, rank, incumbent_live) {
         return false;
     }
     apply_accepted(marks, bus, q);
@@ -312,12 +316,11 @@ fn route(
 }
 
 /// Set the mark and mirror it on the bus's price lane, which carries every
-/// accepted two-sided mark (a last-only mark has no bid/ask to publish).
+/// accepted mark: a last-only one too (its bid/ask read 0), since it prices
+/// positions just the same and the UI refetches on it.
 fn apply_accepted(marks: &MarkStore, bus: &EventBus, q: &Quote) {
     marks.set(q.instrument_id, q.bid, q.ask, q.last, q.source_code, q.delayed);
-    if is_usable(q.bid, q.ask) {
-        bus.publish_mark(MarkUpdate::from(q));
-    }
+    bus.publish_mark(MarkUpdate::from(q));
 }
 
 /// Decide whether this quote may set the mark, updating ownership as a side effect.
@@ -325,7 +328,7 @@ fn apply_accepted(marks: &MarkStore, bus: &EventBus, q: &Quote) {
 /// Logs every ownership change at info: a silent failover is one you cannot
 /// diagnose afterwards, and "why is the mark 0.15% off" is exactly the question
 /// this answers.
-fn accept(active: &mut HashMap<i64, Active>, q: &Quote, rank: usize) -> bool {
+fn accept(active: &mut HashMap<i64, Active>, q: &Quote, rank: usize, incumbent_live: &dyn Fn(&str, DateTime<Utc>) -> bool) -> bool {
     match active.get(&q.instrument_id) {
         None => {
             info!(
@@ -364,9 +367,11 @@ fn accept(active: &mut HashMap<i64, Active>, q: &Quote, rank: usize) -> bool {
             true
         }
         Some(cur) => {
-            // Worse or equal rank: only usable if the incumbent has gone quiet.
+            // Worse or equal rank: only usable once the incumbent has gone quiet
+            // and its stream is not live since its last quote (a quiet book on a
+            // live stream is not a dead feed: don't flap to a backup).
             let quiet_for = (q.ts_recv - cur.at).num_seconds();
-            if quiet_for >= STALE_AFTER_SECS {
+            if quiet_for >= STALE_AFTER_SECS && !incumbent_live(cur.source, cur.at) {
                 warn!(
                     instrument_id = q.instrument_id,
                     from = cur.source,
@@ -384,6 +389,15 @@ fn accept(active: &mut HashMap<i64, Active>, q: &Quote, rank: usize) -> bool {
             }
         }
     }
+}
+
+/// Whether the incumbent's quiet is a quiet book, not a dead feed: its stream
+/// is live (heartbeat fresh) and has been since its last quote, and (IBKR) the
+/// listing still has its line.
+fn incumbent_still_live(health: &StreamHealthRegistry, instrument_id: i64, source: &str, since: DateTime<Utc>) -> bool {
+    let line_gone = source == gateway::connectors::ibkr_tws::feed::SOURCE_CODE
+        && gateway::connectors::ibkr_tws::feed::unsubscribed_reason(instrument_id).is_some();
+    !line_gone && health.feed_live_since(source, since, Utc::now())
 }
 
 /// Can this book produce a meaningful mid?
@@ -437,6 +451,11 @@ mod tests {
         }
     }
 
+    /// No stream health for the incumbent: staleness alone decides.
+    fn dead(_: &str, _: DateTime<Utc>) -> bool {
+        false
+    }
+
     fn policy() -> VenuePolicy {
         VenuePolicy::from_rows(&[
             ("BINANCE", "BINANCE", 0, true),
@@ -452,7 +471,7 @@ mod tests {
         marks: &MarkStore,
         q: &Quote,
     ) -> bool {
-        route(&policy(), venue, active, marks, &EventBus::new(), q)
+        route(&policy(), venue, active, marks, &EventBus::new(), q, &dead)
     }
 
     #[test]
@@ -515,48 +534,94 @@ mod tests {
         assert!(marks.get(q.instrument_id).is_some());
     }
 
+    /// A last-only mark moves positions too, so the UI is told.
+    #[test]
+    fn a_last_only_mark_is_published_on_the_price_lane() {
+        let marks = MarkStore::new();
+        let bus = EventBus::new();
+        let mut price_rx = bus.subscribe_price();
+        let mut q = quote("BINANCE", t(0));
+        (q.bid, q.ask, q.last) = (0.0, 0.0, Some(42.0));
+
+        apply_accepted(&marks, &bus, &q);
+
+        assert_eq!(price_rx.try_recv().unwrap().instrument_id, q.instrument_id);
+    }
+
     #[test]
     fn first_source_wins_the_instrument() {
         let mut a = HashMap::new();
-        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0));
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0, &dead));
     }
 
     #[test]
     fn worse_ranked_source_is_ignored_while_primary_is_fresh() {
         let mut a = HashMap::new();
-        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0));
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0, &dead));
         // Bybit ticks 1s later; Binance is healthy, so Bybit must not touch the mark.
-        assert!(!accept(&mut a, &quote("BYBIT", t(1)), 1));
+        assert!(!accept(&mut a, &quote("BYBIT", t(1)), 1, &dead));
     }
 
     #[test]
     fn worse_ranked_source_takes_over_once_primary_goes_quiet() {
         let mut a = HashMap::new();
-        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0));
-        assert!(!accept(&mut a, &quote("BYBIT", t(5)), 1));
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0, &dead));
+        assert!(!accept(&mut a, &quote("BYBIT", t(5)), 1, &dead));
         // Binance silent for STALE_AFTER_SECS: Bybit is now the best live source.
-        assert!(accept(&mut a, &quote("BYBIT", t(STALE_AFTER_SECS)), 1));
+        assert!(accept(&mut a, &quote("BYBIT", t(STALE_AFTER_SECS)), 1, &dead));
+    }
+
+    /// Ruling 12: a quiet book on a live stream is not a dead feed.
+    #[test]
+    fn a_quiet_incumbent_on_a_live_stream_keeps_the_mark() {
+        let mut a = HashMap::new();
+        let live = |source: &str, _: DateTime<Utc>| source == "BINANCE";
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0, &live));
+        assert!(!accept(&mut a, &quote("BYBIT", t(STALE_AFTER_SECS * 30)), 1, &live), "no flap to the backup");
+        // its stream drops: the backup takes over on its next quote
+        assert!(accept(&mut a, &quote("BYBIT", t(STALE_AFTER_SECS * 31)), 1, &dead));
+    }
+
+    #[test]
+    fn an_incumbent_whose_stream_dropped_still_waits_out_the_staleness() {
+        let mut a = HashMap::new();
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0, &dead));
+        assert!(!accept(&mut a, &quote("BYBIT", t(STALE_AFTER_SECS - 1)), 1, &dead));
+    }
+
+    /// The live check is about the incumbent's stream since its last quote.
+    #[test]
+    fn the_live_check_asks_about_the_incumbent_since_its_last_quote() {
+        let mut a = HashMap::new();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let probe = |source: &str, since: DateTime<Utc>| {
+            asked.borrow_mut().push((source.to_string(), since));
+            true
+        };
+        assert!(accept(&mut a, &quote("BINANCE", t(3)), 0, &probe));
+        assert!(!accept(&mut a, &quote("BYBIT", t(60)), 1, &probe));
+        assert_eq!(asked.borrow().as_slice(), &[("BINANCE".to_string(), t(3))]);
     }
 
     #[test]
     fn primary_reclaims_immediately_when_it_returns() {
         let mut a = HashMap::new();
-        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0));
-        assert!(accept(&mut a, &quote("BYBIT", t(20)), 1)); // failed over
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0, &dead));
+        assert!(accept(&mut a, &quote("BYBIT", t(20)), 1, &dead)); // failed over
         // No waiting: a better-ranked source preempts as soon as it ticks again.
-        assert!(accept(&mut a, &quote("BINANCE", t(21)), 0));
-        assert!(!accept(&mut a, &quote("BYBIT", t(22)), 1));
+        assert!(accept(&mut a, &quote("BINANCE", t(21)), 0, &dead));
+        assert!(!accept(&mut a, &quote("BYBIT", t(22)), 1, &dead));
     }
 
     #[test]
     fn incumbent_keeps_refreshing_its_own_clock() {
         let mut a = HashMap::new();
-        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0));
+        assert!(accept(&mut a, &quote("BINANCE", t(0)), 0, &dead));
         for s in 1..30 {
-            assert!(accept(&mut a, &quote("BINANCE", t(s)), 0));
+            assert!(accept(&mut a, &quote("BINANCE", t(s)), 0, &dead));
         }
         // Never went stale, so the fallback still cannot preempt.
-        assert!(!accept(&mut a, &quote("BYBIT", t(30)), 1));
+        assert!(!accept(&mut a, &quote("BYBIT", t(30)), 1, &dead));
     }
 
     #[test]
@@ -617,11 +682,11 @@ mod tests {
         let mut seeded = SeedBook::default();
         let (mut a, marks) = (HashMap::new(), MarkStore::new());
         let q = quote("BINANCE", t(0));
-        assert!(!route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q));
+        assert!(!route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q, &dead));
 
         let now = Instant::now();
         ensure_seeded(&handle, "BINANCE", &mut seeded, now, ok_seed, loads(policy())).await;
-        assert!(route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q));
+        assert!(route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q, &dead));
 
         // Not attempted again, even if the policy is empty again.
         handle.set(VenuePolicy::default());
@@ -699,7 +764,7 @@ mod tests {
         handle.reload(&pool).await.unwrap();
         let marks = MarkStore::new();
         let (tx, rx) = mpsc::channel(8);
-        let router = tokio::spawn(run(rx, marks.clone(), pool.clone(), EventBus::new(), handle.clone()));
+        let router = tokio::spawn(run(rx, marks.clone(), pool.clone(), EventBus::new(), handle.clone(), StreamHealthRegistry::new()));
 
         let mut q = quote("BINANCE", Utc::now());
         q.instrument_id = id;

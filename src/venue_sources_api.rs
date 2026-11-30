@@ -194,6 +194,8 @@ pub struct CheckPricing {
     pub price: Option<f64>,
     /// "mid" | "last" | "close"; null without a price.
     pub step: Option<String>,
+    /// Priced at the session's last mark after the close (step "last").
+    pub at_close: bool,
     pub source: Option<String>,
     pub delayed: bool,
     pub no_price_reason: Option<String>,
@@ -769,15 +771,16 @@ pub async fn check_instrument(
         .ok()
         .and_then(|mut m| m.remove(&listing.id))
         .map(|priced| match priced.valuation {
-            Valuation::Priced { price, step, source, delayed, .. } => CheckPricing {
+            Valuation::Priced { price, step, source, delayed, at_close, .. } => CheckPricing {
                 price: Some(price),
                 step: Some(crate::pricing::step_str(step).to_string()),
+                at_close,
                 source: Some(source),
                 delayed,
                 no_price_reason: None,
             },
             Valuation::NoPrice { reason } => {
-                CheckPricing { price: None, step: None, source: None, delayed: false, no_price_reason: Some(reason) }
+                CheckPricing { price: None, step: None, at_close: false, source: None, delayed: false, no_price_reason: Some(reason) }
             }
         });
 

@@ -179,6 +179,21 @@ impl StreamHealthRegistry {
         self.snapshot_at(Utc::now())
     }
 
+    /// Whether `code`'s feed stream is live at `now` (heartbeat fresh) and has
+    /// been continuously since `since`: a reconnect after `since` starts a new
+    /// session, so a quote from before it no longer says the book is just quiet.
+    pub fn feed_live_since(&self, code: &str, since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        self.inner
+            .read()
+            .map(|m| {
+                m.values().filter(|h| h.kind == StreamKind::Feed && h.broker_code == code).any(|h| {
+                    let h = h.clone().as_of(now);
+                    h.state == StreamState::Live && h.connected_since.is_some_and(|c| c <= since)
+                })
+            })
+            .unwrap_or(false)
+    }
+
     /// [`Self::snapshot`] as of `now`.
     pub fn snapshot_at(&self, now: DateTime<Utc>) -> Vec<StreamHealth> {
         let mut out: Vec<StreamHealth> = self
@@ -476,6 +491,27 @@ mod tests {
         assert!(s.last_checked_at.is_some() && s.connected_since.is_none());
         h.set_live();
         assert_eq!(one(&reg).last_error, None);
+    }
+
+    #[test]
+    fn a_feed_is_live_since_a_quote_only_through_one_unbroken_session() {
+        let reg = StreamHealthRegistry::new();
+        let h = reg.handle("BINANCE", "SPOT", StreamKind::Feed);
+        assert!(!reg.feed_live_since("BINANCE", Utc::now(), Utc::now()), "connecting is not live");
+        h.set_live();
+        let since = Utc::now();
+        assert!(reg.feed_live_since("BINANCE", since, since));
+        // a quote from before this session started is not covered
+        assert!(!reg.feed_live_since("BINANCE", since - chrono::Duration::seconds(5), since));
+        // two heartbeats without a check: stale
+        assert!(!reg.feed_live_since("BINANCE", since, since + chrono::Duration::seconds(121)));
+        // a reconnect breaks it
+        h.set_connecting_because("lost");
+        h.set_live();
+        assert!(!reg.feed_live_since("BINANCE", since, Utc::now()));
+        // an execution stream of the same code is not the feed
+        reg.handle("OKX", "LIVE", StreamKind::Execution).set_live();
+        assert!(!reg.feed_live_since("OKX", Utc::now(), Utc::now()));
     }
 
     #[test]

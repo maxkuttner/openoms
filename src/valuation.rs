@@ -7,6 +7,9 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc, Weekday};
 
 pub const FRESH_SECS: i64 = 60;
 pub const MAX_CLOSE_SESSIONS: u32 = 5;
+/// After a session's close instant a mark still belongs to that session for
+/// this long: closing prints land a moment after the bell.
+pub const AT_CLOSE_GRACE_SECS: i64 = 120;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Close {
@@ -28,6 +31,9 @@ pub enum Valuation {
         delayed: bool,
         as_of: DateTime<Utc>,
         close_date: Option<NaiveDate>,
+        /// The session's last mark, priced after the venue closed and before its
+        /// official close is stored (step `Last`): "at close".
+        at_close: bool,
     },
     NoPrice { reason: String },
 }
@@ -96,27 +102,57 @@ pub(crate) fn session_close_instant(cal: Option<&VenueCalendar>, date: NaiveDate
     Utc.from_utc_datetime(&(date + Duration::days(1)).and_hms_opt(0, 0, 0).unwrap())
 }
 
-/// mid -> last -> official close -> no price. A quote counts only while the
-/// venue is open and the mark is at most `FRESH_SECS` old. `has_source` says
-/// whether the venue has any enabled product (for the no-price reason).
+/// The trading session before `day`'s (at most 10 days back).
+fn session_before(cal: &VenueCalendar, day: NaiveDate) -> Option<NaiveDate> {
+    (1..=10).map(|k| day - Duration::days(k)).find(|&d| trading_day(cal, d))
+}
+
+/// The mark as a valuation at `step`: its mid when two-sided, else its last trade.
+fn from_mark(m: &Mark, at_close: bool) -> Option<Valuation> {
+    // a bid of 0 with ask > 0 is two-sided on purpose (deep OTM options), as in mark_router
+    let (price, step) = if m.is_two_sided() {
+        (m.mid(), if at_close { Step::Last } else { Step::Mid })
+    } else {
+        (m.last?, Step::Last)
+    };
+    Some(Valuation::Priced { price, step, source: m.source.to_string(), delayed: m.delayed, as_of: m.ts, close_date: None, at_close })
+}
+
+/// mid -> last -> official close -> no price.
+///
+/// While the venue is open a mark counts when it is fresh: at most
+/// `FRESH_SECS` old, or older but `live_since_mark` (its product's stream has
+/// been live, heartbeat fresh, continuously since the mark: a quiet book, not a
+/// dead feed).
+///
+/// After the venue closes, until the official close of the session that just
+/// ended is stored, the session's last mark prices it ("at close", step
+/// `Last`): a mark stamped after the previous session's close and no later
+/// than this session's close plus [`AT_CLOSE_GRACE_SECS`], and fresh at the
+/// close by the same rule. A mark from an earlier session never counts.
+///
+/// `has_source` says whether the venue has any enabled product (for the
+/// no-price reason).
 pub fn resolve(
     mark: Option<&Mark>,
     close: Option<&Close>,
     cal: Option<&VenueCalendar>,
     has_source: bool,
+    live_since_mark: bool,
     now: DateTime<Utc>,
 ) -> Valuation {
     if let Some(m) = mark {
         // a mark stamped in the future (clock skew beyond 5s) is not fresh
         let age = (now - m.ts).num_seconds();
-        let fresh = (-5..=FRESH_SECS).contains(&age);
-        if fresh && venue_open(cal, now) {
-            // a bid of 0 with ask > 0 is two-sided on purpose (deep OTM options), as in mark_router
-            if m.is_two_sided() {
-                return Valuation::Priced { price: m.mid(), step: Step::Mid, source: m.source.to_string(), delayed: m.delayed, as_of: m.ts, close_date: None };
-            }
-            if let Some(last) = m.last {
-                return Valuation::Priced { price: last, step: Step::Last, source: m.source.to_string(), delayed: m.delayed, as_of: m.ts, close_date: None };
+        if age >= -5 {
+            if venue_open(cal, now) {
+                if age <= FRESH_SECS || live_since_mark {
+                    if let Some(v) = from_mark(m, false) {
+                        return v;
+                    }
+                }
+            } else if let Some(v) = at_close(m, close, cal, live_since_mark, now) {
+                return v;
             }
         }
     }
@@ -133,11 +169,26 @@ pub fn resolve(
             delayed: false,
             as_of: session_close_instant(cal, c.session_date),
             close_date: Some(c.session_date),
+            at_close: false,
         },
         None => Valuation::NoPrice {
             reason: if has_source { "no quote and no close" } else { "no data source set up" }.into(),
         },
     }
+}
+
+/// The just-ended session's last mark, while its official close is not stored.
+fn at_close(m: &Mark, close: Option<&Close>, cal: Option<&VenueCalendar>, live_since_mark: bool, now: DateTime<Utc>) -> Option<Valuation> {
+    let cal = cal.filter(|c| !c.is_24_7() && !c.closed)?;
+    let session = crate::closes::closed_session(Some(cal), now, Duration::zero())?;
+    if close.is_some_and(|c| c.session_date >= session) {
+        return None; // the official close is in: it prices the position
+    }
+    let closed_at = session_close_instant(Some(cal), session);
+    let opened_after = session_before(cal, session).map(|d| session_close_instant(Some(cal), d))?;
+    let in_session = m.ts > opened_after && m.ts <= closed_at + Duration::seconds(AT_CLOSE_GRACE_SECS);
+    let fresh_at_close = (closed_at - m.ts).num_seconds() <= FRESH_SECS || live_since_mark;
+    (in_session && fresh_at_close).then(|| from_mark(m, true)).flatten()
 }
 
 #[cfg(test)]
@@ -176,9 +227,9 @@ mod tests {
     fn fresh_two_sided_quote_is_mid() {
         let now = tue_open();
         let m = quote(100.0, 102.0, Some(50.0), now - Duration::seconds(10));
-        match resolve(Some(&m), None, Some(&nyse()), true, now) {
-            Valuation::Priced { price, step, source, delayed, as_of, close_date } => {
-                assert_eq!((price, step, source.as_str(), delayed, as_of, close_date), (101.0, Step::Mid, "TEST", false, m.ts, None));
+        match resolve(Some(&m), None, Some(&nyse()), true, false, now) {
+            Valuation::Priced { price, step, source, delayed, as_of, close_date, at_close } => {
+                assert_eq!((price, step, source.as_str(), delayed, as_of, close_date, at_close), (101.0, Step::Mid, "TEST", false, m.ts, None, false));
             }
             v => panic!("{v:?}"),
         }
@@ -189,7 +240,7 @@ mod tests {
         let now = tue_open();
         let m = quote(100.0, 102.0, None, now - Duration::seconds(600));
         let c = close(date(2026, 11, 30));
-        match resolve(Some(&m), Some(&c), Some(&nyse()), true, now) {
+        match resolve(Some(&m), Some(&c), Some(&nyse()), true, false, now) {
             Valuation::Priced { price, step, delayed, close_date, source, .. } => {
                 assert_eq!((price, step, delayed, close_date, source.as_str()), (99.0, Step::Close, false, Some(c.session_date), "DBEQ"));
             }
@@ -201,7 +252,7 @@ mod tests {
     fn last_only_is_last() {
         let now = tue_open();
         let m = quote(0.0, 0.0, Some(55.5), now - Duration::seconds(5));
-        match resolve(Some(&m), None, Some(&nyse()), true, now) {
+        match resolve(Some(&m), None, Some(&nyse()), true, false, now) {
             Valuation::Priced { price, step, .. } => assert_eq!((price, step), (55.5, Step::Last)),
             v => panic!("{v:?}"),
         }
@@ -214,7 +265,7 @@ mod tests {
         let m = quote(100.0, 102.0, None, now - Duration::seconds(5));
         let c = close(date(2026, 11, 27));
         assert!(!venue_open(Some(&nyse()), now));
-        match resolve(Some(&m), Some(&c), Some(&nyse()), true, now) {
+        match resolve(Some(&m), Some(&c), Some(&nyse()), true, false, now) {
             Valuation::Priced { step, price, .. } => assert_eq!((step, price), (Step::Close, 99.0)),
             v => panic!("{v:?}"),
         }
@@ -249,7 +300,7 @@ mod tests {
         assert!(venue_open(None, utc(2026, 11, 28, 3, 0)));
         let now = utc(2026, 11, 28, 3, 0);
         let m = quote(10.0, 12.0, None, now - Duration::seconds(1));
-        assert!(matches!(resolve(Some(&m), None, None, true, now), Valuation::Priced { step: Step::Mid, .. }));
+        assert!(matches!(resolve(Some(&m), None, None, true, false, now), Valuation::Priced { step: Step::Mid, .. }));
         // no calendar: calendar days
         assert_eq!(sessions_since(None, date(2026, 11, 25), now), 3);
     }
@@ -268,19 +319,19 @@ mod tests {
         let now = utc(2026, 12, 8, 22, 0); // Tue after close
         let c = close(date(2026, 11, 27)); // 7 sessions
         assert_eq!(
-            resolve(None, Some(&c), Some(&nyse()), true, now),
+            resolve(None, Some(&c), Some(&nyse()), true, false, now),
             Valuation::NoPrice { reason: "close older than 5 sessions".into() }
         );
         // exactly 5 is still fine
         let c = close(date(2026, 12, 1));
-        assert!(matches!(resolve(None, Some(&c), Some(&nyse()), true, now), Valuation::Priced { step: Step::Close, .. }));
+        assert!(matches!(resolve(None, Some(&c), Some(&nyse()), true, false, now), Valuation::Priced { step: Step::Close, .. }));
     }
 
     #[test]
     fn nothing_is_no_price() {
         let now = tue_open();
-        assert_eq!(resolve(None, None, Some(&nyse()), true, now), Valuation::NoPrice { reason: "no quote and no close".into() });
-        assert_eq!(resolve(None, None, Some(&nyse()), false, now), Valuation::NoPrice { reason: "no data source set up".into() });
+        assert_eq!(resolve(None, None, Some(&nyse()), true, false, now), Valuation::NoPrice { reason: "no quote and no close".into() });
+        assert_eq!(resolve(None, None, Some(&nyse()), false, false, now), Valuation::NoPrice { reason: "no data source set up".into() });
     }
 
     #[test]
@@ -288,10 +339,10 @@ mod tests {
         let now = tue_open();
         let mut m = quote(100.0, 102.0, None, now);
         m.delayed = true;
-        assert!(matches!(resolve(Some(&m), None, None, true, now), Valuation::Priced { delayed: true, step: Step::Mid, .. }));
+        assert!(matches!(resolve(Some(&m), None, None, true, false, now), Valuation::Priced { delayed: true, step: Step::Mid, .. }));
         let mut l = quote(0.0, 0.0, Some(5.0), now);
         l.delayed = true;
-        assert!(matches!(resolve(Some(&l), None, None, true, now), Valuation::Priced { delayed: true, step: Step::Last, .. }));
+        assert!(matches!(resolve(Some(&l), None, None, true, false, now), Valuation::Priced { delayed: true, step: Step::Last, .. }));
     }
 
     #[test]
@@ -301,7 +352,7 @@ mod tests {
         assert!(venue_open(Some(&cal), sat));
         assert_eq!(sessions_since(Some(&cal), date(2026, 11, 25), sat), 3);
         let m = quote(10.0, 12.0, None, sat - Duration::seconds(1));
-        assert!(matches!(resolve(Some(&m), None, Some(&cal), true, sat), Valuation::Priced { step: Step::Mid, .. }));
+        assert!(matches!(resolve(Some(&m), None, Some(&cal), true, false, sat), Valuation::Priced { step: Step::Mid, .. }));
     }
 
     #[test]
@@ -328,19 +379,100 @@ mod tests {
         for p in [0.0, f64::NAN, f64::INFINITY] {
             let mut c = close(date(2026, 11, 30));
             c.price = p;
-            assert_eq!(resolve(None, Some(&c), Some(&nyse()), true, now), Valuation::NoPrice { reason: "no quote and no close".into() });
+            assert_eq!(resolve(None, Some(&c), Some(&nyse()), true, false, now), Valuation::NoPrice { reason: "no quote and no close".into() });
         }
         let mut c = close(date(2026, 11, 30));
         c.price = -3.0;
-        assert!(matches!(resolve(None, Some(&c), Some(&nyse()), true, now), Valuation::Priced { step: Step::Close, price, .. } if price == -3.0));
+        assert!(matches!(resolve(None, Some(&c), Some(&nyse()), true, false, now), Valuation::Priced { step: Step::Close, price, .. } if price == -3.0));
     }
 
     #[test]
     fn future_dated_mark_is_not_fresh() {
         let now = tue_open();
         let m = quote(100.0, 102.0, None, now + Duration::seconds(30));
-        assert!(matches!(resolve(Some(&m), None, Some(&nyse()), true, now), Valuation::NoPrice { .. }));
+        assert!(matches!(resolve(Some(&m), None, Some(&nyse()), true, false, now), Valuation::NoPrice { .. }));
         let ok = quote(100.0, 102.0, None, now + Duration::seconds(3));
-        assert!(matches!(resolve(Some(&ok), None, Some(&nyse()), true, now), Valuation::Priced { step: Step::Mid, .. }));
+        assert!(matches!(resolve(Some(&ok), None, Some(&nyse()), true, false, now), Valuation::Priced { step: Step::Mid, .. }));
+    }
+
+    // ---- quiet books (Ruling 12) -------------------------------------------------------------
+
+    #[test]
+    fn a_quiet_book_on_a_live_stream_stays_mid() {
+        let now = tue_open();
+        let m = quote(100.0, 102.0, None, now - Duration::seconds(600));
+        let c = close(date(2026, 11, 30));
+        // the stream has been live since the mark: the book is just quiet
+        assert!(matches!(resolve(Some(&m), Some(&c), Some(&nyse()), true, true, now), Valuation::Priced { step: Step::Mid, price, .. } if price == 101.0));
+        // a last-only mark too
+        let l = quote(0.0, 0.0, Some(55.0), now - Duration::seconds(600));
+        assert!(matches!(resolve(Some(&l), Some(&c), Some(&nyse()), true, true, now), Valuation::Priced { step: Step::Last, at_close: false, .. }));
+        // a dead stream falls to the close after 60 s
+        assert!(matches!(resolve(Some(&m), Some(&c), Some(&nyse()), true, false, now), Valuation::Priced { step: Step::Close, .. }));
+    }
+
+    // ---- at close (Ruling 11) ----------------------------------------------------------------
+
+    // Tue 2026-12-01 16:05 New York = 21:05 UTC; the bell rang at 21:00 UTC.
+    fn tue_after_close() -> DateTime<Utc> { utc(2026, 12, 1, 21, 5) }
+    fn bell() -> DateTime<Utc> { utc(2026, 12, 1, 21, 0) }
+
+    #[test]
+    fn after_the_close_the_sessions_last_mark_prices_at_close() {
+        let m = quote(100.0, 102.0, Some(101.5), bell() - Duration::seconds(2));
+        let monday = close(date(2026, 11, 30));
+        match resolve(Some(&m), Some(&monday), Some(&nyse()), true, false, tue_after_close()) {
+            Valuation::Priced { price, step, at_close, as_of, close_date, source, .. } => {
+                assert_eq!((price, step, at_close, as_of, close_date, source.as_str()), (101.0, Step::Last, true, m.ts, None, "TEST"));
+            }
+            v => panic!("{v:?}"),
+        }
+        // last-only: its last trade
+        let l = quote(0.0, 0.0, Some(55.0), bell() - Duration::seconds(2));
+        assert!(matches!(resolve(Some(&l), None, Some(&nyse()), true, false, tue_after_close()), Valuation::Priced { price, step: Step::Last, at_close: true, .. } if price == 55.0));
+    }
+
+    #[test]
+    fn once_the_official_close_is_stored_it_takes_over() {
+        let m = quote(100.0, 102.0, None, bell() - Duration::seconds(2));
+        let tuesday = close(date(2026, 12, 1));
+        assert!(matches!(
+            resolve(Some(&m), Some(&tuesday), Some(&nyse()), true, false, tue_after_close()),
+            Valuation::Priced { step: Step::Close, at_close: false, close_date: Some(d), .. } if d == date(2026, 12, 1)
+        ));
+    }
+
+    #[test]
+    fn a_mark_from_an_earlier_session_never_prices_at_close() {
+        // Monday 15:59:58 New York: Monday's session, not Tuesday's
+        let m = quote(100.0, 102.0, None, utc(2026, 11, 30, 20, 59) + Duration::seconds(58));
+        let monday = close(date(2026, 11, 27));
+        assert!(matches!(resolve(Some(&m), Some(&monday), Some(&nyse()), true, true, tue_after_close()), Valuation::Priced { step: Step::Close, .. }));
+        // on Saturday, Friday's last mark is at close only while Friday's close is missing
+        let fri = quote(200.0, 202.0, None, utc(2026, 12, 4, 20, 59));
+        let sat = utc(2026, 12, 5, 15, 0);
+        assert!(matches!(resolve(Some(&fri), Some(&close(date(2026, 12, 3))), Some(&nyse()), true, false, sat), Valuation::Priced { at_close: true, .. }));
+        assert!(matches!(resolve(Some(&fri), Some(&close(date(2026, 12, 4))), Some(&nyse()), true, false, sat), Valuation::Priced { step: Step::Close, .. }));
+    }
+
+    #[test]
+    fn a_mark_stale_at_the_bell_or_after_the_grace_is_not_at_close() {
+        let monday = close(date(2026, 11, 30));
+        // the feed died at 13:00: its 13:00 mark is no closing price
+        let dead = quote(100.0, 102.0, None, utc(2026, 12, 1, 18, 0));
+        assert!(matches!(resolve(Some(&dead), Some(&monday), Some(&nyse()), true, false, tue_after_close()), Valuation::Priced { step: Step::Close, .. }));
+        // unless the stream stayed live since (a quiet book)
+        assert!(matches!(resolve(Some(&dead), Some(&monday), Some(&nyse()), true, true, tue_after_close()), Valuation::Priced { at_close: true, .. }));
+        // an after-hours mark past the grace is not the session's
+        let late = quote(100.0, 102.0, None, bell() + Duration::seconds(AT_CLOSE_GRACE_SECS + 1));
+        assert!(matches!(resolve(Some(&late), Some(&monday), Some(&nyse()), true, true, utc(2026, 12, 1, 21, 10)), Valuation::Priced { step: Step::Close, .. }));
+    }
+
+    #[test]
+    fn crypto_never_prices_at_close() {
+        let now = utc(2026, 12, 2, 0, 5);
+        let m = quote(10.0, 12.0, None, now - Duration::seconds(600));
+        let c = close(date(2026, 12, 1));
+        assert!(matches!(resolve(Some(&m), Some(&c), None, true, false, now), Valuation::Priced { step: Step::Close, .. }));
     }
 }
