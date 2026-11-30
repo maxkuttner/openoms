@@ -153,12 +153,25 @@ async fn missing<'a>(
     Ok(plan.into_iter().filter(|(i, s)| !have.contains(&(i.id, *s))).collect())
 }
 
-/// Per instrument: the session being retried and when it was last tried.
-pub type Retries = BTreeMap<i64, (NaiveDate, DateTime<Utc>)>;
+/// Per instrument and session: when a fetch that found nothing was last tried.
+pub type Retries = BTreeMap<(i64, NaiveDate), DateTime<Utc>>;
 
-/// One scheduler pass at `now`: for each held instrument whose latest session
-/// closed long enough ago and has no stored close, fetch it, retrying every
-/// 10 minutes until the next session's close is due.
+/// The sessions an instrument needs stored at `now`: the latest one due (the
+/// ladder's fallback) and, when it differs, the one Day P&L compares against
+/// (`pricing::previous_session`: while the venue is closed, the session before
+/// the last one), once it is due too. Latest first.
+pub fn wanted_sessions(cal: Option<&VenueCalendar>, now: DateTime<Utc>) -> Vec<NaiveDate> {
+    let Some(latest) = closed_session(cal, now, delay_for(cal)) else { return Vec::new() };
+    match crate::pricing::previous_session(cal, now) {
+        // newer than `latest` = closed less than the delay ago: maybe provisional, not yet
+        Some(previous) if previous < latest => vec![latest, previous],
+        _ => vec![latest],
+    }
+}
+
+/// One scheduler pass at `now`: for each held instrument, fetch whichever of
+/// its wanted sessions (see [`wanted_sessions`]) has no stored close, retrying
+/// every 10 minutes while that session is still wanted.
 pub async fn tick(
     pool: &PgPool,
     sources: &CloseSources,
@@ -168,23 +181,28 @@ pub async fn tick(
     retries: &mut Retries,
     now: DateTime<Utc>,
 ) {
-    retries.retain(|id, _| held.iter().any(|i| i.id == *id));
+    let wanted: HashMap<i64, Vec<NaiveDate>> = held
+        .iter()
+        .map(|inst| (inst.id, wanted_sessions(inst.venue.as_deref().and_then(|v| cals.get(v)), now)))
+        .collect();
+    retries.retain(|(id, session), _| match wanted.get(id) {
+        None => false,
+        Some(sessions) if sessions.contains(session) => true,
+        Some(_) => {
+            warn!(instrument = *id, session = %session, "no official close found while the session was wanted; giving up");
+            false
+        }
+    });
     let mut plan = Vec::new();
     for inst in held {
-        let cal = inst.venue.as_deref().and_then(|v| cals.get(v));
-        let Some(session) = closed_session(cal, now, delay_for(cal)) else { continue };
-        if let Some(&(was, _)) = retries.get(&inst.id) {
-            if was != session {
-                warn!(instrument = inst.id, symbol = %inst.symbol, session = %was, "no official close found before the next session; giving up");
-                retries.remove(&inst.id);
+        for &session in &wanted[&inst.id] {
+            if let Some(&last) = retries.get(&(inst.id, session)) {
+                if now - last < Duration::minutes(RETRY_MINS) {
+                    continue;
+                }
             }
+            plan.push((inst, session));
         }
-        if let Some(&(_, last)) = retries.get(&inst.id) {
-            if now - last < Duration::minutes(RETRY_MINS) {
-                continue;
-            }
-        }
-        plan.push((inst, session));
     }
     let todo = match missing(pool, plan).await {
         Ok(t) => t,
@@ -197,18 +215,18 @@ pub async fn tick(
         match fetch_outcome(pool, sources, policy, inst, session).await {
             Ok(Fetched::Stored) => {
                 info!(instrument = inst.id, symbol = %inst.symbol, session = %session, "stored official close");
-                retries.remove(&inst.id);
+                retries.remove(&(inst.id, session));
             }
             Ok(Fetched::NoSource) => {
                 debug!(instrument = inst.id, symbol = %inst.symbol, "no close source for this venue; not retrying");
             }
             Ok(Fetched::NotAvailable) => {
                 debug!(instrument = inst.id, session = %session, "official close not available yet");
-                retries.insert(inst.id, (session, now));
+                retries.insert((inst.id, session), now);
             }
             Err(e) => {
                 warn!(instrument = inst.id, symbol = %inst.symbol, session = %session, error = %e, "fetching the official close failed; will retry");
-                retries.insert(inst.id, (session, now));
+                retries.insert((inst.id, session), now);
             }
         }
     }
@@ -229,7 +247,7 @@ pub async fn run(pool: PgPool, sources: CloseSources, policy: PolicyHandle) -> !
     }
 }
 
-/// Fetch the latest due session's close of each instrument that lacks it.
+/// Fetch each instrument's wanted sessions (see [`wanted_sessions`]) it lacks.
 /// Called for every held instrument at boot (the first pass of `market_data`)
 /// and whenever an instrument newly enters the held set.
 pub async fn backfill(pool: PgPool, sources: CloseSources, policy: PolicyHandle, instrument_ids: Vec<i64>, now: DateTime<Utc>) {
@@ -255,9 +273,9 @@ pub async fn backfill(pool: PgPool, sources: CloseSources, policy: PolicyHandle,
     // the same delay as the scheduler: a figure asked for right at the close may be provisional
     let plan = insts
         .iter()
-        .filter_map(|inst| {
+        .flat_map(|inst| {
             let cal = inst.venue.as_deref().and_then(|v| cals.get(v));
-            Some((inst, closed_session(cal, now, delay_for(cal))?))
+            wanted_sessions(cal, now).into_iter().map(move |s| (inst, s))
         })
         .collect();
     let todo = match missing(&pool, plan).await {
@@ -327,6 +345,17 @@ mod tests {
         assert_eq!(closed_session(None, utc(2026, 12, 2, 0, 4), mins(5)), Some(date(2026, 11, 30)));
         let all_day = VenueCalendar { tz: chrono_tz::UTC, open: None, close: Some(t(0, 0)), holidays: BTreeSet::new(), closed: false };
         assert_eq!(closed_session(Some(&all_day), utc(2026, 12, 2, 0, 5), mins(5)), Some(date(2026, 12, 1)));
+    }
+
+    #[test]
+    fn wanted_sessions_add_the_day_pnl_baseline_while_closed() {
+        let cal = nyse();
+        // Saturday: Friday (the price) and Thursday (its Day P&L baseline)
+        assert_eq!(wanted_sessions(Some(&cal), utc(2026, 12, 5, 15, 0)), vec![date(2026, 12, 4), date(2026, 12, 3)]);
+        // Tuesday during the session: Monday is both
+        assert_eq!(wanted_sessions(Some(&cal), utc(2026, 12, 1, 16, 0)), vec![date(2026, 11, 30)]);
+        // crypto just after midnight: the new day's candle is not due yet, nor asked as a baseline
+        assert_eq!(wanted_sessions(None, utc(2026, 12, 2, 0, 3)), vec![date(2026, 11, 30)]);
     }
 
     #[test]
@@ -420,6 +449,61 @@ mod tests {
         drop_inst(&pool, inst.id).await;
     }
 
+    /// First held on a Saturday: Friday's close is the price, Thursday's is Day
+    /// P&L's baseline, so both are fetched (XNYS's seeded calendar).
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn a_weekend_backfill_stores_the_last_session_and_the_one_before() {
+        let pool = isolated_pool().await;
+        let inst = seed(&pool, "XNYS", "SPOT", "EQUITY").await;
+        let src = Fake::new("IBKR_TWS", vec![Ok(Some((105.0, CloseKind::OfficialClose))), Ok(Some((100.0, CloseKind::OfficialClose)))]);
+        let sources = CloseSources::new();
+        sources.set(src.clone());
+        let policy = handle(&[("XNYS", "IBKR_TWS", 1, true)]);
+        let saturday = utc(2026, 12, 5, 15, 0);
+
+        backfill(pool.clone(), sources, policy, vec![inst.id], saturday).await;
+
+        let rows: Vec<crate::valuation::Close> = stored(&pool, inst.id)
+            .await
+            .into_iter()
+            .map(|(session_date, price, kind, source)| crate::valuation::Close { price, session_date, kind, source })
+            .collect();
+        let days: Vec<NaiveDate> = rows.iter().map(|c| c.session_date).collect();
+        assert_eq!(days, vec![date(2026, 12, 3), date(2026, 12, 4)]);
+        // the ladder shows Friday's close with Friday-vs-Thursday Day P&L
+        let closes = crate::pricing::pick_closes(&rows, Some(&nyse()), saturday);
+        let p = crate::pricing::price(None, &closes, Some(&nyse()), true, None, saturday);
+        let friday = rows.iter().find(|c| c.session_date == date(2026, 12, 4)).unwrap().price;
+        let thursday = rows.iter().find(|c| c.session_date == date(2026, 12, 3)).unwrap().price;
+        assert_eq!((p.price(), p.prev_close), (Some(friday), Some(thursday)));
+        drop_inst(&pool, inst.id).await;
+    }
+
+    /// The scheduler fills a missing Day P&L baseline too, not only the latest close.
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn tick_fetches_a_missing_previous_session() {
+        let pool = isolated_pool().await;
+        let inst = seed(&pool, "XNYS", "SPOT", "EQUITY").await;
+        sqlx::query("INSERT INTO daily_close (instrument_id, session_date, price, kind, source) VALUES ($1, '2026-12-04', 105, 'official_close', 'IBKR_TWS')")
+            .bind(inst.id).execute(&pool).await.unwrap();
+        let src = Fake::new("IBKR_TWS", vec![Ok(Some((100.0, CloseKind::OfficialClose)))]);
+        let sources = CloseSources::new();
+        sources.set(src.clone());
+        let policy = VenuePolicy::from_rows(&[("XNYS", "IBKR_TWS", 1, true)]);
+        let cals = HashMap::from([("XNYS".to_string(), nyse())]);
+        let mut retries = Retries::new();
+
+        tick(&pool, &sources, &policy, &cals, &[inst.clone()], &mut retries, utc(2026, 12, 5, 15, 0)).await;
+
+        assert_eq!(src.calls(), 1);
+        let days: Vec<NaiveDate> = stored(&pool, inst.id).await.iter().map(|r| r.0).collect();
+        assert_eq!(days, vec![date(2026, 12, 3), date(2026, 12, 4)]);
+        assert!(retries.is_empty());
+        drop_inst(&pool, inst.id).await;
+    }
+
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn backfill_just_after_the_close_takes_the_previous_session() {
@@ -448,7 +532,7 @@ mod tests {
         let policy = VenuePolicy::from_rows(&[("XNYS", "IBKR_TWS", 1, true)]);
         let cals = HashMap::from([("XNYS".to_string(), nyse())]);
         let mut retries = Retries::new();
-        retries.insert(inst.id + 1000, (date(2026, 12, 1), utc(2026, 12, 1, 21, 15)));
+        retries.insert((inst.id + 1000, date(2026, 12, 1)), utc(2026, 12, 1, 21, 15));
 
         tick(&pool, &sources, &policy, &cals, &[inst.clone()], &mut retries, utc(2026, 12, 1, 21, 15)).await;
 
@@ -569,11 +653,13 @@ mod tests {
         let mut retries = Retries::new();
 
         tick(&pool, &sources, &policy, &cals, &held, &mut retries, utc(2026, 12, 1, 21, 15)).await;
-        assert_eq!(retries.get(&inst.id).map(|r| r.0), Some(date(2026, 12, 1)));
-        // Wednesday's close is due: Tuesday is given up, Wednesday is tried
+        // Tuesday's close and Monday's (Day P&L's baseline while closed) are both missing
+        let sessions = |r: &Retries| r.keys().map(|k| k.1).collect::<Vec<_>>();
+        assert_eq!(sessions(&retries), vec![date(2026, 11, 30), date(2026, 12, 1)]);
+        // Wednesday's close is due: Monday is given up, Tuesday (now the baseline) and Wednesday are tried
         tick(&pool, &sources, &policy, &cals, &held, &mut retries, utc(2026, 12, 2, 21, 15)).await;
-        assert_eq!(retries.get(&inst.id).map(|r| r.0), Some(date(2026, 12, 2)));
-        assert_eq!(src.calls(), 2);
+        assert_eq!(sessions(&retries), vec![date(2026, 12, 1), date(2026, 12, 2)]);
+        assert_eq!(src.calls(), 4);
         drop_inst(&pool, inst.id).await;
     }
 
