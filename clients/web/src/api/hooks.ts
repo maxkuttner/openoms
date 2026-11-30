@@ -93,22 +93,29 @@ export function useVenueSources() {
   });
 }
 
-/** Save the product order of several venues, one after another; refetches the board afterwards. */
+/** Save the order and disabled set of several venues, one after another; refetches the board afterwards. */
 export function useSaveVenueSources(onDone?: () => void) {
   const qc = useQueryClient();
+  const refetch = () =>
+    Promise.all([
+      qc.invalidateQueries({ queryKey: ["/admin/venue-sources"] }),
+      qc.invalidateQueries({ queryKey: ["/admin/venue-sources/check"] }),
+    ]);
   return useMutation({
     mutationFn: async (saves: { venue: string; body: SaveVenueSources }[]) => {
       for (const { venue, body } of saves) await api.put(`/admin/venue-sources/${encodeURIComponent(venue)}`, body);
     },
-    onSuccess: () => {
-      notifyOk("Source order saved");
+    // Keep the edits (and the pending state) until the board has refetched,
+    // so the old order never flashes back in between.
+    onSuccess: async () => {
+      await refetch();
+      notifyOk("Data sources saved");
       onDone?.();
     },
-    onError: notifyError,
     // A failed save may still have saved earlier venues.
-    onSettled: () => {
-      qc.invalidateQueries({ queryKey: ["/admin/venue-sources"] });
-      qc.invalidateQueries({ queryKey: ["/admin/venue-sources/check"] });
+    onError: (err) => {
+      notifyError(err);
+      void refetch();
     },
   });
 }

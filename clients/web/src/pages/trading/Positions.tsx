@@ -18,6 +18,7 @@ import { RollDialog, type RollTarget } from "../../components/trading/RollDialog
 import type { PositionRow } from "../../positions";
 import { DAY_PNL_NOTE, priceLabel, unpricedText } from "../../venueSources";
 import { cn } from "@/lib/utils";
+import { useNow } from "@/hooks/use-now";
 
 export type { PositionRow };
 
@@ -57,7 +58,7 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
   const totals = usePortfolioTotals(portfolioId, live).data;
   const unpriced = totals ? unpricedText(totals) : null;
   const dayMissing = totals?.currencies.reduce((n, c) => n + c.day_pnl_missing, 0) ?? 0;
-  const now = new Date();
+  const now = useNow(1000); // price ages ("12 s") tick
 
   const tone = (v: number) => (v < 0 ? "neg" : v > 0 ? "pos" : undefined);
   const COLS: [string, boolean][] = [
@@ -66,7 +67,11 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
   ];
   const dayPnlLabel = (text: string) => (
     <Tooltip>
-      <TooltipTrigger asChild><span className="cursor-help underline decoration-dotted underline-offset-2">{text}</span></TooltipTrigger>
+      <TooltipTrigger asChild>
+        <button type="button" className="cursor-help rounded-sm underline decoration-dotted underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+          {text}
+        </button>
+      </TooltipTrigger>
       <TooltipContent>{DAY_PNL_NOTE}</TooltipContent>
     </Tooltip>
   );
@@ -160,10 +165,14 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
                       return (
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <span className="inline-flex flex-col items-end leading-tight">
+                            <button
+                              type="button"
+                              aria-label={p.mark === null ? `No price: ${l.sub}` : `Price ${l.text}, ${l.sub}`}
+                              className="inline-flex cursor-help flex-col items-end rounded-sm leading-tight outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                            >
                               <span className={cn(p.mark === null && "text-sell")}>{l.text}</span>
                               <span className={cn("text-[11px]", l.tone === "warn" ? "text-warn" : "text-muted-foreground")}>{l.sub}</span>
-                            </span>
+                            </button>
                           </TooltipTrigger>
                           <TooltipContent>
                             {p.mark === null ? `No price: ${l.sub}` : p.mark_ts ? `${l.sub} · as of ${new Date(p.mark_ts).toLocaleString()}` : l.sub}

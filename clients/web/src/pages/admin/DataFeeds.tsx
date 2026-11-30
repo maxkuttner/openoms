@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, Info } from "lucide-react";
+import { ChevronLeft, ChevronRight, Info, Power } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -18,15 +18,19 @@ import {
   changeSummary,
   coverText,
   dimmed,
-  initialOrder,
+  isNew,
   moveProduct,
   pricesNow,
   rowWarnings,
   saveBody,
+  savedState,
   sourceName,
   STATUS_TEXT,
+  toggleProduct,
   winner,
-  type Orders,
+  withDisabled,
+  type Edits,
+  type RowEdit,
   type WarningTone,
 } from "../../venueSources";
 
@@ -45,19 +49,21 @@ const DOT: Record<SourceStatus, string> = {
 
 const WARN_TEXT: Record<WarningTone, string> = { muted: "text-muted-foreground", warn: "text-warn", sell: "text-sell" };
 
-/** The edited order of a row, when it still names exactly the row's products; else the saved one. */
-function orderOf(row: VenueSources, edits: Orders): string[] {
+/** The row's edit, when its order still names exactly the row's products; else the saved state. */
+function editOf(row: VenueSources, edits: Edits): RowEdit {
   const e = edits[row.venue];
   const codes = row.products.map((p) => p.code);
-  if (e && e.length === codes.length && codes.every((c) => e.includes(c))) return e;
-  return initialOrder(row);
+  if (e && e.order.length === codes.length && codes.every((c) => e.order.includes(c))) {
+    return { order: e.order, disabled: e.disabled.filter((c) => codes.includes(c)) };
+  }
+  return savedState(row);
 }
 
 const statusOf = (p: VenueProduct) => (p.enabled ? STATUS_TEXT[p.status] : "disabled");
 
-function Chip({ row, p, rank, active, selected, first, last, onPick, onMove }: {
+function Chip({ row, p, rank, active, selected, first, last, onPick, onMove, onToggle }: {
   row: VenueSources; p: VenueProduct; rank: number; active: boolean; selected: boolean; first: boolean; last: boolean;
-  onPick: () => void; onMove: (dir: -1 | 1) => void;
+  onPick: () => void; onMove: (dir: -1 | 1) => void; onToggle: () => void;
 }) {
   const name = sourceName(p.code, p.provider);
   const stopped = p.status === "stopped";
@@ -85,8 +91,20 @@ function Chip({ row, p, rank, active, selected, first, last, onPick, onMove }: {
           <span className={cn("size-2 rounded-full", DOT[p.status])} aria-hidden="true" />
           {statusOf(p)} · {coverText(row, p)}
         </span>
+        {isNew(p) && !p.enabled && <span className="text-[11px] text-warn">new — turn on to use it</span>}
       </button>
       <span className="ml-1 flex gap-0.5">
+        <Button
+          size="icon-xs"
+          variant="ghost"
+          aria-label={`Turn ${name} ${p.enabled ? "off" : "on"}`}
+          aria-pressed={p.enabled}
+          title={p.enabled ? "Turn off" : "Turn on"}
+          className={cn(p.enabled ? "text-buy" : "text-muted-foreground")}
+          onClick={onToggle}
+        >
+          <Power />
+        </Button>
         <Button size="icon-xs" variant="ghost" aria-label={`Move ${name} up`} disabled={first} onClick={() => onMove(-1)}>
           <ChevronLeft />
         </Button>
@@ -98,8 +116,8 @@ function Chip({ row, p, rank, active, selected, first, last, onPick, onMove }: {
   );
 }
 
-function Details({ row, order, p, onConnection }: {
-  row: VenueSources; order: string[]; p: VenueProduct; onConnection: () => void;
+function Details({ row, order, p, onConnection, onToggle }: {
+  row: VenueSources; order: string[]; p: VenueProduct; onConnection: () => void; onToggle: () => void;
 }) {
   const action = p.status === "not_set_up" ? "Add API key" : p.status === "different_market" ? null : "Edit connection";
   return (
@@ -123,12 +141,12 @@ function Details({ row, order, p, onConnection }: {
         <div><dt className="text-xs text-muted-foreground">Prices now</dt><dd>{pricesNow(row, order, p)}</dd></div>
       </dl>
       <div className="text-xs text-muted-foreground">Provider: {p.provider}</div>
+      {isNew(p) && !p.enabled && <p className="text-sm text-warn">New — not in this venue's order yet. Turn it on to use it.</p>}
       {p.note && <p className="text-sm text-muted-foreground">{p.note}</p>}
-      {action && (
-        <div>
-          <Button size="sm" variant="secondary" onClick={onConnection}>{action}</Button>
-        </div>
-      )}
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" variant={p.enabled ? "secondary" : "default"} onClick={onToggle}>{p.enabled ? "Turn off" : "Turn on"}</Button>
+        {action && <Button size="sm" variant="secondary" onClick={onConnection}>{action}</Button>}
+      </div>
     </section>
   );
 }
@@ -213,27 +231,40 @@ export function DataFeedsPage() {
     queryFn: () => api.get<FeedConnectionSummary[]>("/admin/feed-connections"),
   });
   const [selected, setSelected] = useState<FeedConnectionSummary | null>(null);
-  const [edits, setEdits] = useState<Orders>({});
-  const [sel, setSel] = useState<string | null>(null);
+  const [edits, setEdits] = useState<Edits>({});
+  // undefined: nothing picked yet (show the first venue's source); null: the picked chip went away.
+  const [sel, setSel] = useState<string | null | undefined>(undefined);
   const connectionsRef = useRef<HTMLDivElement>(null);
   const save = useSaveVenueSources(() => setEdits({}));
 
-  const saved: Orders = Object.fromEntries(rows.map((r) => [r.venue, initialOrder(r)]));
-  const current: Orders = Object.fromEntries(rows.map((r) => [r.venue, orderOf(r, edits)]));
+  const saved: Edits = Object.fromEntries(rows.map((r) => [r.venue, savedState(r)]));
+  const current: Edits = Object.fromEntries(rows.map((r) => [r.venue, editOf(r, edits)]));
+  // Each row as edited: `enabled` follows the edited disabled set.
+  const edited = new Map(rows.map((r) => [r.venue, withDisabled(r, current[r.venue].disabled)]));
   const changes = changeSummary(saved, current, rows);
-  const dirtyRows = rows.filter((r) => current[r.venue].join() !== saved[r.venue].join());
+  const dirtyRows = rows.filter((r) => changeSummary(saved, current, [r]).length > 0);
 
+  const update = (row: VenueSources, f: (e: RowEdit) => RowEdit) =>
+    setEdits((e) => ({ ...e, [row.venue]: f(editOf(row, e)) }));
   const move = (row: VenueSources, code: string, dir: -1 | 1) =>
-    setEdits((e) => ({ ...e, [row.venue]: moveProduct(orderOf(row, e), code, dir) }));
+    update(row, (e) => ({ ...e, order: moveProduct(e.order, code, dir) }));
+  const toggle = (row: VenueSources, code: string) =>
+    update(row, (e) => ({ ...e, disabled: toggleProduct(e.disabled, code) }));
 
-  // The picked chip; by default the source that prices the first venue.
+  // The picked chip; before any pick, the source that prices the first venue.
   const [selVenue, selCode] = sel?.split(":") ?? [];
-  const detailRow = rows.find((r) => r.venue === selVenue) ?? rows[0];
-  const detailOrder = detailRow ? current[detailRow.venue] : [];
+  const selRow = sel ? rows.find((r) => r.venue === selVenue && r.products.some((p) => p.code === selCode)) : undefined;
+  useEffect(() => {
+    // The picked chip disappeared (venue or product gone): clear the pick rather than jump elsewhere.
+    if (sel && sources.data && !selRow) setSel(null);
+  }, [sel, sources.data, selRow]);
+  const baseRow = sel === undefined ? rows[0] : selRow;
+  const detailRow = baseRow ? edited.get(baseRow.venue) : undefined;
+  const detailOrder = detailRow ? current[detailRow.venue].order : [];
   const detailProduct = detailRow
-    ? detailRow.products.find((p) => p.code === selCode) ??
-      winner(detailRow, detailOrder) ??
-      detailRow.products.find((p) => p.code === detailOrder[0])
+    ? sel
+      ? detailRow.products.find((p) => p.code === selCode)
+      : winner(detailRow, detailOrder) ?? detailRow.products.find((p) => p.code === detailOrder[0])
     : undefined;
 
   const showConnections = () => connectionsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -268,7 +299,9 @@ export function DataFeedsPage() {
             <Button
               size="sm"
               disabled={save.isPending}
-              onClick={() => save.mutate(dirtyRows.map((r) => ({ venue: r.venue, body: saveBody(r, current[r.venue]) })))}
+              onClick={() =>
+                save.mutate(dirtyRows.map((r) => ({ venue: r.venue, body: saveBody(edited.get(r.venue)!, current[r.venue].order) })))
+              }
             >
               Save order
             </Button>
@@ -283,8 +316,9 @@ export function DataFeedsPage() {
         <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
           <section aria-label="Source priority" className="flex flex-col gap-3 rounded-md border bg-card p-4">
             {rows.length === 0 && <p className="text-muted-foreground">No venues to price yet.</p>}
-            {rows.map((row) => {
-              const order = current[row.venue];
+            {rows.map((r) => {
+              const row = edited.get(r.venue)!;
+              const order = current[row.venue].order;
               const win = winner(row, order);
               return (
                 <div key={row.venue} className="flex flex-col gap-2 border-b pb-3 last:border-b-0 last:pb-0 md:flex-row md:gap-4">
@@ -312,6 +346,7 @@ export function DataFeedsPage() {
                           last={i === order.length - 1}
                           onPick={() => setSel(`${row.venue}:${code}`)}
                           onMove={(dir) => move(row, code, dir)}
+                          onToggle={() => toggle(row, code)}
                         />
                       );
                     })}
@@ -321,8 +356,20 @@ export function DataFeedsPage() {
             })}
             <CheckInstrument rows={rows} />
           </section>
-          {detailRow && detailProduct && (
-            <Details row={detailRow} order={detailOrder} p={detailProduct} onConnection={() => openConnection(detailProduct)} />
+          {detailRow && detailProduct ? (
+            <Details
+              row={detailRow}
+              order={detailOrder}
+              p={detailProduct}
+              onConnection={() => openConnection(detailProduct)}
+              onToggle={() => toggle(detailRow, detailProduct.code)}
+            />
+          ) : (
+            rows.length > 0 && (
+              <section aria-label="Source details" className="rounded-md border bg-card p-4 text-sm text-muted-foreground">
+                Pick a source to see its details.
+              </section>
+            )
           )}
         </div>
       )}

@@ -10,6 +10,9 @@ import {
   pricesNow,
   rowWarnings,
   saveBody,
+  savedState,
+  toggleProduct,
+  withDisabled,
   unpricedText,
   winner,
 } from "./venueSources.ts";
@@ -111,6 +114,62 @@ test("changeSummary names the listings that move to a new source", () => {
   const before = { XCME: ["IBKR_TWS", "DATABENTO"] };
   const after = { XCME: ["DATABENTO", "IBKR_TWS"] };
   assert.deepEqual(changeSummary(before, after, [cme]), ["CME: 6 listings move from IBKR to Databento"]);
+});
+
+test("changeSummary says 'up to' when the old winner does not cover the whole row", () => {
+  const part = venue({ ...cme, products: [{ ...cme.products[0], covers: 4 }, cme.products[1]] });
+  assert.deepEqual(changeSummary({ XCME: ["IBKR_TWS", "DATABENTO"] }, { XCME: ["DATABENTO", "IBKR_TWS"] }, [part]), [
+    "CME: up to 4 listings move from IBKR to Databento",
+  ]);
+});
+
+test("changeSummary: disabling the winner moves its listings to the next source", () => {
+  const before = savedState(cme);
+  const after = { order: before.order, disabled: ["IBKR_TWS"] };
+  assert.deepEqual(changeSummary({ XCME: before }, { XCME: after }, [cme]), ["CME: 6 listings move from IBKR to Databento"]);
+});
+
+test("changeSummary: turning a source on or off without moving prices", () => {
+  const row = venue({ ...cme, products: [cme.products[0], { ...cme.products[1], enabled: false, rank: null }] });
+  const before = savedState(row);
+  assert.deepEqual(before, { order: ["IBKR_TWS", "DATABENTO"], disabled: ["DATABENTO"] });
+  assert.deepEqual(changeSummary({ XCME: before }, { XCME: { order: before.order, disabled: [] } }, [row]), [
+    "CME: Databento turned on, prices stay with IBKR",
+  ]);
+});
+
+test("changeSummary: turning on the first usable source, or off the only one", () => {
+  const off = venue({ ...cme, products: cme.products.map((p) => ({ ...p, enabled: false })) });
+  const before = savedState(off);
+  assert.deepEqual(changeSummary({ XCME: before }, { XCME: { order: before.order, disabled: ["IBKR_TWS"] } }, [off]), [
+    "CME: 6 listings get prices from Databento",
+  ]);
+  const on = savedState(cme);
+  assert.deepEqual(
+    changeSummary({ XCME: on }, { XCME: { order: on.order, disabled: ["IBKR_TWS", "DATABENTO"] } }, [cme]),
+    ["CME: IBKR, Databento turned off; no source can price it"],
+  );
+});
+
+test("toggleProduct turns a product on or off without changing its input", () => {
+  const disabled = ["DATABENTO"];
+  assert.deepEqual(toggleProduct(disabled, "DATABENTO"), []);
+  assert.deepEqual(toggleProduct(disabled, "IBKR_TWS"), ["DATABENTO", "IBKR_TWS"]);
+  assert.deepEqual(disabled, ["DATABENTO"]);
+});
+
+test("withDisabled overrides each product's enabled flag; the warnings follow", () => {
+  const row = withDisabled(cme, ["DATABENTO"]);
+  assert.deepEqual(row.products.map((p) => p.enabled), [true, false]);
+  assert.deepEqual(rowWarnings(row).map((w) => w.text), ["⚠ no backup relay"]);
+  assert.equal(cme.products[1].enabled, true);
+});
+
+test("saveBody sends the edited disabled set", () => {
+  assert.deepEqual(saveBody(withDisabled(cme, ["IBKR_TWS"]), ["DATABENTO", "IBKR_TWS"]), {
+    order: ["DATABENTO", "IBKR_TWS"],
+    disabled: ["IBKR_TWS"],
+  });
 });
 
 test("changeSummary says when only the backup order changes", () => {

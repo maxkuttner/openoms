@@ -3,8 +3,8 @@
 
 import type { SaveVenueSources, SourceStatus, VenueProduct, VenueSources } from "./api/types.ts";
 
-/** Each venue's product order, keyed by venue code. */
-export type Orders = Record<string, string[]>;
+/** Each venue's edit, keyed by venue code. */
+export type Edits = Record<string, RowEdit>;
 
 /** Short display names of the product codes; anything else shows its provider. */
 const SHORT: Record<string, string> = {
@@ -68,31 +68,77 @@ export function winner(row: VenueSources, order: string[]): VenueProduct | null 
   return null;
 }
 
-/** PUT body: every product of the row once, in `order`, the disabled ones as on the row. */
+/** One row's edit: the product order and which products are turned off. */
+export interface RowEdit {
+  order: string[];
+  disabled: string[];
+}
+
+/** The row as saved. */
+export function savedState(row: VenueSources): RowEdit {
+  return { order: initialOrder(row), disabled: row.products.filter((p) => !p.enabled).map((p) => p.code) };
+}
+
+/** `disabled` with `code` turned on (removed) or off (added). */
+export function toggleProduct(disabled: string[], code: string): string[] {
+  return disabled.includes(code) ? disabled.filter((c) => c !== code) : [...disabled, code];
+}
+
+/** The row with each product's `enabled` taken from `disabled`. */
+export function withDisabled(row: VenueSources, disabled: string[]): VenueSources {
+  return { ...row, products: row.products.map((p) => ({ ...p, enabled: !disabled.includes(p.code) })) };
+}
+
+/** Not in the venue's order yet: a newly set-up product, off until turned on. */
+export function isNew(p: VenueProduct): boolean {
+  return p.rank === null;
+}
+
+/** PUT body: every product of the row once, in `order`, and the row's disabled ones. */
 export function saveBody(row: VenueSources, order: string[]): SaveVenueSources {
   return { order: order.slice(), disabled: row.products.filter((p) => !p.enabled).map((p) => p.code) };
 }
 
 const listings = (n: number) => `${n.toLocaleString()} listing${n === 1 ? "" : "s"}`;
+const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((c) => b.includes(c));
 
-/** What saving `after` over `before` does, one line per changed venue. */
-export function changeSummary(before: Orders, after: Orders, venues: VenueSources[]): string[] {
+/** What saving `after` over `before` does, one line per changed venue. An entry is an order, or an order and disabled set. */
+export function changeSummary(
+  before: Record<string, string[] | RowEdit>,
+  after: Record<string, string[] | RowEdit>,
+  venues: VenueSources[],
+): string[] {
   const out: string[] = [];
   for (const row of venues) {
-    const b = before[row.venue] ?? initialOrder(row);
-    const a = after[row.venue] ?? b;
-    if (a.join() === b.join()) continue;
-    const from = winner(row, b);
-    const to = winner(row, a);
+    const saved = savedState(row);
+    const norm = (e: string[] | RowEdit | undefined, d: RowEdit): RowEdit =>
+      e === undefined ? d : Array.isArray(e) ? { order: e, disabled: saved.disabled } : e;
+    const b = norm(before[row.venue], saved);
+    const a = norm(after[row.venue], b);
+    const orderChanged = a.order.join() !== b.order.join();
+    if (!orderChanged && sameSet(a.disabled, b.disabled)) continue;
+    const name = (p: VenueProduct) => sourceName(p.code, p.provider);
+    const from = winner(withDisabled(row, b.disabled), b.order);
+    const to = winner(withDisabled(row, a.disabled), a.order);
+    const toggled = (codes: string[]) =>
+      codes.map((c) => row.products.find((p) => p.code === c)).filter((p): p is VenueProduct => !!p).map(name).join(", ");
+    const on = b.disabled.filter((c) => !a.disabled.includes(c));
+    const off = a.disabled.filter((c) => !b.disabled.includes(c));
+    const toggles = [on.length ? `${toggled(on)} turned on` : "", off.length ? `${toggled(off)} turned off` : ""].filter(Boolean).join(", ");
     if (from && to && from.code !== to.code) {
+      // Listings the old winner priced that the new one covers; exact only when the old one covered the whole row.
+      const n = Math.min(from.covers, to.covers, row.listings);
+      const upTo = from.covers >= row.listings ? "" : "up to ";
+      out.push(`${row.label}: ${upTo}${listings(n)} ${n === 1 ? "moves" : "move"} from ${name(from)} to ${name(to)}`);
+    } else if (!from && to) {
       const n = Math.min(to.covers, row.listings);
-      out.push(
-        `${row.label}: ${listings(n)} ${n === 1 ? "moves" : "move"} from ${sourceName(from.code, from.provider)} to ${sourceName(to.code, to.provider)}`,
-      );
+      out.push(`${row.label}: ${listings(n)} ${n === 1 ? "gets" : "get"} prices from ${name(to)}`);
+    } else if (from && !to) {
+      out.push(`${row.label}: ${toggles || "order changes"}; no source can price it`);
     } else if (to) {
-      out.push(`${row.label}: backup order changes, prices stay with ${sourceName(to.code, to.provider)}`);
+      out.push(`${row.label}: ${toggles || "backup order changes"}, prices stay with ${name(to)}`);
     } else {
-      out.push(`${row.label}: order changes, still no source can price it`);
+      out.push(`${row.label}: ${toggles || "order changes"}, still no source can price it`);
     }
   }
   return out;
