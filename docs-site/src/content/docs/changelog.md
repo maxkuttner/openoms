@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.22.0 (2026-11-30)
+
+### Feat
+
+- **web**: pick the instrument once, in the trade header
+
 ## v0.21.1 (2026-11-30)
 
 ### Fix
