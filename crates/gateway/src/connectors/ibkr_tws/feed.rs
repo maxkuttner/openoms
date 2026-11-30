@@ -38,6 +38,8 @@ pub const STREAM_CODE: &str = "ibkr-tws-quotes";
 pub const IBKR_MAX_LINES: usize = 90;
 /// The stream-health reason while IB Gateway has lost IBKR (1100).
 pub const GATEWAY_LOST: &str = "IB Gateway lost its connection to IBKR";
+/// The stream-health reason while an IBKR market data farm is broken (2103).
+pub const FARM_BROKEN: &str = "IBKR market data farm disconnected";
 /// Why a held listing has no IBKR line.
 pub const LINE_LIMIT_REASON: &str = "IBKR line limit";
 /// IBKR's historical-data pacing: at most this many requests per window …
@@ -152,6 +154,11 @@ pub fn unsubscribed_reason(instrument_id: i64) -> Option<String> {
 /// stopped, so "IBKR line limit" or a refusal no longer says anything.
 pub fn clear_refusals() {
     lines().clear();
+}
+
+/// The farm a 2103/2104/2106 notice is about ("…:usfarm" → "usfarm").
+fn farm_of(message: &str) -> String {
+    message.rsplit(':').next().unwrap_or_default().trim().to_string()
 }
 
 /// How a source finds a connected IBKR client.
@@ -347,6 +354,8 @@ impl LiveQuoteFeed for IbkrQuotes {
         let mut events_open = true;
         // IB Gateway reported (1100) it lost IBKR and has not said it is back.
         let mut lost = false;
+        // Market data farms reported broken (2103) and not OK since (2104/2106).
+        let mut broken_farms: BTreeSet<String> = BTreeSet::new();
         let mut check = tokio::time::interval(CONNECTED_CHECK);
         loop {
             tokio::select! {
@@ -388,7 +397,7 @@ impl LiveQuoteFeed for IbkrQuotes {
                         return Err(ProviderError::Request(format!("IBKR ended the line of instrument {id} ({message}); resubscribing")));
                     }
                     Some(tick) => {
-                        if !lost {
+                        if !lost && broken_farms.is_empty() {
                             health.on_check();
                         }
                         let line = state.entry(id).or_default();
@@ -417,7 +426,25 @@ impl LiveQuoteFeed for IbkrQuotes {
                     // Back with data kept: the lines carry on.
                     Ok(TwsEvent::Error { order_id: None, code: 1102, .. }) if lost => {
                         lost = false;
-                        health.on_connected();
+                        if broken_farms.is_empty() {
+                            health.on_connected();
+                        }
+                    }
+                    // A market data farm is broken: the socket is up but lines
+                    // on that farm are silent, so this is no live stream.
+                    Ok(TwsEvent::Error { code: 2103, message, .. }) => {
+                        warn!(%message, "IBKR quotes: market data farm broken");
+                        broken_farms.insert(farm_of(&message));
+                        health.on_reconnecting(FARM_BROKEN);
+                    }
+                    // That farm is OK again; with none broken, live as a new session
+                    // (on_connected resets connected_since: no quiet book across the outage).
+                    Ok(TwsEvent::Error { code: 2104 | 2106, message, .. }) if !broken_farms.is_empty() => {
+                        broken_farms.remove(&farm_of(&message));
+                        if broken_farms.is_empty() && !lost {
+                            info!(%message, "IBKR quotes: market data farms OK again");
+                            health.on_connected();
+                        }
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => events_open = false,
@@ -426,7 +453,7 @@ impl LiveQuoteFeed for IbkrQuotes {
                     if !client.connected() {
                         return Err(ProviderError::Request("IBKR gateway disconnected".into()));
                     }
-                    if !lost {
+                    if !lost && broken_farms.is_empty() {
                         health.on_check();
                     }
                 }
@@ -725,6 +752,37 @@ mod tests {
         let _ = fake.events_tx.send(TwsEvent::Error { order_id: None, code: 1102, message: "restored, data maintained".into() });
         until("live again", || health.snapshot()[0].state == StreamState::Live).await;
         assert_eq!(opened(&fake, AAPL), 1, "1102 keeps the lines");
+    }
+
+    /// 2103: the API socket is up but a market data farm is not: lines are
+    /// silent, so the stream is not live (no quiet book, the router fails
+    /// over). 2104/2106 for that farm: live again, as a new session.
+    #[tokio::test]
+    async fn a_broken_market_data_farm_is_not_live_until_it_is_ok_again() {
+        use crate::stream_health::StreamState;
+        let (fake, feed, _) = rig(vec![(1, stk(AAPL))]);
+        let (_md, _quotes, health) = run_watched(feed, vec![inst(1, "AAPL", "SPOT", "XNAS")]);
+        lines_open(&fake, 1).await;
+        until("live", || health.snapshot()[0].state == StreamState::Live).await;
+        let before = health.snapshot()[0].connected_since.unwrap();
+        let farm = |code: i32, text: &str| TwsEvent::Error { order_id: None, code, message: text.into() };
+        let _ = fake.events_tx.send(farm(2103, "Market data farm connection is broken:usfarm"));
+        let _ = fake.events_tx.send(farm(2103, "Market data farm connection is broken:eufarm"));
+        until("not live", || health.snapshot()[0].state != StreamState::Live).await;
+        assert_eq!(health.snapshot()[0].last_error.as_deref(), Some(FARM_BROKEN));
+        assert!(!health.feed_live_since("IBKR_TWS", before, chrono::Utc::now()), "a quiet book is not assumed");
+        // one farm back is not all of them
+        let _ = fake.events_tx.send(farm(2104, "Market data farm connection is OK:usfarm"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(health.snapshot()[0].state != StreamState::Live);
+        let _ = fake.events_tx.send(farm(2106, "HMDS data farm connection is OK:ushmds"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(health.snapshot()[0].state != StreamState::Live, "another farm's OK does not clear eufarm");
+        let _ = fake.events_tx.send(farm(2104, "Market data farm connection is OK:eufarm"));
+        until("live again", || health.snapshot()[0].state == StreamState::Live).await;
+        let after = health.snapshot()[0].connected_since.unwrap();
+        assert!(after > before, "a new session: marks from before the outage are no quiet book");
+        assert_eq!(opened(&fake, AAPL), 1, "the lines carry on");
     }
 
     #[test]
