@@ -159,7 +159,13 @@ pub fn clear_refusals() {
 /// The farm a 2103/2104/2106/2108 notice is about ("…:usfarm" or, for
 /// 2108, "…on demand.usfarm" → "usfarm").
 fn farm_of(message: &str) -> String {
-    message.rsplit([':', '.']).next().unwrap_or_default().trim().to_string()
+    // Farm names can carry dots ("usfarm.nj"), so split on the separator
+    // IBKR puts before the name, not on every dot.
+    let name = match message.rsplit_once(':') {
+        Some((_, farm)) => farm,
+        None => message.rsplit_once("demand.").map_or(message, |(_, farm)| farm),
+    };
+    name.trim().to_string()
 }
 
 /// How a source finds a connected IBKR client.
@@ -838,6 +844,17 @@ mod tests {
         assert!(health.snapshot()[0].state != StreamState::Live, "still broken after the restart");
         let _ = fake.events_tx.send(farm(2108, "Market data farm connection is inactive but should be available upon demand.usfarm"));
         until("live again", || health.snapshot()[0].state == StreamState::Live).await;
+    }
+
+    #[test]
+    fn farm_names_keep_their_dots() {
+        assert_eq!(farm_of("Market data farm connection is broken:usfarm.nj"), "usfarm.nj");
+        assert_eq!(farm_of("Market data farm connection is OK:usfarm.nj"), "usfarm.nj");
+        assert_eq!(
+            farm_of("Market data farm connection is inactive but should be available upon demand.usfarm.nj"),
+            "usfarm.nj"
+        );
+        assert_eq!(farm_of("Market data farm connection is broken:usopt"), "usopt");
     }
 
     #[test]
