@@ -7,7 +7,8 @@ import { api } from "../../api/client";
 import { notify, notifyError } from "../notify";
 import { NumberInput, Select } from "../form";
 import { submitOrder, RECORDED_NOT_ROUTED } from "../../api/submitOrder";
-import { InstrumentSelect, type Instrument } from "../InstrumentSelect";
+import type { Instrument } from "../InstrumentSelect";
+import { FormRow } from "../common";
 import type { GrantedPortfolio } from "../../access";
 import type { VenueOption, Side, OrderType, TimeInForce } from "./types";
 
@@ -336,24 +337,17 @@ export function OrderTicket({
         onChange={setPortfolioId}
       />
 
-      <InstrumentSelect
-        label="Instrument"
-        required
-        value={instrumentId}
-        onChange={setInstrumentId}
-        onSelected={setSelectedInstrument}
-        // A Watchlist-picked instrument may not be on InstrumentSelect's own
-        // current search-result page (first 50 rows, or the active search) —
-        // without this it would render blank/wrong in this dropdown even
-        // though instrumentId and selectedInstrument are both correct.
-        externalSelection={
-          instrumentId && selectedInstrument
-            ? { id: instrumentId, symbol: selectedInstrument.symbol, name: selectedInstrument.name }
-            : null
-        }
-        basePath="/instruments"
-        apiGet={api.get}
-      />
+      {/* The instrument is picked once, in the header search above ("/"). */}
+      <FormRow label="Instrument">
+        {selectedInstrument ? (
+          <div className="text-sm">
+            <span className="font-semibold">{selectedInstrument.symbol}</span>
+            <span className="text-muted-foreground"> · {selectedInstrument.venue}{selectedInstrument.name ? ` · ${selectedInstrument.name}` : ""}</span>
+          </div>
+        ) : (
+          <div className="text-sm text-muted-foreground">Pick an instrument in the search above (press /).</div>
+        )}
+      </FormRow>
 
       {venues.data && venues.data.length > 0 && (
         <Select

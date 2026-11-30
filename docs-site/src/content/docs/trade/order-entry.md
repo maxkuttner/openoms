@@ -5,8 +5,8 @@ description: Place and cancel orders from the cockpit's Trade page.
 
 Open **Trade → Order entry**.
 
-1. Pick the instrument with the search field (press `/`). Star it to add it to your
-   watchlist.
+1. Pick the instrument with the search field (press `/`). The ticket takes it from
+   there; there is no second instrument field. Star it to add it to your watchlist.
 2. In the ticket, choose the **portfolio** and **venue** (only the venues the portfolio is granted; with
    one, it is preselected), **Buy** or **Sell**, the
    **quantity**, **Market** or **Limit** (with a limit price) and the time in force
