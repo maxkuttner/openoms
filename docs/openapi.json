@@ -816,8 +816,8 @@
         "tags": [
           "admin"
         ],
-        "summary": "The configured feed connections themselves (rows), distinct from",
-        "description": "`list_feeds` above, which reports the ranked market-data source *policy*\n(`provider_feed_policy`) plus coverage counts. Nothing served\n`feed_connection` rows before this — the cockpit's feed credentials page\nhas no list to render without it.",
+        "summary": "The configured feed connections themselves (rows): credentialed data",
+        "description": "vendors such as Databento. Which product prices which venue is the venue\nsources policy (`/admin/venue-sources`), not these rows.",
         "operationId": "list_feed_connections",
         "responses": {
           "200": {
@@ -6588,6 +6588,7 @@
           "off",
           "not_set_up",
           "not_subscribed",
+          "stopped",
           "different_market"
         ]
       },

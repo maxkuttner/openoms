@@ -1434,11 +1434,9 @@ pub struct FeedConnectionSummary {
     pub updated_at: DateTime<Utc>,
 }
 
-/// The configured feed connections themselves (rows), distinct from
-/// `list_feeds` above, which reports the ranked market-data source *policy*
-/// (`provider_feed_policy`) plus coverage counts. Nothing served
-/// `feed_connection` rows before this — the cockpit's feed credentials page
-/// has no list to render without it.
+/// The configured feed connections themselves (rows): credentialed data
+/// vendors such as Databento. Which product prices which venue is the venue
+/// sources policy (`/admin/venue-sources`), not these rows.
 #[utoipa::path(
     get, path = "/admin/feed-connections", tag = "admin",
     responses((status = 200, description = "OK", body = [FeedConnectionSummary])),

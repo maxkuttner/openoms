@@ -148,8 +148,9 @@ pub async fn run(
     let mut venues: HashMap<i64, String> = HashMap::new();
     let mut active: HashMap<i64, Active> = HashMap::new();
     let mut seeded = SeedBook::default();
-    let mut seen_policy = policy.current();
+    // Subscribe before reading the policy: a reload in between is then seen.
     let mut changes = policy.subscribe();
+    let mut seen_policy = policy.current();
     let mut count: u64 = 0;
 
     info!("mark router: started");

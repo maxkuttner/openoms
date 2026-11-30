@@ -52,6 +52,8 @@ pub enum SourceStatus {
     NotSetUp,
     /// The provider refused the venue's held listings (IBKR 354 and the like).
     NotSubscribed,
+    /// Its stream will not retry until credentials or configuration change.
+    Stopped,
     /// Prices another market than the venue; never used for a mark.
     DifferentMarket,
 }
@@ -70,6 +72,7 @@ impl SourceStatus {
             SourceStatus::Off => "off",
             SourceStatus::NotSetUp => "not set up",
             SourceStatus::NotSubscribed => "not subscribed",
+            SourceStatus::Stopped => "stopped",
             SourceStatus::DifferentMarket => "different market",
         }
     }
@@ -224,7 +227,9 @@ pub(crate) struct StatusInputs<'a> {
 /// 2. `not_set_up` — the build has no quote feed for it, or it needs a
 ///    connection or credential and no feed stream runs for it.
 /// 3. `off` — a public feed with no stream (not started).
-/// 4. `down` — its stream is connecting, down or stopped (note: the reason).
+/// 4. `stopped` — its stream will not retry until credentials or configuration
+///    change (note: the reason); `down` — its stream is connecting or down
+///    (note: the reason).
 /// 5. `not_subscribed` — every held listing it covers was refused by the
 ///    provider for a reason other than the line limit (IBKR 354, 10168, …).
 /// 6. `delayed` — its latest quote for the venue was delayed data.
@@ -248,7 +253,7 @@ pub(crate) fn status_of(i: &StatusInputs, p: Option<&Product>) -> (SourceStatus,
         StreamState::Live => {}
         StreamState::Connecting => return (SourceStatus::Down, Some(reason.unwrap_or("connecting").to_string())),
         StreamState::Down => return (SourceStatus::Down, Some(reason.unwrap_or("down").to_string())),
-        StreamState::Stopped => return (SourceStatus::Down, Some(reason.unwrap_or("stopped").to_string())),
+        StreamState::Stopped => return (SourceStatus::Stopped, Some(reason.unwrap_or("stopped").to_string())),
     }
     let not_subscribed = |r: &String| r != LINE_LIMIT_REASON;
     if i.held_covered > 0 && i.refusals.len() >= i.held_covered && i.refusals.iter().all(not_subscribed) {
@@ -263,6 +268,20 @@ pub(crate) fn status_of(i: &StatusInputs, p: Option<&Product>) -> (SourceStatus,
     }
     (SourceStatus::Live, partial)
 }
+
+/// Why a chip prices nothing: a product (not a different market) with no
+/// listing on the venue it can price says so, before any other note.
+fn covers_note(status: SourceStatus, covers: u32, note: Option<String>) -> Option<String> {
+    if covers > 0 || status == SourceStatus::DifferentMarket {
+        return note;
+    }
+    Some(match note {
+        Some(n) => format!("{NO_LISTINGS}; {n}"),
+        None => NO_LISTINGS.to_string(),
+    })
+}
+
+const NO_LISTINGS: &str = "no listings it can price";
 
 fn setup_hint(p: Option<&Product>) -> String {
     match p.map(|p| p.code) {
@@ -494,6 +513,9 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                         latest_delayed: latest_delayed(&marks, p.code, covered.iter().copied()),
                     };
                     let (status, note) = status_of(&inputs, Some(p));
+                    // A different market never prices the venue, whatever it lists.
+                    let covers = if p.kind == ProductKind::DifferentMarket { 0 } else { covers.max(0) as u32 };
+                    let note = covers_note(status, covers, note);
                     let rank = policy.rank(venue, p.code).map(|_| {
                         next_rank += 1;
                         next_rank
@@ -504,7 +526,7 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                         label: p.label.into(),
                         kind: p.kind.into(),
                         status,
-                        covers: covers.max(0) as u32,
+                        covers,
                         rank,
                         enabled: *enabled,
                         note,
@@ -584,6 +606,13 @@ pub async fn save_venue_sources(
     let rows = validate(&venue, &body)?;
     let pool = state.pool();
     let mut tx = pool.begin().await.map_err(map_db_error)?;
+    // Saves of one venue run one after another; a concurrent one would hit the
+    // (venue, product) key between our DELETE and INSERT. Last write wins.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('venue_source:' || $1))")
+        .bind(&venue)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_db_error)?;
     sqlx::query("DELETE FROM venue_source WHERE venue = $1").bind(&venue).execute(&mut *tx).await.map_err(map_db_error)?;
     for (rank, (product, enabled)) in rows.iter().enumerate() {
         sqlx::query("INSERT INTO venue_source (venue, product, rank, enabled) VALUES ($1, $2, $3, $4)")
@@ -801,12 +830,31 @@ mod tests {
 
     #[test]
     fn status_down() {
-        for state in [StreamState::Down, StreamState::Connecting, StreamState::Stopped] {
+        for state in [StreamState::Down, StreamState::Connecting] {
             let i = StatusInputs { stream: Some((state, Some("IB Gateway lost its connection to IBKR"))), latest_delayed: true, ..inputs() };
             let (s, note) = status_of(&i, None);
             assert_eq!(s, SourceStatus::Down, "{state:?}");
             assert_eq!(note.as_deref(), Some("IB Gateway lost its connection to IBKR"));
         }
+    }
+
+    #[test]
+    fn status_stopped() {
+        let reason = "no IB Gateway address set";
+        let i = StatusInputs { stream: Some((StreamState::Stopped, Some(reason))), latest_delayed: true, ..inputs() };
+        assert_eq!(status_of(&i, None), (SourceStatus::Stopped, Some(reason.to_string())));
+    }
+
+    #[test]
+    fn a_product_covering_nothing_says_so() {
+        assert_eq!(covers_note(SourceStatus::Live, 0, None).as_deref(), Some("no listings it can price"));
+        assert_eq!(
+            covers_note(SourceStatus::NotSetUp, 0, Some("Add a Databento API key to use it.".into())).as_deref(),
+            Some("no listings it can price; Add a Databento API key to use it.")
+        );
+        assert_eq!(covers_note(SourceStatus::Live, 3, None), None);
+        let dm = Some("Prices a different market".to_string());
+        assert_eq!(covers_note(SourceStatus::DifferentMarket, 0, dm.clone()), dm);
     }
 
     #[test]
@@ -858,6 +906,7 @@ mod tests {
             (SourceStatus::Off, "off"),
             (SourceStatus::NotSetUp, "not_set_up"),
             (SourceStatus::NotSubscribed, "not_subscribed"),
+            (SourceStatus::Stopped, "stopped"),
             (SourceStatus::DifferentMarket, "different_market"),
         ];
         for (s, text) in all {
@@ -1015,7 +1064,7 @@ mod tests {
         let codes: Vec<&str> = xnas.products.iter().map(|p| p.code.as_str()).collect();
         assert_eq!(codes, ["ALPACA", "IBKR_TWS"], "policy order, not registry order");
         let alpaca = product(xnas, "ALPACA");
-        assert_eq!((alpaca.status, alpaca.rank, alpaca.enabled, alpaca.covers), (SourceStatus::DifferentMarket, None, false, 3));
+        assert_eq!((alpaca.status, alpaca.rank, alpaca.enabled, alpaca.covers), (SourceStatus::DifferentMarket, None, false, 0), "never prices anything");
         assert_eq!(alpaca.kind, SourceKind::DifferentMarket);
         let ibkr = product(xnas, IBKR_TWS);
         assert_eq!((ibkr.status, ibkr.rank, ibkr.enabled, ibkr.covers), (SourceStatus::NotSetUp, Some(1), true, 1), "only AAPL has a conId");
@@ -1025,6 +1074,9 @@ mod tests {
         let xnys = row(&rows, "XNYS");
         let codes: Vec<(&str, Option<u32>, bool)> = xnys.products.iter().map(|p| (p.code.as_str(), p.rank, p.enabled)).collect();
         assert_eq!(codes, [("IBKR_TWS", None, false), ("ALPACA", None, false)]);
+        let ibkr_xnys = product(xnys, IBKR_TWS);
+        assert_eq!(ibkr_xnys.covers, 0, "DUP on XNYS has no conId");
+        assert!(ibkr_xnys.note.as_deref().unwrap().starts_with("no listings it can price"), "{:?}", ibkr_xnys.note);
 
         let binance = row(&rows, "BINANCE");
         assert!(binance.exclusive);
@@ -1066,6 +1118,32 @@ mod tests {
         assert_eq!(st.venue_policy().current().rank("XNAS", IBKR_TWS), None);
         let Json(rows) = list_venue_sources(State(st.clone())).await.unwrap();
         assert!(row(&rows, "XNAS").products.iter().all(|p| p.rank.is_none() && !p.enabled));
+    }
+
+    /// Two saves of one venue at once: both succeed, one after the other, and
+    /// the table holds exactly one of them.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn concurrent_saves_of_one_venue_both_succeed() {
+        let pool = migrated_db().await;
+        fixture(&pool).await;
+        let st = state(pool.clone());
+        let save = |order: &'static [&'static str]| {
+            let st = st.clone();
+            tokio::spawn(async move { save_venue_sources(State(st), Path("XNAS".into()), Json(body(order, &[]))).await })
+        };
+        for _ in 0..10 {
+            let (a, b) = (save(&["IBKR_TWS", "ALPACA"]), save(&["ALPACA", "IBKR_TWS"]));
+            assert_eq!(a.await.unwrap().unwrap(), StatusCode::NO_CONTENT);
+            assert_eq!(b.await.unwrap().unwrap(), StatusCode::NO_CONTENT);
+            let rows: Vec<(String, i32)> = sqlx::query_as("SELECT product, rank FROM venue_source WHERE venue = 'XNAS' ORDER BY rank")
+                .fetch_all(&pool).await.unwrap();
+            let order: Vec<&str> = rows.iter().map(|(p, _)| p.as_str()).collect();
+            assert!(order == ["IBKR_TWS", "ALPACA"] || order == ["ALPACA", "IBKR_TWS"], "{rows:?}");
+            let policy = st.venue_policy().current();
+            let loaded: Vec<String> = policy.order("XNAS").into_iter().map(|(p, _)| p).collect();
+            assert_eq!(loaded, order, "the router holds the last write");
+        }
     }
 
     #[tokio::test]
