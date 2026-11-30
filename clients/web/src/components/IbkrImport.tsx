@@ -41,16 +41,23 @@ export function IbkrImport({ envs, onClose, intro }: { envs: string[]; onClose: 
   const [report, setReport] = useState<LoadReport | null>(null);
   const [text, setText] = useState("");
   const [hits, setHits] = useState<Contract[]>([]);
+  // conIds saved in this dialog, so a search row can say "Added".
+  const [added, setAdded] = useState<Set<number>>(new Set());
 
-  const onSaved = (r: LoadReport) => {
+  const onSaved = (r: LoadReport, ids: number[]) => {
     setReport(r);
+    setAdded((prev) => new Set([...prev, ...ids]));
+    // the admin list and the trading pickers/search
     void qc.invalidateQueries({ queryKey: ["/admin/instruments"] });
+    void qc.invalidateQueries({ queryKey: ["/instruments"] });
   };
   const resolve = useMutation({
     mutationFn: async (file: File | null) => (file ? resolveCsv(await file.text(), env) : []),
     onSuccess: (r) => { setRows(r); setPicks({}); setReport(null); },
   });
-  const save = useMutation({ mutationFn: (ids: number[]) => saveConIds(ids, env), onSuccess: onSaved });
+  const save = useMutation({ mutationFn: (ids: number[]) => saveConIds(ids, env), onSuccess: (r, ids) => onSaved(r, ids) });
+  // the single conId being added from the search tab
+  const adding = save.isPending && save.variables?.length === 1 ? save.variables[0] : null;
   const search = useMutation({ mutationFn: () => searchContracts(text.trim(), env), onSuccess: setHits });
 
   const ids = selectedConIds(rows, picks);
@@ -143,7 +150,13 @@ export function IbkrImport({ envs, onClose, intro }: { envs: string[]; onClose: 
                         <TableCell className="font-semibold">{c.symbol}</TableCell>
                         <TableCell className="whitespace-normal">{describe(c)}</TableCell>
                         <TableCell className="text-right">
-                          <Button size="xs" variant="secondary" disabled={save.isPending} onClick={() => save.mutate([c.con_id])}>Add</Button>
+                          {added.has(c.con_id) ? (
+                            <Pill tone="buy">Added ✓</Pill>
+                          ) : (
+                            <Button size="xs" variant="secondary" disabled={save.isPending} onClick={() => save.mutate([c.con_id])}>
+                              {adding === c.con_id ? "Adding…" : "Add"}
+                            </Button>
+                          )}
                         </TableCell>
                       </TableRow>
                     ))}
