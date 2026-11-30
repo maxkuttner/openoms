@@ -156,9 +156,10 @@ pub fn clear_refusals() {
     lines().clear();
 }
 
-/// The farm a 2103/2104/2106 notice is about ("…:usfarm" → "usfarm").
+/// The farm a 2103/2104/2106/2108 notice is about ("…:usfarm" or, for
+/// 2108, "…on demand.usfarm" → "usfarm").
 fn farm_of(message: &str) -> String {
-    message.rsplit(':').next().unwrap_or_default().trim().to_string()
+    message.rsplit([':', '.']).next().unwrap_or_default().trim().to_string()
 }
 
 /// How a source finds a connected IBKR client.
@@ -245,11 +246,23 @@ pub struct IbkrQuotes {
     client: ClientFn,
     listings: Arc<Listings>,
     lines: Arc<LineBook>,
+    /// Market data farms reported broken on the current connection. Kept
+    /// across quote sessions (a line ended, 1101, a rebuild): IBKR does not
+    /// re-announce a broken farm to a new subscription, only on a new
+    /// connection, which clears it.
+    farms: Mutex<Farms>,
+}
+
+/// The broken farms, and which connection (client) reported them.
+#[derive(Default)]
+struct Farms {
+    client: usize,
+    broken: BTreeSet<String>,
 }
 
 impl IbkrQuotes {
     pub fn new(client: ClientFn, listings: Arc<Listings>, lines: Arc<LineBook>) -> Self {
-        Self { client, listings, lines }
+        Self { client, listings, lines, farms: Mutex::default() }
     }
 
     /// On the process-wide client, listings and line book.
@@ -339,12 +352,27 @@ impl LiveQuoteFeed for IbkrQuotes {
     ) -> Result<(), ProviderError> {
         let client = (self.client)().ok_or_else(|| ProviderError::Request("no IBKR gateway connected".into()))?;
         let mut events = client.events();
+        // Another connection than the one that reported the broken farms: it
+        // announces its own farms afresh.
+        let client_id = Arc::as_ptr(&client) as *const () as usize;
+        {
+            let mut farms = self.farms.lock().unwrap();
+            if farms.client != client_id {
+                *farms = Farms { client: client_id, broken: BTreeSet::new() };
+            }
+        }
         self.lines.clear();
         let mut open = BTreeSet::new();
         let mut streams: Lines = SelectAll::new();
         self.open(client.as_ref(), symbols, &mut open, &mut streams).await?;
-        health.on_connected();
-        info!(lines = open.len(), "IBKR quotes: live");
+        let farms_broken = || !self.farms.lock().unwrap().broken.is_empty();
+        if farms_broken() {
+            health.on_reconnecting(FARM_BROKEN);
+            info!(lines = open.len(), "IBKR quotes: lines open, a market data farm is still broken");
+        } else {
+            health.on_connected();
+            info!(lines = open.len(), "IBKR quotes: live");
+        }
 
         let mut state: HashMap<i64, Line> = HashMap::new();
         // Lines IBKR refused (no subscription, competing session): reported,
@@ -354,8 +382,6 @@ impl LiveQuoteFeed for IbkrQuotes {
         let mut events_open = true;
         // IB Gateway reported (1100) it lost IBKR and has not said it is back.
         let mut lost = false;
-        // Market data farms reported broken (2103) and not OK since (2104/2106).
-        let mut broken_farms: BTreeSet<String> = BTreeSet::new();
         let mut check = tokio::time::interval(CONNECTED_CHECK);
         loop {
             tokio::select! {
@@ -397,7 +423,7 @@ impl LiveQuoteFeed for IbkrQuotes {
                         return Err(ProviderError::Request(format!("IBKR ended the line of instrument {id} ({message}); resubscribing")));
                     }
                     Some(tick) => {
-                        if !lost && broken_farms.is_empty() {
+                        if !lost && !farms_broken() {
                             health.on_check();
                         }
                         let line = state.entry(id).or_default();
@@ -413,7 +439,11 @@ impl LiveQuoteFeed for IbkrQuotes {
                     }
                 },
                 ev = events.recv(), if events_open => match ev {
-                    Ok(TwsEvent::Disconnected) => return Err(ProviderError::Request("IBKR gateway disconnected".into())),
+                    Ok(TwsEvent::Disconnected) => {
+                        // a new connection re-announces its farms
+                        self.farms.lock().unwrap().broken.clear();
+                        return Err(ProviderError::Request("IBKR gateway disconnected".into()));
+                    }
                     // Connectivity restored but market data lost: every line is gone.
                     Ok(TwsEvent::Error { order_id: None, code: 1101, .. }) => {
                         return Err(ProviderError::Request("IBKR reconnected and dropped market data (1101); resubscribing".into()));
@@ -426,7 +456,7 @@ impl LiveQuoteFeed for IbkrQuotes {
                     // Back with data kept: the lines carry on.
                     Ok(TwsEvent::Error { order_id: None, code: 1102, .. }) if lost => {
                         lost = false;
-                        if broken_farms.is_empty() {
+                        if !farms_broken() {
                             health.on_connected();
                         }
                     }
@@ -434,14 +464,18 @@ impl LiveQuoteFeed for IbkrQuotes {
                     // on that farm are silent, so this is no live stream.
                     Ok(TwsEvent::Error { code: 2103, message, .. }) => {
                         warn!(%message, "IBKR quotes: market data farm broken");
-                        broken_farms.insert(farm_of(&message));
+                        self.farms.lock().unwrap().broken.insert(farm_of(&message));
                         health.on_reconnecting(FARM_BROKEN);
                     }
-                    // That farm is OK again; with none broken, live as a new session
+                    // That farm is OK again (2104/2106), or inactive but available
+                    // on demand (2108); with none broken, live as a new session
                     // (on_connected resets connected_since: no quiet book across the outage).
-                    Ok(TwsEvent::Error { code: 2104 | 2106, message, .. }) if !broken_farms.is_empty() => {
-                        broken_farms.remove(&farm_of(&message));
-                        if broken_farms.is_empty() && !lost {
+                    Ok(TwsEvent::Error { code: 2104 | 2106 | 2108, message, .. }) if farms_broken() => {
+                        let mut farms = self.farms.lock().unwrap();
+                        farms.broken.remove(&farm_of(&message));
+                        let none = farms.broken.is_empty();
+                        drop(farms);
+                        if none && !lost {
                             info!(%message, "IBKR quotes: market data farms OK again");
                             health.on_connected();
                         }
@@ -453,7 +487,7 @@ impl LiveQuoteFeed for IbkrQuotes {
                     if !client.connected() {
                         return Err(ProviderError::Request("IBKR gateway disconnected".into()));
                     }
-                    if !lost && broken_farms.is_empty() {
+                    if !lost && !farms_broken() {
                         health.on_check();
                     }
                 }
@@ -783,6 +817,27 @@ mod tests {
         let after = health.snapshot()[0].connected_since.unwrap();
         assert!(after > before, "a new session: marks from before the outage are no quiet book");
         assert_eq!(opened(&fake, AAPL), 1, "the lines carry on");
+    }
+
+    /// A session restart on the same connection (a line ended, 1101, a
+    /// line-limit rebuild) keeps the broken farms: no live during the outage.
+    /// 2108 (farm inactive, available on demand) counts as OK.
+    #[tokio::test]
+    async fn a_broken_farm_survives_a_session_restart_on_the_same_connection() {
+        use crate::stream_health::StreamState;
+        let (fake, feed, _) = rig(vec![(1, stk(AAPL))]);
+        let (_md, _quotes, health) = run_watched(feed, vec![inst(1, "AAPL", "SPOT", "XNAS")]);
+        lines_open(&fake, 1).await;
+        until("live", || health.snapshot()[0].state == StreamState::Live).await;
+        let farm = |code: i32, text: &str| TwsEvent::Error { order_id: None, code, message: text.into() };
+        let _ = fake.events_tx.send(farm(2103, "Market data farm connection is broken:usfarm"));
+        until("not live", || health.snapshot()[0].state != StreamState::Live).await;
+        fake.lines.lock().unwrap().remove(&AAPL); // the line ends: the session restarts
+        until("resubscribed", || opened(&fake, AAPL) == 2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(health.snapshot()[0].state != StreamState::Live, "still broken after the restart");
+        let _ = fake.events_tx.send(farm(2108, "Market data farm connection is inactive but should be available upon demand.usfarm"));
+        until("live again", || health.snapshot()[0].state == StreamState::Live).await;
     }
 
     #[test]
