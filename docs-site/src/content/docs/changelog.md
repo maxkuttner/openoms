@@ -5,6 +5,40 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.20.0 (2026-11-30)
+
+### Feat
+
+- at-close labels, Day P&L dash, European calendars, docs
+- **cockpit**: data sources board and price provenance
+- **admin**: per-venue data source API
+- **positions**: explainable marks; drop the previous-close poller
+- **md**: exchange and IBKR closes; IBKR live quotes
+- **closes**: official closes per session, backfilled on first hold
+- **valuation**: mid, last, close or no price
+- **marks**: rank quotes by the listing's own venue
+- **md**: data products and per-venue source policy
+- **db**: per-venue sources, daily closes, calendar open time
+
+### Fix
+
+- **ibkr**: keep dots in market data farm names
+- **ibkr**: broken market data farms survive a quote session restart
+- **ibkr**: a broken market data farm is not a live stream
+- **pricing**: at close reads the session's own last mark
+- **market-data**: refresh on the clock, seed new venues, clear stale refusals
+- **pricing**: at-close rung, quiet-book freshness, live-stream failover
+- **closes**: backfill and schedule the Day P&L baseline session too
+- **cockpit**: turn sources on/off, honest move counts, ticking ages
+- **admin**: serialise venue saves, stopped status, covers-nothing note
+- **positions**: no Day P&L baseline when valued at it; 503 without calendars
+- **md**: refuse only the erroring IBKR line, pace TWS messages
+- **md**: resubscribe IBKR lines, free capped lines, clear no-price
+- **closes**: backfill waits for the close delay, skip no-source venues, batch checks
+- **valuation**: treat calendars without open time as 24/7, guard bad closes and future marks
+- **marks**: seed new venues at runtime, clear marks of disabled products, last-only reads as no mark
+- **db**: give every calendar with a close an open time
+
 ## v0.19.0 (2026-11-26)
 
 ### BREAKING CHANGE
