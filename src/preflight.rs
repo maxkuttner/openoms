@@ -336,17 +336,17 @@ mod tests {
         assert!(covers(&gateway::md::opra::DatabentoOpraFeed::new(String::new()), &held));
     }
 
-    /// Bybit leaves `venue` open, so it prices the pair wherever it is listed —
-    /// including the Binance-seeded row. Binance does not: its filter pins the venue.
+    /// Each crypto feed pins its own venue: Bybit's book never prices the
+    /// Binance listing of the same pair, nor Binance's the Bybit one.
     #[test]
-    fn open_venue_filter_covers_another_venues_listing() {
-        let held = row("BTCUSDT", "SPOT", "CRYPTO", "BINANCE");
-        assert!(covers(&gateway::connectors::bybit::feed::BybitFeed, &held));
-        assert!(covers(&gateway::connectors::binance::feed::BinanceFeed, &held));
+    fn a_feed_covers_only_its_own_venues_listing() {
+        let binance = row("BTCUSDT", "SPOT", "CRYPTO", "BINANCE");
+        assert!(!covers(&gateway::connectors::bybit::feed::BybitFeed, &binance));
+        assert!(covers(&gateway::connectors::binance::feed::BinanceFeed, &binance));
 
-        let elsewhere = row("BTCUSDT", "SPOT", "CRYPTO", "XNAS");
-        assert!(covers(&gateway::connectors::bybit::feed::BybitFeed, &elsewhere));
-        assert!(!covers(&gateway::connectors::binance::feed::BinanceFeed, &elsewhere));
+        let bybit = row("BTCUSDT", "SPOT", "CRYPTO", "BYBIT");
+        assert!(covers(&gateway::connectors::bybit::feed::BybitFeed, &bybit));
+        assert!(!covers(&gateway::connectors::binance::feed::BinanceFeed, &bybit));
     }
 
     /// A symbol inside `candidates` that the symbology still declines is not

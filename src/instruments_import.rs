@@ -230,6 +230,10 @@ pub async fn save(
     let report = save_instruments(state.pool(), instruments)
         .await
         .map_err(|e| AdminError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // A new venue's source rows now, not on the next market data pass.
+    if let Err(e) = crate::venue_sources::seed_new_venues(state.pool(), state.venue_policy()).await {
+        tracing::warn!(error = %e, "could not seed the imported venues' sources; the next market data pass retries");
+    }
     Ok(Json(report))
 }
 

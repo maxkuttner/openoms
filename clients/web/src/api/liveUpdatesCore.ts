@@ -55,6 +55,13 @@ export function staleFor(n: UiNotice): (queryKey: readonly unknown[]) => boolean
   }
 }
 
+// How often positions and totals refetch. Live updates cover moves and fills,
+// but the price ladder also moves with the clock (a feed going quiet, the venue
+// closing, a stored close arriving) and none of that sends a notice.
+export function positionsRefetchMs(live: boolean): number {
+  return live ? 30_000 : 5000;
+}
+
 export function reconnectDelayMs(attempt: number): number {
   return Math.min(1000 * 2 ** attempt, 30_000);
 }

@@ -316,6 +316,7 @@ pub async fn sync_connection_feeds(state: &AppState) {
             state.close_sources().remove(code);
             if state.streams().abort_and_remove(feed.stream_code).await {
                 state.stream_health().remove(code, feed.scope, StreamKind::Feed);
+                (feed.stopped)();
             }
         }
     }

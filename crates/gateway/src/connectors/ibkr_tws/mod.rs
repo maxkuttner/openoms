@@ -205,6 +205,7 @@ impl Connector for IbkrTws {
             scope: "QUOTES",
             quotes: || Arc::new(feed::IbkrQuotes::process_wide()),
             closes: || Arc::new(feed::IbkrCloses::process_wide()),
+            stopped: feed::clear_refusals,
         })
     }
 

@@ -50,15 +50,13 @@ impl DataProvider for BybitFeed {
 }
 
 impl FeedSymbology for BybitFeed {
-    /// Every crypto pair we know, on any venue — the 1:n case. Bybit is a data-only
-    /// source here: under broker-first seeding it lists no instruments of its own,
-    /// so its price for `BTCUSDT` marks the Binance-seeded `BTCUSDT`. Leaving
-    /// `venue` open is what lets one feed symbol map to the pair on several venues.
+    /// Crypto spot pairs on the BYBIT venue: Bybit's book prices Bybit's own
+    /// listings only (per-venue sources), never another venue's pair.
     fn candidates(&self) -> InstrumentFilter {
         InstrumentFilter {
             instrument_class: Some("SPOT"),
             asset_class: Some("CRYPTO"),
-            venue: None,
+            venue: Some("BYBIT"),
         }
     }
 
@@ -232,6 +230,11 @@ mod tests {
     fn bybit_skips_dashed_symbols() {
         assert_eq!(BybitFeed.to_feed_symbol("BTC-USD"), None);
         assert_eq!(BybitFeed.to_feed_symbol("BTCUSDT").as_deref(), Some("BTCUSDT"));
+    }
+
+    #[test]
+    fn bybit_prices_only_bybit_listings() {
+        assert_eq!(BybitFeed.candidates().venue, Some("BYBIT"));
     }
 
     fn json(s: &str) -> serde_json::Value {

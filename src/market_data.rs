@@ -2,7 +2,8 @@
 //!
 //! The core's half of market data: it reads the held set from the database and
 //! keeps the gateway's subscriptions in step with it — at start, on each position
-//! change on the bus's order lane, and at least every minute. Which feed covers
+//! change on the bus's order lane, and at least every minute. Each pass also
+//! seeds the source rows of venues listed since boot. Which feed covers
 //! what, and the sessions themselves, are the gateway's (`gateway::md`).
 
 use std::collections::{BTreeSet, HashMap};
@@ -84,6 +85,13 @@ pub async fn run(
 ) -> ! {
     let mut sent = BTreeSet::new();
     loop {
+        // A venue listed after boot (an import, a universe load) gets its
+        // default source rows before anything on it is priced or shown.
+        match crate::venue_sources::seed_new_venues(&pool, &policy).await {
+            Ok(0) => {}
+            Ok(n) => info!(rows = n, "market data: seeded source rows for new venues"),
+            Err(e) => warn!(error = %e, "market data: could not seed new venues' sources"),
+        }
         match held_instruments(&pool).await {
             Ok(held) => {
                 // Before subscribing: the IBKR feed covers a listing by its conId.

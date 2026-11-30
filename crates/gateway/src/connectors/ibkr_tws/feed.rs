@@ -148,6 +148,12 @@ pub fn unsubscribed_reason(instrument_id: i64) -> Option<String> {
     lines().reason(instrument_id)
 }
 
+/// Forget every line refusal of the process-wide book: the quote feed was
+/// stopped, so "IBKR line limit" or a refusal no longer says anything.
+pub fn clear_refusals() {
+    lines().clear();
+}
+
 /// How a source finds a connected IBKR client.
 pub type ClientFn = Arc<dyn Fn() -> Option<Arc<dyn TwsClient>> + Send + Sync>;
 
@@ -719,6 +725,16 @@ mod tests {
         let _ = fake.events_tx.send(TwsEvent::Error { order_id: None, code: 1102, message: "restored, data maintained".into() });
         until("live again", || health.snapshot()[0].state == StreamState::Live).await;
         assert_eq!(opened(&fake, AAPL), 1, "1102 keeps the lines");
+    }
+
+    #[test]
+    fn stopping_the_feed_clears_the_process_wide_refusals() {
+        let id = 987_654_321;
+        lines().refuse(id, LINE_LIMIT_REASON);
+        assert_eq!(unsubscribed_reason(id).as_deref(), Some(LINE_LIMIT_REASON));
+        let feed = crate::connectors::Connector::connection_feed(&crate::connectors::ibkr_tws::IbkrTws).expect("IBKR serves a connection feed");
+        (feed.stopped)();
+        assert_eq!(unsubscribed_reason(id), None);
     }
 
     #[test]

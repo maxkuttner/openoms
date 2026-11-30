@@ -105,6 +105,31 @@ pub async fn seed(pool: &PgPool, venues: &[String]) -> Result<u64, sqlx::Error> 
     Ok(inserted)
 }
 
+/// Seed the default rows of every venue with active listings that has none
+/// yet (a venue that appeared after boot: an import, a universe load, a new
+/// position), then reload `policy` through its shared reload path. Venues the
+/// policy already lists cost no query beyond the venue read. Returns the rows
+/// inserted.
+pub async fn seed_new_venues(pool: &PgPool, policy: &crate::mark_router::PolicyHandle) -> Result<u64, sqlx::Error> {
+    let venues: Vec<String> = sqlx::query_scalar("SELECT DISTINCT venue FROM instrument WHERE status = 'ACTIVE'")
+        .fetch_all(pool)
+        .await?;
+    let current = policy.current();
+    let registry = products();
+    let new: Vec<String> = venues
+        .into_iter()
+        .filter(|v| current.order(v).is_empty() && registry.iter().any(|p| (p.covers)(v)))
+        .collect();
+    if new.is_empty() {
+        return Ok(0);
+    }
+    let inserted = seed(pool, &new).await?;
+    if inserted > 0 {
+        policy.reload(pool).await?;
+    }
+    Ok(inserted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +169,32 @@ mod tests {
         assert_eq!(p.order("OPRA"), vec![("DATABENTO".to_string(), true)]);
         assert_eq!(p.order("BINANCE"), vec![("BINANCE".to_string(), true)]);
         assert_eq!(seed(&pool, &["XNAS".into()]).await.unwrap(), 0, "idempotent");
+    }
+
+    /// A venue first listed after boot gets its rows and the running policy
+    /// sees them, without a restart.
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn a_venue_listed_after_boot_is_seeded_and_reloaded() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        clear(&pool).await;
+        let symbol = format!("T{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO instrument (symbol, venue, name, asset_class, instrument_class, currency, status, price_precision, price_increment) \
+             VALUES ($1, 'XNAS', $1, 'EQUITY', 'SPOT', 'USD', 'ACTIVE', 2, 0.01) RETURNING id",
+        )
+        .bind(&symbol).fetch_one(&pool).await.unwrap();
+        let handle = crate::mark_router::PolicyHandle::new();
+        let changes = handle.subscribe();
+
+        let n = seed_new_venues(&pool, &handle).await.unwrap();
+
+        assert!(n >= 2, "XNAS: IBKR and Alpaca rows ({n})");
+        assert_eq!(handle.current().rank("XNAS", "IBKR_TWS"), Some(0));
+        assert!(changes.has_changed().unwrap(), "reloaded through the handle");
+        assert_eq!(seed_new_venues(&pool, &handle).await.unwrap(), 0, "idempotent");
+        sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
     }
 
     #[tokio::test]

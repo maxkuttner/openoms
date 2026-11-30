@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "./client";
 import { notify } from "../components/notify";
+import { positionsRefetchMs } from "./liveUpdatesCore";
 import type {
   AlertRow, FutureRoot, PortfolioTotals, RollIds, RollRequest, RollTargetRow, SaveVenueSources, VenueCheck, VenueSources,
 } from "./types";
@@ -74,13 +75,13 @@ export function useSubmitRoll(onDone?: () => void) {
   });
 }
 
-/** Per-currency totals of one portfolio, priced by the server; follows the live `positions` and `marks` notices. */
+/** Per-currency totals of one portfolio, priced by the server; follows the live `positions` and `marks` notices, and a timer (the ladder moves with the clock). */
 export function usePortfolioTotals(portfolioId: string | null, live: boolean) {
   return useQuery<PortfolioTotals>({
     queryKey: ["/portfolios", portfolioId, "totals"],
     queryFn: () => api.get<PortfolioTotals>(`/portfolios/${portfolioId}/totals`),
     enabled: portfolioId !== null,
-    refetchInterval: live ? false : 5000,
+    refetchInterval: positionsRefetchMs(live),
   });
 }
 

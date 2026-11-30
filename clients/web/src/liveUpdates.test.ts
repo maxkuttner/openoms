@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test; Node strips the types itself).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reconnectDelayMs, staleFor, updatesUrl, WATCHDOG_MS, type UiNotice } from "./api/liveUpdatesCore.ts";
+import { positionsRefetchMs, reconnectDelayMs, staleFor, updatesUrl, WATCHDOG_MS, type UiNotice } from "./api/liveUpdatesCore.ts";
 
 const blotter = ["/orders", { portfolioId: "p", limit: 200 }];
 const followed = ["/orders", "o-1", "state"];
@@ -64,4 +64,10 @@ test("an unknown notice from a newer server stales nothing", () => {
 
 test("watchdog outlasts two missed heartbeats", () => {
   assert.ok(WATCHDOG_MS > 2 * 15_000);
+});
+
+test("positions refetch on a timer even when live: the ladder moves with the clock", () => {
+  // a feed dying or the venue closing sends no notice
+  assert.equal(positionsRefetchMs(true), 30_000);
+  assert.equal(positionsRefetchMs(false), 5000);
 });

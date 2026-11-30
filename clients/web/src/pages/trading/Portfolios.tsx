@@ -15,6 +15,7 @@ import { exposureShares, pickDefaultPortfolio, samplePnl } from "../../portfolio
 import { PortfolioPicker } from "../../components/PortfolioPicker";
 import { PositionsPage } from "./Positions";
 import { usePortfolioTotals } from "../../api/hooks";
+import { positionsRefetchMs } from "../../api/liveUpdatesCore";
 import { useLive } from "../../api/liveUpdates";
 import { unpricedText } from "../../venueSources";
 
@@ -22,14 +23,16 @@ const RECENT = 10;
 const pnlConfig = { pnl: { label: "P&L", color: "var(--primary)" } } satisfies ChartConfig;
 
 function Exposure({ portfolioId }: { portfolioId: string }) {
+  const live = useLive();
   // Same query key as the positions table below, so this is one request.
   const positions = useQuery<PositionRow[]>({
     queryKey: ["/portfolios", portfolioId, "positions"],
     queryFn: () => api.get<PositionRow[]>(`/portfolios/${portfolioId}/positions`),
+    refetchInterval: positionsRefetchMs(live),
   });
   const shares = exposureShares(positions.data ?? [], 5);
   // Same query key as the positions totals, so this is one request too.
-  const totals = usePortfolioTotals(portfolioId, useLive()).data;
+  const totals = usePortfolioTotals(portfolioId, live).data;
   const unpriced = totals ? unpricedText(totals) : null;
   return (
     <Section title="Exposure by instrument">
