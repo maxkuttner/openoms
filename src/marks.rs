@@ -1,5 +1,5 @@
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use std::sync::{Arc, RwLock};
 use std::collections::HashMap;
 
@@ -31,6 +31,10 @@ pub struct MarkStore {
     // create a atomic smart pointer to a multiple-readers single-writer hashmap
     // where the key is the instrument id and the value is the ``Mark`` struct
     inner: Arc<RwLock<HashMap<i64, Mark>>>,
+    /// Per instrument, the last mark of the venue session it belongs to (see
+    /// `valuation::session_of`), with that session: what "at close" prices
+    /// from, untouched by after-hours quotes.
+    session: Arc<RwLock<HashMap<i64, (NaiveDate, Mark)>>>,
 }
 
 impl MarkStore {
@@ -49,11 +53,25 @@ impl MarkStore {
         last: Option<f64>,
         source: &'static str,
         delayed: bool,
-    ) {
+    ) -> Mark {
+        let mark = Mark { bid, ask, last, ts: Utc::now(), source, delayed };
         // acquire a write lock on the inner hashmap and insert a mark
         if let Ok(mut m) = self.inner.write() {
-            m.insert(instrument_id, Mark { bid, ask, last, ts: Utc::now(), source, delayed });
+            m.insert(instrument_id, mark);
         }
+        mark
+    }
+
+    /// Record `mark` as the last one of `session` for the instrument.
+    pub fn set_session(&self, instrument_id: i64, session: NaiveDate, mark: Mark) {
+        if let Ok(mut m) = self.session.write() {
+            m.insert(instrument_id, (session, mark));
+        }
+    }
+
+    /// The instrument's last mark of a venue session, with that session.
+    pub fn get_session(&self, instrument_id: i64) -> Option<(NaiveDate, Mark)> {
+        self.session.read().ok().and_then(|m| m.get(&instrument_id).copied())
     }
 
     /// The two-sided mark, if any. A last-only mark reads as "no mark" here until
@@ -80,8 +98,12 @@ impl MarkStore {
         self.inner.read().ok().map(|m| m.clone()).unwrap_or_default()
     }
 
-    /// Drop every mark for which `keep` is false; returns the ids removed.
+    /// Drop every mark (latest and session) for which `keep` is false;
+    /// returns the ids whose latest mark was removed.
     pub fn retain(&self, mut keep: impl FnMut(i64, &Mark) -> bool) -> Vec<i64> {
+        if let Ok(mut s) = self.session.write() {
+            s.retain(|id, (_, mk)| keep(*id, mk));
+        }
         let Ok(mut m) = self.inner.write() else { return Vec::new() };
         let gone: Vec<i64> = m.iter().filter(|(id, mk)| !keep(**id, mk)).map(|(id, _)| *id).collect();
         for id in &gone {
@@ -108,5 +130,18 @@ mod tests {
         assert_eq!(s.get(2).unwrap().mid(), 2.0);
         assert_eq!(s.get_all().len(), 1);
         assert_eq!(s.get_all_any().len(), 2);
+    }
+
+    #[test]
+    fn the_session_mark_is_kept_apart_and_swept_with_its_product() {
+        let s = MarkStore::new();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let in_session = s.set(1, 1.0, 3.0, None, "A", false);
+        s.set_session(1, day, in_session);
+        s.set(1, 5.0, 7.0, None, "A", false); // after hours: latest only
+        assert_eq!(s.get_any(1).unwrap().mid(), 6.0);
+        assert_eq!(s.get_session(1).map(|(d, m)| (d, m.mid())), Some((day, 2.0)));
+        s.retain(|_, m| m.source != "A");
+        assert!(s.get_session(1).is_none() && s.get_any(1).is_none());
     }
 }

@@ -1580,6 +1580,7 @@ async fn serve() {
         state.event_bus().clone(),
         state.venue_policy().clone(),
         state.stream_health().clone(),
+        state.calendars().clone(),
     ));
 
     // Kafka bridge: publishes committed order events from the outbox, catching up

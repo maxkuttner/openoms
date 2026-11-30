@@ -38,6 +38,8 @@ use tracing::{debug, info, warn};
 
 use crate::event_bus::{EventBus, MarkUpdate};
 use crate::marks::MarkStore;
+use crate::valuation::session_of;
+use crate::venue_calendar::VenueCalendar;
 use crate::venue_sources::VenuePolicy;
 
 /// How long a source may go quiet before a worse-ranked source may take over.
@@ -113,6 +115,9 @@ impl PolicyHandle {
     }
 }
 
+/// How often the router re-reads the venue calendars (for session marks).
+const CALENDARS_EVERY: Duration = Duration::from_secs(60);
+
 /// A venue whose seed failed is tried again after this long.
 const SEED_RETRY: Duration = Duration::from_secs(300);
 
@@ -146,6 +151,7 @@ pub async fn run(
     bus: EventBus,
     policy: PolicyHandle,
     health: StreamHealthRegistry,
+    calendars: crate::pricing::CalendarCache,
 ) {
     let mut venues: HashMap<i64, String> = HashMap::new();
     let mut active: HashMap<i64, Active> = HashMap::new();
@@ -154,6 +160,9 @@ pub async fn run(
     let mut changes = policy.subscribe();
     let mut seen_policy = policy.current();
     let mut count: u64 = 0;
+    // The venue calendars, re-read from the shared cache at most once a minute.
+    let mut cals: Arc<HashMap<String, VenueCalendar>> = Arc::default();
+    let mut cals_at: Option<Instant> = None;
 
     info!("mark router: started");
 
@@ -202,8 +211,15 @@ pub async fn run(
         .await;
 
         refresh(&policy, &mut seen_policy, &venues, &mut active, &marks);
+        if cals_at.is_none_or(|at| at.elapsed() >= CALENDARS_EVERY) {
+            match calendars.get(&pool).await {
+                Ok(c) => cals = c,
+                Err(e) => debug!(error = ?e, "mark router: venue calendars unavailable; no session marks yet"),
+            }
+            cals_at = Some(Instant::now());
+        }
         let incumbent_live = |source: &str, since: DateTime<Utc>| incumbent_still_live(&health, q.instrument_id, source, since);
-        if route(&seen_policy, &venue, &mut active, &marks, &bus, &q, &incumbent_live) {
+        if route(&seen_policy, &venue, &mut active, &marks, &bus, &q, &incumbent_live, cals.get(&venue)) {
             count += 1;
             if count % 10_000 == 0 {
                 debug!(quotes = count, "mark router: throughput");
@@ -298,6 +314,7 @@ fn route(
     bus: &EventBus,
     q: &Quote,
     incumbent_live: &dyn Fn(&str, DateTime<Utc>) -> bool,
+    cal: Option<&VenueCalendar>,
 ) -> bool {
     let Some(rank) = policy.rank(venue, q.source_code) else {
         debug!(
@@ -311,16 +328,27 @@ fn route(
     if !accept(active, q, rank, incumbent_live) {
         return false;
     }
-    apply_accepted(marks, bus, q);
+    apply_accepted(marks, bus, q, cal);
     true
 }
 
 /// Set the mark and mirror it on the bus's price lane, which carries every
 /// accepted mark: a last-only one too (its bid/ask read 0), since it prices
-/// positions just the same and the UI refetches on it.
-fn apply_accepted(marks: &MarkStore, bus: &EventBus, q: &Quote) {
-    marks.set(q.instrument_id, q.bid, q.ask, q.last, q.source_code, q.delayed);
+/// positions just the same and the UI refetches on it. A mark inside one of
+/// the venue's sessions (`cal`) is also that session's last mark.
+fn apply_accepted(marks: &MarkStore, bus: &EventBus, q: &Quote, cal: Option<&VenueCalendar>) {
+    let mark = marks.set(q.instrument_id, q.bid, q.ask, q.last, q.source_code, q.delayed);
+    record_session(marks, q.instrument_id, mark, cal);
     bus.publish_mark(MarkUpdate::from(q));
+}
+
+/// Keep `mark` as its session's last when it falls inside one (open to close
+/// plus the grace): an after-hours or pre-market quote leaves the session's
+/// last mark alone, so "at close" still prices from it.
+fn record_session(marks: &MarkStore, instrument_id: i64, mark: crate::marks::Mark, cal: Option<&VenueCalendar>) {
+    if let Some(session) = session_of(cal, mark.ts) {
+        marks.set_session(instrument_id, session, mark);
+    }
 }
 
 /// Decide whether this quote may set the mark, updating ownership as a side effect.
@@ -471,7 +499,7 @@ mod tests {
         marks: &MarkStore,
         q: &Quote,
     ) -> bool {
-        route(&policy(), venue, active, marks, &EventBus::new(), q, &dead)
+        route(&policy(), venue, active, marks, &EventBus::new(), q, &dead, None)
     }
 
     #[test]
@@ -528,7 +556,7 @@ mod tests {
         let mut price_rx = bus.subscribe_price();
         let q = quote("BINANCE", t(0));
 
-        apply_accepted(&marks, &bus, &q);
+        apply_accepted(&marks, &bus, &q, None);
 
         assert_eq!(price_rx.try_recv().unwrap(), MarkUpdate::from(&q));
         assert!(marks.get(q.instrument_id).is_some());
@@ -543,9 +571,55 @@ mod tests {
         let mut q = quote("BINANCE", t(0));
         (q.bid, q.ask, q.last) = (0.0, 0.0, Some(42.0));
 
-        apply_accepted(&marks, &bus, &q);
+        apply_accepted(&marks, &bus, &q, None);
 
         assert_eq!(price_rx.try_recv().unwrap().instrument_id, q.instrument_id);
+    }
+
+    /// Finding A: the session's last mark survives an after-hours quote.
+    #[test]
+    fn only_a_mark_inside_a_session_becomes_its_last() {
+        use chrono::{NaiveDate, NaiveTime, TimeZone};
+        let nyse = VenueCalendar {
+            tz: chrono_tz::America::New_York,
+            open: NaiveTime::from_hms_opt(9, 30, 0),
+            close: NaiveTime::from_hms_opt(16, 0, 0),
+            holidays: Default::default(),
+            closed: false,
+        };
+        let marks = MarkStore::new();
+        let at = |h, m, s| Utc.with_ymd_and_hms(2026, 12, 1, h, m, s).unwrap();
+        let mark = |mid: f64, ts| crate::marks::Mark { bid: mid - 1.0, ask: mid + 1.0, last: None, ts, source: "IBKR_TWS", delayed: false };
+        record_session(&marks, 1, mark(101.0, at(20, 59, 58)), Some(&nyse)); // 15:59:58 NY
+        record_session(&marks, 1, mark(91.0, at(21, 30, 0)), Some(&nyse)); // 16:30 after hours
+        let tue = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        assert_eq!(marks.get_session(1).map(|(d, m)| (d, m.mid())), Some((tue, 101.0)));
+        // a crypto venue has no sessions
+        record_session(&marks, 2, mark(5.0, at(12, 0, 0)), None);
+        assert!(marks.get_session(2).is_none());
+    }
+
+    /// Finding B: a stream that drops out of live (IBKR 2103 reconnecting) lets a
+    /// quiet incumbent be failed over; a new session after it does not cover old quotes.
+    #[test]
+    fn a_degraded_incumbent_stream_is_failed_over() {
+        let health = StreamHealthRegistry::new();
+        let h = health.handle("IBKR_TWS", "QUOTES", gateway::stream_health::StreamKind::Feed);
+        h.set_live();
+        let since = Utc::now();
+        let live = |source: &str, at: DateTime<Utc>| incumbent_still_live(&health, 7, source, at);
+        assert!(live("IBKR_TWS", since));
+        h.set_connecting_because(gateway::connectors::ibkr_tws::feed::FARM_BROKEN);
+        assert!(!live("IBKR_TWS", since));
+        h.set_live();
+        assert!(!live("IBKR_TWS", since), "quotes from before the outage are no quiet book");
+        let mut a = HashMap::new();
+        let mut q = quote("IBKR_TWS", since);
+        q.instrument_id = 7;
+        assert!(accept(&mut a, &q, 0, &live));
+        let mut backup = quote("DATABENTO", since + chrono::Duration::seconds(STALE_AFTER_SECS));
+        backup.instrument_id = 7;
+        assert!(accept(&mut a, &backup, 1, &live));
     }
 
     #[test]
@@ -682,11 +756,11 @@ mod tests {
         let mut seeded = SeedBook::default();
         let (mut a, marks) = (HashMap::new(), MarkStore::new());
         let q = quote("BINANCE", t(0));
-        assert!(!route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q, &dead));
+        assert!(!route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q, &dead, None));
 
         let now = Instant::now();
         ensure_seeded(&handle, "BINANCE", &mut seeded, now, ok_seed, loads(policy())).await;
-        assert!(route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q, &dead));
+        assert!(route(&handle.current(), "BINANCE", &mut a, &marks, &EventBus::new(), &q, &dead, None));
 
         // Not attempted again, even if the policy is empty again.
         handle.set(VenuePolicy::default());
@@ -764,7 +838,7 @@ mod tests {
         handle.reload(&pool).await.unwrap();
         let marks = MarkStore::new();
         let (tx, rx) = mpsc::channel(8);
-        let router = tokio::spawn(run(rx, marks.clone(), pool.clone(), EventBus::new(), handle.clone(), StreamHealthRegistry::new()));
+        let router = tokio::spawn(run(rx, marks.clone(), pool.clone(), EventBus::new(), handle.clone(), StreamHealthRegistry::new(), crate::pricing::CalendarCache::default()));
 
         let mut q = quote("BINANCE", Utc::now());
         q.instrument_id = id;

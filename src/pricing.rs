@@ -12,7 +12,7 @@ use sqlx::PgPool;
 
 use crate::closes::closed_session;
 use crate::marks::Mark;
-use crate::valuation::{resolve, trading_day, venue_open, Close, Step, Valuation};
+use crate::valuation::{resolve, trading_day, venue_open, Close, SessionMark, Step, Valuation};
 use crate::venue_calendar::{load_all, VenueCalendar};
 use crate::venue_sources::VenuePolicy;
 
@@ -124,6 +124,7 @@ const IBKR_TWS: &str = "IBKR_TWS";
 /// (`ibkr_tws::feed::unsubscribed_reason`); it names a no-price.
 pub fn price(
     mark: Option<&Mark>,
+    session_mark: Option<SessionMark>,
     closes: &InstrumentCloses,
     cal: Option<&VenueCalendar>,
     missing_source: Option<&str>,
@@ -133,7 +134,8 @@ pub fn price(
 ) -> Priced {
     // a line IBKR dropped or refused gets no ticks, however live the stream is
     let live_since_mark = live_since_mark && unsubscribed.is_none();
-    let valuation = match resolve(mark, closes.latest.as_ref(), cal, missing_source.is_none(), live_since_mark, now) {
+    let session_mark = session_mark.map(|sm| SessionMark { live_since: sm.live_since && unsubscribed.is_none(), ..sm });
+    let valuation = match resolve(mark, session_mark, closes.latest.as_ref(), cal, missing_source.is_none(), live_since_mark, now) {
         Valuation::NoPrice { reason } => Valuation::NoPrice {
             reason: unsubscribed.or(missing_source.map(str::to_string)).unwrap_or(reason),
         },
@@ -208,8 +210,15 @@ pub async fn price_all(
             let closes = pick_closes(stored.get(id).map(Vec::as_slice).unwrap_or(&[]), cal, now);
             let mark = marks.get_any(*id);
             let live_since_mark = mark.as_ref().is_some_and(|m| health.feed_live_since(m.source, m.ts, now));
+            let session = marks.get_session(*id);
+            let session_mark = session.as_ref().map(|(day, m)| SessionMark {
+                session: *day,
+                mark: m,
+                live_since: health.feed_live_since(m.source, m.ts, now),
+            });
             let priced = price(
                 mark.as_ref(),
+                session_mark,
                 &closes,
                 cal,
                 missing_source(&policy, venue.as_deref(), |p| feeds.contains(p), contracts.contains(id)),
@@ -341,7 +350,7 @@ mod tests {
         let closes = pick_closes(&rows, Some(&nyse()), tue_open());
         assert_eq!(closes.previous.as_ref().map(|c| c.price), Some(100.0));
         let m = quote(109.0, 111.0, tue_open() - Duration::seconds(5));
-        let p = price(Some(&m), &closes, Some(&nyse()), None, false, None, tue_open());
+        let p = price(Some(&m), None, &closes, Some(&nyse()), None, false, None, tue_open());
         assert_eq!((p.price(), p.prev_close), (Some(110.0), Some(100.0)));
     }
 
@@ -349,7 +358,7 @@ mod tests {
     fn day_pnl_on_saturday_is_fridays() {
         let rows = [close(date(2026, 12, 3), 100.0), close(date(2026, 12, 4), 105.0), close(date(2026, 12, 2), 1.0)];
         let closes = pick_closes(&rows, Some(&nyse()), saturday());
-        let p = price(None, &closes, Some(&nyse()), None, false, None, saturday());
+        let p = price(None, None, &closes, Some(&nyse()), None, false, None, saturday());
         // Friday's close vs Thursday's
         assert_eq!((p.price(), p.prev_close), (Some(105.0), Some(100.0)));
     }
@@ -369,7 +378,7 @@ mod tests {
         let now = utc(2026, 12, 1, 21, 5);
         let rows = [close(date(2026, 11, 30), 100.0)];
         let closes = pick_closes(&rows, Some(&nyse()), now);
-        let p = price(None, &closes, Some(&nyse()), None, false, None, now);
+        let p = price(None, None, &closes, Some(&nyse()), None, false, None, now);
         // the price still falls back to Monday's close
         assert_eq!(p.price(), Some(100.0));
         // but Monday vs Monday is not a day's change
@@ -378,7 +387,7 @@ mod tests {
         assert_eq!((m.mark, m.day_pnl), (Some(100.0), None));
         // a live quote during the session keeps the baseline
         let m = quote(104.0, 106.0, tue_open());
-        let p = price(Some(&m), &pick_closes(&rows, Some(&nyse()), tue_open()), Some(&nyse()), None, false, None, tue_open());
+        let p = price(Some(&m), None, &pick_closes(&rows, Some(&nyse()), tue_open()), Some(&nyse()), None, false, None, tue_open());
         assert_eq!(p.prev_close, Some(100.0));
     }
 
@@ -396,7 +405,7 @@ mod tests {
         let closes = pick_closes(&rows, Some(&nyse()), saturday());
         // Friday's last quote is stale on Saturday
         let m = quote(200.0, 202.0, utc(2026, 12, 4, 20, 59));
-        match price(Some(&m), &closes, Some(&nyse()), None, false, None, saturday()).valuation {
+        match price(Some(&m), None, &closes, Some(&nyse()), None, false, None, saturday()).valuation {
             Valuation::Priced { price, step, source, delayed, close_date, .. } => {
                 assert_eq!((price, step, source.as_str(), delayed, close_date), (105.0, Step::Close, "DATABENTO", false, Some(date(2026, 12, 4))));
             }
@@ -407,11 +416,11 @@ mod tests {
     #[test]
     fn ibkr_line_limit_is_the_no_price_reason() {
         let none = InstrumentCloses::default();
-        let p = price(None, &none, Some(&nyse()), None, false, Some("IBKR line limit".into()), tue_open());
+        let p = price(None, None, &none, Some(&nyse()), None, false, Some("IBKR line limit".into()), tue_open());
         assert_eq!(p.valuation, Valuation::NoPrice { reason: "IBKR line limit".into() });
         // a priced listing keeps its price whatever the line book says
         let m = quote(9.0, 11.0, tue_open());
-        let p = price(Some(&m), &none, Some(&nyse()), None, false, Some("IBKR line limit".into()), tue_open());
+        let p = price(Some(&m), None, &none, Some(&nyse()), None, false, Some("IBKR line limit".into()), tue_open());
         assert_eq!(p.price(), Some(10.0));
     }
 
@@ -444,7 +453,7 @@ mod tests {
         assert_eq!(missing_source(&policy, Some("BINANCE"), all, false), None, "only IBKR needs a conId");
         // IBKR runs but the listing has no contract
         assert_eq!(missing_source(&policy, Some("XCME"), all, false), Some(NO_IBKR_CONTRACT));
-        let p = price(None, &InstrumentCloses::default(), Some(&nyse()), Some(NO_IBKR_CONTRACT), false, None, tue_open());
+        let p = price(None, None, &InstrumentCloses::default(), Some(&nyse()), Some(NO_IBKR_CONTRACT), false, None, tue_open());
         assert_eq!(p.valuation, Valuation::NoPrice { reason: NO_IBKR_CONTRACT.into() });
     }
 
@@ -454,14 +463,15 @@ mod tests {
         let now = utc(2026, 12, 1, 21, 5);
         let m = quote(104.0, 106.0, utc(2026, 12, 1, 21, 0) - Duration::seconds(2));
         let rows = [close(date(2026, 11, 30), 100.0)];
-        let p = price(Some(&m), &pick_closes(&rows, Some(&nyse()), now), Some(&nyse()), None, false, None, now);
+        let sm = Some(SessionMark { session: date(2026, 12, 1), mark: &m, live_since: false });
+        let p = price(Some(&m), sm, &pick_closes(&rows, Some(&nyse()), now), Some(&nyse()), None, false, None, now);
         assert!(matches!(p.valuation, Valuation::Priced { step: Step::Last, at_close: true, price, .. } if price == 105.0), "{:?}", p.valuation);
         assert_eq!(p.prev_close, Some(100.0));
         let pos = crate::positions::mark_position(crate::positions::InstrumentClass::Spot, 2.0, 90.0, 1.0, &p);
         assert_eq!((pos.mark, pos.day_pnl, pos.mark_step.as_deref(), pos.mark_at_close), (Some(105.0), Some(10.0), Some("last"), true));
         // Tuesday's official close stored: it prices, Day P&L still vs Monday
         let rows = [close(date(2026, 11, 30), 100.0), close(date(2026, 12, 1), 104.5)];
-        let p = price(Some(&m), &pick_closes(&rows, Some(&nyse()), now), Some(&nyse()), None, false, None, now);
+        let p = price(Some(&m), sm, &pick_closes(&rows, Some(&nyse()), now), Some(&nyse()), None, false, None, now);
         assert!(matches!(p.valuation, Valuation::Priced { step: Step::Close, at_close: false, price, .. } if price == 104.5));
         assert_eq!(p.prev_close, Some(100.0));
     }
@@ -472,9 +482,9 @@ mod tests {
         let m = quote(9.0, 11.0, tue_open() - Duration::seconds(900));
         let rows = [close(date(2026, 11, 30), 100.0)];
         let closes = pick_closes(&rows, Some(&nyse()), tue_open());
-        assert_eq!(price(Some(&m), &closes, Some(&nyse()), None, true, None, tue_open()).price(), Some(10.0));
-        assert_eq!(price(Some(&m), &closes, Some(&nyse()), None, false, None, tue_open()).price(), Some(100.0));
+        assert_eq!(price(Some(&m), None, &closes, Some(&nyse()), None, true, None, tue_open()).price(), Some(10.0));
+        assert_eq!(price(Some(&m), None, &closes, Some(&nyse()), None, false, None, tue_open()).price(), Some(100.0));
         // IBKR dropped its line: live stream or not, no ticks are coming
-        assert_eq!(price(Some(&m), &closes, Some(&nyse()), None, true, Some("IBKR line limit".into()), tue_open()).price(), Some(100.0));
+        assert_eq!(price(Some(&m), None, &closes, Some(&nyse()), None, true, Some("IBKR line limit".into()), tue_open()).price(), Some(100.0));
     }
 }

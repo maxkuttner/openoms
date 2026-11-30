@@ -473,7 +473,7 @@ mod tests {
         assert_eq!(days, vec![date(2026, 12, 3), date(2026, 12, 4)]);
         // the ladder shows Friday's close with Friday-vs-Thursday Day P&L
         let closes = crate::pricing::pick_closes(&rows, Some(&nyse()), saturday);
-        let p = crate::pricing::price(None, &closes, Some(&nyse()), None, false, None, saturday);
+        let p = crate::pricing::price(None, None, &closes, Some(&nyse()), None, false, None, saturday);
         let friday = rows.iter().find(|c| c.session_date == date(2026, 12, 4)).unwrap().price;
         let thursday = rows.iter().find(|c| c.session_date == date(2026, 12, 3)).unwrap().price;
         assert_eq!((p.price(), p.prev_close), (Some(friday), Some(thursday)));
