@@ -17,7 +17,7 @@ import { positionsRefetchMs } from "../../api/liveUpdatesCore";
 import { daysUntil, rollOffer, venueToday } from "../../futures";
 import { RollDialog, type RollTarget } from "../../components/trading/RollDialog";
 import type { PositionRow } from "../../positions";
-import { DAY_PNL_NOTE, dayPnlTotal, priceLabel, unpricedText } from "../../venueSources";
+import { DAY_PNL_NOTE, dayPnlTotal, priceDetails, priceLabel, unpricedText } from "../../venueSources";
 import { cn } from "@/lib/utils";
 import { useNow } from "@/hooks/use-now";
 
@@ -178,7 +178,7 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
                             </button>
                           </TooltipTrigger>
                           <TooltipContent>
-                            {p.mark === null ? `No price: ${l.sub}` : p.mark_ts ? `${l.sub} · as of ${new Date(p.mark_ts).toLocaleString()}` : l.sub}
+                            {priceDetails(p).map((line) => <div key={line}>{line}</div>)}
                           </TooltipContent>
                         </Tooltip>
                       );

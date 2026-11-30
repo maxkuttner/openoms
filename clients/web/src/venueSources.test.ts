@@ -6,6 +6,7 @@ import {
   coverText,
   initialOrder,
   moveProduct,
+  priceDetails,
   priceLabel,
   pricesNow,
   rowWarnings,
@@ -266,7 +267,16 @@ test("priceLabel: a close shows its session date", () => {
     { ...priced, mark_step: "close", mark_ts: "2026-11-21T21:00:00Z", mark_close_date: "2026-11-21" },
     now,
   );
-  assert.equal(l.sub, "close 2026-11-21");
+  assert.equal(l.sub, "IBKR · close 2026-11-21");
+});
+
+test("priceDetails: the hover names the source and how the price was made", () => {
+  const close = priceDetails({ ...priced, mark_step: "close", mark_ts: "2026-11-21T21:00:00Z", mark_close_date: "2026-11-21" });
+  assert.deepEqual(close.slice(0, 2), ["Source: IBKR", "Price: Official close of 2026-11-21"]);
+  assert.match(close[2], /^Session closed /);
+  assert.deepEqual(priceDetails({ ...priced, mark_delayed: true }).slice(0, 3), ["Source: IBKR", "Price: Mid of bid and ask", "Delayed data"]);
+  assert.equal(priceDetails({ ...priced, mark_step: "last", mark_at_close: true })[1], "Price: Last price of the session (official close not in yet)");
+  assert.deepEqual(priceDetails({ ...priced, mark: null, no_price_reason: "no data source set up" }), ["No price: no data source set up"]);
 });
 
 test("priceLabel: the session's last mark after the bell says at close", () => {

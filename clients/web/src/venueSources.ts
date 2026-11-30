@@ -195,10 +195,11 @@ export interface PriceFields {
 /** A position's price and where it came from: "IBKR · delayed · 12 s", "close 2026-11-21", or "no price" and why. */
 export function priceLabel(p: PriceFields, now: Date): { text: string; sub: string; tone: WarningTone } {
   if (p.mark === null) return { text: "no price", sub: p.no_price_reason ?? "no price", tone: "sell" };
-  if (p.mark_step === "close") {
-    return { text: String(p.mark), sub: p.mark_close_date ? `close ${p.mark_close_date}` : "close", tone: "muted" };
-  }
   const parts = [p.mark_source ? sourceName(p.mark_source) : "unknown source"];
+  if (p.mark_step === "close") {
+    parts.push(p.mark_close_date ? `close ${p.mark_close_date}` : "close");
+    return { text: String(p.mark), sub: parts.join(" · "), tone: "muted" };
+  }
   if (p.mark_at_close) {
     // the session's last price until its official close is stored: no ticking age
     if (p.mark_delayed) parts.push("delayed");
@@ -209,6 +210,23 @@ export function priceLabel(p: PriceFields, now: Date): { text: string; sub: stri
   if (p.mark_delayed) parts.push("delayed");
   if (p.mark_ts) parts.push(age(now.getTime() - new Date(p.mark_ts).getTime()));
   return { text: String(p.mark), sub: parts.join(" · "), tone: p.mark_delayed ? "warn" : "muted" };
+}
+
+/** The price's hover: where it came from and how it was made, one line each. */
+export function priceDetails(p: PriceFields): string[] {
+  if (p.mark === null) return [`No price: ${p.no_price_reason ?? "no price"}`];
+  const how =
+    p.mark_step === "close"
+      ? `Official close${p.mark_close_date ? ` of ${p.mark_close_date}` : ""}`
+      : p.mark_at_close
+        ? "Last price of the session (official close not in yet)"
+        : p.mark_step === "last"
+          ? "Last trade (no two-sided quote)"
+          : "Mid of bid and ask";
+  const lines = [`Source: ${p.mark_source ? sourceName(p.mark_source) : "unknown"}`, `Price: ${how}`];
+  if (p.mark_delayed) lines.push("Delayed data");
+  if (p.mark_ts) lines.push(`${p.mark_step === "close" ? "Session closed" : "As of"} ${new Date(p.mark_ts).toLocaleString()}`);
+  return lines;
 }
 
 /** Totals footnote when some positions have no price; null when every one is priced. */
