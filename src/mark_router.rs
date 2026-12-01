@@ -443,7 +443,7 @@ fn is_usable(bid: f64, ask: f64) -> bool {
 }
 
 /// The listing's venue. Immutable, so cached forever after one lookup.
-pub(crate) async fn venue_of(pool: &PgPool, cache: &mut HashMap<i64, String>, instrument_id: i64) -> Option<String> {
+async fn venue_of(pool: &PgPool, cache: &mut HashMap<i64, String>, instrument_id: i64) -> Option<String> {
     if let Some(v) = cache.get(&instrument_id) {
         return Some(v.clone());
     }

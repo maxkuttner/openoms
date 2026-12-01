@@ -11,12 +11,12 @@
 //! is meaningless either way, so the choice is between a useful number and a
 //! useless one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::Utc;
 use dataprovider::{
     DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, LiveSink, MarketEvent, ProviderError, Quote,
-    Priority, Side, SymbolChanges, Trade, BookSnapshot,
+    Priority, Side, SymbolChanges, Trade, TradeStream, BookSnapshot,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -76,17 +76,87 @@ impl LiveQuoteFeed for BinanceFeed {
         health: &dyn FeedHealth,
         events: &LiveSink,
     ) -> Result<(), ProviderError> {
+        run_on(&ws_url(), symbols, out, add_rx, health, events).await
+    }
+}
+
+/// Which listings' trade streams are live this session, as signalled to the
+/// hub ([`MarketEvent::TradeStream`]): open once Binance acks the SUBSCRIBE
+/// (prints flow from then on), closed on UNSUBSCRIBE, and every open one
+/// closed when the session ends, however it ends (on drop).
+struct TradeStreams {
+    live: LiveSink,
+    open: BTreeSet<i64>,
+    /// SUBSCRIBE requests awaiting their ack, by request id.
+    pending: HashMap<u64, Vec<i64>>,
+}
+
+impl TradeStreams {
+    fn new(live: LiveSink) -> Self {
+        Self { live, open: BTreeSet::new(), pending: HashMap::new() }
+    }
+
+    fn signal(&self, instrument_id: i64, open: bool) {
+        self.live.send(MarketEvent::TradeStream(TradeStream { instrument_id, source_code: SOURCE_CODE, open, ts: Utc::now() }));
+    }
+
+    fn open(&mut self, id: i64) {
+        if self.open.insert(id) {
+            self.signal(id, true);
+        }
+    }
+
+    fn close(&mut self, id: i64) {
+        if self.open.remove(&id) {
+            self.signal(id, false);
+        }
+    }
+
+    /// Binance answered request `req`: on success its listings still
+    /// subscribed (`current`) are live.
+    fn answered(&mut self, req: u64, ok: bool, current: &HashMap<String, i64>) {
+        let Some(ids) = self.pending.remove(&req) else { return };
+        if !ok {
+            return;
+        }
+        for id in ids {
+            if current.values().any(|i| *i == id) {
+                self.open(id);
+            }
+        }
+    }
+}
+
+impl Drop for TradeStreams {
+    fn drop(&mut self) {
+        for id in std::mem::take(&mut self.open) {
+            self.signal(id, false);
+        }
+    }
+}
+
+/// One session against `url`.
+async fn run_on(
+    url: &str,
+    symbols: HashMap<String, (i64, Priority)>,
+    out: &mpsc::Sender<Quote>,
+    add_rx: &mut mpsc::Receiver<SymbolChanges>,
+    health: &dyn FeedHealth,
+    events: &LiveSink,
+) -> Result<(), ProviderError> {
+    {
         // Keys are the pair as Binance reports it in `s` (uppercase, e.g. SOLUSDT).
         // No line cap: priorities do not matter here.
         let mut sym_to_id = dataprovider::symbol_ids(symbols);
+        let mut streams = TradeStreams::new(events.clone());
 
-        let url = ws_url();
-        let (mut ws, _) = connect_async(&url)
+        let (mut ws, _) = connect_async(url)
             .await
             .map_err(|e| ProviderError::Request(e.to_string()))?;
         info!(url = %url, "Binance feed: connected");
 
         let mut req_id: u64 = 1;
+        streams.pending.insert(req_id, sym_to_id.values().copied().collect());
         request(&mut ws, "SUBSCRIBE", sym_to_id.keys().cloned().collect(), &mut req_id).await?;
         // Liveness: Binance pings every few minutes.
         health.on_heartbeat_every(180);
@@ -97,7 +167,7 @@ impl LiveQuoteFeed for BinanceFeed {
             let text = tokio::select! {
                 changes = add_rx.recv() => {
                     match changes {
-                        Some(changes) => apply_changes(&mut ws, &mut sym_to_id, changes, &mut req_id).await?,
+                        Some(changes) => apply_changes(&mut ws, &mut sym_to_id, changes, &mut req_id, &mut streams).await?,
                         // Driver gone; nothing more will be added, but keep streaming.
                         None => std::future::pending::<()>().await,
                     }
@@ -131,7 +201,12 @@ impl LiveQuoteFeed for BinanceFeed {
             };
 
             // SUBSCRIBE acks look like {"result":null,"id":1}: no `stream`.
-            let (Some(stream), data) = (v["stream"].as_str(), &v["data"]) else { continue };
+            let (Some(stream), data) = (v["stream"].as_str(), &v["data"]) else {
+                if let Some(req) = v["id"].as_u64() {
+                    streams.answered(req, v.get("error").is_none(), &sym_to_id);
+                }
+                continue;
+            };
             let Some((pair, kind)) = split_stream(stream) else { continue };
             let Some(&instrument_id) = sym_to_id.get(&pair) else { continue };
             match kind {
@@ -182,13 +257,33 @@ impl LiveQuoteFeed for BinanceFeed {
 }
 
 /// Apply mid-session changes: UNSUBSCRIBE the dropped pairs (all three of
-/// their streams), then SUBSCRIBE the new ones.
-async fn apply_changes<S>(ws: &mut S, sym_to_id: &mut HashMap<String, i64>, changes: SymbolChanges, req_id: &mut u64) -> Result<(), ProviderError>
+/// their streams), then SUBSCRIBE the new ones. Listings that lose their
+/// pair close their trade stream; new pairs open theirs on the ack; a pair
+/// that stays subscribed under another listing opens for it at once.
+async fn apply_changes<S>(
+    ws: &mut S,
+    sym_to_id: &mut HashMap<String, i64>,
+    changes: SymbolChanges,
+    req_id: &mut u64,
+    streams: &mut TradeStreams,
+) -> Result<(), ProviderError>
 where
     S: SinkExt<Message> + Unpin,
     <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
 {
+    let before: BTreeSet<i64> = sym_to_id.values().copied().collect();
     let (gone, new) = changes.apply(sym_to_id);
+    let after: BTreeSet<i64> = sym_to_id.values().copied().collect();
+    for id in before.difference(&after) {
+        streams.close(*id);
+    }
+    let new_ids: BTreeSet<i64> = new.iter().filter_map(|p| sym_to_id.get(p).copied()).collect();
+    for id in after.difference(&before).filter(|id| !new_ids.contains(id)) {
+        streams.open(*id);
+    }
+    if !new.is_empty() {
+        streams.pending.insert(*req_id + u64::from(!gone.is_empty()), new_ids.into_iter().collect());
+    }
     if !gone.is_empty() {
         info!(count = gone.len(), "Binance feed: unsubscribing dropped symbols");
     }
@@ -272,6 +367,81 @@ fn num(v: &serde_json::Value) -> Option<f64> {
 mod tests {
     use super::*;
 
+    /// A local stand-in for Binance's combined stream: acks every request,
+    /// reports each one received, and closes when told.
+    async fn mock_binance() -> (String, mpsc::UnboundedReceiver<serde_json::Value>, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (seen_tx, seen_rx) = mpsc::unbounded_channel();
+        let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            loop {
+                tokio::select! {
+                    msg = ws.next() => {
+                        let Some(Ok(Message::Text(t))) = msg else { return };
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        let ack = serde_json::json!({ "result": null, "id": v["id"] });
+                        ws.send(Message::Text(ack.to_string())).await.unwrap();
+                        let _ = seen_tx.send(v);
+                    }
+                    _ = &mut close_rx => {
+                        let _ = ws.close(None).await;
+                        return;
+                    }
+                }
+            }
+        });
+        (url, seen_rx, close_tx)
+    }
+
+    /// Each listing's trade stream is signalled open once Binance acks its
+    /// SUBSCRIBE, closed when it is unsubscribed, and every open one closed
+    /// when the session ends.
+    #[tokio::test]
+    async fn binance_signals_trade_streams_open_and_closed() {
+        let (url, mut seen, close) = mock_binance().await;
+        let signals = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = {
+            let signals = signals.clone();
+            LiveSink::new(move |e| {
+                if let MarketEvent::TradeStream(s) = e {
+                    signals.lock().unwrap().push((s.instrument_id, s.open));
+                }
+            })
+        };
+        let symbols: HashMap<String, (i64, Priority)> =
+            [("BTCUSDT".to_string(), (1, Priority::Held)), ("ETHUSDT".to_string(), (2, Priority::Held))].into();
+        let (out, _quotes) = mpsc::channel(16);
+        let (add_tx, mut add_rx) = mpsc::channel(4);
+        let session = tokio::spawn(async move { run_on(&url, symbols, &out, &mut add_rx, &dataprovider::NoFeedHealth, &sink).await });
+        let wait = |n: usize| {
+            let signals = signals.clone();
+            async move {
+                for _ in 0..200 {
+                    if signals.lock().unwrap().len() >= n {
+                        return signals.lock().unwrap().clone();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("signals: {:?}", signals.lock().unwrap());
+            }
+        };
+        assert_eq!(seen.recv().await.unwrap()["method"], "SUBSCRIBE");
+        let mut got = wait(2).await;
+        got.sort();
+        assert_eq!(got, vec![(1, true), (2, true)]);
+        add_tx.send(SymbolChanges { added: HashMap::new(), removed: vec![2] }).await.unwrap();
+        assert_eq!(seen.recv().await.unwrap()["method"], "UNSUBSCRIBE");
+        assert_eq!(wait(3).await[2], (2, false));
+        close.send(()).unwrap();
+        session.await.unwrap().unwrap();
+        assert_eq!(wait(4).await[3], (1, false));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(signals.lock().unwrap().len(), 4, "nothing closed twice");
+    }
+
     #[test]
     fn parses_binance_string_numbers() {
         let v: serde_json::Value = serde_json::from_str(r#"{"b":"25.35190000"}"#).unwrap();
@@ -340,7 +510,7 @@ mod tests {
             added: [("SOLUSDT".to_string(), (3, dataprovider::Priority::Viewed))].into_iter().collect(),
             removed: vec![2],
         };
-        apply_changes(&mut sent, &mut subs, changes, &mut req_id).await.unwrap();
+        apply_changes(&mut sent, &mut subs, changes, &mut req_id, &mut TradeStreams::new(LiveSink::none())).await.unwrap();
         let frames: Vec<serde_json::Value> = sent
             .iter()
             .map(|m| match m {

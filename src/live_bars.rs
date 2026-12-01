@@ -47,7 +47,7 @@ struct Minute {
 struct Source {
     rank: usize,
     /// The feed signals its stream ([`TradeStream`]): open since then, or
-    /// closed (`None`).
+    /// closed (`None`). Never signalled: nothing it builds is stored.
     signalled: bool,
     open_at: Option<DateTime<Utc>>,
     /// The minute of its latest print.
@@ -168,7 +168,9 @@ impl Builder {
                 m.bar.clone()
             }
             None => {
-                let whole = l.since <= minute && open_at.is_none_or(|o| o <= minute);
+                // Only a stream known open since the minute began gives a
+                // whole minute; a source that never signals is shown, not stored.
+                let whole = l.since <= minute && open_at.is_some_and(|o| o <= minute);
                 let m = l.minute.insert(Minute { bar: new_bar(minute, t.price, Some(t.size), t.source_code), rank, from_trades: true, whole, closed: false });
                 m.bar.clone()
             }
@@ -278,6 +280,44 @@ impl Builder {
     }
 }
 
+/// How long a listing whose venue lookup failed waits before it is asked again.
+const VENUE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Each listing's venue, looked up once: a listing with no row is
+/// remembered as such, and a failed lookup is not retried before
+/// [`VENUE_RETRY`], so the tap loop never queries per event.
+#[derive(Default)]
+pub(crate) struct Venues {
+    known: HashMap<i64, Option<String>>,
+    failed: HashMap<i64, std::time::Instant>,
+    /// Database lookups made.
+    pub lookups: usize,
+}
+
+impl Venues {
+    pub async fn venue(&mut self, pool: &PgPool, id: i64) -> Option<String> {
+        if let Some(v) = self.known.get(&id) {
+            return v.clone();
+        }
+        if self.failed.get(&id).is_some_and(|t| t.elapsed() < VENUE_RETRY) {
+            return None;
+        }
+        self.lookups += 1;
+        match sqlx::query_scalar::<_, String>("SELECT venue FROM instrument WHERE id = $1").bind(id).fetch_optional(pool).await {
+            Ok(v) => {
+                self.failed.remove(&id);
+                self.known.insert(id, v.clone());
+                v
+            }
+            Err(e) => {
+                warn!(instrument = id, error = %e, "live bars: could not read the listing's venue");
+                self.failed.insert(id, std::time::Instant::now());
+                None
+            }
+        }
+    }
+}
+
 struct Shared {
     builder: Mutex<Builder>,
     updates: Mutex<HashMap<i64, broadcast::Sender<Bar>>>,
@@ -307,9 +347,9 @@ impl LiveBars {
 
     /// `product`'s rank for the listing's venue; `None` when it does not
     /// serve it (unlisted, disabled, another market) or the venue is unknown.
-    async fn rank(&self, venues: &mut HashMap<i64, String>, id: i64, product: &str) -> Option<usize> {
+    async fn rank(&self, venues: &mut Venues, id: i64, product: &str) -> Option<usize> {
         let pool = self.pool.as_ref()?;
-        let venue = crate::mark_router::venue_of(pool, venues, id).await?;
+        let venue = venues.venue(pool, id).await?;
         self.policy.current().rank(&venue, product)
     }
 
@@ -354,8 +394,7 @@ impl LiveBars {
 
     async fn run(self, mut tap: broadcast::Receiver<Tapped>, mut watched: tokio::sync::watch::Receiver<dataprovider::Watched>, store_tx: mpsc::UnboundedSender<(i64, Bar)>) {
         let mut check = tokio::time::interval(CLOSE_CHECK);
-        // Each listing's venue, looked up once.
-        let mut venues: HashMap<i64, String> = HashMap::new();
+        let mut venues = Venues::default();
         loop {
             tokio::select! {
                 r = tap.recv() => {
@@ -451,6 +490,11 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 12, 1, h, m, s).unwrap()
     }
 
+    /// `source`'s trade stream for `id` signalled open at 09:00.
+    fn streaming(b: &mut Builder, id: i64, source: &'static str, rank: usize) {
+        b.stream(&TradeStream { instrument_id: id, source_code: source, open: true, ts: at(9, 0, 0) }, at(9, 0, 0), Some(rank));
+    }
+
     fn trade(id: i64, price: f64, size: f64, ts: DateTime<Utc>) -> Trade {
         Trade { instrument_id: id, price, size, aggressor: None, ts, source_code: "IBKR_TWS" }
     }
@@ -460,6 +504,7 @@ mod tests {
     #[test]
     fn trades_build_the_minute_and_close_it() {
         let mut b = Builder::default();
+        streaming(&mut b, 1, "IBKR_TWS", 0);
         let since = at(9, 0, 0);
         assert_eq!(b.trade(&trade(1, 10.0, 2.0, at(10, 0, 5)), since, Some(0)).store, None);
         b.trade(&trade(1, 12.0, 1.0, at(10, 0, 30)), since, Some(0));
@@ -480,6 +525,7 @@ mod tests {
     #[test]
     fn a_minute_watched_only_in_part_is_not_stored() {
         let mut b = Builder::default();
+        streaming(&mut b, 1, "IBKR_TWS", 0);
         let since = at(10, 0, 20);
         b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), since, Some(0));
         assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 1, 0)), since, Some(0)).store, None);
@@ -512,6 +558,7 @@ mod tests {
     #[test]
     fn a_minute_closes_on_the_clock_after_a_grace() {
         let mut b = Builder::default();
+        streaming(&mut b, 1, "IBKR_TWS", 0);
         b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), at(9, 0, 0), Some(0));
         assert!(b.close_due(at(10, 1, 0)).is_empty(), "late prints get a grace");
         let closed = b.close_due(at(10, 1, 5));
@@ -525,6 +572,7 @@ mod tests {
     #[test]
     fn a_lag_makes_the_open_minute_unstorable() {
         let mut b = Builder::default();
+        streaming(&mut b, 1, "IBKR_TWS", 0);
         b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), at(9, 0, 0), Some(0));
         b.lagged(at(10, 0, 40));
         assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 1, 0)), at(9, 0, 0), Some(0)).store, None);
@@ -539,8 +587,10 @@ mod tests {
     #[test]
     fn lower_ranked_source_never_builds_stored_bars() {
         let mut b = Builder::default();
+        streaming(&mut b, 1, "LOW", 1);
         let since = at(9, 0, 0);
         b.trade(&print(1, "LOW", 10.0, 1.0, at(10, 0, 5)), since, Some(1));
+        streaming(&mut b, 1, "HIGH", 0);
         let up = b.trade(&print(1, "HIGH", 11.0, 2.0, at(10, 0, 10)), since, Some(0)).update.unwrap();
         assert_eq!((up.product.as_str(), up.open, up.volume), ("HIGH", 11.0, Some(2.0)));
         assert_eq!(b.trade(&print(1, "LOW", 50.0, 1.0, at(10, 0, 20)), since, Some(1)), Step::default());
@@ -585,10 +635,39 @@ mod tests {
     #[test]
     fn rewatch_within_minute_is_not_stored() {
         let mut b = Builder::default();
+        streaming(&mut b, 1, "IBKR_TWS", 0);
         b.trade(&trade(1, 10.0, 1.0, at(10, 0, 10)), at(9, 0, 0), Some(0));
         b.trade(&trade(1, 11.0, 1.0, at(10, 0, 50)), at(10, 0, 30), Some(0));
         assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 1, 1)), at(10, 0, 30), Some(0)).store, None);
         assert!(b.trade(&trade(1, 10.0, 1.0, at(10, 2, 0)), at(10, 0, 30), Some(0)).store.is_some());
+    }
+
+    /// A source that never signalled its stream open (e.g. a feed that
+    /// cannot tell when its prints start) builds live bars, never stored ones.
+    #[test]
+    fn unsignalled_source_never_stores() {
+        let mut b = Builder::default();
+        let since = at(9, 0, 0);
+        for m in 0..3 {
+            let step = b.trade(&trade(1, 10.0, 1.0, at(10, m, 5)), since, Some(0));
+            assert!(step.update.is_some());
+            assert_eq!(step.store, None);
+        }
+        assert!(b.close_due(at(10, 5, 0)).is_empty());
+    }
+
+    /// No venue row is remembered; a failing database is not asked again
+    /// before the back-off.
+    #[tokio::test]
+    async fn venue_lookups_back_off_on_errors() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let mut v = Venues::default();
+        assert_eq!(v.venue(&pool, 1).await, None);
+        assert_eq!(v.venue(&pool, 1).await, None);
+        assert_eq!(v.lookups, 1, "backed off");
     }
 
     // ---- against the database ----
@@ -651,6 +730,20 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn venue_lookups_cache_hits_and_misses() {
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let mut v = Venues::default();
+        assert_eq!(v.venue(&pool, id).await.as_deref(), Some("XNAS"));
+        assert_eq!(v.venue(&pool, id).await.as_deref(), Some("XNAS"));
+        assert_eq!(v.venue(&pool, -7).await, None);
+        assert_eq!(v.venue(&pool, -7).await, None);
+        assert_eq!(v.lookups, 2, "one per listing");
+        sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn trades_build_and_store_the_minute() {
         let _g = DB.lock().await;
         let pool = isolated_pool().await;
@@ -662,6 +755,7 @@ mod tests {
         let _w = hub.watch(id);
         let m = next_minute();
         let sink = hub.sink();
+        sink.send(MarketEvent::TradeStream(TradeStream { instrument_id: id, source_code: "IBKR_TWS", open: true, ts: Utc::now() }));
         let s = chrono::Duration::seconds;
         sink.send(MarketEvent::Trade(trade(id, 10.0, 2.0, m + s(10))));
         sink.send(MarketEvent::Trade(trade(id, 12.0, 3.0, m + s(20))));
@@ -732,6 +826,7 @@ mod tests {
         bars.spawn();
         let _w = hub.watch(id);
         let sink = hub.sink();
+        sink.send(MarketEvent::TradeStream(TradeStream { instrument_id: id, source_code: "IBKR_TWS", open: true, ts: Utc::now() }));
         let s = chrono::Duration::seconds;
         sink.send(MarketEvent::Trade(trade(id, 10.0, 2.0, m + s(10))));
         sink.send(MarketEvent::Trade(trade(id, 11.0, 1.0, m + s(65))));
