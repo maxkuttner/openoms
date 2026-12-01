@@ -1005,6 +1005,13 @@ pub async fn put_broker_connection_credentials(
     let report = reload_with_key(state.clone(), Some(master.clone())).await?;
     let reload = report.0.connections.into_iter().find(|(c, _)| *c == code).map(|(_, outcome)| outcome);
 
+    // Detect this connection's data plan before answering, so the drawer's
+    // Data plan section reads the new key's plan when it refreshes. A failed
+    // check keeps the stored evidence (and does not fail the save).
+    if let Some(Err(e)) = crate::data_plans::detect_and_record(state.pool(), &code, &environment, &parsed).await {
+        tracing::warn!(broker_connection_code = %code, error = %e, "data plan detection after save failed; stored evidence kept");
+    }
+
     let refreshed = crate::credentials::load_brokers(state.pool(), Some(&master))
         .await
         .map_err(map_db_error)?;
@@ -1062,6 +1069,8 @@ pub async fn delete_broker_connection_credentials(
     if result.rows_affected() == 0 {
         return Err(AdminError::not_found("broker_connection"));
     }
+    // What the cleared key was detected to be entitled to no longer applies.
+    crate::data_plans::clear_detected(state.pool(), &code).await.map_err(map_db_error)?;
 
     // Disarm the adapter before reporting success — the reload path, not a
     // second one. The report itself is not surfaced here (see this fn's doc

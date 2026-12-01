@@ -81,6 +81,27 @@ impl Observations {
         std::mem::take(&mut g.1)
     }
 
+    /// Forget the last known level for (connection, product, venue), so the
+    /// next report of it counts as a change (e.g. after its write was skipped
+    /// because the connection did not exist yet).
+    pub fn forget(&self, connection: &str, product: &str, venue: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.0.retain(|(c, p, v), _| !(c == connection && *p == product && v == venue));
+    }
+
+    /// Put back drained observations whose write failed, to retry on the next
+    /// drain. One whose key has since reported another level is dropped: the
+    /// newer change is already pending.
+    pub fn requeue(&self, failed: Vec<Observation>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for o in failed {
+            let key = (o.connection.clone(), o.product, o.venue.clone());
+            if g.0.get(&key) == Some(&o.level) {
+                g.1.push(o);
+            }
+        }
+    }
+
     /// The changes not yet drained, left in place.
     #[cfg(test)]
     pub fn pending(&self) -> Vec<Observation> {
@@ -124,5 +145,33 @@ mod tests {
         o.report(obs(Level::Delayed));
         assert_eq!(o.drain().len(), 1);
         assert!(o.drain().is_empty());
+    }
+
+    #[test]
+    fn forget_makes_the_next_report_a_change() {
+        let o = Observations::default();
+        assert!(o.report(obs(Level::Delayed)));
+        o.drain();
+        o.forget("c", "equities", "XNAS");
+        assert!(o.report(obs(Level::Delayed)), "a forgotten key re-reports");
+        o.forget("other", "equities", "XNAS");
+        assert!(!o.report(obs(Level::Delayed)), "only that key is forgotten");
+    }
+
+    #[test]
+    fn requeue_puts_back_unless_superseded() {
+        let o = Observations::default();
+        o.report(obs(Level::Delayed));
+        let failed = o.drain();
+        o.requeue(failed.clone());
+        let back = o.drain();
+        assert_eq!(back.len(), 1, "a failed write is retried");
+        assert_eq!(back[0].level, Level::Delayed);
+
+        // A newer change arrived before the requeue: the newer one is pending, the old one is dropped.
+        o.report(obs(Level::Realtime));
+        o.requeue(failed);
+        let pending = o.drain();
+        assert_eq!(pending.iter().map(|p| p.level).collect::<Vec<_>>(), [Level::Realtime]);
     }
 }

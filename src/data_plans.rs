@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use gateway::connectors::Connector;
 use gateway::credentials::BrokerCredentials;
-use gateway::md::plans::{Detected, Level, Observation, Plan};
+use gateway::md::plans::{Detected, Level, Observation, Observations, Plan};
 use sqlx::PgPool;
 use tracing::{info, warn};
 
@@ -68,9 +68,10 @@ pub(crate) fn parse_level(s: &str) -> Option<Level> {
 }
 
 /// The entitlement for one venue under `setting`: a manual plan's grant for
-/// `venue` (none if it grants nothing there, or is not one of `plans`), or in
+/// `venue` (none if it grants nothing there, or is not one of `plans`), dated
+/// `set_at` (when the setting was chosen; now if never recorded), or in
 /// `auto` the newest evidence; `None` = unknown.
-pub fn resolve(setting: &str, plans: &[Plan], venue: &str, evidence: &[Evidence]) -> Option<Evidence> {
+pub fn resolve(setting: &str, set_at: Option<DateTime<Utc>>, plans: &[Plan], venue: &str, evidence: &[Evidence]) -> Option<Evidence> {
     if setting != AUTO {
         let plan = plans.iter().find(|p| p.id == setting)?;
         let (_, level) = plan.grants.iter().find(|(mics, _)| mics.contains(&venue))?;
@@ -79,7 +80,7 @@ pub fn resolve(setting: &str, plans: &[Plan], venue: &str, evidence: &[Evidence]
             source: Source::Manual,
             plan: Some(plan.id.to_string()),
             reason: format!("set to {}", plan.label),
-            at: Utc::now(),
+            at: set_at.unwrap_or_else(Utc::now),
         });
     }
     evidence.iter().max_by_key(|e| e.at).cloned()
@@ -89,13 +90,20 @@ pub fn resolve(setting: &str, plans: &[Plan], venue: &str, evidence: &[Evidence]
 /// so asking with an empty credential and dropping it does nothing.
 pub fn can_detect(connector: &dyn Connector) -> bool {
     let probe = BrokerCredentials::new(connector.manifest().credential_kind, serde_json::Map::new());
+    // Bound, not returned directly: the future borrows `probe`, and a tail
+    // expression's temporaries outlive the local (edition 2021).
     let can = connector.detect_plan("PAPER", &probe).is_some();
     can
 }
 
 /// Replace `connection`'s detected rows with what `d` grants under `product`.
+/// Detections of one connection serialize (a Save's and a reload's can overlap).
 pub async fn record_detected(pool: &PgPool, connection: &str, product: &str, d: &Detected) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('connection_entitlement:' || $1))")
+        .bind(connection)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM connection_entitlement WHERE connection_code = $1 AND source = 'detected'")
         .bind(connection)
         .execute(&mut *tx)
@@ -119,9 +127,20 @@ pub async fn record_detected(pool: &PgPool, connection: &str, product: &str, d: 
     tx.commit().await
 }
 
-/// Upsert one observation. An observation for a connection that is not (or no
-/// longer) in `broker_connection` is skipped with a warning: it has nowhere to attach.
-pub async fn record_observed(pool: &PgPool, o: &Observation) -> sqlx::Result<()> {
+/// Drop `connection`'s detected rows (its credential was cleared: what the
+/// old key was entitled to no longer says anything). Observed rows stay.
+pub async fn clear_detected(pool: &PgPool, connection: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM connection_entitlement WHERE connection_code = $1 AND source = 'detected'")
+        .bind(connection)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Upsert one observation; false = skipped. An observation for a connection
+/// that is not (or no longer) in `broker_connection` is skipped with a
+/// warning: it has nowhere to attach.
+pub async fn record_observed(pool: &PgPool, o: &Observation) -> sqlx::Result<bool> {
     let written = sqlx::query(
         "INSERT INTO connection_entitlement (connection_code, product, venue, level, source, plan, reason, checked_at) \
          SELECT $1, $2, $3, $4, 'observed', NULL, $5, $6 WHERE EXISTS (SELECT 1 FROM broker_connection WHERE code = $1) \
@@ -139,16 +158,25 @@ pub async fn record_observed(pool: &PgPool, o: &Observation) -> sqlx::Result<()>
     if written.rows_affected() == 0 {
         warn!(connection = %o.connection, product = o.product, venue = %o.venue, "entitlement observation for an unknown connection, skipped");
     }
-    Ok(())
+    Ok(written.rows_affected() > 0)
 }
 
-/// Write a drained batch of observations; a failed row is logged, not retried.
-pub async fn flush(pool: &PgPool, batch: Vec<Observation>) {
-    for o in &batch {
-        if let Err(e) = record_observed(pool, o).await {
-            warn!(connection = %o.connection, venue = %o.venue, error = %e, "could not store an entitlement observation");
+/// Write a batch drained from `reg`. A failed write goes back to `reg` for the
+/// next flush; a skipped one (unknown connection) is forgotten there, so the
+/// feed's next report of it is written once the connection exists.
+pub async fn flush(pool: &PgPool, reg: &Observations, batch: Vec<Observation>) {
+    let mut failed = Vec::new();
+    for o in batch {
+        match record_observed(pool, &o).await {
+            Ok(true) => {}
+            Ok(false) => reg.forget(&o.connection, o.product, &o.venue),
+            Err(e) => {
+                warn!(connection = %o.connection, venue = %o.venue, error = %e, "could not store an entitlement observation; will retry");
+                failed.push(o);
+            }
         }
     }
+    reg.requeue(failed);
 }
 
 /// A connection's stored evidence, per (product, venue).
@@ -170,6 +198,8 @@ pub async fn evidence_of(pool: &PgPool, connection: &str) -> sqlx::Result<Vec<(S
 }
 
 /// The plans `broker_code`'s connector declares, and the product its plans price.
+/// Assumes a connector's data product code is its connector code (true of
+/// every connector that declares plans today: ALPACA).
 pub fn plans_of(broker_code: &str) -> (&'static [Plan], Option<&'static str>) {
     match gateway::connectors::by_code(broker_code) {
         Some(c) => (c.data_plans(), Some(c.manifest().code)),
@@ -180,15 +210,15 @@ pub fn plans_of(broker_code: &str) -> (&'static [Plan], Option<&'static str>) {
 /// The best resolved entitlement per (product, venue) across every connection,
 /// in one pass over the stored evidence.
 pub async fn entitlements(pool: &PgPool) -> sqlx::Result<HashMap<(String, String), Evidence>> {
-    let connections: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT code, broker_code, data_plan FROM broker_connection").fetch_all(pool).await?;
+    let connections: Vec<(String, String, String, Option<DateTime<Utc>>)> =
+        sqlx::query_as("SELECT code, broker_code, data_plan, data_plan_set_at FROM broker_connection").fetch_all(pool).await?;
     let rows: Vec<(String, String, String, String, String, Option<String>, String, DateTime<Utc>)> = sqlx::query_as(
         "SELECT connection_code, product, venue, level, source, plan, reason, checked_at FROM connection_entitlement",
     )
     .fetch_all(pool)
     .await?;
     let mut best: HashMap<(String, String), Evidence> = HashMap::new();
-    for (code, broker_code, setting) in connections {
+    for (code, broker_code, setting, set_at) in connections {
         let (plans, own_product) = plans_of(&broker_code);
         // Evidence per (product, venue); a manual plan speaks only for its own
         // connector's product, so its venues come from the plan, not the rows.
@@ -213,7 +243,7 @@ pub async fn entitlements(pool: &PgPool) -> sqlx::Result<HashMap<(String, String
         }
         for key in keys {
             let found = evidence.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-            if let Some(e) = resolve(&setting, plans, &key.1, found) {
+            if let Some(e) = resolve(&setting, set_at, plans, &key.1, found) {
                 if best.get(&key).map_or(true, |b| (e.level, e.at) > (b.level, b.at)) {
                     best.insert(key, e);
                 }
@@ -299,7 +329,8 @@ pub async fn run(state: AppState, master: Option<crate::secrets::MasterKey>) {
         let mut tick = tokio::time::interval(FLUSH_EVERY);
         loop {
             tick.tick().await;
-            flush(&pool, gateway::md::plans::observations().drain()).await;
+            let reg = gateway::md::plans::observations();
+            flush(&pool, reg, reg.drain()).await;
         }
     });
     loop {
@@ -325,24 +356,48 @@ mod tests {
 
     #[test]
     fn unknown_changes_nothing() {
-        assert_eq!(resolve(AUTO, &PLANS, "XNAS", &[]), None);
+        assert_eq!(resolve(AUTO, None, &PLANS, "XNAS", &[]), None);
     }
 
     #[test]
     fn newest_evidence_wins() {
         let detected = ev(Level::OtherMarket, Source::Detected, 10);
         let observed = ev(Level::Realtime, Source::Observed, 1);
-        let got = resolve(AUTO, &PLANS, "XNAS", &[detected, observed.clone()]).unwrap();
+        let got = resolve(AUTO, None, &PLANS, "XNAS", &[detected, observed.clone()]).unwrap();
         assert_eq!(got, observed);
     }
 
     #[test]
     fn manual_beats_newer_evidence() {
         let observed = ev(Level::Realtime, Source::Observed, 0);
-        let got = resolve("basic", &PLANS, "XNAS", &[observed]).unwrap();
+        let got = resolve("basic", None, &PLANS, "XNAS", &[observed]).unwrap();
         assert_eq!((got.level, got.source, got.plan.as_deref()), (Level::OtherMarket, Source::Manual, Some("basic")));
-        assert_eq!(resolve("basic", &PLANS, "XLON", &[]), None, "a plan that grants nothing there");
-        assert_eq!(resolve("gone", &PLANS, "XNAS", &[ev(Level::Delayed, Source::Observed, 0)]), None, "an unknown plan");
+        assert_eq!(resolve("basic", None, &PLANS, "XLON", &[]), None, "a plan that grants nothing there");
+        assert_eq!(resolve("gone", None, &PLANS, "XNAS", &[ev(Level::Delayed, Source::Observed, 0)]), None, "an unknown plan");
+    }
+
+    #[test]
+    fn manual_age_is_the_set_time() {
+        let set = Utc::now() - chrono::Duration::days(3);
+        assert_eq!(resolve("basic", Some(set), &PLANS, "XNAS", &[]).unwrap().at, set);
+        let unset = resolve("basic", None, &PLANS, "XNAS", &[]).unwrap().at;
+        assert!(Utc::now() - unset < chrono::Duration::seconds(5), "never set: now");
+    }
+
+    /// A failed write goes back to the registry for the next flush (Ruling E:
+    /// a local registry, never the process-global one).
+    #[tokio::test]
+    async fn failed_write_is_requeued() {
+        let down = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy("postgres://nobody:x@127.0.0.1:1/none")
+            .unwrap();
+        let reg = gateway::md::plans::Observations::default();
+        reg.report(obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed));
+        flush(&down, &reg, reg.drain()).await;
+        let retry = reg.drain();
+        assert_eq!(retry.len(), 1, "retried on the next flush");
+        assert_eq!((retry[0].connection.as_str(), retry[0].level), ("IBKR_TWS-PAPER", Level::Delayed));
     }
 
     #[test]
@@ -394,13 +449,14 @@ mod tests {
         let pool = migrated_db().await;
         connection(&pool, "IBKR_TWS-PAPER", "IBKR_TWS", "PAPER").await;
         connection(&pool, "IBKR_TWS-LIVE", "IBKR_TWS", "LIVE").await;
-        flush(&pool, vec![obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed), obs("IBKR_TWS-LIVE", "XNAS", Level::Realtime)]).await;
+        let reg = Observations::default();
+        flush(&pool, &reg, vec![obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed), obs("IBKR_TWS-LIVE", "XNAS", Level::Realtime)]).await;
         let best = entitlement(&pool, "IBKR_TWS", "XNAS").await.unwrap().unwrap();
         assert_eq!((best.level, best.source), (Level::Realtime, Source::Observed));
         assert_eq!(entitlement(&pool, "IBKR_TWS", "XNYS").await.unwrap(), None, "nothing known");
 
         // A change is an upsert, not a second row.
-        flush(&pool, vec![obs("IBKR_TWS-LIVE", "XNAS", Level::Delayed)]).await;
+        flush(&pool, &reg, vec![obs("IBKR_TWS-LIVE", "XNAS", Level::Delayed)]).await;
         assert_eq!(rows(&pool, "IBKR_TWS-LIVE").await, [("IBKR_TWS".into(), "XNAS".into(), "delayed".into(), "observed".into())]);
     }
 
@@ -410,10 +466,73 @@ mod tests {
     async fn observation_for_unknown_connection_is_skipped() {
         let pool = migrated_db().await;
         connection(&pool, "IBKR_TWS-PAPER", "IBKR_TWS", "PAPER").await;
-        record_observed(&pool, &obs("NOPE", "XNAS", Level::Delayed)).await.unwrap();
-        flush(&pool, vec![obs("NOPE", "XNAS", Level::Delayed), obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed)]).await;
+        assert!(!record_observed(&pool, &obs("NOPE", "XNAS", Level::Delayed)).await.unwrap());
+        flush(&pool, &Observations::default(), vec![obs("NOPE", "XNAS", Level::Delayed), obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed)]).await;
         assert_eq!(rows(&pool, "IBKR_TWS-PAPER").await.len(), 1, "the rest of the batch is written");
         assert!(rows(&pool, "NOPE").await.is_empty());
+    }
+
+    /// Two detections of one connection at once (Save's and a reload's) both
+    /// succeed and leave one of the two row sets, never a mix.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn concurrent_detections_both_succeed() {
+        let pool = migrated_db().await;
+        connection(&pool, "ALPACA-T", "ALPACA", "PAPER").await;
+        let a = Detected { plan: Some("basic"), grants: vec![("XNAS".into(), Level::OtherMarket), ("XNYS".into(), Level::OtherMarket)], reason: "refused".into() };
+        let b = Detected { plan: Some("algo_trader_plus"), grants: vec![("XNAS".into(), Level::Realtime), ("XNYS".into(), Level::Realtime)], reason: "allowed".into() };
+        for _ in 0..20 {
+            let (x, y) = tokio::join!(record_detected(&pool, "ALPACA-T", "ALPACA", &a), record_detected(&pool, "ALPACA-T", "ALPACA", &b));
+            x.unwrap();
+            y.unwrap();
+            let levels: Vec<String> = rows(&pool, "ALPACA-T").await.into_iter().map(|r| r.2).collect();
+            assert!(levels == ["other_market", "other_market"] || levels == ["realtime", "realtime"], "{levels:?}");
+        }
+    }
+
+    /// A manual plan's age is when it was set, not when it was read.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn manual_plan_age_is_when_it_was_set() {
+        let pool = migrated_db().await;
+        connection(&pool, "ALPACA-T", "ALPACA", "PAPER").await;
+        sqlx::query("UPDATE broker_connection SET data_plan = 'basic', data_plan_set_at = now() - interval '10 minutes' WHERE code = 'ALPACA-T'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e = entitlement(&pool, "ALPACA", "XNAS").await.unwrap().unwrap();
+        let age = Utc::now() - e.at;
+        assert!(age > chrono::Duration::minutes(9) && age < chrono::Duration::minutes(11), "{age}");
+    }
+
+    /// Ruling A, then the connection appears: the skipped key is forgotten,
+    /// so the feed's next report of the same level is written.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn skipped_observation_re_reports_once_the_connection_exists() {
+        let pool = migrated_db().await;
+        let reg = gateway::md::plans::Observations::default();
+        assert!(reg.report(obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed)));
+        flush(&pool, &reg, reg.drain()).await;
+        assert!(rows(&pool, "IBKR_TWS-PAPER").await.is_empty());
+        connection(&pool, "IBKR_TWS-PAPER", "IBKR_TWS", "PAPER").await;
+        assert!(reg.report(obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed)), "the same level counts as a change again");
+        flush(&pool, &reg, reg.drain()).await;
+        assert_eq!(rows(&pool, "IBKR_TWS-PAPER").await.len(), 1);
+    }
+
+    /// Clearing a connection's credential drops what detection said, not what a feed saw.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn clearing_detected_keeps_observed() {
+        let pool = migrated_db().await;
+        connection(&pool, "ALPACA-T", "ALPACA", "PAPER").await;
+        let d = Detected { plan: Some("basic"), grants: vec![("XNAS".into(), Level::OtherMarket)], reason: "refused".into() };
+        record_detected(&pool, "ALPACA-T", "ALPACA", &d).await.unwrap();
+        let o = Observation { connection: "ALPACA-T".into(), product: "ALPACA", venue: "XNYS".into(), level: Level::Delayed, reason: "seen".into(), at: Utc::now() };
+        assert!(record_observed(&pool, &o).await.unwrap());
+        clear_detected(&pool, "ALPACA-T").await.unwrap();
+        assert_eq!(rows(&pool, "ALPACA-T").await, [("ALPACA".into(), "XNYS".into(), "delayed".into(), "observed".into())]);
     }
 
     #[tokio::test]

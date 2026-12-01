@@ -238,7 +238,7 @@ mod first_run_tests;
         venue_sources_api::VenueSources, venue_sources_api::VenueProduct, venue_sources_api::PlanInfo, venue_sources_api::SourceStatus, venue_sources_api::SourceKind,
         venue_sources_api::SaveVenueSources, venue_sources_api::SourceCheck, venue_sources_api::CheckedListing,
         venue_sources_api::CheckedProduct, venue_sources_api::SkippedProduct, venue_sources_api::CheckPricing,
-        data_plans_api::DataPlanView, data_plans_api::PlanRef, data_plans_api::ResolvedEntitlement, data_plans_api::SetDataPlan, admin::TestedPlan,
+        data_plans_api::DataPlanView, data_plans_api::PlanRef, data_plans_api::PlanEvidence, data_plans_api::ResolvedEntitlement, data_plans_api::SetDataPlan, admin::TestedPlan,
         instruments_api::ChainLeg, instruments_api::ChainRow,
         admin::ExpirySweepResult,
         users_api::SetupStatus,
