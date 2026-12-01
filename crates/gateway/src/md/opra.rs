@@ -400,22 +400,26 @@ impl BarSource for OpraBars {
             return Ok(Vec::new());
         }
         let Some(raw) = feed.to_feed_symbol(&inst.symbol) else { return Ok(Vec::new()) };
-        let resp = self
-            .http
-            .get(bars_url(&raw, tier, from, to))
-            .basic_auth(&self.api_key, Some(""))
-            .send()
-            .await
-            .map_err(|e| format!("Databento bar request failed: {e}"))?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err("Databento rate limited (429); retrying later".into());
+        let mut out = Vec::new();
+        for (start, end) in crate::md::bars::request_chunks(tier, from, to) {
+            let resp = self
+                .http
+                .get(bars_url(&raw, tier, start, end))
+                .basic_auth(&self.api_key, Some(""))
+                .send()
+                .await
+                .map_err(|e| format!("Databento bar request failed: {e}"))?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err("Databento rate limited (429); retrying later".into());
+            }
+            let body = resp.text().await.map_err(|e| format!("Databento answer unreadable: {e}"))?;
+            if !status.is_success() {
+                return Err(format!("Databento answered {status}: {}", parse_bars(&body).err().unwrap_or_default()));
+            }
+            out.extend(parse_bars(&body)?.into_iter().filter(|b| b.open_time >= from && b.open_time < to));
         }
-        let body = resp.text().await.map_err(|e| format!("Databento answer unreadable: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("Databento answered {status}: {}", parse_bars(&body).err().unwrap_or_default()));
-        }
-        Ok(parse_bars(&body)?.into_iter().filter(|b| b.open_time >= from && b.open_time < to).collect())
+        Ok(out)
     }
 }
 
@@ -517,6 +521,17 @@ mod tests {
         assert!(url.contains("start=2026-11-24T14%3A00%3A00Z&end=2026-11-24T16%3A00%3A00Z"), "{url}");
         assert!(bars_url("X", BarTier::M1, from, to).contains("schema=ohlcv-1m&"));
         assert!(bars_url("X", BarTier::D1, from, to).contains("schema=ohlcv-1d&"));
+    }
+
+    #[test]
+    fn opra_bars_chunk_by_tier() {
+        use crate::md::bars::{request_chunks, BarTier};
+        let from = utc(2026, 1, 1, 0);
+        let n = |tier, days| request_chunks(tier, from, from + chrono::Duration::days(days)).len();
+        assert_eq!((n(BarTier::M1, 3), n(BarTier::H1, 45), n(BarTier::D1, 400), n(BarTier::D1, 100)), (3, 2, 2, 1));
+        let chunks = request_chunks(BarTier::M1, from, from + chrono::Duration::hours(50));
+        assert_eq!(chunks.last().unwrap().1, from + chrono::Duration::hours(50), "the last window ends at `to`");
+        assert!(chunks.windows(2).all(|w| w[0].1 == w[1].0), "no gap, no overlap");
     }
 
     #[test]

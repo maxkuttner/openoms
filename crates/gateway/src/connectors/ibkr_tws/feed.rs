@@ -23,9 +23,9 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::client::{max_bar_span, SecType, TickField, TwsClient, TwsError, TwsEvent, TwsTick};
+use super::client::{SecType, TickField, TwsClient, TwsError, TwsEvent, TwsTick};
 use super::exchanges;
-use crate::md::bars::{Bar, BarOrigin, BarSource, BarTier};
+use crate::md::bars::{aggregate, request_chunks, Bar, BarOrigin, BarSize, BarSource, BarTier};
 use crate::md::closes::{CloseKind, CloseSource};
 use crate::md::plans::{observations, Level, Observation};
 
@@ -46,6 +46,9 @@ pub const FARM_BROKEN: &str = "IBKR market data farm disconnected";
 pub const LINE_LIMIT_REASON: &str = "IBKR line limit";
 /// IBKR's historical-data pacing: at most this many requests per window …
 pub const HISTORY_MAX_REQUESTS: usize = 60;
+/// Of those, bar history may take this many; closes keep the rest, so a long
+/// backfill cannot starve them.
+pub(crate) const HISTORY_BAR_REQUESTS: usize = 50;
 const HISTORY_WINDOW: Duration = Duration::from_secs(600);
 /// … and no identical request within this gap.
 const HISTORY_IDENTICAL_GAP: Duration = Duration::from_secs(15);
@@ -643,6 +646,8 @@ impl LiveQuoteFeed for IbkrQuotes {
 #[derive(Default)]
 pub(crate) struct Pacer {
     sent: VecDeque<Instant>,
+    /// The part of `sent` that was bar history.
+    bar_sent: VecDeque<Instant>,
     last: HashMap<PaceKey, Instant>,
 }
 
@@ -662,6 +667,19 @@ fn process_pacer() -> SharedPacer {
 impl Pacer {
     /// Admit a request for `key` at `now`, or say how long until one may go.
     pub(crate) fn admit(&mut self, key: PaceKey, now: Instant) -> Result<(), Duration> {
+        self.admit_as(key, now, false)
+    }
+
+    /// Like [`Pacer::admit`] for bar history, which may use at most
+    /// [`HISTORY_BAR_REQUESTS`] of the window, leaving the rest to closes.
+    pub(crate) fn admit_bar(&mut self, key: PaceKey, now: Instant) -> Result<(), Duration> {
+        self.admit_as(key, now, true)
+    }
+
+    fn admit_as(&mut self, key: PaceKey, now: Instant, bar: bool) -> Result<(), Duration> {
+        while self.bar_sent.front().is_some_and(|t| now.duration_since(*t) >= HISTORY_WINDOW) {
+            self.bar_sent.pop_front();
+        }
         while self.sent.front().is_some_and(|t| now.duration_since(*t) >= HISTORY_WINDOW) {
             self.sent.pop_front();
         }
@@ -673,7 +691,14 @@ impl Pacer {
             let oldest = *self.sent.front().expect("full window has a front");
             return Err(HISTORY_WINDOW - now.duration_since(oldest));
         }
+        if bar && self.bar_sent.len() >= HISTORY_BAR_REQUESTS {
+            let oldest = *self.bar_sent.front().expect("full bar window has a front");
+            return Err(HISTORY_WINDOW - now.duration_since(oldest));
+        }
         self.sent.push_back(now);
+        if bar {
+            self.bar_sent.push_back(now);
+        }
         self.last.insert(key, now);
         Ok(())
     }
@@ -765,7 +790,7 @@ impl IbkrBars {
     /// Wait until the pacer admits a request for `key`.
     async fn paced(&self, key: PaceKey) {
         loop {
-            let wait = self.pacer.lock().unwrap().admit(key, tokio::time::Instant::now().into_std());
+            let wait = self.pacer.lock().unwrap().admit_bar(key, tokio::time::Instant::now().into_std());
             match wait {
                 Ok(()) => return,
                 Err(wait) => tokio::time::sleep(wait).await,
@@ -795,15 +820,15 @@ impl BarSource for IbkrBars {
             BarTier::H1 => 2,
             BarTier::D1 => 3,
         };
-        let span = max_bar_span(tier);
-        let mut out: BTreeMap<DateTime<Utc>, Bar> = BTreeMap::new();
-        let mut start = from;
-        while start < to {
-            let end = (start + span).min(to);
+        // IBKR's hourly bars open at session offsets, so for H1 it is asked for
+        // 30-minute bars (see `TwsClient::historical_bars`) that are summed into
+        // UTC hours below.
+        let mut got: BTreeMap<DateTime<Utc>, Bar> = BTreeMap::new();
+        for (start, end) in request_chunks(tier, from, to) {
             self.paced((l.con_id, kind, end.date_naive())).await;
             let page = client.historical_bars(l.con_id, l.sec_type, &l.exchange, tier, start, end).await.map_err(|e| e.to_string())?;
             for b in page.into_iter().filter(|b| b.time >= from && b.time < to) {
-                out.entry(b.time).or_insert(Bar {
+                got.entry(b.time).or_insert(Bar {
                     open_time: b.time,
                     open: b.open,
                     high: b.high,
@@ -814,9 +839,10 @@ impl BarSource for IbkrBars {
                     product: SOURCE_CODE.to_string(),
                 });
             }
-            start = end;
         }
-        Ok(out.into_values().collect())
+        let bars: Vec<Bar> = got.into_values().collect();
+        let out = if tier == BarTier::H1 { aggregate(BarSize::H1, &bars).into_iter().filter(|b| b.open_time >= from && b.open_time < to).collect() } else { bars };
+        Ok(out)
     }
 }
 
@@ -1500,6 +1526,41 @@ mod tests {
         tokio::time::advance(Duration::from_secs(600)).await;
         task.await.unwrap().unwrap();
         assert_eq!(fake.history_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bars_leave_room_for_closes() {
+        let mut p = Pacer::default();
+        let t0 = std::time::Instant::now();
+        for i in 0..HISTORY_BAR_REQUESTS as i64 {
+            p.admit_bar((i, 1, day(23)), t0).unwrap();
+        }
+        assert_eq!(HISTORY_BAR_REQUESTS, 50);
+        assert!(p.admit((900, 0, day(23)), t0).is_ok(), "a close still gets a slot at once");
+        assert!(p.admit_bar((901, 1, day(23)), t0).is_err(), "the 51st bar request waits");
+        assert!(p.admit_bar((901, 1, day(23)), t0 + Duration::from_secs(601)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ibkr_hourly_bars_align_to_utc() {
+        use crate::md::bars::{BarSource, BarTier};
+        let (fake, _, dir) = rig(vec![(1, stk(AAPL))]);
+        let src = bars_on(&fake, dir, SharedPacer::default());
+        // IBKR's regular session opens at 14:30Z: half-hour bars from there.
+        let mut half = |t, o: f64, h, l, c, v| crate::connectors::ibkr_tws::client::TwsBar { time: t, open: o, high: h, low: l, close: c, volume: Some(v) };
+        fake.bars.lock().unwrap().insert(
+            AAPL,
+            vec![half(utc_m(14, 30), 10.0, 12.0, 9.0, 11.0, 100.0), half(utc_m(15, 0), 11.0, 15.0, 10.0, 14.0, 50.0), half(utc_m(15, 30), 14.0, 16.0, 8.0, 9.0, 25.0)],
+        );
+        let got = src.bars(&inst(1, "AAPL", "SPOT", "XNAS"), BarTier::H1, utc(2026, 11, 23, 0), utc(2026, 11, 24, 0)).await.unwrap();
+        assert_eq!(got.iter().map(|b| b.open_time).collect::<Vec<_>>(), [utc(2026, 11, 23, 14), utc(2026, 11, 23, 15)]);
+        assert_eq!((got[0].open, got[0].high, got[0].low, got[0].close, got[0].volume), (10.0, 12.0, 9.0, 11.0, Some(100.0)));
+        assert_eq!((got[1].open, got[1].high, got[1].low, got[1].close, got[1].volume), (11.0, 16.0, 8.0, 9.0, Some(75.0)));
+        assert!(got.iter().all(|b| b.origin == crate::md::bars::BarOrigin::Venue && b.product == "IBKR_TWS"));
+    }
+
+    fn utc_m(h: u32, m: u32) -> chrono::DateTime<chrono::Utc> {
+        chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 11, 23, h, m, 0).unwrap()
     }
 
     #[test]

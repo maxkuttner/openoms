@@ -370,7 +370,11 @@ pub trait TwsClient: Send + Sync {
     }
     /// The bars of `tier` with open time in `[start, end)` from IBKR's history,
     /// oldest first: one historical request, so `end - start` must not exceed
-    /// [`max_bar_span`]. Intraday bars carry their UTC start; daily bars their
+    /// [`crate::md::bars::max_request_span`]. For `H1` IBKR is asked for 30-minute
+    /// bars (its hourly bars open at session offsets such as 09:30, not on the
+    /// UTC hour) and those come back as they are: the caller aggregates them.
+    /// Only regular trading hours are asked for (the venue calendar's session
+    /// hours drive gap detection). Intraday bars carry their UTC start; daily bars their
     /// exchange date at 00:00 UTC. Volume is `None` where IBKR sends none.
     async fn historical_bars(&self, _con_id: i64, _sec_type: SecType, _exchange: &str, _tier: BarTier, _start: DateTime<Utc>, _end: DateTime<Utc>) -> Result<Vec<TwsBar>, TwsError> {
         Err(TwsError::Other("bar history is not supported by this client".into()))
@@ -403,16 +407,6 @@ pub struct TwsBar {
     pub close: f64,
     /// `None` where IBKR sends none (midpoint history has no volume).
     pub volume: Option<f64>,
-}
-
-/// The longest span one IBKR historical request may cover for `tier`
-/// (1m: 1 day, 1h: 1 month, 1D: 1 year).
-pub fn max_bar_span(tier: BarTier) -> chrono::Duration {
-    match tier {
-        BarTier::M1 => chrono::Duration::days(1),
-        BarTier::H1 => chrono::Duration::days(30),
-        BarTier::D1 => chrono::Duration::days(360),
-    }
 }
 
 /// What history to ask for: trades, except for a class with none (FX: midpoint).
@@ -960,7 +954,7 @@ impl TwsClient for IbapiClient {
         let secs = (end - start).num_seconds().max(1);
         let (size, duration) = match tier {
             BarTier::M1 => (BarSize::Min, ibapi::market_data::historical::Duration::seconds(secs as i32)),
-            BarTier::H1 => (BarSize::Hour, ibapi::market_data::historical::Duration::days(((secs + 86_399) / 86_400) as i32)),
+            BarTier::H1 => (BarSize::Min30, ibapi::market_data::historical::Duration::days(((secs + 86_399) / 86_400) as i32)),
             BarTier::D1 => (BarSize::Day, ibapi::market_data::historical::Duration::days(((secs + 86_399) / 86_400) as i32)),
         };
         let ending = time::OffsetDateTime::from_unix_timestamp(end.timestamp()).map_err(|e| TwsError::Other(e.to_string()))?;
@@ -969,6 +963,9 @@ impl TwsClient for IbapiClient {
             .historical_data(&contract, size)
             .duration(duration)
             .ending(ending)
+            // Regular hours only, explicitly: the venue calendar's session hours
+            // drive gap detection, so extended-hours bars would read as unexpected.
+            .trading_hours(ibapi::market_data::TradingHours::Regular)
             .what_to_show(what_to_show(sec_type))
             .fetch()
             .await?;

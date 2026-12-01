@@ -180,6 +180,29 @@ impl BarOrigin {
     }
 }
 
+/// The longest span one history request may cover for `tier` (1m: 1 day,
+/// 1h: 1 month, 1D: 1 year), as IBKR and Databento both allow.
+pub fn max_request_span(tier: BarTier) -> Duration {
+    match tier {
+        BarTier::M1 => Duration::days(1),
+        BarTier::H1 => Duration::days(30),
+        BarTier::D1 => Duration::days(360),
+    }
+}
+
+/// `[from, to)` cut into consecutive request windows of at most [`max_request_span`].
+pub fn request_chunks(tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let span = max_request_span(tier);
+    let mut out = Vec::new();
+    let mut start = from;
+    while start < to {
+        let end = (start + span).min(to);
+        out.push((start, end));
+        start = end;
+    }
+    out
+}
+
 /// Start of the UTC bucket holding `t` for the minute and hour sizes, aligned
 /// to the Unix epoch (so every size divides the UTC day). Day-based sizes
 /// (D1/D3/W1/Mo1) follow session dates, not UTC time: for those this falls
