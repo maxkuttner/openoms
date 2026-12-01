@@ -80,6 +80,12 @@ impl Observations {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut g.1)
     }
+
+    /// The changes not yet drained, left in place.
+    #[cfg(test)]
+    pub fn pending(&self) -> Vec<Observation> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
 }
 
 /// The process-wide registry.
