@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { FormRow, Notice, Spinner } from "./common";
 import { ConfirmButton } from "./ConfirmButton";
@@ -13,8 +14,9 @@ import { api, ApiError } from "../api/client";
 import { notifyError, notifyOk, notifyWarn, useList } from "../api/hooks";
 import { describeSaveTest, describeTest } from "../credentialTest";
 import { groupFields, initialValues, missingFields, sectionStartsOpen, type Venue, type VenueField } from "../venues";
-import type { ConnectionOutcome, RedactedCredentials, SaveResponse, TestResponse } from "../api/types";
+import type { ConnectionOutcome, DataPlanView, RedactedCredentials, SaveResponse, TestResponse } from "../api/types";
 import type { UniverseStatus } from "../api/jobs";
+import { planLine } from "../dataPlans";
 import { loadUniverse } from "./UniverseStatus";
 
 export type CredentialsKind = "broker" | "feed";
@@ -74,6 +76,61 @@ const STATE_TONE: Record<RedactedCredentials["state"], Tone> = {
   unconfigured: "muted",
   error: "sell",
 };
+
+/** A broker connection's market-data plan: pick one or Auto, see what it resolves to. */
+function DataPlanSection({ code }: { code: string }) {
+  const path = `/admin/broker-connections/${code}/data-plan`;
+  const qc = useQueryClient();
+  const { data, isError, error } = useQuery<DataPlanView>({ queryKey: [path], queryFn: () => api.get<DataPlanView>(path) });
+  const [err, setErr] = useState<string | null>(null);
+  const done = (v: DataPlanView) => {
+    setErr(null);
+    qc.setQueryData([path], v);
+    qc.invalidateQueries({ queryKey: ["/admin/venue-sources"] });
+  };
+  const fail = (e: unknown) => setErr(e instanceof ApiError ? e.message : String(e));
+  const setMut = useMutation({
+    mutationFn: (plan: string) => api.put<unknown>(path, { plan }),
+    onSuccess: () => {
+      setErr(null);
+      qc.invalidateQueries({ queryKey: [path] });
+      qc.invalidateQueries({ queryKey: ["/admin/venue-sources"] });
+    },
+    onError: fail,
+  });
+  const checkMut = useMutation({ mutationFn: () => api.post<DataPlanView>(`${path}/check`, undefined), onSuccess: done, onError: fail });
+  if (isError) return <Notice>Failed to load the data plan{error instanceof ApiError ? `: ${error.message}` : ""}</Notice>;
+  if (!data || (data.plans.length === 0 && !data.can_detect)) return null;
+  const now = new Date();
+  return (
+    <section aria-label="Data plan" className="flex flex-col gap-2 rounded-md border p-3">
+      <h3 className="font-medium">Data plan</h3>
+      <div className="flex items-center gap-2">
+        <Select value={data.setting} onValueChange={(v) => setMut.mutate(v)} disabled={setMut.isPending}>
+          <SelectTrigger className="w-64" aria-label="Data plan"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            {data.can_detect && <SelectItem value="auto">Auto (detect)</SelectItem>}
+            {data.plans.map((p) => <SelectItem key={p.id} value={p.id}>{p.label}</SelectItem>)}
+          </SelectContent>
+        </Select>
+        {data.can_detect && (
+          <Button type="button" variant="secondary" disabled={checkMut.isPending} onClick={() => checkMut.mutate()}>Re-check</Button>
+        )}
+      </div>
+      {err && <p className="text-sm text-sell" role="alert">{err}</p>}
+      {data.resolved.length > 0 && (
+        <ul className="flex flex-col gap-0.5 text-sm text-muted-foreground">
+          {data.resolved.map((r) => (
+            <li key={`${r.product}/${r.venue}`}>
+              <span className="text-foreground">{r.venue}</span>:{" "}
+              {planLine({ label: r.plan ?? r.level.replace("_", " "), source: r.source, checked_at: r.checked_at }, now)}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
 
 export function CredentialsPanel({ kind, code, providerCode, environment = "PAPER" }: Props) {
   const basePath = basePathFor(kind);
@@ -146,6 +203,10 @@ export function CredentialsPanel({ kind, code, providerCode, environment = "PAPE
     mutationFn: () => api.post<TestResponse>(testPath, undefined),
     onSuccess: (resp) => {
       setLastTest(resp);
+      if (kind === "broker") {
+        qc.invalidateQueries({ queryKey: [`${basePath}/${code}/data-plan`] });
+        qc.invalidateQueries({ queryKey: ["/admin/venue-sources"] });
+      }
       if (resp.tested && resp.warning) notifyWarn(resp.message ?? "The venue is not ready yet");
       else if (resp.tested && !resp.ok) notifyError(resp.message ?? "credential test failed");
       else if (resp.tested) notifyOk(resp.message ?? "Credential test passed");
@@ -294,8 +355,12 @@ export function CredentialsPanel({ kind, code, providerCode, environment = "PAPE
       {lastTest && (
         <Notice tone={describeTest(lastTest).tone} title="Test result">
           {describeTest(lastTest).text}
+          {lastTest.plan && <div>Data plan detected: {lastTest.plan.label}</div>}
+          {lastTest.plan_error && <div>Data plan not detected: {lastTest.plan_error}</div>}
         </Notice>
       )}
+
+      {kind === "broker" && data.state === "configured" && <DataPlanSection code={code} />}
 
       {lastSave && (
         <Notice tone={describeSaveTest(lastSave).tone} title="Save result">

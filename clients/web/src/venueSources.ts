@@ -76,7 +76,7 @@ export interface RowEdit {
 
 /** Can be put in use: a source exists for it and it prices this market. */
 export function addable(p: VenueProduct): boolean {
-  return p.available !== false && p.status !== "different_market";
+  return p.available !== false && p.kind !== "different_market";
 }
 
 /** The row as saved. A product that cannot be used counts as off, whatever its stored flag. */
@@ -120,8 +120,8 @@ export function spareGroups(row: VenueSources, e: RowEdit): { ready: VenueProduc
   const spare = row.products.filter((p) => !used.includes(p.code));
   return {
     ready: spare.filter(addable),
-    listed: spare.filter((p) => p.available === false && p.status !== "different_market"),
-    other: spare.filter((p) => p.status === "different_market"),
+    listed: spare.filter((p) => p.available === false && p.kind !== "different_market"),
+    other: spare.filter((p) => p.kind === "different_market"),
   };
 }
 

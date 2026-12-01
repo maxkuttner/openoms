@@ -24,6 +24,7 @@ import { Drawer } from "../../components/overlay";
 import { Pill } from "../../components/status";
 import { api, ApiError } from "../../api/client";
 import { useSaveVenueSources, useVenueCheck, useVenueSources } from "../../api/hooks";
+import { planLine } from "../../dataPlans";
 import { StreamHealthStrip } from "../../components/StreamHealthStrip";
 import { CredentialsPanel } from "../../components/CredentialsPanel";
 import type { FeedConnectionSummary, SourceStatus, VenueProduct, VenueSources } from "../../api/types";
@@ -218,6 +219,7 @@ function Details({ row, order, used, p, onConnection, onToggle }: {
         </div>
         <div><dt className="text-xs text-muted-foreground">Prices now</dt><dd>{pricesNow(row, order, p)}</dd></div>
       </dl>
+      {p.plan && <div className="text-sm">Plan: {planLine(p.plan, new Date())}</div>}
       <div className="text-xs text-muted-foreground">Provider: {p.provider}</div>
       {p.note && <p className="text-sm text-muted-foreground">{p.note}</p>}
       <div className="flex flex-wrap gap-2">

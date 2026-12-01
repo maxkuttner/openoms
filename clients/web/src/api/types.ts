@@ -97,6 +97,10 @@ export interface TestResponse {
   /** Tested, not ok, yet saving is allowed: the venue is not ready (say, IB
    * Gateway not running yet). Absent when false. */
   warning?: boolean;
+  /** Broker connections: the plan the test detected, if the connector can. */
+  plan?: { id: string; label: string } | null;
+  /** Why detection failed, when it did. */
+  plan_error?: string | null;
 }
 
 // Serde external tagging on the Rust side (reload::ConnectionOutcome): unit
@@ -307,6 +311,8 @@ export interface VenueProduct {
   available: boolean;
   /** Why it is not live, or "no listings it can price" when covers is 0. */
   note: string | null;
+  /** What the connections are entitled to for it (null = nothing known). */
+  plan: { label: string; source: "detected" | "observed" | "manual"; checked_at: string } | null;
 }
 
 /** One venue's row on the Data feeds board. */
@@ -372,4 +378,24 @@ export interface PortfolioTotals {
   unpriced: number;
   /** In the order currencies first appear; never summed across currencies. */
   currencies: CurrencyTotals[];
+}
+
+/** One product's resolved entitlement on one venue. */
+export interface ResolvedEntitlement {
+  product: string;
+  venue: string;
+  level: "realtime" | "delayed" | "other_market" | "none";
+  source: "detected" | "observed" | "manual";
+  plan: string | null;
+  reason: string;
+  checked_at: string;
+}
+
+/** GET /admin/broker-connections/{code}/data-plan. */
+export interface DataPlanView {
+  /** "auto" or one of `plans`' ids. */
+  setting: string;
+  plans: { id: string; label: string }[];
+  can_detect: boolean;
+  resolved: ResolvedEntitlement[];
 }

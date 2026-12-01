@@ -244,3 +244,11 @@ and, under **FIX session**:
 | TLS | Encrypt the session; leave on unless IBKR says otherwise | on |
 
 Then restart the OMS: a FIX session starts at boot and cannot be swapped while running.
+
+## Data plan
+
+IBKR market-data entitlements are learned from the quote lines the TWS connection
+receives: a venue whose quotes arrive live is realtime, one that arrives delayed is
+delayed, and one IBKR refuses is not subscribed. These are shown as **observed** in the
+connection drawer's **Data plan** section and on the Data feeds board. Nothing to
+configure; see [Market data](/concepts/market-data/#data-plans).

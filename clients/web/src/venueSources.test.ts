@@ -371,3 +371,15 @@ test("dragging reorders only the sources in use", () => {
   assert.deepEqual(inUse(r), ["ALPACA_SIP", "IBKR_TWS"]);
   assert.deepEqual(reorderSource(e, 0, 5), e, "out of range is a no-op");
 });
+
+test("a policy-enabled broker relay whose status is different_market stays in use", () => {
+  const row = venue({
+    products: [
+      product({ code: "ALPACA", kind: "broker_relay", status: "different_market", rank: 1, enabled: true, available: true }),
+      product({ code: "IBKR_TWS", rank: 2, enabled: false }),
+    ],
+  });
+  const e = savedState(row);
+  assert.deepEqual(inUse(e), ["ALPACA"]);
+  assert.deepEqual(saveBody(withDisabled(row, e.disabled), e.order).disabled, ["IBKR_TWS"]);
+});

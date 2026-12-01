@@ -72,6 +72,17 @@ oms setup sync-broker --broker alpaca
 Option chains are not part of the universe. To seed chains for particular underlyings
 from the terminal: `oms setup sync-broker --broker alpaca --underlyings SPY,QQQ`.
 
+## Data plan
+
+Alpaca's market data depends on your subscription. **Basic** gives the IEX feed, which is
+a different market from the exchange you trade on, so it is never used for marks.
+**Algo Trader Plus** gives the SIP feed (the consolidated tape), which can price US
+listings.
+
+Press **Test** in the connection's drawer and the OMS detects your plan. The drawer's
+**Data plan** section shows it, with a **Re-check** button, and lets you choose **Auto
+(detect)** or set a plan by hand. See [Market data](/concepts/market-data/#data-plans).
+
 ## Trading on Alpaca
 
 An admin grants a portfolio the Alpaca connection under **Portfolios → Venues**; see

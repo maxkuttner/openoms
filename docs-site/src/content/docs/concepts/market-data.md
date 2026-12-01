@@ -18,6 +18,23 @@ their own feed only.
 Alpaca's free IEX feed is a different market from the exchange you trade on. The OMS
 never uses it for a mark; the board shows it as **different market**.
 
+## Data plans
+
+Each broker connection has a **data plan**: what market data its account is entitled to.
+The OMS learns it one of three ways, shown on the Data feeds board next to the product:
+
+- **Detected**: the connection asks the broker (Alpaca, when you press **Test** or
+  **Re-check**).
+- **Observed**: learned from the quotes the connection receives (IBKR).
+- **Set manually**: you pick the plan in the connection drawer's **Data plan** section.
+
+The default setting is **Auto (detect)**, for connectors that can detect their plan.
+Choose a plan by hand to override it, for example when detection is unavailable.
+
+A plan changes how a product is shown, for instance a product that only gives another
+market's prices is marked **different market**. It never changes the order you set for
+the venue.
+
 ## Priority per venue
 
 Each venue has an ordered list of products. The first one that works wins. If it goes
