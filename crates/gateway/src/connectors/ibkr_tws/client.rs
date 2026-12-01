@@ -411,6 +411,17 @@ pub struct TwsBar {
 
 /// What history to ask for: trades, except for a class with none (FX: midpoint).
 /// Every class the connector lists today trades.
+/// Trading hours of a history request. Stocks and options: regular hours only,
+/// explicitly, since the venue calendar's session hours drive gap detection and
+/// extended-hours bars would read as unexpected. Futures: all hours, because a
+/// CME session spans the night and its calendar says so.
+fn history_hours(sec_type: SecType) -> ibapi::market_data::TradingHours {
+    match sec_type {
+        SecType::Fut => ibapi::market_data::TradingHours::Extended,
+        SecType::Stk | SecType::Opt | SecType::Bag => ibapi::market_data::TradingHours::Regular,
+    }
+}
+
 fn what_to_show(sec_type: SecType) -> WhatToShow {
     match sec_type {
         SecType::Stk | SecType::Fut | SecType::Opt | SecType::Bag => WhatToShow::Trades,
@@ -963,9 +974,7 @@ impl TwsClient for IbapiClient {
             .historical_data(&contract, size)
             .duration(duration)
             .ending(ending)
-            // Regular hours only, explicitly: the venue calendar's session hours
-            // drive gap detection, so extended-hours bars would read as unexpected.
-            .trading_hours(ibapi::market_data::TradingHours::Regular)
+            .trading_hours(history_hours(sec_type))
             .what_to_show(what_to_show(sec_type))
             .fetch()
             .await?;
@@ -1249,6 +1258,14 @@ impl TwsClient for FakeTws {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn futures_history_uses_all_hours() {
+        use ibapi::market_data::TradingHours;
+        assert_eq!(history_hours(SecType::Fut), TradingHours::Extended);
+        assert_eq!(history_hours(SecType::Stk), TradingHours::Regular);
+        assert_eq!(history_hours(SecType::Opt), TradingHours::Regular);
+    }
 
     #[tokio::test]
     async fn fake_tws_hands_out_increasing_ids() {
