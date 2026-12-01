@@ -183,6 +183,11 @@ pub trait Connector: Send + Sync {
         None
     }
 
+    /// Its venue's bar history from public data (no credential), if it has any.
+    fn public_bars(&self) -> Option<Arc<dyn crate::md::bars::BarSource>> {
+        None
+    }
+
     /// Its market data served over its connections' sessions, if any (see [`ConnectionFeed`]).
     fn connection_feed(&self) -> Option<ConnectionFeed> {
         None

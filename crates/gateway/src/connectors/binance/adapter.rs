@@ -666,6 +666,93 @@ impl crate::md::closes::CloseSource for BinanceCloses {
     }
 }
 
+/// Klines per request (Binance's maximum).
+const KLINES_PAGE: usize = 1000;
+
+fn tier_interval(tier: crate::md::bars::BarTier) -> (&'static str, i64) {
+    use crate::md::bars::BarTier;
+    match tier {
+        BarTier::M1 => ("1m", 60_000),
+        BarTier::H1 => ("1h", 3_600_000),
+        BarTier::D1 => ("1d", 86_400_000),
+    }
+}
+
+/// One page of klines: up to 1000 bars opening in `[start_ms, end_ms]`.
+pub(crate) fn klines_url(symbol: &str, tier: crate::md::bars::BarTier, start_ms: i64, end_ms: i64) -> String {
+    let (interval, _) = tier_interval(tier);
+    format!("{CLOSES_URL}/api/v3/klines?symbol={symbol}&interval={interval}&startTime={start_ms}&endTime={end_ms}&limit={KLINES_PAGE}")
+}
+
+/// Decode a klines answer into venue bars (open time, OHLC, base volume).
+pub(crate) fn parse_klines(body: &serde_json::Value) -> Result<Vec<crate::md::bars::Bar>, String> {
+    use crate::md::closes::json_f64;
+    let Some(rows) = body.as_array() else {
+        return Err(format!("klines: {}", body.get("msg").and_then(|m| m.as_str()).unwrap_or("unexpected answer")));
+    };
+    rows.iter()
+        .map(|r| {
+            let f = |i: usize| r.get(i).and_then(json_f64).ok_or_else(|| format!("klines: bad field {i}"));
+            let open_ms = r.get(0).and_then(|t| t.as_i64()).ok_or("klines: bad open time")?;
+            Ok(crate::md::bars::Bar {
+                open_time: Utc.timestamp_millis_opt(open_ms).single().ok_or("klines: bad open time")?,
+                open: f(1)?,
+                high: f(2)?,
+                low: f(3)?,
+                close: f(4)?,
+                volume: Some(f(5)?),
+                origin: crate::md::bars::BarOrigin::Venue,
+                product: "BINANCE".into(),
+            })
+        })
+        .collect()
+}
+
+/// Binance's bar history: public klines (no key).
+pub struct BinanceBars {
+    http: Client,
+}
+
+impl BinanceBars {
+    pub fn new() -> Self {
+        Self { http: crate::md::closes::http_client() }
+    }
+}
+
+impl Default for BinanceBars {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl crate::md::bars::BarSource for BinanceBars {
+    fn product(&self) -> &'static str {
+        "BINANCE"
+    }
+
+    async fn bars(&self, inst: &dataprovider::InstrumentRef, tier: crate::md::bars::BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<crate::md::bars::Bar>, String> {
+        // Own venue only: the same pair on another exchange has that exchange's bars.
+        if inst.venue.as_deref() != Some(self.product()) {
+            return Ok(Vec::new());
+        }
+        let (_, step) = tier_interval(tier);
+        let (to_ms, mut start) = (to.timestamp_millis(), from.timestamp_millis());
+        let mut out = Vec::new();
+        while start < to_ms {
+            let body = crate::md::closes::get_json(&self.http, &klines_url(&inst.symbol, tier, start, to_ms - 1)).await?;
+            let page = parse_klines(&body)?;
+            let Some(last) = page.last().map(|b| b.open_time.timestamp_millis()) else { break };
+            out.extend(page.into_iter().filter(|b| b.open_time >= from && b.open_time < to));
+            if last + step <= start {
+                break;
+            }
+            start = last + step;
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -901,5 +988,38 @@ mod close_tests {
         assert!(parse_daily_close(&serde_json::json!({"code": -1121, "msg": "Invalid symbol."}), day(24)).is_err());
         let url = daily_close_url("BTCUSDT", day(24));
         assert!(url.ends_with("/api/v3/klines?symbol=BTCUSDT&interval=1d&startTime=1795478400000&limit=1"), "{url}");
+    }
+}
+
+#[cfg(test)]
+mod bar_tests {
+    use super::*;
+    use crate::md::bars::{BarOrigin, BarTier};
+
+    #[test]
+    fn binance_klines_url_pages() {
+        let from = 1_700_000_000_000i64;
+        let to = from + 3_600_000 * 2000;
+        assert_eq!(
+            klines_url("BTCUSDT", BarTier::H1, from, to - 1),
+            format!("https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&startTime={from}&endTime={}&limit=1000", to - 1)
+        );
+        assert!(klines_url("BTCUSDT", BarTier::M1, 0, 1).contains("interval=1m"));
+        assert!(klines_url("BTCUSDT", BarTier::D1, 0, 1).contains("interval=1d"));
+        // the next page starts one interval after the last open time
+        let (_, step) = tier_interval(BarTier::H1);
+        assert_eq!(from + 999 * step + step, from + 1000 * step);
+    }
+
+    #[test]
+    fn binance_klines_decode() {
+        let body: serde_json::Value = serde_json::from_str(include_str!("testdata/klines_1m.json")).unwrap();
+        let bars = parse_klines(&body).unwrap();
+        assert_eq!(bars.len(), 2);
+        let b = &bars[0];
+        assert_eq!(b.open_time.timestamp_millis(), 1_700_000_000_000);
+        assert_eq!((b.open, b.high, b.low, b.close, b.volume), (37000.10, 37010.0, 36990.5, 37005.25, Some(12.5)));
+        assert_eq!((b.origin, b.product.as_str()), (BarOrigin::Venue, "BINANCE"));
+        assert!(parse_klines(&serde_json::json!({"code": -1121, "msg": "Invalid symbol."})).unwrap_err().contains("Invalid symbol"));
     }
 }

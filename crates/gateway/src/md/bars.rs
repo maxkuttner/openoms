@@ -1,7 +1,12 @@
 //! Chart bars: the sizes, the stored tiers they derive from, and the pure
 //! bucketing and aggregation that builds a larger bar from a smaller tier.
 
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
+use dataprovider::InstrumentRef;
 
 /// Every bar size the chart offers; nothing below one minute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -47,6 +52,41 @@ pub struct Bar {
     pub volume: Option<f64>,
     pub origin: BarOrigin,
     pub product: String,
+}
+
+/// One data product's way of fetching bar history.
+#[async_trait]
+pub trait BarSource: Send + Sync {
+    /// The product code (see `products::products()`) this source serves.
+    fn product(&self) -> &'static str;
+    /// Venue bars of `tier` with open time in `[from, to)`, oldest first, origin
+    /// `Venue`, product = `self.product()`. For `D1` the open time is the session
+    /// date at 00:00 UTC. `Err` = the fetch failed; empty = no data in the range.
+    async fn bars(&self, inst: &InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, String>;
+}
+
+/// The bar sources currently live, by product code. Cheap to clone.
+#[derive(Clone, Default)]
+pub struct BarSources(Arc<RwLock<HashMap<&'static str, Arc<dyn BarSource>>>>);
+
+impl BarSources {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register (or replace) the source for its product.
+    pub fn set(&self, source: Arc<dyn BarSource>) {
+        self.0.write().unwrap().insert(source.product(), source);
+    }
+
+    /// Drop the source for `product`.
+    pub fn remove(&self, product: &str) {
+        self.0.write().unwrap().remove(product);
+    }
+
+    pub fn get(&self, product: &str) -> Option<Arc<dyn BarSource>> {
+        self.0.read().unwrap().get(product).cloned()
+    }
 }
 
 const SIZES: [(BarSize, &str); 14] = [

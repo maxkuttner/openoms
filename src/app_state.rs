@@ -116,6 +116,8 @@ pub struct AppState {
     calendars: crate::pricing::CalendarCache,
     /// Sources of official daily closes, by product; connectors register theirs here.
     close_sources: gateway::md::closes::CloseSources,
+    /// Sources of bar history, by product; connectors register theirs here.
+    bar_sources: gateway::md::bars::BarSources,
     /// Handles for Databento and Alpaca/Binance REST execution tasks. Public
     /// Binance/Bybit market-data feeds are never registered here.
     streams: StreamRegistry,
@@ -160,6 +162,7 @@ impl AppState {
             venue_policy: crate::mark_router::PolicyHandle::new(),
             calendars: crate::pricing::CalendarCache::default(),
             close_sources: gateway::md::closes::CloseSources::new(),
+            bar_sources: gateway::md::bars::BarSources::new(),
             streams: StreamRegistry::new(),
             event_bus,
             engine,
@@ -210,6 +213,7 @@ impl AppState {
 
     pub fn calendars(&self) -> &crate::pricing::CalendarCache { &self.calendars }
     pub fn close_sources(&self) -> &gateway::md::closes::CloseSources { &self.close_sources }
+    pub fn bar_sources(&self) -> &gateway::md::bars::BarSources { &self.bar_sources }
 
     pub fn streams(&self) -> &StreamRegistry {
         &self.streams

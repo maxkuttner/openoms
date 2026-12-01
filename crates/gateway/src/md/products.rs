@@ -5,6 +5,7 @@
 //! `Quote.source_code` its feed emits, so a quote can be traced to its product.
 
 use crate::connectors::ibkr_tws::exchanges;
+use crate::md::bars::BarTier;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProductKind {
@@ -45,7 +46,15 @@ pub struct Product {
     pub quotes: bool,
     pub closes: bool,
     pub kind: ProductKind,
+    /// Stored bar tiers this product can serve history for (empty = no history).
+    pub bars: &'static [BarTier],
+    /// Whether it streams individual trades (the tape).
+    pub trades: bool,
+    /// Order book levels per side it offers: 1 = top of book, 0 = none.
+    pub depth: u8,
 }
+
+const ALL_TIERS: &[BarTier] = &[BarTier::M1, BarTier::H1, BarTier::D1];
 
 /// US equity MICs Alpaca lists (its exchange labels mapped to MICs).
 pub(crate) const ALPACA_MICS: &[&str] = &["XNAS", "XNYS", "ARCX", "XASE", "BATS", "IEXG", "OTCM"];
@@ -73,7 +82,7 @@ fn alpaca_us(v: &str) -> bool {
 }
 
 fn own(code: &'static str, provider: &'static str, label: &'static str, covers: fn(&str) -> bool) -> Product {
-    Product { code, provider, label, covers: Covers::By(covers), quotes: true, closes: true, kind: ProductKind::OwnFeed }
+    Product { code, provider, label, covers: Covers::By(covers), quotes: true, closes: true, kind: ProductKind::OwnFeed, bars: &[], trades: false, depth: 1 }
 }
 
 /// Alpaca for a given market-data feed. Only visibility on the board: no Alpaca
@@ -81,19 +90,19 @@ fn own(code: &'static str, provider: &'static str, label: &'static str, covers: 
 /// venue's data); anything else (free `iex`) prices IEX only.
 pub fn alpaca(feed: &str) -> Product {
     let kind = if feed.eq_ignore_ascii_case("sip") { ProductKind::BrokerRelay } else { ProductKind::DifferentMarket };
-    Product { code: "ALPACA", provider: "Alpaca", label: "Alpaca", covers: Covers::By(alpaca_us), quotes: false, closes: false, kind }
+    Product { code: "ALPACA", provider: "Alpaca", label: "Alpaca", covers: Covers::By(alpaca_us), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0 }
 }
 
 pub fn products() -> Vec<Product> {
     vec![
-        own("BINANCE", "Binance", "Binance", binance),
+        Product { bars: ALL_TIERS, trades: true, depth: 20, ..own("BINANCE", "Binance", "Binance", binance) },
         own("BYBIT", "Bybit", "Bybit", bybit),
         own("OKX", "OKX", "OKX", okx),
         own("COINBASE", "Coinbase", "Coinbase", coinbase),
-        Product { code: "IBKR_TWS", provider: "Interactive Brokers", label: "IBKR (TWS)", covers: Covers::By(ibkr), quotes: true, closes: true, kind: ProductKind::BrokerRelay },
+        Product { code: "IBKR_TWS", provider: "Interactive Brokers", label: "IBKR (TWS)", covers: Covers::By(ibkr), quotes: true, closes: true, kind: ProductKind::BrokerRelay, bars: ALL_TIERS, trades: true, depth: 1 },
         // Databento OPRA keeps its original code: venue_source rows and the
         // OPRA feed's `source_code` already use it.
-        Product { code: "DATABENTO", provider: "Databento", label: "Databento OPRA.PILLAR", covers: Covers::By(opra), quotes: true, closes: true, kind: ProductKind::Vendor },
+        Product { code: "DATABENTO", provider: "Databento", label: "Databento OPRA.PILLAR", covers: Covers::By(opra), quotes: true, closes: true, kind: ProductKind::Vendor, bars: ALL_TIERS, trades: true, depth: 1 },
         // No Alpaca data-feed setting exists in the credentials; free IEX is the default.
         alpaca("iex"),
     ]
@@ -171,7 +180,7 @@ pub const DATABENTO_DATASETS: &[Dataset] = &[
 /// The product of a Databento dataset: listed only, no feed built yet.
 fn databento(d: &'static Dataset) -> Product {
     let kind = if d.single_us_exchange { ProductKind::DifferentMarket } else { ProductKind::Vendor };
-    Product { code: d.code, provider: "Databento", label: d.label, covers: Covers::Mics(d.mics), quotes: false, closes: false, kind }
+    Product { code: d.code, provider: "Databento", label: d.label, covers: Covers::Mics(d.mics), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0 }
 }
 
 
@@ -229,6 +238,19 @@ mod tests {
         assert!(get("DATABENTO_EQUS_MINI").covers.venue("XNAS"));
         assert_eq!(get("DATABENTO_XNAS_ITCH").kind, ProductKind::DifferentMarket);
         assert!(!get("DATABENTO_XNAS_ITCH").covers.venue("XNYS"));
+    }
+
+    #[test]
+    fn products_declare_capabilities() {
+        let b = get("BINANCE");
+        assert!(b.bars.contains(&BarTier::H1) && b.trades);
+        assert_eq!(b.depth, 20);
+        assert_eq!(get("ALPACA").depth, 0);
+        assert!(get("ALPACA").bars.is_empty() && !get("ALPACA").trades);
+        assert_eq!((get("BYBIT").depth, get("BYBIT").bars.len(), get("BYBIT").trades), (1, 0, false));
+        assert_eq!((get("IBKR_TWS").depth, get("IBKR_TWS").bars.len()), (1, 3));
+        assert_eq!((get("DATABENTO").depth, get("DATABENTO").bars.len()), (1, 3));
+        assert_eq!(get("DATABENTO_GLBX_MDP3").depth, 0);
     }
 
     #[test]

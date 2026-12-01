@@ -1703,6 +1703,9 @@ async fn serve() {
         if let Some(source) = connector.public_closes() {
             state.close_sources().set(source);
         }
+        if let Some(source) = connector.public_bars() {
+            state.bar_sources().set(source);
+        }
     }
     tokio::spawn(market_data::run(
         state.pool().clone(),
