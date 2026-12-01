@@ -29,9 +29,25 @@ use crate::venue_calendar::VenueCalendar;
 /// Honest label when no product can serve history for the listing.
 pub const NO_HISTORY: &str = "No bar history from this source";
 
-/// A fetched range is recorded as covered only once its end is this far in
-/// the past, so bars a source publishes a little late are asked for again.
-const SETTLE_MINS: i64 = 5;
+/// A fetched range past a source's newest bar (or an empty answer) is
+/// recorded as covered only once its last bucket ended this long ago, so bars
+/// a source publishes late (Databento intraday, daily bars just after the
+/// close) are asked for again.
+fn settle(tier: BarTier) -> Duration {
+    match tier {
+        BarTier::M1 | BarTier::H1 => Duration::hours(1),
+        BarTier::D1 => Duration::hours(24),
+    }
+}
+
+/// How far back `limit` may reach for each tier (its retention, 20 years for 1d).
+fn lookback(tier: BarTier) -> Duration {
+    match tier {
+        BarTier::M1 => Duration::days(30),
+        BarTier::H1 => Duration::days(365),
+        BarTier::D1 => Duration::days(20 * 365),
+    }
+}
 
 const DEFAULT_LIMIT: usize = 500;
 const MAX_LIMIT: usize = 1000;
@@ -57,23 +73,38 @@ impl From<sqlx::Error> for BarsError {
 
 type FetchKey = (i64, BarTier, DateTime<Utc>, DateTime<Utc>);
 
+/// A gap fetch's outcome, shared with every caller that waited on it. `Err`
+/// is a store failure (the message); a source failing is `Ok(false)`.
+type Outcome = Result<bool, String>;
+type Cell = Arc<tokio::sync::OnceCell<Outcome>>;
+
 /// History fetches in progress, keyed by (instrument, tier, gap from, gap to):
-/// concurrent requests for one gap wait on one lock, and the later ones find
-/// the gap filled.
+/// the first caller runs the fetch, concurrent ones await its outcome and
+/// never call the sources themselves.
 #[derive(Clone, Default)]
-pub struct InFlight(Arc<std::sync::Mutex<HashMap<FetchKey, Arc<tokio::sync::Mutex<()>>>>>);
+pub struct InFlight(Arc<std::sync::Mutex<HashMap<FetchKey, Cell>>>);
+
+/// A caller's hold on one in-flight entry; dropping it (also when the request
+/// is cancelled) forgets the entry once nobody else holds it.
+struct Hold {
+    inflight: InFlight,
+    key: FetchKey,
+    cell: Cell,
+}
 
 impl InFlight {
-    fn lock_for(&self, key: FetchKey) -> Arc<tokio::sync::Mutex<()>> {
-        self.0.lock().unwrap().entry(key).or_default().clone()
+    fn hold(&self, key: FetchKey) -> Hold {
+        let cell = self.0.lock().unwrap().entry(key).or_default().clone();
+        Hold { inflight: self.clone(), key, cell }
     }
+}
 
-    /// Forget `key` once nobody else holds its lock.
-    fn release(&self, key: FetchKey, lock: Arc<tokio::sync::Mutex<()>>) {
-        let mut map = self.0.lock().unwrap();
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut map = self.inflight.0.lock().unwrap_or_else(|e| e.into_inner());
         // the map's handle and ours
-        if Arc::strong_count(&lock) <= 2 {
-            map.remove(&key);
+        if Arc::strong_count(&self.cell) <= 2 {
+            map.remove(&self.key);
         }
     }
 }
@@ -229,66 +260,119 @@ async fn known(
     Ok((stored, covered))
 }
 
-/// Fill one gap: ask each product in turn, falling through on an error or an
-/// empty answer; store the first bars. The range is recorded as covered when a
-/// product answered and either it had bars or nobody failed (an error might
-/// have hidden bars), and only once the range has settled.
+/// Fill one gap, once for every concurrent caller: they all get the first
+/// caller's outcome. `Ok(false)` = no source had bars and one failed.
 async fn fill_gap(
     state: &AppState,
     inst: &InstrumentRef,
     tier: BarTier,
     hours: &Hours<'_>,
     sources: &[(String, Arc<dyn BarSource>)],
+    gap: (DateTime<Utc>, DateTime<Utc>),
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let hold = state.bar_fetches().hold((inst.id, tier, gap.0, gap.1));
+    let outcome = hold
+        .cell
+        .get_or_init(|| async { fetch_gap(state.pool(), inst, tier, hours, sources, gap, now).await.map_err(|e| e.to_string()) })
+        .await
+        .clone();
+    outcome.map_err(sqlx::Error::Protocol)
+}
+
+/// Ask each product in turn, falling through on an error or an empty answer;
+/// store the first bars. Coverage recorded:
+/// - bars came back: up to the newest bar's bucket; the tail past it only once
+///   it has settled (the source may publish it late);
+/// - all answered empty, none failed: the whole gap once settled;
+/// - a product failed and none had bars: nothing (the error may hide bars).
+async fn fetch_gap(
+    pool: &PgPool,
+    inst: &InstrumentRef,
+    tier: BarTier,
+    hours: &Hours<'_>,
+    sources: &[(String, Arc<dyn BarSource>)],
     (from, to): (DateTime<Utc>, DateTime<Utc>),
     now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
-    let pool = state.pool();
-    let key = (inst.id, tier, from, to);
-    let lock = state.bar_fetches().lock_for(key);
-    let result = async {
-        let _one = lock.lock().await;
-        // Whoever held the lock before may have filled it.
-        let (stored, covered) = known(pool, inst.id, tier, from, to).await?;
-        let have: HashSet<_> = stored.iter().map(|b| b.open_time).collect();
-        if gaps(tier, hours, from, to, &have, &covered, now).is_empty() {
-            return Ok(());
-        }
-        let (mut answered, mut failed, mut got) = (None, false, false);
-        for (code, source) in sources {
-            match source.bars(inst, tier, from, to).await {
-                Err(e) => {
-                    warn!(product = %code, instrument_id = inst.id, tier = tier.as_str(), error = %e, "bar history fetch failed");
-                    failed = true;
-                }
-                Ok(bars) => {
-                    answered.get_or_insert(code.clone());
-                    let bars: Vec<Bar> = bars.into_iter().filter(|b| b.open_time >= from && b.open_time < to).collect();
-                    if bars.is_empty() {
-                        continue;
-                    }
-                    bar_store::upsert(pool, inst.id, tier, &bars).await?;
-                    answered = Some(code.clone());
-                    got = true;
-                    break;
-                }
+) -> Result<bool, sqlx::Error> {
+    // An earlier fetch of this gap may have filled it.
+    let (stored, covered) = known(pool, inst.id, tier, from, to).await?;
+    let have: HashSet<_> = stored.iter().map(|b| b.open_time).collect();
+    if gaps(tier, hours, from, to, &have, &covered, now).is_empty() {
+        return Ok(true);
+    }
+    let step = tier_size(tier).span();
+    let (mut answered, mut failed, mut newest) = (None, false, None);
+    for (code, source) in sources {
+        match source.bars(inst, tier, from, to).await {
+            Err(e) => {
+                warn!(product = %code, instrument_id = inst.id, tier = tier.as_str(), error = %e, "bar history fetch failed");
+                failed = true;
+            }
+            Ok(bars) => {
+                answered.get_or_insert(code.clone());
+                let bars: Vec<Bar> = bars.into_iter().filter(|b| b.open_time >= from && b.open_time < to).collect();
+                let Some(last) = bars.iter().map(|b| b.open_time).max() else { continue };
+                bar_store::upsert(pool, inst.id, tier, &bars).await?;
+                answered = Some(code.clone());
+                newest = Some(last);
+                break;
             }
         }
-        let settled = hours.bucket_end(tier, to - tier_size(tier).span()) + Duration::minutes(SETTLE_MINS) <= now;
-        if let Some(product) = answered.filter(|_| settled && (got || !failed)) {
-            sqlx::query("INSERT INTO market_bar_fetch (instrument_id, tier, range_from, range_to, product) VALUES ($1, $2, $3, $4, $5)")
-                .bind(inst.id)
-                .bind(tier.as_str())
-                .bind(from)
-                .bind(to)
-                .bind(product)
-                .execute(pool)
-                .await?;
-        }
-        Ok(())
     }
-    .await;
-    state.bar_fetches().release(key, lock);
-    result
+    let Some(product) = answered else { return Ok(!failed) };
+    let settled = hours.bucket_end(tier, to - step) + settle(tier) <= now;
+    let covered_to = match newest {
+        _ if settled && (newest.is_some() || !failed) => Some(to),
+        Some(last) => Some((last + step).min(to)),
+        None => None,
+    };
+    if let Some(covered_to) = covered_to {
+        sqlx::query("INSERT INTO market_bar_fetch (instrument_id, tier, range_from, range_to, product) VALUES ($1, $2, $3, $4, $5)")
+            .bind(inst.id)
+            .bind(tier.as_str())
+            .bind(from)
+            .bind(covered_to)
+            .bind(product)
+            .execute(pool)
+            .await?;
+    }
+    Ok(newest.is_some() || !failed)
+}
+
+/// Where `limit` bars of `size` ending before `to` start: walks back over the
+/// tier buckets the venue calendar says were open (closed periods do not
+/// count) until `limit` distinct `size` buckets are covered, but no further
+/// than the tier's [`lookback`].
+pub async fn range_start(state: &AppState, instrument_id: i64, size: BarSize, to: DateTime<Utc>, limit: usize) -> Result<DateTime<Utc>, BarsError> {
+    let pool = state.pool();
+    let inst = instrument(pool, instrument_id).await?.ok_or(BarsError::UnknownInstrument)?;
+    let tier = size.tier();
+    let end = bucket_key(size, to);
+    let floor = end - lookback(tier);
+    let calendars = state.calendars().get(pool).await.map_err(BarsError::Calendars)?;
+    let hours = Hours::new(inst.venue.as_deref().and_then(|v| calendars.get(v)), floor, end);
+    Ok(walk_back(tier, size, &hours, end, floor, limit))
+}
+
+fn walk_back(tier: BarTier, size: BarSize, hours: &Hours, end: DateTime<Utc>, floor: DateTime<Utc>, limit: usize) -> DateTime<Utc> {
+    let step = tier_size(tier).span();
+    let (mut t, mut count, mut last) = (bucket_key(tier_size(tier), end), 0, None);
+    while t - step >= floor {
+        t -= step;
+        if !hours.open(tier, t) {
+            continue;
+        }
+        let k = bucket_key(size, t);
+        if last != Some(k) {
+            count += 1;
+            last = Some(k);
+            if count == limit {
+                return k;
+            }
+        }
+    }
+    bucket_key(size, floor)
 }
 
 /// Bars of `size` for `instrument_id` with open time in `[from, to)` (both cut
@@ -336,7 +420,7 @@ pub struct BarsQuery {
     pub size: String,
     /// Unix seconds; bars end at or before it. Default now.
     pub to: Option<i64>,
-    /// Number of bars, 1..=1000. Default 500.
+    /// Number of bars, 1..=1000 (closed venue periods do not count). Default 500.
     pub limit: Option<usize>,
 }
 
@@ -391,12 +475,13 @@ pub async fn get_bars(State(state): State<AppState>, Query(q): Query<BarsQuery>)
         Some(s) => Utc.timestamp_opt(s, 0).single().ok_or_else(|| bad_request("to out of range"))?,
         None => Utc::now(),
     };
-    let from = to - size.span() * limit as i32;
-    let got = bars(&state, q.instrument_id, size, from, to).await.map_err(|e| match e {
+    let api = |e| match e {
         BarsError::UnknownInstrument => ApiError { status: StatusCode::NOT_FOUND, message: "unknown instrument".into() },
         BarsError::Calendars(e) => crate::handlers::pricing_error(e),
         BarsError::Db(e) => crate::handlers::internal("failed to load bars", e),
-    })?;
+    };
+    let from = range_start(&state, q.instrument_id, size, to, limit).await.map_err(api)?;
+    let got = bars(&state, q.instrument_id, size, from, to).await.map_err(api)?;
     let skip = got.bars.len().saturating_sub(limit);
     let bars = got
         .bars
@@ -465,6 +550,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Answer {
         Bars,
+        /// Bars only for buckets that opened more than this long ago.
+        Lagging(Duration),
         Empty,
         Fail,
     }
@@ -505,7 +592,11 @@ mod tests {
             match self.answer {
                 Answer::Fail => Err("down".into()),
                 Answer::Empty => Ok(vec![]),
-                Answer::Bars => {
+                Answer::Bars | Answer::Lagging(_) => {
+                    let to = match self.answer {
+                        Answer::Lagging(lag) => to.min(Utc::now() - lag),
+                        _ => to,
+                    };
                     let mut out = vec![];
                     let mut t = from;
                     let mut i = 0.0;
@@ -712,20 +803,88 @@ mod tests {
     async fn concurrent_requests_share_one_fetch() {
         let _g = DB.lock().await;
         let pool = isolated_pool().await;
-        let id = instrument(&pool).await;
-        let ib = Arc::new(Fake {
-            product: "IBKR_TWS",
-            answer: Answer::Bars,
-            delay: std::time::Duration::from_millis(300),
-            calls: AtomicUsize::new(0),
-            asked: Mutex::default(),
-        });
-        let st = state(&pool, BOTH, &[ib.clone()], xnys());
+        let slow = |answer| {
+            Arc::new(Fake {
+                product: "IBKR_TWS",
+                answer,
+                delay: std::time::Duration::from_millis(300),
+                calls: AtomicUsize::new(0),
+                asked: Mutex::default(),
+            })
+        };
         let (from, to) = hour();
+        let id = instrument(&pool).await;
+        let ib = slow(Answer::Bars);
+        let st = state(&pool, BOTH, &[ib.clone()], xnys());
         let (a, b) = tokio::join!(bars(&st, id, BarSize::M1, from, to), bars(&st, id, BarSize::M1, from, to));
         assert_eq!(ib.calls(), 1);
         assert_eq!(a.unwrap().bars.len(), 60);
         assert_eq!(b.unwrap().bars.len(), 60);
+        assert!(st.bar_fetches().0.lock().unwrap().is_empty(), "entries released");
+        drop_instrument(&pool, id).await;
+        // a failing source: the waiter gets the leader's outcome, not a second call
+        let id = instrument(&pool).await;
+        let down = slow(Answer::Fail);
+        let st = state(&pool, BOTH, &[down.clone()], xnys());
+        let (a, b) = tokio::join!(bars(&st, id, BarSize::M1, from, to), bars(&st, id, BarSize::M1, from, to));
+        assert_eq!(down.calls(), 1);
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!(a.bars.is_empty() && b.bars.is_empty());
+        assert_eq!((a.note, b.note), (None, None));
+        drop_instrument(&pool, id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn lagging_tail_is_fetched_again() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let lag = Fake::new("IBKR_TWS", Answer::Lagging(Duration::minutes(30)));
+        let st = state(&pool, BOTH, &[lag.clone()], HashMap::new());
+        let now = Utc::now();
+        let from = gateway::md::bars::bucket_start(BarSize::M1, now - Duration::hours(3));
+        bars(&st, id, BarSize::M1, from, now).await.unwrap();
+        let newest = crate::bar_store::range(&pool, id, BarTier::M1, from, now).await.unwrap().last().unwrap().open_time;
+        let recorded: Vec<(DateTime<Utc>, DateTime<Utc>)> =
+            sqlx::query_as("SELECT range_from, range_to FROM market_bar_fetch WHERE instrument_id = $1").bind(id).fetch_all(&pool).await.unwrap();
+        assert_eq!(recorded, vec![(from, newest + Duration::minutes(1))], "covered only up to the newest bar");
+        bars(&st, id, BarSize::M1, from, Utc::now()).await.unwrap();
+        let asked = lag.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[1].1, newest + Duration::minutes(1), "the unsettled tail is asked again");
+        // an old partial answer is settled: the whole gap is covered
+        let old = Fake::new("IBKR_TWS", Answer::Lagging(Duration::minutes(30)));
+        let id2 = instrument(&pool).await;
+        let st = state(&pool, BOTH, &[old.clone()], HashMap::new());
+        let (f, t) = (now - Duration::hours(3), now - Duration::minutes(70));
+        let (f, t) = (gateway::md::bars::bucket_start(BarSize::M1, f), gateway::md::bars::bucket_start(BarSize::M1, t));
+        bars(&st, id2, BarSize::M1, f, t).await.unwrap();
+        bars(&st, id2, BarSize::M1, f, t).await.unwrap();
+        assert_eq!(old.calls(), 1);
+        drop_instrument(&pool, id).await;
+        drop_instrument(&pool, id2).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn limit_counts_open_buckets() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let st = state(&pool, BOTH, &[], xnys());
+        // Monday 14:40Z: 10 minutes of Monday, Friday's 390, then 100 of Thursday
+        let to = at("2026-11-16T14:40:00Z");
+        assert_eq!(range_start(&st, id, BarSize::M1, to, 500).await.unwrap(), at("2026-11-12T19:20:00Z"));
+        assert_eq!(range_start(&st, id, BarSize::M1, to, 15).await.unwrap(), at("2026-11-13T20:55:00Z"));
+        // 15m: Monday's 14:30 bucket is still open at `to`; Friday's from 20:45 back
+        assert_eq!(range_start(&st, id, BarSize::M15, to, 3).await.unwrap(), at("2026-11-13T20:15:00Z"));
+        // daily: the weekend does not count
+        assert_eq!(range_start(&st, id, BarSize::D1, to, 2).await.unwrap(), at("2026-11-12T00:00:00Z"));
+        // capped at the tier lookback on a 24/7 listing
+        let open = state(&pool, BOTH, &[], HashMap::new());
+        assert_eq!(range_start(&open, id, BarSize::M1, to, 1000).await.unwrap(), to - Duration::minutes(1000));
+        assert_eq!(range_start(&open, id, BarSize::D1, to, 1000).await.unwrap(), at("2026-11-16T00:00:00Z") - Duration::days(1000));
         drop_instrument(&pool, id).await;
     }
 
@@ -806,13 +965,6 @@ mod tests {
         let asked = open.asked.lock().unwrap().clone();
         assert_eq!(asked.len(), 1);
         assert!(asked[0].2 <= gateway::md::bars::bucket_start(BarSize::M1, Utc::now()));
-        let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM market_bar_fetch WHERE instrument_id = $1 AND range_to > $2")
-            .bind(id)
-            .bind(now - Duration::minutes(5))
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(recorded, 0, "a range ending within the settle window is not recorded");
         drop_instrument(&pool, id).await;
     }
 }
