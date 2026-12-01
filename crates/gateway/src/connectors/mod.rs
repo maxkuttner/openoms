@@ -187,6 +187,20 @@ pub trait Connector: Send + Sync {
     fn connection_feed(&self) -> Option<ConnectionFeed> {
         None
     }
+
+    /// The data plans this broker sells, for the plan picker.
+    fn data_plans(&self) -> &'static [crate::md::plans::Plan] {
+        &[]
+    }
+
+    /// Find out which plan a credential is on; `None` = this connector cannot detect.
+    fn detect_plan<'a>(
+        &'a self,
+        _env: &'a str,
+        _creds: &'a BrokerCredentials,
+    ) -> Option<BoxFuture<'a, Result<crate::md::plans::Detected, String>>> {
+        None
+    }
 }
 
 /// Run a verification call under the credential-test timeout, mapping its

@@ -7,6 +7,7 @@
 
 pub mod closes;
 pub mod opra;
+pub mod plans;
 pub mod products;
 pub mod session;
 
