@@ -28,6 +28,8 @@ ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
 rand = "0.8"
 # Interactive Brokers TWS API client (the IBKR_TWS connector).
 ibapi = "=5.7.0"
+# ibapi's timestamp type (a history request ends at one).
+time = "0.3"
 chrono-tz = "0.10"
 thiserror = "1"
 # The C++ QuickFIX engine for the FIX sessions (IBKR 4.2, Binance 4.4), with
@@ -43,3 +45,6 @@ fix = ["dep:quickfix"]
 [[example]]
 name = "fix_client"
 required-features = ["fix"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

@@ -22,6 +22,7 @@ use ibapi::subscriptions::SubscriptionItem;
 use ibapi::Client;
 use tokio::sync::broadcast;
 
+use crate::md::bars::BarTier;
 use crate::md::closes::CloseKind;
 
 /// How long a one-shot snapshot or list request may take.
@@ -367,6 +368,13 @@ pub trait TwsClient: Send + Sync {
     async fn daily_close(&self, _con_id: i64, _sec_type: SecType, _exchange: &str, _session: NaiveDate) -> Result<Option<(f64, CloseKind)>, TwsError> {
         Err(TwsError::Other("daily closes are not supported by this client".into()))
     }
+    /// The bars of `tier` with open time in `[start, end)` from IBKR's history,
+    /// oldest first: one historical request, so `end - start` must not exceed
+    /// [`max_bar_span`]. Intraday bars carry their UTC start; daily bars their
+    /// exchange date at 00:00 UTC. Volume is `None` where IBKR sends none.
+    async fn historical_bars(&self, _con_id: i64, _sec_type: SecType, _exchange: &str, _tier: BarTier, _start: DateTime<Utc>, _end: DateTime<Utc>) -> Result<Vec<TwsBar>, TwsError> {
+        Err(TwsError::Other("bar history is not supported by this client".into()))
+    }
     /// Stream one contract's bid, ask, last and sizes (`reqMktData`), live
     /// where the account is subscribed and delayed otherwise (the client asks
     /// for market data type 3 at connect). Takes one IBKR market-data line.
@@ -383,6 +391,36 @@ pub trait TwsClient: Send + Sync {
     /// Closes the API socket so the client id is free for the next session.
     /// Synchronous so a drop guard can call it.
     fn shutdown(&self);
+}
+
+/// One historical bar as IBKR reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TwsBar {
+    pub time: DateTime<Utc>,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    /// `None` where IBKR sends none (midpoint history has no volume).
+    pub volume: Option<f64>,
+}
+
+/// The longest span one IBKR historical request may cover for `tier`
+/// (1m: 1 day, 1h: 1 month, 1D: 1 year).
+pub fn max_bar_span(tier: BarTier) -> chrono::Duration {
+    match tier {
+        BarTier::M1 => chrono::Duration::days(1),
+        BarTier::H1 => chrono::Duration::days(30),
+        BarTier::D1 => chrono::Duration::days(360),
+    }
+}
+
+/// What history to ask for: trades, except for a class with none (FX: midpoint).
+/// Every class the connector lists today trades.
+fn what_to_show(sec_type: SecType) -> WhatToShow {
+    match sec_type {
+        SecType::Stk | SecType::Fut | SecType::Opt | SecType::Bag => WhatToShow::Trades,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -916,6 +954,39 @@ impl TwsClient for IbapiClient {
         Ok(session_bar(&bars, session).map(|c| (c, close_kind(sec_type))))
     }
 
+    async fn historical_bars(&self, con_id: i64, sec_type: SecType, exchange: &str, tier: BarTier, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Vec<TwsBar>, TwsError> {
+        self.ensure_connected()?;
+        let contract = ib_contract(con_id, sec_type, exchange, "", "")?;
+        let secs = (end - start).num_seconds().max(1);
+        let (size, duration) = match tier {
+            BarTier::M1 => (BarSize::Min, ibapi::market_data::historical::Duration::seconds(secs as i32)),
+            BarTier::H1 => (BarSize::Hour, ibapi::market_data::historical::Duration::days(((secs + 86_399) / 86_400) as i32)),
+            BarTier::D1 => (BarSize::Day, ibapi::market_data::historical::Duration::days(((secs + 86_399) / 86_400) as i32)),
+        };
+        let ending = time::OffsetDateTime::from_unix_timestamp(end.timestamp()).map_err(|e| TwsError::Other(e.to_string()))?;
+        let data = self
+            .client
+            .historical_data(&contract, size)
+            .duration(duration)
+            .ending(ending)
+            .what_to_show(what_to_show(sec_type))
+            .fetch()
+            .await?;
+        let has_volume = matches!(what_to_show(sec_type), WhatToShow::Trades);
+        Ok(data
+            .bars
+            .iter()
+            .filter_map(|b| {
+                let time = match &b.date {
+                    BarTimestamp::DateTime(t) => DateTime::from_timestamp(t.unix_timestamp(), 0)?,
+                    BarTimestamp::Date(_) => bar_date(&b.date).and_hms_opt(0, 0, 0)?.and_utc(),
+                };
+                Some(TwsBar { time, open: b.open, high: b.high, low: b.low, close: b.close, volume: (has_volume && b.volume >= 0.0).then_some(b.volume) })
+            })
+            .filter(|b| b.time >= start && b.time < end)
+            .collect())
+    }
+
     async fn quote_stream(&self, con_id: i64, sec_type: SecType, exchange: &str) -> Result<TickStream, TwsError> {
         self.ensure_connected()?;
         let contract = ib_contract(con_id, sec_type, exchange, "", "")?;
@@ -1002,7 +1073,11 @@ pub(crate) struct FakeTws {
     pub ping_hangs: AtomicBool,
     /// Daily bars by conId, for `daily_close`.
     pub daily_bars: Mutex<HashMap<i64, Vec<(NaiveDate, f64)>>>,
-    /// Historical requests answered (`daily_close` calls).
+    /// Scripted bars by conId, for `historical_bars`.
+    pub bars: Mutex<HashMap<i64, Vec<TwsBar>>>,
+    /// Bar requests answered: (conId, tier, start, end).
+    pub bar_requests: Mutex<Vec<(i64, BarTier, DateTime<Utc>, DateTime<Utc>)>>,
+    /// Historical requests answered (`daily_close` and `historical_bars` calls).
     pub history_requests: std::sync::atomic::AtomicUsize,
     /// Open market-data lines by conId: send ticks into a line with [`FakeTws::tick`].
     pub lines: Mutex<HashMap<i64, tokio::sync::mpsc::UnboundedSender<TwsTick>>>,
@@ -1030,6 +1105,8 @@ impl FakeTws {
             ping_error: Mutex::default(),
             ping_hangs: AtomicBool::new(false),
             daily_bars: Mutex::default(),
+            bars: Mutex::default(),
+            bar_requests: Mutex::default(),
             history_requests: Default::default(),
             lines: Mutex::default(),
             subscribed: Mutex::default(),
@@ -1129,6 +1206,14 @@ impl TwsClient for FakeTws {
         self.history_requests.fetch_add(1, Ordering::SeqCst);
         let bars = self.daily_bars.lock().unwrap().get(&con_id).cloned().unwrap_or_default();
         Ok(session_bar(&bars, session).map(|c| (c, close_kind(sec_type))))
+    }
+
+    async fn historical_bars(&self, con_id: i64, _sec_type: SecType, _exchange: &str, tier: BarTier, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Vec<TwsBar>, TwsError> {
+        self.up()?;
+        self.history_requests.fetch_add(1, Ordering::SeqCst);
+        self.bar_requests.lock().unwrap().push((con_id, tier, start, end));
+        let all = self.bars.lock().unwrap().get(&con_id).cloned().unwrap_or_default();
+        Ok(all.into_iter().filter(|b| b.time >= start && b.time < end).collect())
     }
 
     async fn quote_stream(&self, con_id: i64, _sec_type: SecType, _exchange: &str) -> Result<TickStream, TwsError> {

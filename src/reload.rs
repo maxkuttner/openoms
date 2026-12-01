@@ -279,10 +279,12 @@ pub async fn restart_databento_feed(
     stream_health: &StreamHealthRegistry,
     streams: &StreamRegistry,
     closes: &gateway::md::closes::CloseSources,
+    bars: &gateway::md::bars::BarSources,
 ) {
     streams.abort_and_remove(opra::STREAM_CODE).await;
     // The same credential fetches OPRA closes from Databento's historical API.
     closes.set(Arc::new(opra::DatabentoCloses::new(api_key.clone())));
+    bars.set(Arc::new(opra::OpraBars::new(api_key.clone())));
     let health = stream_health.handle("DATABENTO", "OPRA", StreamKind::Feed);
     health.set_connecting();
     let handle = md.start_vendor_feed(Arc::new(DatabentoOpraFeed::new(api_key)), opra::LABEL, health);
@@ -306,6 +308,9 @@ pub async fn sync_connection_feeds(state: &AppState) {
             if state.close_sources().get(code).is_none() {
                 state.close_sources().set((feed.closes)());
             }
+            if state.bar_sources().get(code).is_none() {
+                state.bar_sources().set((feed.bars)());
+            }
             if !state.streams().contains(feed.stream_code) {
                 let health = state.stream_health().handle(code, feed.scope, StreamKind::Feed);
                 health.set_connecting();
@@ -314,6 +319,7 @@ pub async fn sync_connection_feeds(state: &AppState) {
             }
         } else {
             state.close_sources().remove(code);
+            state.bar_sources().remove(code);
             if state.streams().abort_and_remove(feed.stream_code).await {
                 state.stream_health().remove(code, feed.scope, StreamKind::Feed);
                 (feed.stopped)();
@@ -343,7 +349,7 @@ impl ReloadStreams for LiveReloadStreams {
     }
 
     async fn databento(&self, api_key: String, state: &AppState) {
-        restart_databento_feed(api_key, state.market_data(), state.stream_health(), state.streams(), state.close_sources()).await;
+        restart_databento_feed(api_key, state.market_data(), state.stream_health(), state.streams(), state.close_sources(), state.bar_sources()).await;
     }
 }
 
@@ -611,6 +617,7 @@ mod tests {
         sync_connection_feeds(&state).await;
         for (code, feed) in &served {
             assert!(state.close_sources().get(code).is_some(), "{code}: close source registered");
+            assert!(state.bar_sources().get(code).is_some(), "{code}: bar source registered");
             assert!(state.streams().contains(feed.stream_code), "{code}: quote feed running");
         }
         sync_connection_feeds(&state).await; // idempotent: no second feed
@@ -620,6 +627,7 @@ mod tests {
         sync_connection_feeds(&state).await;
         for (code, feed) in &served {
             assert!(state.close_sources().get(code).is_none(), "{code}: close source removed");
+            assert!(state.bar_sources().get(code).is_none(), "{code}: bar source removed");
             assert!(!state.streams().contains(feed.stream_code), "{code}: quote feed stopped");
         }
         assert!(health.snapshot().iter().all(|h| h.kind != StreamKind::Feed), "its health entry goes too");

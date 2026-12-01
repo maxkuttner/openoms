@@ -135,6 +135,7 @@ pub struct ConnectionFeed {
     pub scope: &'static str,
     pub quotes: fn() -> Arc<dyn QuoteSource>,
     pub closes: fn() -> Arc<dyn crate::md::closes::CloseSource>,
+    pub bars: fn() -> Arc<dyn crate::md::bars::BarSource>,
     /// Called when the feed is stopped (no connection left): forget whatever
     /// per-listing state it reported, so nothing stale names a no-price.
     pub stopped: fn(),

@@ -15,6 +15,8 @@
 
 use std::collections::HashMap;
 
+use chrono::{DateTime, Utc};
+
 use databento::{
     dbn::{self, Schema, SType, UNDEF_PRICE},
     live::Subscription,
@@ -24,6 +26,7 @@ use dataprovider::{
     DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, ProviderError, Quote,
     SymbolAdds,
 };
+use crate::md::bars::{Bar, BarOrigin, BarSource, BarTier};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -235,8 +238,8 @@ pub(crate) fn daily_close_query(raw_symbol: &str, session: chrono::NaiveDate) ->
     ]
 }
 
-/// [`daily_close_query`] on [`HIST_URL`], percent-encoded (OSI roots are space-padded).
-fn daily_close_url(raw_symbol: &str, session: chrono::NaiveDate) -> String {
+/// A historical query on [`HIST_URL`], percent-encoded (OSI roots are space-padded).
+fn hist_url(query: &[(&'static str, String)]) -> String {
     let enc = |v: &str| {
         v.bytes()
             .map(|b| match b {
@@ -245,8 +248,13 @@ fn daily_close_url(raw_symbol: &str, session: chrono::NaiveDate) -> String {
             })
             .collect::<String>()
     };
-    let q: Vec<String> = daily_close_query(raw_symbol, session).iter().map(|(k, v)| format!("{k}={}", enc(v))).collect();
+    let q: Vec<String> = query.iter().map(|(k, v)| format!("{k}={}", enc(v))).collect();
     format!("{HIST_URL}?{}", q.join("&"))
+}
+
+/// [`daily_close_query`] on [`HIST_URL`].
+fn daily_close_url(raw_symbol: &str, session: chrono::NaiveDate) -> String {
+    hist_url(&daily_close_query(raw_symbol, session))
 }
 
 /// The close of the bar dated `session` in a JSON-lines answer (64-bit fields
@@ -316,6 +324,100 @@ impl crate::md::closes::CloseSource for DatabentoCloses {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Bar history from Databento's historical API
+// ---------------------------------------------------------------------------
+
+/// The `ohlcv` schema of a stored tier.
+fn bar_schema(tier: BarTier) -> &'static str {
+    match tier {
+        BarTier::M1 => "ohlcv-1m",
+        BarTier::H1 => "ohlcv-1h",
+        BarTier::D1 => "ohlcv-1d",
+    }
+}
+
+/// The historical request for one option's bars of `tier` in `[from, to)`.
+fn bars_url(raw_symbol: &str, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> String {
+    let iso = |t: DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    hist_url(&[
+        ("dataset", OPRA_DATASET.to_string()),
+        ("schema", bar_schema(tier).to_string()),
+        ("stype_in", "raw_symbol".to_string()),
+        ("symbols", raw_symbol.to_string()),
+        ("start", iso(from)),
+        ("end", iso(to)),
+        ("encoding", "json".to_string()),
+    ])
+}
+
+/// The bars of a JSON-lines `ohlcv` answer (64-bit fields come as strings,
+/// prices fixed-point 1e-9, `ts_event` the bar's start in ns). A line without
+/// a record (an error `{"detail": …}`) is an error.
+fn parse_bars(body: &str) -> Result<Vec<Bar>, String> {
+    let num = |v: &serde_json::Value| match v {
+        serde_json::Value::String(s) => s.parse::<i128>().ok(),
+        other => other.as_i64().map(i128::from),
+    };
+    let mut out = Vec::new();
+    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let rec: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("Databento answer unreadable: {e}"))?;
+        if let Some(detail) = rec.get("detail") {
+            return Err(format!("Databento: {detail}"));
+        }
+        let price = |k: &str| num(&rec[k]).filter(|p| *p != UNDEF_PRICE as i128).map(|p| p as f64 / 1e9);
+        let ts = rec["hd"].get("ts_event").and_then(num).ok_or("Databento bar without a time")?;
+        let open_time = DateTime::from_timestamp_millis((ts / 1_000_000) as i64).ok_or("Databento bar time out of range")?;
+        let (Some(open), Some(high), Some(low), Some(close)) = (price("open"), price("high"), price("low"), price("close")) else { continue };
+        out.push(Bar { open_time, open, high, low, close, volume: num(&rec["volume"]).map(|v| v as f64), origin: BarOrigin::Venue, product: SOURCE_CODE.to_string() });
+    }
+    out.sort_by_key(|b| b.open_time);
+    Ok(out)
+}
+
+/// OPRA option bar history from Databento's historical API, on the OPRA feed's own credential.
+pub struct OpraBars {
+    api_key: String,
+    http: reqwest::Client,
+}
+
+impl OpraBars {
+    pub fn new(api_key: String) -> Self {
+        Self { api_key, http: crate::md::closes::http_client() }
+    }
+}
+
+#[async_trait::async_trait]
+impl BarSource for OpraBars {
+    fn product(&self) -> &'static str {
+        SOURCE_CODE
+    }
+
+    async fn bars(&self, inst: &dataprovider::InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, String> {
+        let feed = DatabentoOpraFeed::new(String::new());
+        if !dataprovider::covers(&feed, inst) {
+            return Ok(Vec::new());
+        }
+        let Some(raw) = feed.to_feed_symbol(&inst.symbol) else { return Ok(Vec::new()) };
+        let resp = self
+            .http
+            .get(bars_url(&raw, tier, from, to))
+            .basic_auth(&self.api_key, Some(""))
+            .send()
+            .await
+            .map_err(|e| format!("Databento bar request failed: {e}"))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err("Databento rate limited (429); retrying later".into());
+        }
+        let body = resp.text().await.map_err(|e| format!("Databento answer unreadable: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("Databento answered {status}: {}", parse_bars(&body).err().unwrap_or_default()));
+        }
+        Ok(parse_bars(&body)?.into_iter().filter(|b| b.open_time >= from && b.open_time < to).collect())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -403,6 +505,35 @@ mod tests {
         assert_eq!(get("end"), Some("2026-11-25"));
         assert_eq!(get("encoding"), Some("json"));
         assert!(daily_close_url("SPY   260724P00739000", day(24)).contains("symbols=SPY%20%20%20260724P00739000&"));
+    }
+
+    #[test]
+    fn opra_bars_use_ohlcv_schema() {
+        use crate::md::bars::BarTier;
+        let (from, to) = (utc(2026, 11, 24, 14), utc(2026, 11, 24, 16));
+        let url = bars_url("SPY   260724P00739000", BarTier::H1, from, to);
+        assert!(url.contains("schema=ohlcv-1h&"), "{url}");
+        assert!(url.contains("symbols=SPY%20%20%20260724P00739000&"), "{url}");
+        assert!(url.contains("start=2026-11-24T14%3A00%3A00Z&end=2026-11-24T16%3A00%3A00Z"), "{url}");
+        assert!(bars_url("X", BarTier::M1, from, to).contains("schema=ohlcv-1m&"));
+        assert!(bars_url("X", BarTier::D1, from, to).contains("schema=ohlcv-1d&"));
+    }
+
+    #[test]
+    fn opra_bars_decode() {
+        let body = include_str!("testdata/opra_ohlcv_1h.json");
+        let bars = parse_bars(body).unwrap();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].open_time, utc(2026, 11, 24, 14));
+        assert_eq!((bars[0].open, bars[0].high, bars[0].low, bars[0].close, bars[0].volume), (2.15, 2.41, 1.98, 2.37, Some(412.0)));
+        assert_eq!(bars[1].open_time, utc(2026, 11, 24, 15));
+        assert!(bars.iter().all(|b| b.origin == crate::md::bars::BarOrigin::Venue && b.product == "DATABENTO"));
+        assert!(parse_bars("").unwrap().is_empty());
+        assert!(parse_bars(r#"{"detail":"Authentication failed."}"#).is_err());
+    }
+
+    fn utc(y: i32, m: u32, d: u32, h: u32) -> chrono::DateTime<chrono::Utc> {
+        chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, y, m, d, h, 0, 0).unwrap()
     }
 
     fn day(d: u32) -> chrono::NaiveDate {

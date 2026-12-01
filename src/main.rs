@@ -1685,6 +1685,7 @@ async fn serve() {
                     state.stream_health(),
                     state.streams(),
                     state.close_sources(),
+                    state.bar_sources(),
                 ).await;
                 info!(code = %conn.code, "registered DATABENTO/OPRA feed");
             }
