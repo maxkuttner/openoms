@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.24.1 (2026-12-01)
+
+### Fix
+
+- **web**: data feeds rows warn only when a venue has no price
+
 ## v0.24.0 (2026-11-30)
 
 ### Feat
