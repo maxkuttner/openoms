@@ -105,6 +105,15 @@ impl BarSize {
 }
 
 impl BarTier {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "1m" => Some(BarTier::M1),
+            "1h" => Some(BarTier::H1),
+            "1d" => Some(BarTier::D1),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             BarTier::M1 => "1m",
@@ -115,6 +124,14 @@ impl BarTier {
 }
 
 impl BarOrigin {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "venue" => Some(BarOrigin::Venue),
+            "built" => Some(BarOrigin::Built),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             BarOrigin::Venue => "venue",
