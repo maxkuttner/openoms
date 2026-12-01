@@ -307,8 +307,12 @@ impl Pending {
         }
     }
 
-    /// Latest wins per minute; a new minute keeps the previous one's final state.
+    /// Latest wins per minute; a new minute keeps the previous one's final
+    /// state. A bar from a product this socket does not take is dropped.
     fn on_bar(&mut self, b: Bar) {
+        if self.sources.get(&b.product).is_none() {
+            return;
+        }
         match self.bars.last_mut() {
             Some(last) if last.open_time == b.open_time => *last = b,
             _ => {
@@ -879,6 +883,21 @@ mod tests {
         tokio::time::advance(STALE).await;
         p.on_book(&at("IBKR_TWS", 5.0));
         assert_eq!(bid(&p), Some(5.0), "once the best went quiet");
+        // live bars: only from a product this socket takes
+        let bar = |product: &str| Bar {
+            open_time: Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap(),
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            volume: None,
+            origin: BarOrigin::Built,
+            product: product.into(),
+        };
+        p.on_bar(bar(BIN));
+        assert!(p.bars.is_empty(), "a bar of a product not ranked (or not entitled) for the venue is dropped");
+        p.on_bar(bar("IBKR_TWS"));
+        assert_eq!(p.bars.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

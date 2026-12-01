@@ -318,6 +318,35 @@ impl Venues {
     }
 }
 
+/// How long the data plans' entitlements are used before they are read again.
+const ENTITLEMENTS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The data plans' entitlements, read at most every [`ENTITLEMENTS_TTL`]; a
+/// failed read keeps the last (nothing known at first: every product allowed).
+#[derive(Default)]
+pub(crate) struct Entitlements {
+    read_at: Option<std::time::Instant>,
+    levels: HashMap<(String, String), crate::data_plans::Evidence>,
+    /// Database reads made.
+    pub reads: usize,
+}
+
+impl Entitlements {
+    /// Whether the data plan rules `product` out for `venue` (no data, or
+    /// another market's), as for bar history and the market stream.
+    pub async fn unentitled(&mut self, pool: &PgPool, product: &str, venue: &str) -> bool {
+        if self.read_at.is_none_or(|t| t.elapsed() >= ENTITLEMENTS_TTL) {
+            self.read_at = Some(std::time::Instant::now());
+            self.reads += 1;
+            match crate::data_plans::entitlements(pool).await {
+                Ok(levels) => self.levels = levels,
+                Err(e) => warn!(error = %e, "live bars: could not read data plans; keeping the last"),
+            }
+        }
+        crate::data_plans::unentitled(self.levels.get(&(product.to_string(), venue.to_string())).map(|e| e.level))
+    }
+}
+
 struct Shared {
     builder: Mutex<Builder>,
     updates: Mutex<HashMap<i64, broadcast::Sender<Bar>>>,
@@ -346,11 +375,13 @@ impl LiveBars {
     }
 
     /// `product`'s rank for the listing's venue; `None` when it does not
-    /// serve it (unlisted, disabled, another market) or the venue is unknown.
-    async fn rank(&self, venues: &mut Venues, id: i64, product: &str) -> Option<usize> {
+    /// serve it (unlisted, disabled, another market, or ruled out by the data
+    /// plan) or the venue is unknown.
+    async fn rank(&self, venues: &mut Venues, ents: &mut Entitlements, id: i64, product: &str) -> Option<usize> {
         let pool = self.pool.as_ref()?;
         let venue = venues.venue(pool, id).await?;
-        self.policy.current().rank(&venue, product)
+        let rank = self.policy.current().rank(&venue, product)?;
+        (!ents.unentitled(pool, product, &venue).await).then_some(rank)
     }
 
     /// The listing's live 1m bar, if it has one (watched and priced).
@@ -364,6 +395,12 @@ impl LiveBars {
     pub fn subscribe(&self, instrument_id: i64) -> broadcast::Receiver<Bar> {
         let mut updates = self.shared.updates.lock().unwrap();
         updates.entry(instrument_id).or_insert_with(|| broadcast::channel(UPDATES_CAPACITY).0).subscribe()
+    }
+
+    /// Listings with an update channel.
+    #[cfg(test)]
+    pub fn channels(&self) -> usize {
+        self.shared.updates.lock().unwrap().len()
     }
 
     /// Closed minutes the store has handled.
@@ -395,6 +432,7 @@ impl LiveBars {
     async fn run(self, mut tap: broadcast::Receiver<Tapped>, mut watched: tokio::sync::watch::Receiver<dataprovider::Watched>, store_tx: mpsc::UnboundedSender<(i64, Bar)>) {
         let mut check = tokio::time::interval(CLOSE_CHECK);
         let mut venues = Venues::default();
+        let mut ents = Entitlements::default();
         loop {
             tokio::select! {
                 r = tap.recv() => {
@@ -420,7 +458,7 @@ impl LiveBars {
                     if !watched.borrow().contains_key(&id) {
                         continue;
                     }
-                    let rank = self.rank(&mut venues, id, product).await;
+                    let rank = self.rank(&mut venues, &mut ents, id, product).await;
                     let Some(since) = watched.borrow().get(&id).map(|w| w.since) else { continue };
                     let step = {
                         let mut b = self.shared.builder.lock().unwrap();
@@ -446,11 +484,10 @@ impl LiveBars {
                         if let Some(bar) = b.forget(id, Utc::now()) {
                             let _ = store_tx.send((id, bar));
                         }
-                        let mut updates = self.shared.updates.lock().unwrap();
-                        if updates.get(&id).is_some_and(|tx| tx.receiver_count() == 0) {
-                            updates.remove(&id);
-                        }
                     }
+                    // Also listings viewed but never priced (no builder entry):
+                    // an unwatched listing nobody subscribes to any more goes.
+                    self.shared.updates.lock().unwrap().retain(|id, tx| now.contains(id) || tx.receiver_count() > 0);
                 }
                 _ = check.tick() => {
                     let closed = self.shared.builder.lock().unwrap().close_due(Utc::now());
@@ -670,6 +707,29 @@ mod tests {
         assert_eq!(v.lookups, 1, "backed off");
     }
 
+    /// A listing viewed but never priced (no bar built) loses its update
+    /// channel once unwatched with no subscriber left.
+    #[tokio::test]
+    async fn unwatched_never_priced_listing_frees_its_channel() {
+        let hub = LiveHub::new();
+        let bars = LiveBars::new(hub.clone(), None, crate::mark_router::PolicyHandle::new());
+        bars.spawn();
+        let w = hub.watch(41);
+        let rx = bars.subscribe(41);
+        let _other = hub.watch(42);
+        let _rx42 = bars.subscribe(42);
+        assert_eq!(bars.channels(), 2);
+        drop(rx);
+        drop(w);
+        for _ in 0..100 {
+            if bars.channels() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(bars.channels(), 1, "41 freed, 42 still watched");
+    }
+
     // ---- against the database ----
 
     static DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -832,6 +892,40 @@ mod tests {
         sink.send(MarketEvent::Trade(trade(id, 11.0, 1.0, m + s(65))));
         until_stored(&bars, 1).await;
         assert_eq!(stored(&pool, id, m).await, vec![venue]);
+        sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    }
+
+    /// A product the data plan rules out builds no live bar, as for history
+    /// and the stream; one with no known entitlement still does.
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn unentitled_product_builds_no_bar() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let conn = format!("LIVEB-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        sqlx::query("INSERT INTO broker_connection (code, broker_code, environment, status) VALUES ($1, $1, 'PAPER', 'ACTIVE')").bind(&conn).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO connection_entitlement (connection_code, product, venue, level, source, reason, checked_at) \
+             VALUES ($1, 'IBKR_TWS', 'XNAS', 'none', 'observed', 'test', now())",
+        )
+        .bind(&conn)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let hub = LiveHub::new();
+        let bars = LiveBars::new(hub.clone(), Some(pool.clone()), policy());
+        bars.spawn();
+        let mut updates = bars.subscribe(id);
+        let _w = hub.watch(id);
+        let m = next_minute();
+        let sink = hub.sink();
+        let s = chrono::Duration::seconds;
+        sink.send(MarketEvent::Trade(trade(id, 10.0, 2.0, m + s(10))));
+        sink.send(MarketEvent::Trade(print(id, "LOWER", 20.0, 1.0, m + s(20))));
+        let first = tokio::time::timeout(Duration::from_secs(2), updates.recv()).await.unwrap().unwrap();
+        assert_eq!((first.product.as_str(), first.open), ("LOWER", 20.0), "IBKR (no data on its plan) is skipped");
+        sqlx::query("DELETE FROM broker_connection WHERE code = $1").bind(&conn).execute(&pool).await.unwrap();
         sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
     }
 }
