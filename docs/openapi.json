@@ -6091,6 +6091,29 @@
           "limit"
         ]
       },
+      "PlanInfo": {
+        "type": "object",
+        "description": "What a product is entitled to on a venue, and where that is known from.",
+        "required": [
+          "label",
+          "source",
+          "checked_at"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "label": {
+            "type": "string",
+            "description": "The connector's plan name, or the level in words (\"real-time\",\n\"delayed\", \"other market\", \"not subscribed\")."
+          },
+          "source": {
+            "type": "string",
+            "description": "\"detected\" | \"observed\" | \"manual\"."
+          }
+        }
+      },
       "PlanRef": {
         "type": "object",
         "description": "A plan a connector sells.",
@@ -7525,6 +7548,14 @@
           "note": {
             "type": "string",
             "description": "Why the status is what it is, or what to do about it.",
+            "nullable": true
+          },
+          "plan": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PlanInfo"
+              }
+            ],
             "nullable": true
           },
           "provider": {

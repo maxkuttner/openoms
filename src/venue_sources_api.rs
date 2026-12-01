@@ -17,12 +17,14 @@ use axum::{
 };
 use dataprovider::InstrumentRef;
 use gateway::connectors::ibkr_tws::feed::{unsubscribed_reason, LINE_LIMIT_REASON, SOURCE_CODE as IBKR_TWS};
+use gateway::md::plans::Level;
 use gateway::md::products::{products, Product, ProductKind};
 use gateway::stream_health::{StreamHealth, StreamKind, StreamState};
 use serde::{Deserialize, Serialize};
 
 use crate::admin::{map_db_error, AdminError};
 use crate::app_state::AppState;
+use crate::data_plans::Evidence;
 use crate::marks::Mark;
 use crate::valuation::Valuation;
 use crate::venue_sources::VenuePolicy;
@@ -133,8 +135,46 @@ pub struct VenueProduct {
     /// This OMS version has a quote or close source for it. False: listed
     /// only (e.g. a Databento dataset with no feed yet); it cannot be used.
     pub available: bool,
+    /// What the connections are entitled to for this product on this venue
+    /// (null = nothing known). Changes the status and kind shown, never the ranking.
+    pub plan: Option<PlanInfo>,
     /// Why the status is what it is, or what to do about it.
     pub note: Option<String>,
+}
+
+/// What a product is entitled to on a venue, and where that is known from.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct PlanInfo {
+    /// The connector's plan name, or the level in words ("real-time",
+    /// "delayed", "other market", "not subscribed").
+    pub label: String,
+    /// "detected" | "observed" | "manual".
+    pub source: String,
+    pub checked_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The plan shown for `e`: the product's connector's plan label when `e` names
+/// one of its plans, else the level in words.
+pub(crate) fn plan_info(product: &str, e: &Evidence) -> PlanInfo {
+    let (plans, _) = crate::data_plans::plans_of(product);
+    let named = e.plan.as_deref().and_then(|id| plans.iter().find(|p| p.id == id)).map(|p| p.label);
+    let label = named.unwrap_or(match e.level {
+        Level::Realtime => "real-time",
+        Level::Delayed => "delayed",
+        Level::OtherMarket => "other market",
+        Level::None => "not subscribed",
+    });
+    PlanInfo { label: label.into(), source: e.source.as_str().into(), checked_at: e.at }
+}
+
+/// The kind shown for a product: what it is entitled to overrides its static
+/// kind. Display only; ranking and pricing use the static kind.
+pub(crate) fn displayed_kind(kind: ProductKind, level: Option<Level>) -> ProductKind {
+    match (kind, level) {
+        (_, Some(Level::OtherMarket)) => ProductKind::DifferentMarket,
+        (ProductKind::DifferentMarket, Some(Level::Realtime | Level::Delayed)) => ProductKind::BrokerRelay,
+        (k, _) => k,
+    }
 }
 
 /// A venue's new order: every product covering the venue, best first.
@@ -224,9 +264,15 @@ pub(crate) struct StatusInputs<'a> {
     pub refusals: Vec<String>,
     /// The product's latest quote for the venue was delayed data.
     pub latest_delayed: bool,
+    /// What the connections are entitled to, with the evidence's reason.
+    pub entitlement: Option<(Level, String)>,
 }
 
 /// A product's status for a venue. First match wins:
+///
+/// 0. An entitlement of `other_market` is `different_market`; `none` is
+///    `not_subscribed` (note: the evidence's reason). An entitlement of
+///    `delayed` turns `live` into `delayed` before any quote arrives.
 ///
 /// 1. `different_market` — the product prices another market (its kind).
 /// 2. `not_set_up` — the build has no quote feed for it, or it needs a
@@ -242,6 +288,11 @@ pub(crate) struct StatusInputs<'a> {
 ///
 /// Some (not all) held listings without a line add a note to `live`/`delayed`.
 pub(crate) fn status_of(i: &StatusInputs, p: Option<&Product>) -> (SourceStatus, Option<String>) {
+    match &i.entitlement {
+        Some((Level::OtherMarket, reason)) => return (SourceStatus::DifferentMarket, Some(reason.clone())),
+        Some((Level::None, reason)) => return (SourceStatus::NotSubscribed, Some(reason.clone())),
+        _ => {}
+    }
     if i.kind == Some(ProductKind::DifferentMarket) {
         return (SourceStatus::DifferentMarket, Some("Prices a different market than this venue: never used for its marks or closes.".into()));
     }
@@ -267,7 +318,8 @@ pub(crate) fn status_of(i: &StatusInputs, p: Option<&Product>) -> (SourceStatus,
     let partial = (!i.refusals.is_empty()).then(|| {
         format!("{} of {} held listings have no line: {}", i.refusals.len(), i.held_covered, i.refusals[0])
     });
-    if i.latest_delayed {
+    let entitled_delayed = matches!(i.entitlement, Some((Level::Delayed, _)));
+    if i.latest_delayed || entitled_delayed {
         let note = partial.unwrap_or_else(|| "Delayed data: the account has no real-time subscription for this venue.".into());
         return (SourceStatus::Delayed, Some(note));
     }
@@ -475,6 +527,7 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
     let policy = state.venue_policy().current();
     let health = state.stream_health().snapshot();
     let marks = state.marks().get_all_any();
+    let entitlements = crate::data_plans::entitlements(pool).await.map_err(map_db_error)?;
 
     let mut venues: Vec<&str> = groups.iter().map(|g| g.venue.as_str()).collect();
     venues.dedup();
@@ -508,14 +561,17 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                     let covered: Vec<&Listing> = held_here.iter().copied().filter(|l| product_covers(p, &l.facts())).collect();
                     let refusals: Vec<String> = covered.iter().filter_map(|l| refusal(p.code, l.id)).collect();
                     let stream = stream_of(&health, p.code);
+                    let evidence = entitlements.get(&(p.code.to_string(), venue.to_string()));
+                    let level = evidence.map(|e| e.level);
                     let inputs = StatusInputs {
-                        kind: Some(p.kind),
+                        kind: Some(displayed_kind(p.kind, level)),
                         quotes: p.quotes,
                         public: is_public(p.code),
                         stream: stream.map(|s| (s.state, s.last_error.as_deref())),
                         held_covered: covered.len(),
                         refusals,
                         latest_delayed: latest_delayed(&marks, p.code, covered.iter().copied()),
+                        entitlement: evidence.map(|e| (e.level, e.reason.clone())),
                     };
                     let (status, note) = status_of(&inputs, Some(p));
                     // A different market never prices the venue, whatever it lists.
@@ -529,12 +585,13 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                         code: p.code.into(),
                         provider: p.provider.into(),
                         label: p.label.into(),
-                        kind: p.kind.into(),
+                        kind: displayed_kind(p.kind, level).into(),
                         status,
                         covers,
                         rank,
                         enabled: *enabled,
                         available: p.quotes || p.closes,
+                        plan: evidence.map(|e| plan_info(p.code, e)),
                         note,
                     }
                 })
@@ -748,6 +805,7 @@ pub async fn check_instrument(
                 held_covered: usize::from(covers_listing),
                 refusals,
                 latest_delayed: mark.as_ref().is_some_and(|m| m.source == p.code && m.delayed),
+                entitlement: None,
             };
             let (status, note) = status_of(&inputs, Some(&p));
             let not_covered = if p.code == IBKR_TWS {
@@ -893,6 +951,95 @@ mod tests {
         // The line limit is not a missing subscription.
         let capped = StatusInputs { held_covered: 1, refusals: vec![LINE_LIMIT_REASON.into()], ..inputs() };
         assert_eq!(status(&capped), SourceStatus::Live);
+    }
+
+    #[test]
+    fn entitlement_none_is_not_subscribed() {
+        let i = StatusInputs { entitlement: Some((Level::None, "no plan".into())), ..inputs() };
+        assert_eq!(status_of(&i, None), (SourceStatus::NotSubscribed, Some("no plan".into())));
+    }
+
+    #[test]
+    fn other_market_entitlement_is_different_market() {
+        let i = StatusInputs { entitlement: Some((Level::OtherMarket, "IEX only".into())), ..inputs() };
+        assert_eq!(status(&i), SourceStatus::DifferentMarket);
+    }
+
+    #[test]
+    fn delayed_entitlement_is_delayed_before_any_quote() {
+        let i = StatusInputs { entitlement: Some((Level::Delayed, "delayed".into())), ..inputs() };
+        assert_eq!(status(&i), SourceStatus::Delayed);
+        let down = StatusInputs { stream: Some((StreamState::Down, Some("x"))), ..i };
+        assert_eq!(status(&down), SourceStatus::Down, "a down stream still shows down");
+    }
+
+    #[test]
+    fn no_entitlement_is_todays_status() {
+        assert_eq!(status_of(&StatusInputs { entitlement: None, ..inputs() }, None), (SourceStatus::Live, None));
+        let i = StatusInputs { entitlement: Some((Level::Realtime, "ok".into())), ..inputs() };
+        assert_eq!(status_of(&i, None), (SourceStatus::Live, None));
+    }
+
+    #[test]
+    fn displayed_kind_follows_the_entitlement() {
+        use ProductKind::*;
+        assert_eq!(displayed_kind(DifferentMarket, Some(Level::Realtime)), BrokerRelay);
+        assert_eq!(displayed_kind(DifferentMarket, Some(Level::Delayed)), BrokerRelay);
+        assert_eq!(displayed_kind(DifferentMarket, Some(Level::None)), DifferentMarket);
+        assert_eq!(displayed_kind(DifferentMarket, None), DifferentMarket);
+        assert_eq!(displayed_kind(BrokerRelay, Some(Level::OtherMarket)), DifferentMarket);
+        assert_eq!(displayed_kind(BrokerRelay, Some(Level::Realtime)), BrokerRelay);
+        assert_eq!(displayed_kind(OwnFeed, Some(Level::Delayed)), OwnFeed);
+    }
+
+    fn evidence(level: Level, plan: Option<&str>) -> crate::data_plans::Evidence {
+        crate::data_plans::Evidence {
+            level,
+            source: crate::data_plans::Source::Manual,
+            plan: plan.map(String::from),
+            reason: String::new(),
+            at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn plan_label_is_the_connector_plan_else_level_words() {
+        assert_eq!(plan_info("ALPACA", &evidence(Level::Realtime, Some("algo_trader_plus"))).label, "Algo Trader Plus (SIP)");
+        assert_eq!(plan_info("ALPACA", &evidence(Level::Realtime, Some("nope"))).label, "real-time");
+        assert_eq!(plan_info("IBKR_TWS", &evidence(Level::Delayed, Some("algo_trader_plus"))).label, "delayed");
+        assert_eq!(plan_info("IBKR_TWS", &evidence(Level::OtherMarket, None)).label, "other market");
+        let none = plan_info("IBKR_TWS", &evidence(Level::None, None));
+        assert_eq!((none.label.as_str(), none.source.as_str()), ("not subscribed", "manual"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn alpaca_with_sip_shows_as_relay() {
+        let pool = migrated_db().await;
+        fixture(&pool).await;
+        sqlx::query("INSERT INTO broker_connection (code, broker_code, environment, status) VALUES ('ALPACA-T', 'ALPACA', 'PAPER', 'ACTIVE')")
+            .execute(&pool).await.unwrap();
+        let st = state(pool.clone());
+        st.venue_policy().reload(&pool).await.unwrap();
+        let Json(before) = list_venue_sources(State(st.clone())).await.unwrap();
+        let b = product(row(&before, "XNAS"), "ALPACA");
+        assert!(b.plan.is_none());
+
+        let d = gateway::md::plans::Detected {
+            plan: Some("algo_trader_plus"),
+            grants: vec![("XNAS".into(), Level::Realtime)],
+            reason: "SIP".into(),
+        };
+        crate::data_plans::record_detected(&pool, "ALPACA-T", "ALPACA", &d).await.unwrap();
+        let Json(rows) = list_venue_sources(State(st.clone())).await.unwrap();
+        let a = product(row(&rows, "XNAS"), "ALPACA");
+        assert_eq!(a.kind, SourceKind::BrokerRelay);
+        assert_eq!(a.status, SourceStatus::NotSetUp);
+        assert!(a.note.as_deref().unwrap().contains("Listed only"), "{:?}", a.note);
+        assert_eq!((a.rank, a.enabled), (b.rank, b.enabled), "ranking is unchanged");
+        let plan = a.plan.as_ref().unwrap();
+        assert_eq!((plan.label.as_str(), plan.source.as_str()), ("Algo Trader Plus (SIP)", "detected"));
+        assert!(product(row(&rows, "XNYS"), "ALPACA").plan.is_none(), "no evidence for XNYS");
     }
 
     #[test]

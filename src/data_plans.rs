@@ -7,6 +7,8 @@
 //! evidence wins) or a plan id its connector declares (that plan's grants,
 //! source `manual`). Nothing known is `None`: callers behave as before.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
 use gateway::connectors::Connector;
 use gateway::credentials::BrokerCredentials;
@@ -175,41 +177,55 @@ pub fn plans_of(broker_code: &str) -> (&'static [Plan], Option<&'static str>) {
     }
 }
 
-/// The best resolved level for `product` on `venue` across every connection.
-// Read by the Data feeds board (next task); only tests call it until then.
-#[allow(dead_code)]
-pub async fn entitlement(pool: &PgPool, product: &str, venue: &str) -> sqlx::Result<Option<Evidence>> {
+/// The best resolved entitlement per (product, venue) across every connection,
+/// in one pass over the stored evidence.
+pub async fn entitlements(pool: &PgPool) -> sqlx::Result<HashMap<(String, String), Evidence>> {
     let connections: Vec<(String, String, String)> =
         sqlx::query_as("SELECT code, broker_code, data_plan FROM broker_connection").fetch_all(pool).await?;
-    let rows: Vec<(String, String, String, Option<String>, String, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT connection_code, level, source, plan, reason, checked_at FROM connection_entitlement \
-         WHERE product = $1 AND venue = $2",
+    let rows: Vec<(String, String, String, String, String, Option<String>, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT connection_code, product, venue, level, source, plan, reason, checked_at FROM connection_entitlement",
     )
-    .bind(product)
-    .bind(venue)
     .fetch_all(pool)
     .await?;
-    let mut best: Option<Evidence> = None;
+    let mut best: HashMap<(String, String), Evidence> = HashMap::new();
     for (code, broker_code, setting) in connections {
         let (plans, own_product) = plans_of(&broker_code);
-        // A manual plan speaks only for its own connector's product.
-        if setting != AUTO && own_product != Some(product) {
-            continue;
+        // Evidence per (product, venue); a manual plan speaks only for its own
+        // connector's product, so its venues come from the plan, not the rows.
+        let mut keys: HashSet<(String, String)> = HashSet::new();
+        let mut evidence: HashMap<(String, String), Vec<Evidence>> = HashMap::new();
+        for (c, product, venue, level, source, plan, reason, at) in &rows {
+            if *c != code {
+                continue;
+            }
+            let (Some(level), Some(source)) = (parse_level(level), Source::parse(source)) else { continue };
+            let key = (product.clone(), venue.clone());
+            keys.insert(key.clone());
+            evidence.entry(key).or_default().push(Evidence { level, source, plan: plan.clone(), reason: reason.clone(), at: *at });
         }
-        let evidence: Vec<Evidence> = rows
-            .iter()
-            .filter(|r| r.0 == code)
-            .filter_map(|(_, level, source, plan, reason, at)| {
-                Some(Evidence { level: parse_level(level)?, source: Source::parse(source)?, plan: plan.clone(), reason: reason.clone(), at: *at })
-            })
-            .collect();
-        if let Some(e) = resolve(&setting, plans, venue, &evidence) {
-            if best.as_ref().map_or(true, |b| (e.level, e.at) > (b.level, b.at)) {
-                best = Some(e);
+        if setting != AUTO {
+            keys.retain(|(product, _)| own_product == Some(product.as_str()));
+            if let (Some(plan), Some(product)) = (plans.iter().find(|p| p.id == setting), own_product) {
+                for (mics, _) in plan.grants {
+                    keys.extend(mics.iter().map(|m| (product.to_string(), m.to_string())));
+                }
+            }
+        }
+        for key in keys {
+            let found = evidence.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(e) = resolve(&setting, plans, &key.1, found) {
+                if best.get(&key).map_or(true, |b| (e.level, e.at) > (b.level, b.at)) {
+                    best.insert(key, e);
+                }
             }
         }
     }
     Ok(best)
+}
+
+/// The best resolved level for `product` on `venue` across every connection.
+pub async fn entitlement(pool: &PgPool, product: &str, venue: &str) -> sqlx::Result<Option<Evidence>> {
+    Ok(entitlements(pool).await?.remove(&(product.to_string(), venue.to_string())))
 }
 
 /// Detect `creds`'s plan and, on success, store it as `connection`'s detected
