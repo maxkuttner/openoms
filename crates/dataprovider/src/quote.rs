@@ -75,11 +75,33 @@ pub struct BookSnapshot {
     pub delayed: bool,
 }
 
+/// A feed whose trade stream for a listing starts and stops on its own
+/// (e.g. IBKR tick-by-tick, a few at a time) says so: prints between `open`
+/// and its close are the whole tape; outside, prints may be missing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeStream {
+    pub instrument_id: i64,
+    pub source_code: &'static str,
+    pub open: bool,
+    pub ts: DateTime<Utc>,
+}
+
 /// What a feed emits beyond quotes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MarketEvent {
     Trade(Trade),
     Book(BookSnapshot),
+    TradeStream(TradeStream),
+}
+
+impl MarketEvent {
+    pub fn instrument_id(&self) -> i64 {
+        match self {
+            MarketEvent::Trade(t) => t.instrument_id,
+            MarketEvent::Book(b) => b.instrument_id,
+            MarketEvent::TradeStream(s) => s.instrument_id,
+        }
+    }
 }
 
 /// A listing someone is watching live (a chart or book open on it).

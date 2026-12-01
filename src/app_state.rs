@@ -153,7 +153,8 @@ impl AppState {
         market_data: Arc<MarketDataGateway>,
         session_config: crate::sessions::SessionConfig,
     ) -> Self {
-        let live_bars = crate::live_bars::LiveBars::new(market_data.live(), Some(pool.clone()));
+        let venue_policy = crate::mark_router::PolicyHandle::new();
+        let live_bars = crate::live_bars::LiveBars::new(market_data.live(), Some(pool.clone()), venue_policy.clone());
         Self {
             pool,
             require_mfa: false,
@@ -165,7 +166,7 @@ impl AppState {
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             stream_health,
             marks: MarkStore::new(),
-            venue_policy: crate::mark_router::PolicyHandle::new(),
+            venue_policy,
             calendars: crate::pricing::CalendarCache::default(),
             close_sources: gateway::md::closes::CloseSources::new(),
             bar_sources: gateway::md::bars::BarSources::new(),

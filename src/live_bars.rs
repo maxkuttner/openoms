@@ -12,10 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
-use dataprovider::{MarketEvent, Trade};
+use dataprovider::{MarketEvent, Trade, TradeStream};
 use gateway::md::bars::{bucket_start, Bar, BarOrigin, BarSize, BarTier};
 use gateway::md::live::{LiveHub, Tapped};
 use sqlx::PgPool;
+
+use crate::mark_router::PolicyHandle;
 use tokio::sync::{broadcast, mpsc};
 use tracing::warn;
 
@@ -30,12 +32,34 @@ const UPDATES_CAPACITY: usize = 64;
 /// One listing's live minute.
 struct Minute {
     bar: Bar,
+    /// Its product's rank for the venue (lower is better).
+    rank: usize,
     /// Built from trades (else from lasts).
     from_trades: bool,
-    /// Watched for the whole minute with nothing lost, from trades only.
+    /// Watched and streamed for the whole minute with nothing lost.
     whole: bool,
     /// Closed (stored if due): later prints for it are ignored.
     closed: bool,
+}
+
+/// What is known of one product's trade stream for a listing.
+#[derive(Default)]
+struct Source {
+    rank: usize,
+    /// The feed signals its stream ([`TradeStream`]): open since then, or
+    /// closed (`None`).
+    signalled: bool,
+    open_at: Option<DateTime<Utc>>,
+    /// The minute of its latest print.
+    last_print: Option<DateTime<Utc>>,
+}
+
+impl Source {
+    /// Streaming trades as of `minute`: signalled open, or printing this
+    /// minute or the one before.
+    fn active(&self, minute: DateTime<Utc>) -> bool {
+        (self.signalled && self.open_at.is_some()) || self.last_print.is_some_and(|p| minute <= p + Duration::minutes(1))
+    }
 }
 
 /// One watched listing's state.
@@ -43,8 +67,8 @@ struct Listing {
     /// Since when nothing of it was missed (watching began, or the tap lagged).
     since: DateTime<Utc>,
     minute: Option<Minute>,
-    /// The minute of its latest print: while trades flow, lasts are ignored.
-    last_trade: Option<DateTime<Utc>>,
+    /// Trade sources seen, by product.
+    sources: HashMap<String, Source>,
 }
 
 /// What one event did: the bar as it now is (when it changed) and a closed
@@ -55,7 +79,9 @@ pub(crate) struct Step {
     pub store: Option<Bar>,
 }
 
-/// The pure bar building, by instrument id.
+/// The pure bar building, by instrument id. Every event comes with its
+/// product's rank for the listing's venue (`None`: not listed, disabled or
+/// another market, and ignored).
 #[derive(Default)]
 pub(crate) struct Builder {
     listings: HashMap<i64, Listing>,
@@ -87,63 +113,102 @@ impl Listing {
         self.minute = None;
         Ok(store)
     }
+
+    /// A source other than `product` ranked better than `rank` streams trades.
+    fn better_streaming(&self, product: &str, rank: usize, minute: DateTime<Utc>) -> bool {
+        self.sources.iter().any(|(p, s)| p != product && s.rank < rank && s.active(minute))
+    }
+
+    /// Any ranked source streams trades.
+    fn trades_streaming(&self, minute: DateTime<Utc>) -> bool {
+        self.sources.values().any(|s| s.active(minute))
+    }
 }
 
 impl Builder {
     fn listing(&mut self, id: i64, since: DateTime<Utc>) -> &mut Listing {
-        let l = self.listings.entry(id).or_insert(Listing { since, minute: None, last_trade: None });
-        // A newer run of watchers: whatever came before it may have been missed.
-        l.since = l.since.max(since);
+        let l = self.listings.entry(id).or_insert(Listing { since, minute: None, sources: HashMap::new() });
+        // A newer run of watchers: the hub tapped nothing in between, so the
+        // open minute is not whole.
+        if since > l.since {
+            l.since = since;
+            if let Some(m) = l.minute.as_mut().filter(|m| since > m.bar.open_time) {
+                m.whole = false;
+            }
+        }
         l
     }
 
     /// A print of a listing watched since `since`.
-    pub fn trade(&mut self, t: &Trade, since: DateTime<Utc>) -> Step {
+    pub fn trade(&mut self, t: &Trade, since: DateTime<Utc>, rank: Option<usize>) -> Step {
+        let Some(rank) = rank else { return Step::default() };
         let minute = bucket_start(BarSize::M1, t.ts);
         let l = self.listing(t.instrument_id, since);
+        if l.better_streaming(t.source_code, rank, minute) {
+            return Step::default();
+        }
+        let source = l.sources.entry(t.source_code.to_string()).or_default();
+        source.rank = rank;
+        source.last_print = source.last_print.max(Some(minute));
+        let open_at = source.signalled.then_some(source.open_at).flatten();
         let Ok(store) = l.roll(minute) else { return Step::default() };
-        let update = match &mut l.minute {
-            Some(m) if m.from_trades => {
-                if m.bar.product != t.source_code {
-                    // Another source's prints mid-minute: the first one keeps the minute.
-                    return Step { update: None, store };
-                }
+        let bar = match &mut l.minute {
+            Some(m) if m.from_trades && m.bar.product == t.source_code => {
                 m.bar.high = m.bar.high.max(t.price);
                 m.bar.low = m.bar.low.min(t.price);
                 m.bar.close = t.price;
                 m.bar.volume = Some(m.bar.volume.unwrap_or(0.0) + t.size);
                 m.bar.clone()
             }
-            // Trades win: the minute started on lasts, so its first prints
-            // may be missing. Shown from here on, never stored.
+            // Trades win over lasts, and a better source over a worse one:
+            // the minute's first prints may be missing, so it is shown from
+            // here on, never stored.
             Some(m) => {
-                *m = Minute { bar: new_bar(minute, t.price, Some(t.size), t.source_code), from_trades: true, whole: false, closed: false };
+                *m = Minute { bar: new_bar(minute, t.price, Some(t.size), t.source_code), rank, from_trades: true, whole: false, closed: false };
                 m.bar.clone()
             }
             None => {
-                let whole = l.since <= minute;
-                let m = l.minute.insert(Minute { bar: new_bar(minute, t.price, Some(t.size), t.source_code), from_trades: true, whole, closed: false });
+                let whole = l.since <= minute && open_at.is_none_or(|o| o <= minute);
+                let m = l.minute.insert(Minute { bar: new_bar(minute, t.price, Some(t.size), t.source_code), rank, from_trades: true, whole, closed: false });
                 m.bar.clone()
             }
         };
-        l.last_trade = Some(minute);
-        Step { update: Some(update), store }
+        Step { update: Some(bar), store }
     }
 
-    /// A quote's last price: builds the bar only while the listing has no
-    /// trades flowing (none this minute or the one before).
-    pub fn last(&mut self, id: i64, price: f64, ts: DateTime<Utc>, product: &str, since: DateTime<Utc>) -> Step {
+    /// A feed's trade stream for a listing opened or closed: a gap inside
+    /// the open minute spoils it.
+    pub fn stream(&mut self, s: &TradeStream, since: DateTime<Utc>, rank: Option<usize>) {
+        let Some(rank) = rank else { return };
+        let l = self.listing(s.instrument_id, since);
+        let source = l.sources.entry(s.source_code.to_string()).or_default();
+        source.rank = rank;
+        source.signalled = true;
+        if s.open {
+            source.open_at = Some(s.ts);
+        } else {
+            source.open_at = None;
+            source.last_print = None;
+        }
+        if let Some(m) = l.minute.as_mut().filter(|m| m.from_trades && m.bar.product == s.source_code && !m.closed) {
+            if !s.open || s.ts > m.bar.open_time {
+                m.whole = false;
+            }
+        }
+    }
+
+    /// A quote's last price: builds the bar only while no ranked source
+    /// streams trades for the listing.
+    pub fn last(&mut self, id: i64, price: f64, ts: DateTime<Utc>, product: &str, since: DateTime<Utc>, rank: Option<usize>) -> Step {
+        let Some(rank) = rank else { return Step::default() };
         let minute = bucket_start(BarSize::M1, ts);
         let l = self.listing(id, since);
-        if l.last_trade.is_some_and(|t| minute <= t + Duration::minutes(1)) {
+        if l.trades_streaming(minute) {
             return Step::default();
         }
         let Ok(store) = l.roll(minute) else { return Step::default() };
-        let update = match &mut l.minute {
-            Some(m) => {
-                if m.bar.product != product {
-                    return Step { update: None, store };
-                }
+        let bar = match &mut l.minute {
+            Some(m) if m.bar.product == product => {
                 if m.bar.close == price && m.bar.high >= price && m.bar.low <= price {
                     return Step { update: None, store };
                 }
@@ -152,12 +217,18 @@ impl Builder {
                 m.bar.close = price;
                 m.bar.clone()
             }
+            // A better-ranked source's lasts take the minute over.
+            Some(m) if rank < m.rank => {
+                *m = Minute { bar: new_bar(minute, price, None, product), rank, from_trades: false, whole: false, closed: false };
+                m.bar.clone()
+            }
+            Some(_) => return Step { update: None, store },
             None => {
-                let m = l.minute.insert(Minute { bar: new_bar(minute, price, None, product), from_trades: false, whole: false, closed: false });
+                let m = l.minute.insert(Minute { bar: new_bar(minute, price, None, product), rank, from_trades: false, whole: false, closed: false });
                 m.bar.clone()
             }
         };
-        Step { update: Some(update), store }
+        Step { update: Some(bar), store }
     }
 
     /// Close every minute that ended more than [`CLOSE_GRACE`] before `now`;
@@ -220,14 +291,26 @@ struct Shared {
 pub struct LiveBars {
     hub: LiveHub,
     pool: Option<PgPool>,
+    /// Which products serve a listing's venue, in Data feeds order.
+    policy: PolicyHandle,
     shared: Arc<Shared>,
 }
 
 impl LiveBars {
-    /// On `hub`'s tap; closed trade-built minutes go to `pool` (none: not stored).
-    pub fn new(hub: LiveHub, pool: Option<PgPool>) -> Self {
+    /// On `hub`'s tap, taking each listing's venue from `pool` and its
+    /// products' ranks from `policy`; closed trade-built minutes go to `pool`
+    /// (none: no venue known, nothing built).
+    pub fn new(hub: LiveHub, pool: Option<PgPool>, policy: PolicyHandle) -> Self {
         let shared = Shared { builder: Mutex::default(), updates: Mutex::default(), stores: AtomicU64::new(0) };
-        Self { hub, pool, shared: Arc::new(shared) }
+        Self { hub, pool, policy, shared: Arc::new(shared) }
+    }
+
+    /// `product`'s rank for the listing's venue; `None` when it does not
+    /// serve it (unlisted, disabled, another market) or the venue is unknown.
+    async fn rank(&self, venues: &mut HashMap<i64, String>, id: i64, product: &str) -> Option<usize> {
+        let pool = self.pool.as_ref()?;
+        let venue = crate::mark_router::venue_of(pool, venues, id).await?;
+        self.policy.current().rank(&venue, product)
     }
 
     /// The listing's live 1m bar, if it has one (watched and priced).
@@ -271,13 +354,22 @@ impl LiveBars {
 
     async fn run(self, mut tap: broadcast::Receiver<Tapped>, mut watched: tokio::sync::watch::Receiver<dataprovider::Watched>, store_tx: mpsc::UnboundedSender<(i64, Bar)>) {
         let mut check = tokio::time::interval(CLOSE_CHECK);
+        // Each listing's venue, looked up once.
+        let mut venues: HashMap<i64, String> = HashMap::new();
         loop {
             tokio::select! {
                 r = tap.recv() => {
-                    let (id, event) = match r {
-                        Ok(Tapped::Event(MarketEvent::Trade(t))) => (t.instrument_id, Tapped::Event(MarketEvent::Trade(t))),
-                        Ok(last @ Tapped::Last { instrument_id, .. }) => (instrument_id, last),
+                    let (id, product, event) = match r {
                         Ok(Tapped::Event(MarketEvent::Book(_))) => continue,
+                        Ok(Tapped::Event(e @ (MarketEvent::Trade(_) | MarketEvent::TradeStream(_)))) => {
+                            let product = match &e {
+                                MarketEvent::Trade(t) => t.source_code,
+                                MarketEvent::TradeStream(s) => s.source_code,
+                                MarketEvent::Book(_) => unreachable!(),
+                            };
+                            (e.instrument_id(), product, Tapped::Event(e))
+                        }
+                        Ok(last @ Tapped::Last { instrument_id, source_code, .. }) => (instrument_id, source_code, last),
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             warn!(skipped = n, "live bars: fell behind the market data hub; open minutes not stored");
                             self.shared.builder.lock().unwrap().lagged(Utc::now());
@@ -286,12 +378,20 @@ impl LiveBars {
                         Err(broadcast::error::RecvError::Closed) => return,
                     };
                     // Unwatched meanwhile: nothing to build.
+                    if !watched.borrow().contains_key(&id) {
+                        continue;
+                    }
+                    let rank = self.rank(&mut venues, id, product).await;
                     let Some(since) = watched.borrow().get(&id).map(|w| w.since) else { continue };
                     let step = {
                         let mut b = self.shared.builder.lock().unwrap();
                         match event {
-                            Tapped::Event(MarketEvent::Trade(t)) => b.trade(&t, since),
-                            Tapped::Last { instrument_id, price, ts, source_code } => b.last(instrument_id, price, ts, source_code, since),
+                            Tapped::Event(MarketEvent::Trade(t)) => b.trade(&t, since, rank),
+                            Tapped::Event(MarketEvent::TradeStream(s)) => {
+                                b.stream(&s, since, rank);
+                                continue;
+                            }
+                            Tapped::Last { instrument_id, price, ts, source_code } => b.last(instrument_id, price, ts, source_code, since, rank),
                             Tapped::Event(MarketEvent::Book(_)) => continue,
                         }
                     };
@@ -342,7 +442,7 @@ mod tests {
     use std::time::Duration;
 
     use chrono::TimeZone;
-    use dataprovider::{MarketEvent, Quote, Trade};
+    use dataprovider::{MarketEvent, Quote, Trade, TradeStream};
     use gateway::md::bars::{bucket_start, BarOrigin, BarSize, BarTier};
 
     use super::*;
@@ -361,10 +461,10 @@ mod tests {
     fn trades_build_the_minute_and_close_it() {
         let mut b = Builder::default();
         let since = at(9, 0, 0);
-        assert_eq!(b.trade(&trade(1, 10.0, 2.0, at(10, 0, 5)), since).store, None);
-        b.trade(&trade(1, 12.0, 1.0, at(10, 0, 30)), since);
-        b.trade(&trade(1, 9.0, 4.0, at(10, 0, 40)), since);
-        let step = b.trade(&trade(1, 11.0, 3.0, at(10, 1, 2)), since);
+        assert_eq!(b.trade(&trade(1, 10.0, 2.0, at(10, 0, 5)), since, Some(0)).store, None);
+        b.trade(&trade(1, 12.0, 1.0, at(10, 0, 30)), since, Some(0));
+        b.trade(&trade(1, 9.0, 4.0, at(10, 0, 40)), since, Some(0));
+        let step = b.trade(&trade(1, 11.0, 3.0, at(10, 1, 2)), since, Some(0));
         let stored = step.store.expect("10:00 closes");
         assert_eq!(
             stored,
@@ -381,9 +481,9 @@ mod tests {
     fn a_minute_watched_only_in_part_is_not_stored() {
         let mut b = Builder::default();
         let since = at(10, 0, 20);
-        b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), since);
-        assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 1, 0)), since).store, None);
-        assert!(b.trade(&trade(1, 10.0, 1.0, at(10, 2, 0)), since).store.is_some(), "10:01 was watched whole");
+        b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), since, Some(0));
+        assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 1, 0)), since, Some(0)).store, None);
+        assert!(b.trade(&trade(1, 10.0, 1.0, at(10, 2, 0)), since, Some(0)).store.is_some(), "10:01 was watched whole");
     }
 
     /// Lasts build a bar without volume that is never stored; a print in the
@@ -392,42 +492,103 @@ mod tests {
     fn lasts_build_unstored_bars_until_trades_win() {
         let mut b = Builder::default();
         let since = at(9, 0, 0);
-        let up = b.last(1, 10.0, at(10, 0, 1), "IBKR_TWS", since).update.unwrap();
+        let up = b.last(1, 10.0, at(10, 0, 1), "IBKR_TWS", since, Some(0)).update.unwrap();
         assert_eq!((up.open, up.volume, up.origin), (10.0, None, BarOrigin::Built));
-        b.last(1, 11.0, at(10, 0, 2), "IBKR_TWS", since);
+        b.last(1, 11.0, at(10, 0, 2), "IBKR_TWS", since, Some(0));
         assert_eq!(b.current(1).unwrap().high, 11.0);
         // a later minute closes the last-built one: nothing to store
-        assert_eq!(b.last(1, 11.5, at(10, 1, 0), "IBKR_TWS", since).store, None);
+        assert_eq!(b.last(1, 11.5, at(10, 1, 0), "IBKR_TWS", since, Some(0)).store, None);
         // a print in 10:01 replaces the last-built bar
-        let up = b.trade(&trade(1, 12.0, 5.0, at(10, 1, 10)), since).update.unwrap();
+        let up = b.trade(&trade(1, 12.0, 5.0, at(10, 1, 10)), since, Some(0)).update.unwrap();
         assert_eq!((up.open, up.high, up.low, up.volume), (12.0, 12.0, 12.0, Some(5.0)));
         // lasts no longer move it, nor start the next minute while trades flow
-        assert!(b.last(1, 20.0, at(10, 1, 20), "IBKR_TWS", since).update.is_none());
-        assert!(b.last(1, 20.0, at(10, 2, 1), "IBKR_TWS", since).update.is_none());
+        assert!(b.last(1, 20.0, at(10, 1, 20), "IBKR_TWS", since, Some(0)).update.is_none());
+        assert!(b.last(1, 20.0, at(10, 2, 1), "IBKR_TWS", since, Some(0)).update.is_none());
         assert_eq!(b.current(1).unwrap().high, 12.0);
         // 10:01 started on lasts: not whole from trades, not stored
-        assert_eq!(b.trade(&trade(1, 12.0, 1.0, at(10, 2, 5)), since).store, None);
+        assert_eq!(b.trade(&trade(1, 12.0, 1.0, at(10, 2, 5)), since, Some(0)).store, None);
     }
 
     #[test]
     fn a_minute_closes_on_the_clock_after_a_grace() {
         let mut b = Builder::default();
-        b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), at(9, 0, 0));
+        b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), at(9, 0, 0), Some(0));
         assert!(b.close_due(at(10, 1, 0)).is_empty(), "late prints get a grace");
         let closed = b.close_due(at(10, 1, 5));
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].0, 1);
         assert!(b.close_due(at(10, 2, 0)).is_empty(), "closed once");
         // a late print for the closed minute changes nothing
-        assert!(b.trade(&trade(1, 99.0, 1.0, at(10, 0, 59)), at(9, 0, 0)).update.is_none());
+        assert!(b.trade(&trade(1, 99.0, 1.0, at(10, 0, 59)), at(9, 0, 0), Some(0)).update.is_none());
     }
 
     #[test]
     fn a_lag_makes_the_open_minute_unstorable() {
         let mut b = Builder::default();
-        b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), at(9, 0, 0));
+        b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), at(9, 0, 0), Some(0));
         b.lagged(at(10, 0, 40));
-        assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 1, 0)), at(9, 0, 0)).store, None);
+        assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 1, 0)), at(9, 0, 0), Some(0)).store, None);
+    }
+
+    fn print(id: i64, source: &'static str, price: f64, size: f64, ts: DateTime<Utc>) -> Trade {
+        Trade { instrument_id: id, price, size, aggressor: None, ts, source_code: source }
+    }
+
+    /// The venue's better-ranked source takes a minute over (not stored) and
+    /// shuts a lower one out while it streams; an unranked source is ignored.
+    #[test]
+    fn lower_ranked_source_never_builds_stored_bars() {
+        let mut b = Builder::default();
+        let since = at(9, 0, 0);
+        b.trade(&print(1, "LOW", 10.0, 1.0, at(10, 0, 5)), since, Some(1));
+        let up = b.trade(&print(1, "HIGH", 11.0, 2.0, at(10, 0, 10)), since, Some(0)).update.unwrap();
+        assert_eq!((up.product.as_str(), up.open, up.volume), ("HIGH", 11.0, Some(2.0)));
+        assert_eq!(b.trade(&print(1, "LOW", 50.0, 1.0, at(10, 0, 20)), since, Some(1)), Step::default());
+        assert_eq!(b.trade(&print(1, "LOW", 50.0, 1.0, at(10, 1, 5)), since, Some(1)), Step::default(), "HIGH still streams");
+        let step = b.trade(&print(1, "HIGH", 12.0, 3.0, at(10, 1, 10)), since, Some(0));
+        assert_eq!(step.store, None, "10:00 was taken over mid-minute");
+        let step = b.trade(&print(1, "HIGH", 12.5, 1.0, at(10, 2, 0)), since, Some(0));
+        let stored = step.store.expect("10:01 whole from HIGH");
+        assert_eq!((stored.product.as_str(), stored.volume), ("HIGH", Some(3.0)));
+        assert_eq!(b.trade(&print(1, "NOPE", 99.0, 1.0, at(10, 2, 30)), since, None), Step::default());
+        assert_eq!(b.current(1).unwrap().high, 12.5);
+        // a better source's lasts take over a last-built minute; unranked lasts never count
+        let mut b = Builder::default();
+        b.last(2, 10.0, at(10, 0, 1), "LOW", since, Some(1));
+        assert!(b.last(2, 11.0, at(10, 0, 2), "NOPE", since, None).update.is_none());
+        let up = b.last(2, 10.5, at(10, 0, 3), "HIGH", since, Some(0)).update.unwrap();
+        assert_eq!((up.product.as_str(), up.open), ("HIGH", 10.5));
+        assert!(b.last(2, 9.0, at(10, 0, 4), "LOW", since, Some(1)).update.is_none());
+    }
+
+    /// A stream that opens mid-minute, or closes and reopens within one,
+    /// leaves that minute unstored; minutes it streamed whole are stored.
+    #[test]
+    fn stream_opened_mid_minute_is_not_stored() {
+        let mut b = Builder::default();
+        let since = at(9, 0, 0);
+        let signal = |b: &mut Builder, open, ts| b.stream(&TradeStream { instrument_id: 1, source_code: "IBKR_TWS", open, ts }, since, Some(0));
+        signal(&mut b, true, at(10, 0, 20));
+        b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), since, Some(0));
+        assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 1, 5)), since, Some(0)).store, None);
+        assert!(b.trade(&trade(1, 10.0, 1.0, at(10, 2, 0)), since, Some(0)).store.is_some(), "10:01 streamed whole");
+        signal(&mut b, false, at(10, 2, 30));
+        signal(&mut b, true, at(10, 2, 40));
+        b.trade(&trade(1, 10.0, 1.0, at(10, 2, 50)), since, Some(0));
+        assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 3, 1)), since, Some(0)).store, None, "10:02 had a gap");
+        // an open stream with no prints yet still shuts a lower source out
+        assert_eq!(b.trade(&print(1, "LOW", 1.0, 1.0, at(10, 9, 0)), since, Some(1)), Step::default());
+    }
+
+    /// Unwatched and watched again within the minute: the hub tapped nothing
+    /// in between, so the minute is not whole.
+    #[test]
+    fn rewatch_within_minute_is_not_stored() {
+        let mut b = Builder::default();
+        b.trade(&trade(1, 10.0, 1.0, at(10, 0, 10)), at(9, 0, 0), Some(0));
+        b.trade(&trade(1, 11.0, 1.0, at(10, 0, 50)), at(10, 0, 30), Some(0));
+        assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 1, 1)), at(10, 0, 30), Some(0)).store, None);
+        assert!(b.trade(&trade(1, 10.0, 1.0, at(10, 2, 0)), at(10, 0, 30), Some(0)).store.is_some());
     }
 
     // ---- against the database ----
@@ -461,6 +622,13 @@ mod tests {
         .unwrap()
     }
 
+    /// IBKR_TWS first for XNAS, then LOWER; nothing else.
+    fn policy() -> crate::mark_router::PolicyHandle {
+        let p = crate::mark_router::PolicyHandle::new();
+        p.set(crate::venue_sources::VenuePolicy::from_rows(&[("XNAS", "IBKR_TWS", 0, true), ("XNAS", "LOWER", 1, true), ("XNAS", "OFF", 2, false)]));
+        p
+    }
+
     /// The minute after now: watched whole once watching starts now.
     fn next_minute() -> DateTime<Utc> {
         bucket_start(BarSize::M1, Utc::now()) + chrono::Duration::minutes(1)
@@ -488,7 +656,7 @@ mod tests {
         let pool = isolated_pool().await;
         let id = instrument(&pool).await;
         let hub = LiveHub::new();
-        let bars = LiveBars::new(hub.clone(), Some(pool.clone()));
+        let bars = LiveBars::new(hub.clone(), Some(pool.clone()), policy());
         bars.spawn();
         let mut updates = bars.subscribe(id);
         let _w = hub.watch(id);
@@ -497,6 +665,10 @@ mod tests {
         let s = chrono::Duration::seconds;
         sink.send(MarketEvent::Trade(trade(id, 10.0, 2.0, m + s(10))));
         sink.send(MarketEvent::Trade(trade(id, 12.0, 3.0, m + s(20))));
+        // a lower-ranked, a disabled and an unlisted source change nothing
+        for source in ["LOWER", "OFF", "NOPE"] {
+            sink.send(MarketEvent::Trade(print(id, source, 99.0, 9.0, m + s(30))));
+        }
         sink.send(MarketEvent::Trade(trade(id, 11.0, 1.0, m + s(65))));
         until_stored(&bars, 1).await;
         let got = stored(&pool, id, m).await;
@@ -521,7 +693,7 @@ mod tests {
         let pool = isolated_pool().await;
         let id = instrument(&pool).await;
         let hub = LiveHub::new();
-        let bars = LiveBars::new(hub.clone(), Some(pool.clone()));
+        let bars = LiveBars::new(hub.clone(), Some(pool.clone()), policy());
         bars.spawn();
         let mut updates = bars.subscribe(id);
         let _w = hub.watch(id);
@@ -556,7 +728,7 @@ mod tests {
         let venue = Bar { open_time: m, open: 1.0, high: 2.0, low: 0.5, close: 1.5, volume: Some(100.0), origin: BarOrigin::Venue, product: "DATABENTO".into() };
         crate::bar_store::upsert(&pool, id, BarTier::M1, std::slice::from_ref(&venue)).await.unwrap();
         let hub = LiveHub::new();
-        let bars = LiveBars::new(hub.clone(), Some(pool.clone()));
+        let bars = LiveBars::new(hub.clone(), Some(pool.clone()), policy());
         bars.spawn();
         let _w = hub.watch(id);
         let sink = hub.sink();

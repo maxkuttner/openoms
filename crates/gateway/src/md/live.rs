@@ -150,10 +150,7 @@ impl LiveHub {
     }
 
     fn publish(&self, event: MarketEvent) {
-        let id = match &event {
-            MarketEvent::Trade(t) => t.instrument_id,
-            MarketEvent::Book(b) => b.instrument_id,
-        };
+        let id = event.instrument_id();
         let mut state = self.0.slots.lock().unwrap();
         let slot = state.slots.entry(id).or_default();
         if let MarketEvent::Book(b) = &event {
