@@ -50,33 +50,61 @@ export function barBucket(t: number, size: BarSize): number {
   return s ? Math.floor(t / s) * s : t;
 }
 
-/** End (exclusive) of a daily-or-larger bar that opens at `start`. */
-function dailyEnd(start: number, size: BarSize): number {
+/**
+ * The session date (as 00:00 UTC seconds, like the server's daily bars) that `t` trades in:
+ * the UTC day without a session (24/7 venues); else the venue's local date, moved to the next
+ * day after the open when the session crosses midnight (a CME evening open trades for tomorrow).
+ */
+export function sessionDate(session: Session | null): (t: number) => number {
+  if (!session) return utcDay;
+  const [oh, om] = session.open.split(":").map(Number);
+  const [ch, cm] = session.close.split(":").map(Number);
+  const openMin = oh * 60 + om;
+  const crosses = ch * 60 + cm <= openMin;
+  const local = sessionKey({ ...session, open: "00:00" }); // the local calendar date
+  return (t) => {
+    const day = local(t);
+    if (!crosses) return day;
+    const p = new Intl.DateTimeFormat("en-US", { timeZone: session.tz, hourCycle: "h23", hour: "numeric", minute: "numeric" })
+      .formatToParts(new Date(t * 1000));
+    const n = (k: string) => Number(p.find((x) => x.type === k)?.value ?? 0);
+    return n("hour") * 60 + n("minute") >= openMin ? day + DAY : day;
+  };
+}
+
+/** Open time of the daily-or-larger candle holding session date `day`: 3D from the epoch, 1W from Monday, 1M from the 1st. */
+export function dailyBucket(day: number, size: BarSize): number {
+  const days = Math.floor(day / DAY);
+  if (size === "3D") return Math.floor(days / 3) * 3 * DAY;
+  if (size === "1W") return (days - ((days + 3) % 7)) * DAY; // 1970-01-01 was a Thursday
   if (size === "1M") {
-    const d = new Date(start * 1000);
-    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) / 1000;
+    const d = new Date(day * 1000);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) / 1000;
   }
-  return start + FIXED[size];
+  return days * DAY;
 }
 
 /** The 1m bars folded into the candle being drawn: its open time and the minutes by open time. */
 export type Live = { bucket: number; minutes: Map<number, Candle> };
 
 /**
- * Fold the live 1m bar `bar` into the selected `size`. `base` is the last history candle.
- * Returns the candle to draw and the new fold state, or null when the bar must be ignored:
- * older than history, or (1D and up) not inside the last history candle.
+ * Fold the live 1m bar `bar` into the selected `size`. `base` is the last history candle;
+ * `day` gives a time's session date (see `sessionDate`) for 1D and up.
+ * Returns the candle to draw, the new fold state and whether it `opened` a candle newer than
+ * `base`, or null when the bar must be ignored: older than history, or (1D and up) no history.
  * Volume never double counts what history already holds: it is the larger of the two.
  */
-export function foldLive(base: Candle | undefined, live: Live, bar: Candle, size: BarSize): { candle: Candle; live: Live } | null {
+export function foldLive(
+  base: Candle | undefined, live: Live, bar: Candle, size: BarSize, day: (t: number) => number = utcDay,
+): { candle: Candle; live: Live; opened: boolean } | null {
   let bucket: number;
   if (isDaily(size)) {
-    if (!base || bar.time < base.time || bar.time >= dailyEnd(base.time, size)) return null;
-    bucket = base.time;
+    if (!base) return null;
+    bucket = dailyBucket(day(bar.time), size);
   } else {
     bucket = barBucket(bar.time, size);
-    if (base && bucket < base.time) return null;
   }
+  if (base && bucket < base.time) return null;
   const minutes = new Map(live.bucket === bucket ? live.minutes : []);
   minutes.set(bar.time, bar);
   const ms = [...minutes.values()].sort((a, b) => a.time - b.time);
@@ -94,7 +122,7 @@ export function foldLive(base: Candle | undefined, live: Live, bar: Candle, size
   };
   if (candle.origin === undefined) delete candle.origin;
   if (candle.product === undefined) delete candle.product;
-  return { candle, live: { bucket, minutes } };
+  return { candle, live: { bucket, minutes }, opened: !!base && bucket > base.time };
 }
 
 /** Prepend an older page to the history, oldest first, keeping what is already loaded on overlap. */
@@ -107,11 +135,18 @@ export function mergeOlder(current: Candle[], older: Candle[]): { bars: Candle[]
   return { bars: [...uniq, ...current], added: uniq.length };
 }
 
-/** Refreshed history over what is loaded: older bars already paged in are kept, newer ones replaced. */
+/**
+ * Refreshed history over what is loaded: older bars already paged in are kept, the refreshed
+ * range replaced, and live candles newer than the refresh (the open period) kept after it.
+ */
 export function mergeNewest(current: Candle[], fresh: Candle[]): Candle[] {
   if (fresh.length === 0) return current;
-  return [...current.filter((b) => b.time < fresh[0].time), ...fresh];
+  const last = fresh[fresh.length - 1].time;
+  return [...current.filter((b) => b.time < fresh[0].time), ...fresh, ...current.filter((b) => b.time > last)];
 }
+
+/** Whether a stream frame calls for reloading history: a reconnect after the first open (minutes were missed). */
+export const reloadOnReconnect = (reconnects: number): boolean => reconnects > 1;
 
 type OrderLike = { instrument_id: string; side: string; status: string; limit_price: number | null; leaves_qty: number };
 const DONE = new Set(["filled", "canceled", "rejected", "expired"]);

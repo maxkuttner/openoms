@@ -24,10 +24,12 @@ export type StreamState = {
   /** At most 50, newest first. */
   trades: TradeItem[];
   bar: Candle | null;
+  /** Socket opens so far (the first included): a later one means frames were missed. */
+  opens: number;
 };
 
 export const MAX_TRADES = 50;
-export const emptyStream = (): StreamState => ({ status: null, book: null, trades: [], bar: null });
+export const emptyStream = (): StreamState => ({ status: null, book: null, trades: [], bar: null, opens: 0 });
 
 export function parseFrame(raw: string): MarketFrame | null {
   try {
@@ -57,7 +59,7 @@ export function reduceFrame(s: StreamState, f: MarketFrame): StreamState {
       return { ...s, trades: [...[...f.items].reverse(), ...s.trades].sort((a, b) => b.t - a.t).slice(0, MAX_TRADES) };
     case "reconnect":
       // the server sends a fresh book on open and may replay trades: drop both
-      return { ...s, trades: [], book: null };
+      return { ...s, trades: [], book: null, opens: s.opens + 1 };
     case "bar":
       return { ...s, bar: { time: f.t, open: f.o, high: f.h, low: f.l, close: f.c, volume: f.v ?? 0, origin: f.origin, product: f.product } };
     default:

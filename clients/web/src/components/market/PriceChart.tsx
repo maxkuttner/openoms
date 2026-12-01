@@ -13,7 +13,8 @@ import { useLive } from "../../api/liveUpdates";
 import { positionsRefetchMs } from "../../api/liveUpdatesCore";
 import type { BlotterRow } from "../../api/types";
 import {
-  FAVOURITE_SIZES, MORE_SIZES, foldLive, mergeNewest, mergeOlder, orderLines, positionLines, sessionKey, type BarSize, type Live,
+  FAVOURITE_SIZES, MORE_SIZES, foldLive, mergeNewest, mergeOlder, orderLines, positionLines, reloadOnReconnect, sessionDate, sessionKey,
+  type BarSize, type Live,
 } from "../../chartBars";
 import { ema, sma, vwap } from "../../indicators";
 import type { Candle } from "../../marketData";
@@ -73,6 +74,7 @@ export function PriceChart({ instrumentId, stream, portfolioIds }: { instrumentI
   const key = `${instrumentId}|${size}`;
   const session = stream.status?.session ?? null;
   const sessionFn = useMemo(() => sessionKey(session), [session?.tz, session?.open]); // eslint-disable-line react-hooks/exhaustive-deps
+  const dayFn = useMemo(() => sessionDate(session), [session?.tz, session?.open, session?.close]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const bars = useQuery({
     queryKey: ["/market/bars", instrumentId, size],
@@ -108,6 +110,8 @@ export function PriceChart({ instrumentId, stream, portfolioIds }: { instrumentI
   keyRef.current = key;
   const sessionRef = useRef(sessionFn);
   sessionRef.current = sessionFn;
+  /** The candle open time history was last reloaded for (a new daily candle reloads once). */
+  const reloadedFor = useRef<number | null>(null);
 
   // One chart per listing, size and theme: zoom and scroll survive data refreshes.
   useEffect(() => {
@@ -119,6 +123,7 @@ export function PriceChart({ instrumentId, stream, portfolioIds }: { instrumentI
       liveState.current = NO_LIVE;
       paging.current = { busy: false, done: false };
       byTime.current = new Map();
+      reloadedFor.current = null;
     }
     const buy = cssVar("--buy");
     const sell = cssVar("--sell");
@@ -185,14 +190,25 @@ export function PriceChart({ instrumentId, stream, portfolioIds }: { instrumentI
     h.vwap.setData(lineData(hist.current, vwap(hist.current, sessionFn)));
   }, [h, key, sessionFn]);
 
+  // A reopened socket missed minutes (sleep, network): reload the newest page; older pages stay.
+  const { refetch } = bars;
+  useEffect(() => {
+    if (reloadOnReconnect(stream.opens)) void refetch();
+  }, [stream.opens, refetch]);
+
   // Live: the stream's 1m bar, aggregated into the selected size, updates or appends the last candle.
   useEffect(() => {
     const bar = stream.bar;
     if (!h || h.key !== key || !bar || histKey.current !== key) return;
     const c = hist.current;
-    const r = foldLive(c[c.length - 1], liveState.current, bar, size);
+    const r = foldLive(c[c.length - 1], liveState.current, bar, size, dayFn);
     if (!r) return;
     liveState.current = r.live;
+    // A new day, week or month: the one before has closed, so its final venue bar is reloaded (once).
+    if (r.opened && ["1D", "3D", "1W", "1M"].includes(size) && reloadedFor.current !== r.candle.time) {
+      reloadedFor.current = r.candle.time;
+      void refetch();
+    }
     const k = r.candle;
     if (c.length && c[c.length - 1].time === k.time) c[c.length - 1] = k; else c.push(k);
     byTime.current.set(k.time, k);
@@ -203,7 +219,7 @@ export function PriceChart({ instrumentId, stream, portfolioIds }: { instrumentI
     if (v.ma[i] !== null) h.ma.update({ time: time(k.time), value: v.ma[i]! });
     if (v.ema[i] !== null) h.ema.update({ time: time(k.time), value: v.ema[i]! });
     if (v.vwap[i] !== null) h.vwap.update({ time: time(k.time), value: v.vwap[i]! });
-  }, [h, key, bars.data, stream.bar, size, sessionFn]);
+  }, [h, key, bars.data, stream.bar, size, sessionFn, dayFn, refetch]);
 
   useEffect(() => {
     if (!h) return;
@@ -228,7 +244,8 @@ export function PriceChart({ instrumentId, stream, portfolioIds }: { instrumentI
   }, [h, linesKey]);
 
   const shown = hover ?? hist.current[hist.current.length - 1] ?? null; // the displayed size's candle, not the raw 1m bar
-  const noHistory = bars.data && hist.current.length === 0 && bars.data.bars.length === 0;
+  // Only the server says a listing has no history (no product offers it); an empty answer alone may just be not fetched yet.
+  const noHistory = bars.data?.note && hist.current.length === 0 && bars.data.bars.length === 0 ? bars.data.note : null;
 
   return (
     <div className="flex h-full flex-col rounded-md border bg-card">
@@ -259,7 +276,7 @@ export function PriceChart({ instrumentId, stream, portfolioIds }: { instrumentI
           {shown.origin && <> · {shown.origin}</>}{shown.product && <> · {shown.product}</>}
         </p>
       )}
-      {noHistory && <p className="px-3 py-2 text-xs text-muted-foreground">{bars.data?.note ?? "No bar history from this source"}</p>}
+      {noHistory && <p className="px-3 py-2 text-xs text-muted-foreground">{noHistory}</p>}
       <div ref={box} className="min-h-0 flex-1" aria-label="Price chart" role="img" />
     </div>
   );

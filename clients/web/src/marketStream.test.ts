@@ -56,6 +56,8 @@ test("reconnect_clears_trades_and_book_but_keeps_status", () => {
   s = reduceFrame(s, { type: "book", bids: [[1, 1]], asks: [[2, 1]], top_only: false, delayed: false, ts: 1 });
   s = reduceFrame(s, { type: "reconnect" });
   assert.deepEqual([s.trades, s.book, s.status?.note], [[], null, "n"]);
+  assert.equal(s.opens, 1, "each open is counted, so the chart can reload after a later one");
+  assert.equal(reduceFrame(s, { type: "reconnect" }).opens, 2);
 });
 
 test("ordering_is_enforced_whatever_the_server_sends", () => {
