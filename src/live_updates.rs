@@ -32,7 +32,7 @@ const MARKS_FLUSH_MS: u64 = 1000;
 /// noticed: the client's watchdog reconnects when frames stop. Each tick also
 /// re-checks the socket's credential and reloads its scope (spec §8: a revoked
 /// login loses its stream within this bound even if no change was announced).
-const HEARTBEAT_SECS: u64 = 15;
+pub(crate) const HEARTBEAT_SECS: u64 = 15;
 /// The close-frame reason a socket ends with when its credential stops being valid.
 pub const AUTH_REVOKED_REASON: &str = r#"{"type":"auth_revoked"}"#;
 
@@ -165,6 +165,19 @@ pub enum CredentialCheck {
 }
 
 impl Credential {
+    /// Re-check the credential and mark its session active when due. `false`
+    /// once it is revoked; a DB hiccup keeps it (the next tick tries again).
+    pub(crate) async fn recheck(&self, pool: &sqlx::PgPool, principal_id: Uuid) -> bool {
+        match self.check(pool, principal_id).await {
+            Ok(CredentialCheck::Revoked) => false,
+            Ok(CredentialCheck::Valid(Some(session_id))) => {
+                let _ = crate::sessions::touch_session(pool, session_id).await;
+                true
+            }
+            Ok(CredentialCheck::Valid(None)) | Err(_) => true,
+        }
+    }
+
     async fn check(&self, pool: &sqlx::PgPool, principal_id: Uuid) -> Result<CredentialCheck, sqlx::Error> {
         let valid = |ok: bool| if ok { CredentialCheck::Valid(None) } else { CredentialCheck::Revoked };
         match self {
@@ -236,12 +249,8 @@ impl Viewer {
     /// credential is revoked. A DB hiccup keeps the socket and its last known
     /// scope rather than dropping the trader: the next tick tries again.
     async fn recheck(&mut self) -> bool {
-        match self.credential.check(&self.pool, self.principal_id).await {
-            Ok(CredentialCheck::Revoked) => return false,
-            Ok(CredentialCheck::Valid(Some(session_id))) => {
-                let _ = crate::sessions::touch_session(&self.pool, session_id).await;
-            }
-            Ok(CredentialCheck::Valid(None)) | Err(_) => {}
+        if !self.credential.recheck(&self.pool, self.principal_id).await {
+            return false;
         }
         if let Ok(scope) = StreamScope::load(&self.pool, self.principal_id).await {
             self.scope = scope;
@@ -420,7 +429,7 @@ pub async fn ws_updates(
 ///
 /// Revocations made outside this process (e.g. `oms auth recover-admin`) are
 /// never announced on the bus; the 15 s heartbeat re-check is their bound.
-fn socket_credential(auth: &AuthContext, headers: &HeaderMap, policy: &crate::sessions::CookiePolicy) -> Option<Credential> {
+pub(crate) fn socket_credential(auth: &AuthContext, headers: &HeaderMap, policy: &crate::sessions::CookiePolicy) -> Option<Credential> {
     use crate::auth::AuthMethod;
     match auth.auth_method {
         AuthMethod::Oidc | AuthMethod::Local => {

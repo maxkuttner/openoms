@@ -136,6 +136,8 @@ pub struct AppState {
     /// The live 1m bar of each watched listing, built from the gateway's hub
     /// (spawned at boot, see `main`).
     live_bars: crate::live_bars::LiveBars,
+    /// Market data owners held by open market stream sockets (`view:`/`watch:`).
+    market_owners: crate::market_stream::Owners,
     /// The strategy registry as last loaded; admin writes reload it.
     strategies: crate::strategies::RegistrySnapshot,
     /// Strategies' FIX sessions (the acceptor, when configured).
@@ -155,6 +157,7 @@ impl AppState {
     ) -> Self {
         let venue_policy = crate::mark_router::PolicyHandle::new();
         let live_bars = crate::live_bars::LiveBars::new(market_data.live(), Some(pool.clone()), venue_policy.clone());
+        let market_owners = crate::market_stream::Owners::new(market_data.handle(), crate::market_stream::VIEW_GRACE);
         Self {
             pool,
             require_mfa: false,
@@ -175,6 +178,7 @@ impl AppState {
             event_bus,
             engine,
             live_bars,
+            market_owners,
             market_data,
             strategies: crate::strategies::RegistrySnapshot::default(),
             fix_sessions: crate::strategies::session::FixSessions::default(),
@@ -247,6 +251,11 @@ impl AppState {
     /// Live 1m bars of watched listings.
     pub fn live_bars(&self) -> &crate::live_bars::LiveBars {
         &self.live_bars
+    }
+
+    /// Owners held by market stream sockets.
+    pub fn market_owners(&self) -> &crate::market_stream::Owners {
+        &self.market_owners
     }
 
     pub fn strategies(&self) -> &crate::strategies::RegistrySnapshot {

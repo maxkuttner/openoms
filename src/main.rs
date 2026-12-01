@@ -84,6 +84,7 @@ mod closes;
 mod bar_store;
 mod bars;
 mod live_bars;
+mod market_stream;
 mod pricing;
 
 mod market_data;
@@ -136,6 +137,7 @@ mod first_run_tests;
         instruments_api::list_instruments_for_trader,
         instruments_api::list_option_expiries,
         bars::get_bars,
+        market_stream::ws_market_stream,
         instruments_api::get_option_chain,
         admin::create_trading_token,
         admin::list_trading_tokens,
@@ -968,6 +970,7 @@ fn build_app(
         .route("/watchlist/:instrument_id", delete(handlers::remove_watchlist_item))
         .route("/marks", get(handlers::get_marks))
         .route("/market/bars", get(bars::get_bars))
+        .route("/market/stream", get(market_stream::ws_market_stream))
         .route("/updates", get(live_updates::ws_updates))
         .route("/portfolios/:id/positions", get(handlers::get_portfolio_positions))
         .route("/portfolios/:id/totals", get(handlers::get_portfolio_totals))

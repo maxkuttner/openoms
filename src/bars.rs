@@ -228,7 +228,7 @@ async fn usable_products(state: &AppState, venue: &str, tier: BarTier) -> Result
     Ok(out)
 }
 
-async fn instrument(pool: &PgPool, id: i64) -> Result<Option<InstrumentRef>, sqlx::Error> {
+pub(crate) async fn instrument(pool: &PgPool, id: i64) -> Result<Option<InstrumentRef>, sqlx::Error> {
     let row = sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, Option<String>)>(
         "SELECT id, symbol, instrument_class, asset_class, venue FROM instrument WHERE id = $1",
     )
