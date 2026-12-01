@@ -11,7 +11,9 @@ export type MarketFrame =
   | { type: "book"; bids: [number, number][]; asks: [number, number][]; top_only: boolean; delayed: boolean; ts: number }
   | { type: "trades"; items: TradeItem[] }
   | { type: "bar"; t: number; o: number; h: number; l: number; c: number; v: number | null; origin: string; product: string }
-  | { type: "heartbeat" };
+  | { type: "heartbeat" }
+  /** Client-made: the socket (re)opened, so what was held may be stale. */
+  | { type: "reconnect" };
 
 export type LiveBook = Book & { topOnly: boolean; delayed: boolean; ts: number };
 export type StreamState = {
@@ -39,16 +41,21 @@ export function reduceFrame(s: StreamState, f: MarketFrame): StreamState {
     case "status":
       return { ...s, status: { products: f.products, note: f.note ?? null } };
     case "book":
+      // the server sends best first; sort anyway so the ladder never depends on it
       return {
         ...s,
         book: {
-          bids: f.bids.map(([price, size]) => ({ price, size })),
-          asks: f.asks.map(([price, size]) => ({ price, size })),
+          bids: f.bids.map(([price, size]) => ({ price, size })).sort((a, b) => b.price - a.price),
+          asks: f.asks.map(([price, size]) => ({ price, size })).sort((a, b) => a.price - b.price),
           topOnly: f.top_only, delayed: f.delayed, ts: f.ts,
         },
       };
     case "trades":
-      return { ...s, trades: [...[...f.items].reverse(), ...s.trades].slice(0, MAX_TRADES) };
+      // a frame is oldest first; stable sort keeps later arrivals first among equal times
+      return { ...s, trades: [...[...f.items].reverse(), ...s.trades].sort((a, b) => b.t - a.t).slice(0, MAX_TRADES) };
+    case "reconnect":
+      // the server sends a fresh book on open and may replay trades: drop both
+      return { ...s, trades: [], book: null };
     case "bar":
       return { ...s, bar: { time: f.t, open: f.o, high: f.h, low: f.l, close: f.c, volume: f.v ?? 0 } };
     default:
@@ -76,7 +83,7 @@ export function openMarketStream(instrumentId: number, onFrame: (f: MarketFrame)
   const connect = () => {
     const s = new WebSocket(marketStreamUrl(window.location, apiBase, instrumentId));
     socket = s;
-    s.onopen = () => { attempt = 0; arm(s); };
+    s.onopen = () => { attempt = 0; arm(s); onFrame({ type: "reconnect" }); };
     s.onmessage = (e) => {
       arm(s);
       const f = typeof e.data === "string" ? parseFrame(e.data) : null;

@@ -15,7 +15,7 @@ import { PriceChart } from "../../components/market/PriceChart";
 import { Notice } from "../../components/common";
 import { TradesTape } from "../../components/market/TradesTape";
 import { useMarketStream } from "../../components/market/useMarketStream";
-import { StatusNote } from "../../components/market/OrderBook";
+import { StatusNote, useBookView } from "../../components/market/OrderBook";
 import { PositionsPage } from "./Positions";
 import type { Side, StrategyLeg } from "../../components/trading/types";
 
@@ -59,6 +59,7 @@ export function TradePage({ me }: { me: Me }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const instrumentId = selectedInstrument ? Number(selectedInstrument.id) : null;
   const stream = useMarketStream(instrumentId);
+  const bookView = useBookView(instrumentId, stream.book);
 
   function onOrdersSubmitted(latestOrderId: string) {
     setFollowOrderId(latestOrderId);
@@ -100,7 +101,7 @@ export function TradePage({ me }: { me: Me }) {
               <StatusNote note={stream.status?.note} />
               <Tabs defaultValue="book">
                 <TabsList><TabsTrigger value="book">Order Book</TabsTrigger><TabsTrigger value="trades">Trades</TabsTrigger></TabsList>
-                <TabsContent value="book" className="pt-2"><OrderBook stream={stream} /></TabsContent>
+                <TabsContent value="book" className="pt-2"><OrderBook stream={stream} view={bookView} /></TabsContent>
                 <TabsContent value="trades" className="pt-2"><TradesTape trades={stream.trades} /></TabsContent>
               </Tabs>
             </div>

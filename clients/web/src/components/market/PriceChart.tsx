@@ -67,11 +67,13 @@ export function PriceChart({ instrumentId, stream }: { instrumentId: number; str
       const last = candles[candles.length - 1];
       live.current = () => {
         const b = streamBar.current;
-        if (!b || !last) return;
-        // the live bar is a 1m candle: it replaces the 1m series' bar, and moves the
-        // close of whichever larger candle is open
-        if (tf === "1m") price.update({ time: time(b.time), open: b.open, high: b.high, low: b.low, close: b.close });
-        else price.update({ time: time(last.time), open: last.open, high: Math.max(last.high, b.close), low: Math.min(last.low, b.close), close: b.close });
+        if (!b) return;
+        // the live bar is a 1m candle: it replaces the 1m series' bar (shown even with no history),
+        // and moves the close of whichever larger candle is open. Lightweight Charts throws on
+        // an update older than the last point, so such a bar is ignored.
+        if (tf === "1m") {
+          if (!last || b.time >= last.time) price.update({ time: time(b.time), open: b.open, high: b.high, low: b.low, close: b.close });
+        } else if (last) price.update({ time: time(last.time), open: last.open, high: Math.max(last.high, b.close), low: Math.min(last.low, b.close), close: b.close });
       };
     } else {
       // Depth: cumulative size against price, bids left of mid, asks right. The x axis is a

@@ -49,3 +49,20 @@ test("header quote: stream beats marks, change vs prev close", () => {
   assert.equal(headerQuote(null, emptyStream()).last, null);
   assert.equal(headerQuote({ ...marks, prev_close: null }, emptyStream()).changePct, null);
 });
+
+test("reconnect_clears_trades_and_book_but_keeps_status", () => {
+  let s = reduceFrame(emptyStream(), { type: "status", products: [], note: "n" });
+  s = reduceFrame(s, { type: "trades", items: [trade(1)] });
+  s = reduceFrame(s, { type: "book", bids: [[1, 1]], asks: [[2, 1]], top_only: false, delayed: false, ts: 1 });
+  s = reduceFrame(s, { type: "reconnect" });
+  assert.deepEqual([s.trades, s.book, s.status?.note], [[], null, "n"]);
+});
+
+test("ordering_is_enforced_whatever_the_server_sends", () => {
+  let s = reduceFrame(emptyStream(), { type: "book", bids: [[1, 1], [3, 1], [2, 1]], asks: [[6, 1], [4, 1], [5, 1]], top_only: false, delayed: false, ts: 1 });
+  assert.deepEqual(s.book!.bids.map((l) => l.price), [3, 2, 1]);
+  assert.deepEqual(s.book!.asks.map((l) => l.price), [4, 5, 6]);
+  s = reduceFrame(s, { type: "trades", items: [{ p: 1, s: 1, side: null, t: 10 }, { p: 2, s: 1, side: null, t: 30 }] });
+  s = reduceFrame(s, { type: "trades", items: [{ p: 3, s: 1, side: null, t: 20 }] });
+  assert.deepEqual(s.trades.map((t) => t.t), [30, 20, 10]);
+});

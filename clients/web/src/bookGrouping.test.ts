@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { groupBook, groupSteps } from "./bookGrouping.ts";
+import { decimals, groupBook, groupSteps, latchTick } from "./bookGrouping.ts";
 
 const book = {
   bids: [{ price: 100.7, size: 1 }, { price: 100.2, size: 2 }, { price: 99.9, size: 3 }],
@@ -37,4 +37,18 @@ test("empty side gives null spread", () => {
 test("steps_are_tick_multiples", () => {
   assert.deepEqual(groupSteps(0.01), [0.01, 0.02, 0.05, 0.1, 0.5, 1]);
   assert.deepEqual(groupSteps(1), [1, 2, 5, 10, 50, 100]);
+});
+
+test("tick_latch_keeps_the_finest_tick_and_never_coarsens", () => {
+  assert.equal(latchTick(null, 0.01), 0.01);
+  assert.equal(latchTick(0.01, 0.1), 0.01);
+  assert.equal(latchTick(0.1, 0.001), 0.001);
+});
+
+test("decimals handle 1e-8 and grouping stays exact on large price/step ratios", () => {
+  assert.equal(decimals(1e-8), 8);
+  assert.equal(decimals(0.05), 2);
+  const g = groupBook({ bids: [{ price: 67890.12345678, size: 1 }], asks: [{ price: 67890.12345679, size: 1 }] }, 1e-8, "base");
+  assert.equal(g.bids[0].price, 67890.12345678);
+  assert.equal(g.asks[0].price, 67890.12345679);
 });

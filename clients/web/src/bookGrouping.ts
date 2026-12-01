@@ -5,9 +5,11 @@ export type GroupedLevel = { price: number; size: number; total: number };
 export type GroupedBook = { bids: GroupedLevel[]; asks: GroupedLevel[]; spread: number | null; spreadPct: number | null };
 
 const EPS = 1e-9;
+/** Float slack for price/step, relative to its magnitude. */
+const slack = (x: number) => Math.max(EPS, 1e-15 * Math.abs(x));
 
 /** Decimal places of `step` (0.05 -> 2), so grouped prices print without float noise. */
-function decimals(step: number): number {
+export function decimals(step: number): number {
   let d = 0;
   while (d < 10 && Math.abs(Math.round(step * 10 ** d) - step * 10 ** d) > EPS) d++;
   return d;
@@ -17,6 +19,11 @@ function decimals(step: number): number {
 export function groupSteps(tick: number): number[] {
   const d = decimals(tick) + 2;
   return [1, 2, 5, 10, 50, 100].map((m) => Number((m * tick).toFixed(d)));
+}
+
+/** Per-listing latch for the inferred tick: the finest seen, never coarser (levels come and go). */
+export function latchTick(prev: number | null, inferred: number): number {
+  return prev === null ? inferred : Math.min(prev, inferred);
 }
 
 /** A step derived from the finest price precision in the book, when the instrument has no tick size. */
@@ -44,8 +51,8 @@ function group(levels: Book["bids"], step: number, round: (x: number) => number,
 /** Bids floor to `step`, asks ceil; sizes summed per bucket, totals from the best level outward.
  *  `quote` sizes are in quote currency (size x price). Spread comes from the ungrouped best levels. */
 export function groupBook(book: Book, step: number, side: "base" | "quote"): GroupedBook {
-  const bids = group(book.bids, step, (x) => Math.floor(x + EPS), side);
-  const asks = group(book.asks, step, (x) => Math.ceil(x - EPS), side);
+  const bids = group(book.bids, step, (x) => Math.floor(x + slack(x)), side);
+  const asks = group(book.asks, step, (x) => Math.ceil(x - slack(x)), side);
   const bb = book.bids[0]?.price;
   const ba = book.asks[0]?.price;
   if (bb === undefined || ba === undefined) return { bids, asks, spread: null, spreadPct: null };
