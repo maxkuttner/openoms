@@ -307,7 +307,8 @@ type Lines = SelectAll<BoxStream<'static, (i64, Option<TwsTick>)>>;
 /// venues IBKR relays. One line per listing, at most [`IBKR_MAX_LINES`].
 pub struct IbkrQuotes {
     client: ClientFn,
-    /// Which connection the observed entitlements are of, asked at report time.
+    /// Which connection the observed entitlements are of, asked with the
+    /// client at session start.
     connection: ConnectionFn,
     listings: Arc<Listings>,
     lines: Arc<LineBook>,
@@ -318,10 +319,18 @@ pub struct IbkrQuotes {
     farms: Mutex<Farms>,
     /// Each held listing's venue (MIC), as last seen by [`FeedSymbology::feed_symbol_of`].
     venues: Mutex<HashMap<i64, String>>,
-    /// What each line last said of its venue's entitlement. Kept across
-    /// quote sessions, so a restart does not judge a venue on the first of
-    /// its lines to tick (a delayed one before the realtime one).
-    states: Mutex<HashMap<i64, LineState>>,
+    /// What each line last said of its venue's entitlement, and on which
+    /// connection. Kept across quote sessions on that connection, so a
+    /// restart does not judge a venue on the first of its lines to tick (a
+    /// delayed one before the realtime one); another connection starts afresh.
+    states: Mutex<LineStates>,
+}
+
+/// The lines' states, and which connection they were seen on.
+#[derive(Default)]
+struct LineStates {
+    connection: Option<String>,
+    lines: HashMap<i64, LineState>,
 }
 
 /// The broken farms, and which connection (client) reported them.
@@ -341,24 +350,24 @@ impl IbkrQuotes {
         Self::new(process_client(), Arc::new(any_live_connection), listings(), lines())
     }
 
-    /// Line `id` now says `state`: report its venue's level, judged on the
-    /// session's lines (`current`), as an observation of the connection.
-    /// The registry keeps only changes.
-    fn observe(&self, id: i64, state: LineState, current: impl Fn(i64) -> bool) {
+    /// Line `id` now says `state` on `connection` (the session's): report
+    /// its venue's level, judged on the session's lines (`current`). The
+    /// registry keeps only changes.
+    fn observe(&self, connection: &str, id: i64, state: LineState, current: impl Fn(i64) -> bool) {
         let lines: Vec<(String, LineState)> = {
             let mut states = self.states.lock().unwrap();
-            states.insert(id, state);
+            states.lines.insert(id, state);
             let venues = self.venues.lock().unwrap();
             let Some(venue) = venues.get(&id) else { return };
             states
+                .lines
                 .iter()
                 .filter(|(i, _)| current(**i) && venues.get(*i) == Some(venue))
                 .map(|(_, s)| (venue.clone(), *s))
                 .collect()
         };
-        let Some(connection) = (self.connection)() else { return };
         for (venue, level, reason) in venue_levels(&lines) {
-            let o = Observation { connection: connection.clone(), product: SOURCE_CODE, venue, level, reason, at: chrono::Utc::now() };
+            let o = Observation { connection: connection.to_string(), product: SOURCE_CODE, venue, level, reason, at: chrono::Utc::now() };
             let (venue, level) = (o.venue.clone(), o.level);
             if observations().report(o) {
                 info!(%connection, %venue, level = level.as_str(), "IBKR quotes: market data entitlement observed");
@@ -448,6 +457,10 @@ impl LiveQuoteFeed for IbkrQuotes {
         health: &dyn FeedHealth,
     ) -> Result<(), ProviderError> {
         let client = (self.client)().ok_or_else(|| ProviderError::Request("no IBKR gateway connected".into()))?;
+        // The connection this session's lines are of, fixed with the client:
+        // another connection coming up mid-session is not this one. Unknown →
+        // the session reports no observations.
+        let connection = (self.connection)();
         let mut events = client.events();
         // Another connection than the one that reported the broken farms: it
         // announces its own farms afresh.
@@ -459,9 +472,17 @@ impl LiveQuoteFeed for IbkrQuotes {
             }
         }
         self.lines.clear();
-        // Lines of listings no longer held say nothing any more.
+        // Lines of listings no longer held, or seen on another connection,
+        // say nothing any more.
         let held: BTreeSet<i64> = symbols.values().copied().collect();
-        self.states.lock().unwrap().retain(|id, _| held.contains(id));
+        {
+            let mut states = self.states.lock().unwrap();
+            if states.connection != connection {
+                *states = LineStates { connection: connection.clone(), lines: HashMap::new() };
+            }
+            states.lines.retain(|id, _| held.contains(id));
+        }
+        self.venues.lock().unwrap().retain(|id, _| held.contains(id));
         let mut open = BTreeSet::new();
         let mut streams: Lines = SelectAll::new();
         self.open(client.as_ref(), symbols, &mut open, &mut streams).await?;
@@ -521,9 +542,11 @@ impl LiveQuoteFeed for IbkrQuotes {
                         state.remove(&id);
                         refused.insert(id);
                         self.lines.refuse(id, refusal_reason(code, &message));
-                        let now = LineState::Refused { code };
-                        if said.insert(id, now) != Some(now) {
-                            self.observe(id, now, |i| open.contains(&i) || refused.contains(&i));
+                        if let Some(conn) = &connection {
+                            let now = LineState::Refused { code };
+                            if said.insert(id, now) != Some(now) {
+                                self.observe(conn, id, now, |i| open.contains(&i) || refused.contains(&i));
+                            }
                         }
                     }
                     Some(TwsTick::Ended { code: None, message }) => {
@@ -537,9 +560,11 @@ impl LiveQuoteFeed for IbkrQuotes {
                         if !line.apply(tick) {
                             continue;
                         }
-                        let now = LineState::Live { delayed: line.delayed };
-                        if said.insert(id, now) != Some(now) {
-                            self.observe(id, now, |i| open.contains(&i) || refused.contains(&i));
+                        if let Some(conn) = &connection {
+                            let now = LineState::Live { delayed: line.delayed };
+                            if said.insert(id, now) != Some(now) {
+                                self.observe(conn, id, now, |i| open.contains(&i) || refused.contains(&i));
+                            }
                         }
                         let Some(quote) = line.quote(id) else { continue };
                         health.on_event();
@@ -737,18 +762,93 @@ mod tests {
 
     /// [`rig`] on the IBKR connection `connection`.
     fn rig_on(listings: Vec<(i64, IbkrListing)>, connection: Option<&str>) -> (Arc<FakeTws>, Arc<IbkrQuotes>, Arc<Listings>) {
+        let connection = connection.map(str::to_string);
+        rig_with(listings, Arc::new(move || connection.clone()))
+    }
+
+    /// [`rig`] on whichever connection `connection` names when asked.
+    fn rig_with(listings: Vec<(i64, IbkrListing)>, connection: ConnectionFn) -> (Arc<FakeTws>, Arc<IbkrQuotes>, Arc<Listings>) {
         let fake = Arc::new(FakeTws::new());
         let dir = Arc::new(Listings::default());
         dir.replace(listings.into_iter().collect());
         let client = fake.clone();
-        let connection = connection.map(str::to_string);
         let feed = Arc::new(IbkrQuotes::new(
             Arc::new(move || Some(client.clone() as Arc<dyn TwsClient>)),
-            Arc::new(move || connection.clone()),
+            connection,
             dir.clone(),
             Arc::new(LineBook::default()),
         ));
         (fake, feed, dir)
+    }
+
+    /// A connection fn the test switches.
+    fn switchable(code: &str) -> (Arc<Mutex<Option<String>>>, ConnectionFn) {
+        let now = Arc::new(Mutex::new(Some(code.to_string())));
+        let read = now.clone();
+        (now, Arc::new(move || read.lock().unwrap().clone()))
+    }
+
+    /// LIVE coming up while a session runs on PAPER's client does not make
+    /// PAPER's lines LIVE's observations.
+    #[tokio::test]
+    async fn observations_stay_with_the_sessions_connection() {
+        const PAPER: &str = "IBKR_TWS-TEST-stay-PAPER";
+        const LIVE: &str = "IBKR_TWS-TEST-stay-LIVE";
+        let (now, conn) = switchable(PAPER);
+        let (fake, feed, _) = rig_with(vec![(1, stk(AAPL))], conn);
+        let mut quotes = run_on_gateway(feed, vec![inst(1, "AAPL", "SPOT", "XNAS")]);
+        lines_open(&fake, 1).await;
+        fake.tick(AAPL, TwsTick::Value { field: TickField::Last, value: 100.0, delayed: true });
+        while next(&mut quotes).await.last != Some(100.0) {}
+        *now.lock().unwrap() = Some(LIVE.into());
+        fake.tick(AAPL, TwsTick::DataType { delayed: false });
+        fake.tick(AAPL, val(TickField::Last, 101.0));
+        while next(&mut quotes).await.last != Some(101.0) {}
+        assert_eq!(observed(PAPER), vec![Level::Delayed, Level::Realtime]);
+        assert_eq!(observed(LIVE), Vec::<Level>::new());
+    }
+
+    /// A session on another connection judges a venue on its own lines only,
+    /// not on what the previous connection's lines said.
+    #[tokio::test]
+    async fn a_new_connection_starts_from_no_line_states() {
+        const PAPER: &str = "IBKR_TWS-TEST-reset-PAPER";
+        const LIVE: &str = "IBKR_TWS-TEST-reset-LIVE";
+        const MSFT: i64 = 272093;
+        let (now, conn) = switchable(PAPER);
+        let (fake, feed, _) = rig_with(vec![(1, stk(AAPL)), (2, stk(MSFT))], conn);
+        let mut quotes = run_on_gateway(feed, vec![inst(1, "AAPL", "SPOT", "XNAS"), inst(2, "MSFT", "SPOT", "XNAS")]);
+        lines_open(&fake, 2).await;
+        fake.tick(MSFT, val(TickField::Last, 400.0));
+        while next(&mut quotes).await.last != Some(400.0) {}
+        assert_eq!(observed(PAPER), vec![Level::Realtime]);
+        // LIVE takes over: a new session on its client.
+        *now.lock().unwrap() = Some(LIVE.into());
+        let _ = fake.events_tx.send(TwsEvent::Disconnected);
+        until("resubscribed", || opened(&fake, AAPL) == 2 && opened(&fake, MSFT) == 2).await;
+        fake.tick(AAPL, TwsTick::Value { field: TickField::Last, value: 190.0, delayed: true });
+        while next(&mut quotes).await.last != Some(190.0) {}
+        assert_eq!(observed(LIVE), vec![Level::Delayed], "PAPER's realtime MSFT line says nothing of LIVE");
+    }
+
+    /// No connection known at session start: nothing reported, and the
+    /// line's state is not taken as reported either.
+    #[tokio::test]
+    async fn a_change_without_a_connection_is_reported_by_the_next_session() {
+        const CONN: &str = "IBKR_TWS-TEST-late-connection";
+        let now = Arc::new(Mutex::new(None::<String>));
+        let read = now.clone();
+        let (fake, feed, _) = rig_with(vec![(1, stk(AAPL))], Arc::new(move || read.lock().unwrap().clone()));
+        let mut quotes = run_on_gateway(feed, vec![inst(1, "AAPL", "SPOT", "XNAS")]);
+        lines_open(&fake, 1).await;
+        fake.tick(AAPL, TwsTick::Value { field: TickField::Last, value: 100.0, delayed: true });
+        while next(&mut quotes).await.last != Some(100.0) {}
+        *now.lock().unwrap() = Some(CONN.into());
+        let _ = fake.events_tx.send(TwsEvent::Disconnected);
+        until("resubscribed", || opened(&fake, AAPL) == 2).await;
+        fake.tick(AAPL, TwsTick::Value { field: TickField::Last, value: 101.0, delayed: true });
+        while next(&mut quotes).await.last != Some(101.0) {}
+        assert_eq!(observed(CONN), vec![Level::Delayed]);
     }
 
     #[test]
