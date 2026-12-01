@@ -288,9 +288,10 @@ pub(crate) struct StatusInputs<'a> {
 ///
 /// Some (not all) held listings without a line add a note to `live`/`delayed`.
 pub(crate) fn status_of(i: &StatusInputs, p: Option<&Product>) -> (SourceStatus, Option<String>) {
+    let why = |reason: &String| (!reason.is_empty()).then(|| reason.clone());
     match &i.entitlement {
-        Some((Level::OtherMarket, reason)) => return (SourceStatus::DifferentMarket, Some(reason.clone())),
-        Some((Level::None, reason)) => return (SourceStatus::NotSubscribed, Some(reason.clone())),
+        Some((Level::OtherMarket, reason)) => return (SourceStatus::DifferentMarket, why(reason)),
+        Some((Level::None, reason)) => return (SourceStatus::NotSubscribed, why(reason)),
         _ => {}
     }
     if i.kind == Some(ProductKind::DifferentMarket) {
@@ -562,9 +563,9 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                     let refusals: Vec<String> = covered.iter().filter_map(|l| refusal(p.code, l.id)).collect();
                     let stream = stream_of(&health, p.code);
                     let evidence = entitlements.get(&(p.code.to_string(), venue.to_string()));
-                    let level = evidence.map(|e| e.level);
+                    let kind = displayed_kind(p.kind, evidence.map(|e| e.level));
                     let inputs = StatusInputs {
-                        kind: Some(displayed_kind(p.kind, level)),
+                        kind: Some(kind),
                         quotes: p.quotes,
                         public: is_public(p.code),
                         stream: stream.map(|s| (s.state, s.last_error.as_deref())),
@@ -575,7 +576,8 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                     };
                     let (status, note) = status_of(&inputs, Some(p));
                     // A different market never prices the venue, whatever it lists.
-                    let covers = if p.kind == ProductKind::DifferentMarket { 0 } else { covers.max(0) as u32 };
+                    // Display: by the kind shown (Alpaca with SIP is a relay).
+                    let covers = if kind == ProductKind::DifferentMarket { 0 } else { covers.max(0) as u32 };
                     let note = covers_note(status, covers, note);
                     let rank = policy.rank(venue, p.code).map(|_| {
                         next_rank += 1;
@@ -585,7 +587,7 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                         code: p.code.into(),
                         provider: p.provider.into(),
                         label: p.label.into(),
-                        kind: displayed_kind(p.kind, level).into(),
+                        kind: kind.into(),
                         status,
                         covers,
                         rank,
@@ -790,6 +792,7 @@ pub async fn check_instrument(
     let policy = state.venue_policy().current();
     let health = state.stream_health().snapshot();
     let mark = state.marks().get_any(listing.id);
+    let entitlements = crate::data_plans::entitlements(pool).await.map_err(map_db_error)?;
     let facts = listing.facts();
     let candidates: Vec<Candidate> = venue_products(&policy, &listing.venue)
         .into_iter()
@@ -797,15 +800,17 @@ pub async fn check_instrument(
             let covers_listing = product_covers(&p, &facts);
             let refusals: Vec<String> = refusal(p.code, listing.id).into_iter().collect();
             let stream = stream_of(&health, p.code);
+            // Status as the board shows it; `different_market` (ranking) stays static.
+            let evidence = entitlements.get(&(p.code.to_string(), listing.venue.clone()));
             let inputs = StatusInputs {
-                kind: Some(p.kind),
+                kind: Some(displayed_kind(p.kind, evidence.map(|e| e.level))),
                 quotes: p.quotes,
                 public: is_public(p.code),
                 stream: stream.map(|s| (s.state, s.last_error.as_deref())),
                 held_covered: usize::from(covers_listing),
                 refusals,
                 latest_delayed: mark.as_ref().is_some_and(|m| m.source == p.code && m.delayed),
-                entitlement: None,
+                entitlement: evidence.map(|e| (e.level, e.reason.clone())),
             };
             let (status, note) = status_of(&inputs, Some(&p));
             let not_covered = if p.code == IBKR_TWS {
@@ -957,6 +962,10 @@ mod tests {
     fn entitlement_none_is_not_subscribed() {
         let i = StatusInputs { entitlement: Some((Level::None, "no plan".into())), ..inputs() };
         assert_eq!(status_of(&i, None), (SourceStatus::NotSubscribed, Some("no plan".into())));
+        let silent = StatusInputs { entitlement: Some((Level::None, String::new())), ..inputs() };
+        assert_eq!(status_of(&silent, None), (SourceStatus::NotSubscribed, None), "an empty reason is no note");
+        let silent = StatusInputs { entitlement: Some((Level::OtherMarket, String::new())), ..inputs() };
+        assert_eq!(status_of(&silent, None), (SourceStatus::DifferentMarket, None));
     }
 
     #[test]
@@ -1034,6 +1043,7 @@ mod tests {
         let Json(rows) = list_venue_sources(State(st.clone())).await.unwrap();
         let a = product(row(&rows, "XNAS"), "ALPACA");
         assert_eq!(a.kind, SourceKind::BrokerRelay);
+        assert_eq!(a.covers, 3, "as a relay it covers the venue's listings");
         assert_eq!(a.status, SourceStatus::NotSetUp);
         assert!(a.note.as_deref().unwrap().contains("Listed only"), "{:?}", a.note);
         assert_eq!((a.rank, a.enabled), (b.rank, b.enabled), "ranking is unchanged");
@@ -1342,6 +1352,23 @@ mod tests {
         assert_eq!(dup.listing.venue, "XNYS");
 
         assert_eq!(check("NOPE", None).await.unwrap_err().status(), StatusCode::NOT_FOUND);
+
+        // Entitlements count, as on the board: IBKR seen not subscribed on XNAS.
+        sqlx::query("INSERT INTO broker_connection (code, broker_code, environment, status) VALUES ('IBKR_TWS-PAPER', 'IBKR_TWS', 'PAPER', 'ACTIVE')")
+            .execute(&pool).await.unwrap();
+        let o = gateway::md::plans::Observation {
+            connection: "IBKR_TWS-PAPER".into(),
+            product: IBKR_TWS,
+            venue: "XNAS".into(),
+            level: Level::None,
+            reason: "no market data subscription".into(),
+            at: chrono::Utc::now(),
+        };
+        crate::data_plans::record_observed(&pool, &o).await.unwrap();
+        let Json(aapl) = check("AAPL", None).await.unwrap();
+        assert!(aapl.winner.is_none(), "{:?}", aapl.winner);
+        let ibkr = aapl.skipped.iter().find(|s| s.code == IBKR_TWS).unwrap();
+        assert_eq!(ibkr.reason, "not subscribed: no market data subscription");
     }
 
     #[tokio::test]
