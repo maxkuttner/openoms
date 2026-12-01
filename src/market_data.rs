@@ -1,14 +1,16 @@
-//! What is held, told to the market data gateway.
+//! What is held and what has open orders, told to the market data gateway.
 //!
-//! The core's half of market data: it reads the held set from the database and
-//! keeps the gateway's subscriptions in step with it — at start, on each position
-//! change on the bus's order lane, and at least every minute. Each pass also
+//! The core's half of market data: it reads the held set and the listings of
+//! open (non-terminal) orders from the database and keeps the gateway's
+//! subscriptions in step with them (owners `held` at [`Priority::Held`] and
+//! `orders` at [`Priority::Orders`]) — at start, on each order-lane event,
+//! and at least every minute. Each pass also
 //! seeds the source rows of venues listed since boot. Which feed covers
 //! what, and the sessions themselves, are the gateway's (`gateway::md`).
 
 use std::collections::{BTreeSet, HashMap};
 
-use dataprovider::InstrumentRef;
+use dataprovider::{InstrumentRef, Priority};
 use gateway::connectors::ibkr_tws::feed::IbkrListing;
 use gateway::md::closes::CloseSources;
 use gateway::md::MdHandle;
@@ -20,8 +22,9 @@ use tracing::{info, warn};
 use crate::event_bus::OrderLaneEvent;
 use crate::mark_router::PolicyHandle;
 
-/// This loop's owner name on the market data gateway.
+/// This loop's owner names on the market data gateway.
 const HELD: &str = "held";
+const ORDERS: &str = "orders";
 
 /// The backstop re-read interval, for positions this process didn't see change.
 const IDLE_RECHECK_SECS: u64 = 60;
@@ -34,6 +37,26 @@ pub async fn held_instruments(pool: &PgPool) -> Result<Vec<InstrumentRef>, sqlx:
          FROM position p \
          JOIN instrument i ON i.id::text = p.instrument_id \
          WHERE p.net_qty <> 0 AND i.status = 'ACTIVE'",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, symbol, instrument_class, asset_class, venue)| {
+            Some(InstrumentRef { id, symbol: symbol?, instrument_class, asset_class, venue })
+        })
+        .collect())
+}
+
+/// The instrument of every open order: any status but the terminal ones
+/// (`OrderStatus::is_terminal`: filled, canceled, rejected, expired).
+pub async fn open_order_instruments(pool: &PgPool) -> Result<Vec<InstrumentRef>, sqlx::Error> {
+    // order_state.instrument_id is text holding the numeric instrument.id.
+    let rows = sqlx::query_as::<_, (i64, Option<String>, Option<String>, Option<String>, Option<String>)>(
+        "SELECT DISTINCT i.id, i.symbol, i.instrument_class, i.asset_class, i.venue \
+         FROM order_state o \
+         JOIN instrument i ON i.id::text = o.instrument_id \
+         WHERE o.status NOT IN ('filled', 'canceled', 'rejected', 'expired') AND i.status = 'ACTIVE'",
     )
     .fetch_all(pool)
     .await?;
@@ -71,8 +94,28 @@ pub fn diff(sent: &BTreeSet<i64>, held: &[InstrumentRef]) -> (Vec<InstrumentRef>
     (subscribe, unsubscribe)
 }
 
-/// Keep the gateway's subscriptions equal to the held set, for the life of the
-/// process. A failed read keeps the last set.
+/// Tell the gateway `owner` now wants exactly `now` at `priority`, given what
+/// it was last told (`sent`, kept up to date). The newly subscribed.
+pub fn sync_owner(md: &MdHandle, owner: &str, priority: Priority, sent: &mut BTreeSet<i64>, now: &[InstrumentRef]) -> Vec<InstrumentRef> {
+    let (subscribe, unsubscribe) = diff(sent, now);
+    if !subscribe.is_empty() {
+        info!(owner, count = subscribe.len(), "market data: subscribing instruments");
+        sent.extend(subscribe.iter().map(|i| i.id));
+        md.subscribe(owner, priority, subscribe.clone());
+    }
+    if !unsubscribe.is_empty() {
+        info!(owner, count = unsubscribe.len(), "market data: unsubscribing instruments no longer wanted");
+        for id in &unsubscribe {
+            sent.remove(id);
+        }
+        md.unsubscribe(owner, &unsubscribe);
+    }
+    subscribe
+}
+
+/// Keep the gateway's subscriptions equal to the held set and the open
+/// orders' listings, for the life of the process. A failed read keeps the
+/// last set.
 ///
 /// An instrument that newly enters the held set also gets its previous session's
 /// close backfilled (in the background, so it never holds the subscription up).
@@ -83,7 +126,8 @@ pub async fn run(
     close_sources: CloseSources,
     policy: PolicyHandle,
 ) -> ! {
-    let mut sent = BTreeSet::new();
+    let (mut held, mut orders) = (Vec::new(), Vec::new());
+    let (mut sent_held, mut sent_orders) = (BTreeSet::new(), BTreeSet::new());
     loop {
         // A venue listed after boot (an import, a universe load) gets its
         // default source rows before anything on it is priced or shown.
@@ -93,36 +137,30 @@ pub async fn run(
             Err(e) => warn!(error = %e, "market data: could not seed new venues' sources"),
         }
         match held_instruments(&pool).await {
-            Ok(held) => {
-                // Before subscribing: the IBKR feed covers a listing by its conId.
-                let ids: Vec<i64> = held.iter().map(|i| i.id).collect();
-                match ibkr_listings(&pool, &ids).await {
-                    Ok(l) => gateway::connectors::ibkr_tws::feed::listings().replace(l),
-                    Err(e) => warn!(error = %e, "market data: could not read IBKR listings, keeping the last"),
-                }
-                let (subscribe, unsubscribe) = diff(&sent, &held);
-                if !subscribe.is_empty() {
-                    info!(count = subscribe.len(), "market data: subscribing held instruments");
-                    sent.extend(subscribe.iter().map(|i| i.id));
-                    tokio::spawn(crate::closes::backfill(
-                        pool.clone(),
-                        close_sources.clone(),
-                        policy.clone(),
-                        subscribe.iter().map(|i| i.id).collect(),
-                        chrono::Utc::now(),
-                    ));
-                    md.subscribe(HELD, subscribe);
-                }
-                if !unsubscribe.is_empty() {
-                    info!(count = unsubscribe.len(), "market data: unsubscribing instruments no longer held");
-                    for id in &unsubscribe {
-                        sent.remove(id);
-                    }
-                    md.unsubscribe(HELD, &unsubscribe);
-                }
-            }
+            Ok(h) => held = h,
             Err(e) => warn!(error = %e, "market data: could not read held instruments, keeping the last set"),
         }
+        match open_order_instruments(&pool).await {
+            Ok(o) => orders = o,
+            Err(e) => warn!(error = %e, "market data: could not read open orders, keeping the last set"),
+        }
+        // Before subscribing: the IBKR feed covers a listing by its conId.
+        let ids: Vec<i64> = held.iter().chain(&orders).map(|i| i.id).collect::<BTreeSet<_>>().into_iter().collect();
+        match ibkr_listings(&pool, &ids).await {
+            Ok(l) => gateway::connectors::ibkr_tws::feed::listings().replace(l),
+            Err(e) => warn!(error = %e, "market data: could not read IBKR listings, keeping the last"),
+        }
+        let new = sync_owner(&md, HELD, Priority::Held, &mut sent_held, &held);
+        if !new.is_empty() {
+            tokio::spawn(crate::closes::backfill(
+                pool.clone(),
+                close_sources.clone(),
+                policy.clone(),
+                new.iter().map(|i| i.id).collect(),
+                chrono::Utc::now(),
+            ));
+        }
+        sync_owner(&md, ORDERS, Priority::Orders, &mut sent_orders, &orders);
         tokio::select! {
             _ = next_recheck(&mut order_rx) => {}
             _ = sleep(Duration::from_secs(IDLE_RECHECK_SECS)) => {}
@@ -134,17 +172,15 @@ pub async fn run(
 #[derive(Debug, PartialEq)]
 enum Recheck {
     Yes,
-    No,
     Closed,
 }
 
-/// A position change means the held set may have grown. So does a lag: the
-/// skipped events may have included one, and re-reading is cheap. Other order
-/// events leave positions alone.
+/// A position change means the held set may have changed; an order event
+/// (one opened, filled, canceled, …) that the open orders may have. So does a
+/// lag: the skipped events may have included one, and re-reading is cheap.
 fn needs_recheck(r: &Result<OrderLaneEvent, broadcast::error::RecvError>) -> Recheck {
     match r {
-        Ok(OrderLaneEvent::PositionChanged { .. }) => Recheck::Yes,
-        Ok(OrderLaneEvent::Appended { .. }) => Recheck::No,
+        Ok(OrderLaneEvent::PositionChanged { .. } | OrderLaneEvent::Appended { .. }) => Recheck::Yes,
         Err(broadcast::error::RecvError::Lagged(_)) => Recheck::Yes,
         Err(broadcast::error::RecvError::Closed) => Recheck::Closed,
     }
@@ -166,7 +202,6 @@ async fn next_recheck(order_rx: &mut broadcast::Receiver<OrderLaneEvent>) {
                 ) {}
                 return;
             }
-            Recheck::No => {}
             Recheck::Closed => std::future::pending::<()>().await,
         }
     }
@@ -184,14 +219,15 @@ mod tests {
         assert_eq!(needs_recheck(&Ok(ev)), Recheck::Yes);
     }
 
+    /// An order event may open or close an order: the open orders are re-read.
     #[test]
-    fn appended_alone_is_not_a_recheck() {
+    fn an_order_event_means_recheck() {
         let ev = OrderLaneEvent::Appended {
             order_id: Uuid::nil(),
             global_position: 1,
             event_type: "order_routed".into(),
         };
-        assert_eq!(needs_recheck(&Ok(ev)), Recheck::No);
+        assert_eq!(needs_recheck(&Ok(ev)), Recheck::Yes);
     }
 
     #[test]
@@ -256,6 +292,46 @@ mod tests {
         assert_eq!(got.len(), 1, "a row without a conId is no IBKR listing");
         let l = &got[&ids[0]];
         assert_eq!((l.con_id, l.exchange.as_str()), (495512563, "CME"));
+    }
+
+    /// Instruments of non-terminal orders are subscribed for the "orders"
+    /// owner at `Priority::Orders`; once the order is terminal they are let go.
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn open_orders_are_subscribed() {
+        use dataprovider::Priority;
+        let url = std::env::var("OMS_TEST_DATABASE_URL").expect("set OMS_TEST_DATABASE_URL to a disposable database");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        let (order_id, _, instrument) = crate::execution::tests::seeded_order(&pool, 0).await;
+        let id: i64 = instrument.parse().unwrap();
+        let (gw, _quotes) = gateway::md::MarketDataGateway::new(gateway::stream_health::StreamHealthRegistry::new());
+        let md = gw.handle();
+        let mut sent = BTreeSet::new();
+
+        let open = open_order_instruments(&pool).await;
+        sync_owner(&md, ORDERS, Priority::Orders, &mut sent, open.as_deref().unwrap_or_default());
+        let while_open = md.priority(id);
+        sqlx::query("UPDATE order_state SET status = 'filled' WHERE order_id = $1").bind(order_id).execute(&pool).await.unwrap();
+        let done = open_order_instruments(&pool).await;
+        sync_owner(&md, ORDERS, Priority::Orders, &mut sent, done.as_deref().unwrap_or_default());
+        let after = md.priority(id);
+        // before any assert, so a failing run cleans up too
+        crate::execution::tests::remove_seeded(&pool, order_id).await;
+
+        assert!(open.unwrap().iter().any(|i| i.id == id), "a submitted order's instrument is open");
+        assert_eq!(while_open, Some(Priority::Orders));
+        assert!(!done.unwrap().iter().any(|i| i.id == id), "a filled order is terminal");
+        assert_eq!(after, None);
     }
 
     #[test]

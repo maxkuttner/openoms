@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use chrono::Utc;
 use dataprovider::{
     DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, LiveSink, ProviderError, Quote,
-    SymbolAdds,
+    Priority, SymbolChanges,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -59,10 +59,10 @@ pub(crate) struct Top {
     pub ask_size: f64,
 }
 
-/// The `tickers` subscribe request for `pairs`.
-pub(crate) fn subscribe_message(pairs: &[String]) -> serde_json::Value {
+/// The `tickers` request `op` (`subscribe` / `unsubscribe`) for `pairs`.
+pub(crate) fn request_message(op: &str, pairs: &[String]) -> serde_json::Value {
     let args: Vec<_> = pairs.iter().map(|p| serde_json::json!({"channel": "tickers", "instId": p})).collect();
-    serde_json::json!({"op": "subscribe", "args": args})
+    serde_json::json!({"op": op, "args": args})
 }
 
 /// The quotes one tickers push carries; a ticker with either side missing is
@@ -86,7 +86,7 @@ pub(crate) fn tops(msg: &serde_json::Value) -> Vec<Top> {
         .collect()
 }
 
-async fn subscribe<S>(ws: &mut S, pairs: Vec<String>) -> Result<(), ProviderError>
+async fn request<S>(ws: &mut S, op: &str, pairs: Vec<String>) -> Result<(), ProviderError>
 where
     S: SinkExt<Message> + Unpin,
     <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
@@ -94,7 +94,7 @@ where
     if pairs.is_empty() {
         return Ok(());
     }
-    ws.send(Message::Text(subscribe_message(&pairs).to_string()))
+    ws.send(Message::Text(request_message(op, &pairs).to_string()))
         .await
         .map_err(|e| ProviderError::Request(e.to_string()))
 }
@@ -103,20 +103,21 @@ where
 impl LiveQuoteFeed for OkxFeed {
     async fn run_session(
         &self,
-        symbols: HashMap<String, i64>,
+        symbols: HashMap<String, (i64, Priority)>,
         out: &mpsc::Sender<Quote>,
-        add_rx: &mut mpsc::Receiver<SymbolAdds>,
+        add_rx: &mut mpsc::Receiver<SymbolChanges>,
         health: &dyn FeedHealth,
         _events: &LiveSink,
     ) -> Result<(), ProviderError> {
-        let mut sym_to_id = symbols;
+        // No line cap: priorities do not matter here.
+        let mut sym_to_id = dataprovider::symbol_ids(symbols);
 
         let (mut ws, _) = connect_async(WS_URL)
             .await
             .map_err(|e| ProviderError::Request(e.to_string()))?;
         info!(url = WS_URL, "OKX feed: connected");
 
-        subscribe(&mut ws, sym_to_id.keys().cloned().collect()).await?;
+        request(&mut ws, "subscribe", sym_to_id.keys().cloned().collect()).await?;
         // Liveness: each ping is answered.
         health.on_heartbeat_every(PING_SECS);
         health.on_connected();
@@ -133,13 +134,13 @@ impl LiveQuoteFeed for OkxFeed {
                         .map_err(|e| ProviderError::Request(e.to_string()))?;
                     continue;
                 }
-                adds = add_rx.recv() => {
-                    match adds {
-                        Some(adds) => {
-                            let pairs: Vec<String> = adds.keys().cloned().collect();
-                            info!(count = pairs.len(), "OKX feed: subscribing new symbols");
-                            sym_to_id.extend(adds);
-                            subscribe(&mut ws, pairs).await?;
+                changes = add_rx.recv() => {
+                    match changes {
+                        Some(changes) => {
+                            let (gone, new) = changes.apply(&mut sym_to_id);
+                            info!(added = new.len(), removed = gone.len(), "OKX feed: changing symbols");
+                            request(&mut ws, "unsubscribe", gone).await?;
+                            request(&mut ws, "subscribe", new).await?;
                         }
                         None => std::future::pending::<()>().await,
                     }
@@ -235,7 +236,7 @@ mod tests {
 
     #[test]
     fn subscribe_asks_for_tickers_per_pair() {
-        let m = subscribe_message(&["BTC-USDT".to_string(), "ETH-USDT".to_string()]);
+        let m = request_message("subscribe", &["BTC-USDT".to_string(), "ETH-USDT".to_string()]);
         assert_eq!(m["op"], "subscribe");
         assert_eq!(m["args"][0], serde_json::json!({"channel": "tickers", "instId": "BTC-USDT"}));
         assert_eq!(m["args"][1]["instId"], "ETH-USDT");

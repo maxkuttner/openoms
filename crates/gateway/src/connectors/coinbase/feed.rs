@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use chrono::Utc;
 use dataprovider::{
     DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, LiveSink, ProviderError, Quote,
-    SymbolAdds,
+    Priority, SymbolChanges,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -86,6 +86,24 @@ pub(crate) fn tops(msg: &serde_json::Value) -> Vec<Top> {
         .collect()
 }
 
+/// Stop the `ticker` channel for `products` (heartbeats stay).
+pub(crate) fn unsubscribe_message(products: &[String]) -> serde_json::Value {
+    serde_json::json!({ "type": "unsubscribe", "channel": "ticker", "product_ids": products })
+}
+
+async fn unsubscribe<S>(ws: &mut S, products: Vec<String>) -> Result<(), ProviderError>
+where
+    S: SinkExt<Message> + Unpin,
+    <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
+{
+    if products.is_empty() {
+        return Ok(());
+    }
+    ws.send(Message::Text(unsubscribe_message(&products).to_string()))
+        .await
+        .map_err(|e| ProviderError::Request(e.to_string()))
+}
+
 async fn subscribe<S>(ws: &mut S, products: Vec<String>) -> Result<(), ProviderError>
 where
     S: SinkExt<Message> + Unpin,
@@ -106,13 +124,14 @@ where
 impl LiveQuoteFeed for CoinbaseFeed {
     async fn run_session(
         &self,
-        symbols: HashMap<String, i64>,
+        symbols: HashMap<String, (i64, Priority)>,
         out: &mpsc::Sender<Quote>,
-        add_rx: &mut mpsc::Receiver<SymbolAdds>,
+        add_rx: &mut mpsc::Receiver<SymbolChanges>,
         health: &dyn FeedHealth,
         _events: &LiveSink,
     ) -> Result<(), ProviderError> {
-        let mut sym_to_id = symbols;
+        // No line cap: priorities do not matter here.
+        let mut sym_to_id = dataprovider::symbol_ids(symbols);
 
         let (mut ws, _) = connect_async(WS_URL)
             .await
@@ -127,13 +146,13 @@ impl LiveQuoteFeed for CoinbaseFeed {
 
         loop {
             let text = tokio::select! {
-                adds = add_rx.recv() => {
-                    match adds {
-                        Some(adds) => {
-                            let products: Vec<String> = adds.keys().cloned().collect();
-                            info!(count = products.len(), "Coinbase feed: subscribing new symbols");
-                            sym_to_id.extend(adds);
-                            subscribe(&mut ws, products).await?;
+                changes = add_rx.recv() => {
+                    match changes {
+                        Some(changes) => {
+                            let (gone, new) = changes.apply(&mut sym_to_id);
+                            info!(added = new.len(), removed = gone.len(), "Coinbase feed: changing symbols");
+                            unsubscribe(&mut ws, gone).await?;
+                            subscribe(&mut ws, new).await?;
                         }
                         None => std::future::pending::<()>().await,
                     }

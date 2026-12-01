@@ -25,5 +25,5 @@ pub use instrument::{DerivativeDef, InstrumentDef, OptionKind};
 pub use provider::DataProvider;
 pub use quote::{
     covers, BookSnapshot, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, LiveSink, MarketEvent, NoFeedHealth, Quote,
-    Side, SymbolAdds, Trade,
+    Side, SymbolChanges, Priority, symbol_ids, Trade,
 };

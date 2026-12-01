@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
-use dataprovider::{DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, LiveSink, ProviderError, Quote, SymbolAdds};
-use futures_util::stream::{BoxStream, SelectAll};
+use dataprovider::{DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, LiveSink, Priority, ProviderError, Quote, SymbolChanges};
+use futures_util::stream::{AbortHandle, Abortable, BoxStream, SelectAll};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -37,12 +37,15 @@ pub const LABEL: &str = "IBKR_TWS/QUOTES";
 pub const STREAM_CODE: &str = "ibkr-tws-quotes";
 /// Simultaneous market-data lines the OMS takes. IBKR grants 100 by default
 /// (more with commissions or booster packs); the rest stay free for TWS itself.
+/// At the cap, lines go by [`Priority`]: a better one takes the line of the
+/// worst open one, never the reverse.
 pub const IBKR_MAX_LINES: usize = 90;
 /// The stream-health reason while IB Gateway has lost IBKR (1100).
 pub const GATEWAY_LOST: &str = "IB Gateway lost its connection to IBKR";
 /// The stream-health reason while an IBKR market data farm is broken (2103).
 pub const FARM_BROKEN: &str = "IBKR market data farm disconnected";
-/// Why a held listing has no IBKR line.
+/// Why a wanted listing has no IBKR line (the cap is full of lines at its
+/// priority or better, or a better one took its line).
 pub const LINE_LIMIT_REASON: &str = "IBKR line limit";
 /// IBKR's historical-data pacing: at most this many requests per window …
 pub const HISTORY_MAX_REQUESTS: usize = 60;
@@ -129,6 +132,11 @@ impl LineBook {
 
     fn reason(&self, instrument_id: i64) -> Option<String> {
         self.0.lock().unwrap().get(&instrument_id).cloned()
+    }
+
+    /// `instrument_id` has a line again, or nobody wants it: no reason.
+    fn forget(&self, instrument_id: i64) {
+        self.0.lock().unwrap().remove(&instrument_id);
     }
 }
 
@@ -305,7 +313,48 @@ impl Line {
 }
 
 /// Every open line's ticks, tagged by instrument id; `None` = the line ended.
-type Lines = SelectAll<BoxStream<'static, (i64, Option<TwsTick>)>>;
+type Lines = SelectAll<Abortable<BoxStream<'static, (i64, Option<TwsTick>)>>>;
+
+/// One quote session's lines.
+///
+/// A line is cancelled by aborting its stream: the stream (and with it
+/// ibapi's market data subscription) is dropped, and ibapi 5.7 sends
+/// `cancelMktData` when a subscription drops. An aborted stream ends without
+/// its `(id, None)` marker, so a cancel is not taken for a line IBKR ended.
+#[derive(Default)]
+struct LineSet {
+    /// Open lines: their priority and how to cancel them.
+    open: BTreeMap<i64, (Priority, AbortHandle)>,
+    /// Wanted listings refused for the cap, retried when a line frees up.
+    capped: BTreeMap<i64, Priority>,
+    /// Lines IBKR refused: reported, not counted against the cap, retried by
+    /// the next session.
+    refused: BTreeSet<i64>,
+    /// Each line's latest state.
+    ticks: HashMap<i64, Line>,
+    streams: Lines,
+}
+
+impl LineSet {
+    /// Cancel `id`'s line, if open.
+    fn cancel(&mut self, id: i64) {
+        self.ticks.remove(&id);
+        if let Some((_, abort)) = self.open.remove(&id) {
+            abort.abort();
+        }
+    }
+
+    /// The open line a listing at `priority` may take at the cap: the worst
+    /// one (highest id among equals), when strictly worse than `priority`.
+    fn victim(&self, priority: Priority) -> Option<(i64, Priority)> {
+        let (worst, id) = self.open.iter().map(|(id, (p, _))| (*p, *id)).max()?;
+        (worst > priority).then_some((id, worst))
+    }
+
+    fn known(&self, id: i64) -> bool {
+        self.open.contains_key(&id) || self.refused.contains(&id)
+    }
+}
 
 /// IBKR live quotes for the held listings it has a contract for, on the
 /// venues IBKR relays. One line per listing, at most [`IBKR_MAX_LINES`].
@@ -384,40 +433,67 @@ impl IbkrQuotes {
         self.lines.reason(instrument_id)
     }
 
-    /// Open a line for each of `wanted` (conId text → instrument id) not yet
-    /// open, in instrument-id order, up to the cap; the rest are refused.
-    /// Whether any was refused for the cap.
+    /// Open a line for each of `wanted` (instrument id → priority) not yet
+    /// open, best priority first (then by id). An open one only takes its new
+    /// priority. At the cap a listing takes the line of the worst open one
+    /// when strictly better, else it is refused for the cap; either way the
+    /// one left without a line is kept to retry when a line frees up. Lines
+    /// IBKR refused this session are not retried.
     ///
     /// Each line's stream ends with `(id, None)`, so a line IBKR ends without
     /// a word (a reconnect resets every subscription) is seen, not dropped.
-    async fn open(
-        &self,
-        client: &dyn TwsClient,
-        wanted: impl IntoIterator<Item = (String, i64)>,
-        open: &mut BTreeSet<i64>,
-        streams: &mut Lines,
-    ) -> Result<bool, ProviderError> {
-        let mut wanted: Vec<i64> = wanted.into_iter().map(|(_, id)| id).filter(|id| !open.contains(id)).collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-        let mut capped = false;
-        for id in wanted {
-            if open.len() >= IBKR_MAX_LINES {
-                self.lines.refuse(id, LINE_LIMIT_REASON);
-                capped = true;
-                continue;
+    async fn open(&self, client: &dyn TwsClient, wanted: BTreeMap<i64, Priority>, s: &mut LineSet) -> Result<(), ProviderError> {
+        let mut todo: Vec<(Priority, i64)> = Vec::new();
+        for (id, p) in wanted {
+            if let Some(line) = s.open.get_mut(&id) {
+                line.0 = p;
+            } else if !s.refused.contains(&id) {
+                todo.push((p, id));
             }
+        }
+        todo.sort_unstable();
+        for (p, id) in todo {
             let Lookup::Known(l) = self.listings.get(id) else { continue };
+            if s.open.len() >= IBKR_MAX_LINES {
+                let Some((victim, was)) = s.victim(p) else {
+                    s.capped.insert(id, p);
+                    self.lines.refuse(id, LINE_LIMIT_REASON);
+                    continue;
+                };
+                info!(instrument = id, priority = ?p, bumped = victim, bumped_priority = ?was, "IBKR quotes: line limit; a better listing takes a line");
+                s.cancel(victim);
+                s.capped.insert(victim, was);
+                self.lines.refuse(victim, LINE_LIMIT_REASON);
+            }
             match client.quote_stream(l.con_id, l.sec_type, &l.exchange).await {
                 Ok(ticks) => {
-                    open.insert(id);
-                    streams.push(ticks.map(move |t| (id, Some(t))).chain(futures_util::stream::once(async move { (id, None) })).boxed());
+                    let (abort, registration) = AbortHandle::new_pair();
+                    let line = ticks.map(move |t| (id, Some(t))).chain(futures_util::stream::once(async move { (id, None) })).boxed();
+                    s.open.insert(id, (p, abort));
+                    s.capped.remove(&id);
+                    self.lines.forget(id);
+                    s.streams.push(Abortable::new(line, registration));
                 }
                 Err(TwsError::NotConnected) => return Err(ProviderError::Request("IBKR gateway disconnected".into())),
                 Err(e) => warn!(instrument = id, con_id = l.con_id, error = %e, "IBKR quotes: no line for this listing"),
             }
         }
-        Ok(capped)
+        Ok(())
+    }
+
+    /// Apply mid-session changes: cancel the lines of listings nobody wants
+    /// any more, then open new ones and retry the capped (priorities may have
+    /// moved, or a line freed up).
+    async fn change(&self, client: &dyn TwsClient, changes: SymbolChanges, s: &mut LineSet) -> Result<(), ProviderError> {
+        for id in &changes.removed {
+            s.cancel(*id);
+            s.capped.remove(id);
+            s.refused.remove(id);
+            self.lines.forget(*id);
+        }
+        let mut wanted = s.capped.clone();
+        wanted.extend(changes.added.into_values().filter(|(id, _)| !changes.removed.contains(id)));
+        self.open(client, wanted, s).await
     }
 }
 
@@ -455,9 +531,9 @@ impl FeedSymbology for IbkrQuotes {
 impl LiveQuoteFeed for IbkrQuotes {
     async fn run_session(
         &self,
-        symbols: HashMap<String, i64>,
+        symbols: HashMap<String, (i64, Priority)>,
         out: &mpsc::Sender<Quote>,
-        add_rx: &mut mpsc::Receiver<SymbolAdds>,
+        add_rx: &mut mpsc::Receiver<SymbolChanges>,
         health: &dyn FeedHealth,
         _events: &LiveSink,
     ) -> Result<(), ProviderError> {
@@ -479,7 +555,7 @@ impl LiveQuoteFeed for IbkrQuotes {
         self.lines.clear();
         // Lines of listings no longer held, or seen on another connection,
         // say nothing any more.
-        let held: BTreeSet<i64> = symbols.values().copied().collect();
+        let held: BTreeSet<i64> = symbols.values().map(|(id, _)| *id).collect();
         {
             let mut states = self.states.lock().unwrap();
             if states.connection != connection {
@@ -488,22 +564,17 @@ impl LiveQuoteFeed for IbkrQuotes {
             states.lines.retain(|id, _| held.contains(id));
         }
         self.venues.lock().unwrap().retain(|id, _| held.contains(id));
-        let mut open = BTreeSet::new();
-        let mut streams: Lines = SelectAll::new();
-        self.open(client.as_ref(), symbols, &mut open, &mut streams).await?;
+        let mut s = LineSet::default();
+        self.open(client.as_ref(), symbols.into_values().collect(), &mut s).await?;
         let farms_broken = || !self.farms.lock().unwrap().broken.is_empty();
         if farms_broken() {
             health.on_reconnecting(FARM_BROKEN);
-            info!(lines = open.len(), "IBKR quotes: lines open, a market data farm is still broken");
+            info!(lines = s.open.len(), "IBKR quotes: lines open, a market data farm is still broken");
         } else {
             health.on_connected();
-            info!(lines = open.len(), "IBKR quotes: live");
+            info!(lines = s.open.len(), "IBKR quotes: live");
         }
 
-        let mut state: HashMap<i64, Line> = HashMap::new();
-        // Lines IBKR refused (no subscription, competing session): reported,
-        // not counted against the cap, retried by the next session.
-        let mut refused: BTreeSet<i64> = BTreeSet::new();
         // What each line said this session: an observation is due when it
         // first says it, or says otherwise (not on every tick).
         let mut said: HashMap<i64, LineState> = HashMap::new();
@@ -514,28 +585,14 @@ impl LiveQuoteFeed for IbkrQuotes {
         let mut check = tokio::time::interval(CONNECTED_CHECK);
         loop {
             tokio::select! {
-                adds = add_rx.recv(), if adds_open => match adds {
-                    Some(adds) => {
-                        // At the cap, lines of listings no longer held may be
-                        // what blocks this one (lines are never dropped
-                        // mid-session): then rebuild from what is held now.
-                        // `Listings` holds the held listings only (the core
-                        // re-reads it for the held set before telling it), so
-                        // an open line it no longer knows is no longer held.
-                        // With everything still held, the new one stays refused.
-                        if self.open(client.as_ref(), adds, &mut open, &mut streams).await?
-                            && open.iter().any(|id| !matches!(self.listings.get(*id), Lookup::Known(_)))
-                        {
-                            info!("IBKR quotes: line limit reached; rebuilding lines from the held set");
-                            return Ok(());
-                        }
-                    }
+                changes = add_rx.recv(), if adds_open => match changes {
+                    Some(changes) => self.change(client.as_ref(), changes, &mut s).await?,
                     // Driver gone; nothing more will be added, but keep streaming.
                     None => adds_open = false,
                 },
-                Some((id, tick)) = streams.next(), if !streams.is_empty() => match tick {
+                Some((id, tick)) = s.streams.next(), if !s.streams.is_empty() => match tick {
                     // The end-of-stream marker after a refusal already handled.
-                    None if refused.contains(&id) => {}
+                    None if s.refused.contains(&id) => {}
                     None => return Err(ProviderError::Request(format!("IBKR ended the line of instrument {id}; resubscribing"))),
                     // Any coded error bound to the line (354, 10197, 101 max
                     // tickers, 100 message rate, …) refuses that line only;
@@ -543,16 +600,20 @@ impl LiveQuoteFeed for IbkrQuotes {
                     // every line, forever.
                     Some(TwsTick::Ended { code: Some(code), message }) => {
                         warn!(instrument = id, code, %message, "IBKR quotes: IBKR refused this line");
-                        open.remove(&id);
-                        state.remove(&id);
-                        refused.insert(id);
+                        // Its stream ends by itself with the marker: no cancel.
+                        s.open.remove(&id);
+                        s.ticks.remove(&id);
+                        s.refused.insert(id);
                         self.lines.refuse(id, refusal_reason(code, &message));
                         if let Some(conn) = &connection {
                             let now = LineState::Refused { code };
                             if said.insert(id, now) != Some(now) {
-                                self.observe(conn, id, now, |i| open.contains(&i) || refused.contains(&i));
+                                self.observe(conn, id, now, |i| s.known(i));
                             }
                         }
+                        // Its slot is free: a capped listing may take it.
+                        let capped = s.capped.clone();
+                        self.open(client.as_ref(), capped, &mut s).await?;
                     }
                     Some(TwsTick::Ended { code: None, message }) => {
                         return Err(ProviderError::Request(format!("IBKR ended the line of instrument {id} ({message}); resubscribing")));
@@ -561,17 +622,18 @@ impl LiveQuoteFeed for IbkrQuotes {
                         if !lost && !farms_broken() {
                             health.on_check();
                         }
-                        let line = state.entry(id).or_default();
+                        let line = s.ticks.entry(id).or_default();
                         if !line.apply(tick) {
                             continue;
                         }
+                        let (delayed, quote) = (line.delayed, line.quote(id));
                         if let Some(conn) = &connection {
-                            let now = LineState::Live { delayed: line.delayed };
+                            let now = LineState::Live { delayed };
                             if said.insert(id, now) != Some(now) {
-                                self.observe(conn, id, now, |i| open.contains(&i) || refused.contains(&i));
+                                self.observe(conn, id, now, |i| s.known(i));
                             }
                         }
-                        let Some(quote) = line.quote(id) else { continue };
+                        let Some(quote) = quote else { continue };
                         health.on_event();
                         if out.send(quote).await.is_err() {
                             warn!("IBKR quotes: mark router gone, ending session");
@@ -1076,11 +1138,16 @@ mod tests {
     }
 
     fn run_watched(feed: Arc<IbkrQuotes>, held: Vec<InstrumentRef>) -> (crate::md::MdHandle, mpsc::Receiver<Quote>, StreamHealthRegistry) {
+        run_as(feed, "held", Priority::Held, held)
+    }
+
+    /// Runs `feed` on a gateway where `owner` wants `wanted` at `priority`.
+    fn run_as(feed: Arc<IbkrQuotes>, owner: &str, priority: Priority, wanted: Vec<InstrumentRef>) -> (crate::md::MdHandle, mpsc::Receiver<Quote>, StreamHealthRegistry) {
         let health = StreamHealthRegistry::new();
         let registry = health.clone();
         let (md, quotes) = MarketDataGateway::new(health.clone());
         let handle = md.handle();
-        handle.subscribe("held", held);
+        handle.subscribe(owner, priority, wanted);
         let mut session = md.session(feed, health.handle("IBKR_TWS", "QUOTES", StreamKind::Feed));
         tokio::spawn(async move {
             let _md = md;
@@ -1158,7 +1225,7 @@ mod tests {
         // As the core does: listings are re-read for the held set before it is told.
         dir.replace((11..=n + 1).map(|id| (id, stk(1000 + id))).collect());
         md.unsubscribe("held", &(1..=10).collect::<Vec<_>>());
-        md.subscribe("held", vec![inst(n + 1, "S", "SPOT", "XNYS")]);
+        md.subscribe("held", Priority::Held, vec![inst(n + 1, "S", "SPOT", "XNYS")]);
         until("the new listing has a line", || opened(&fake, 1000 + n + 1) == 1).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(feed.unsubscribed_reason(n + 1), None);
@@ -1170,11 +1237,100 @@ mod tests {
         let (fake, feed, _) = rig((1..=n + 1).map(|id| (id, stk(1000 + id))).collect());
         let (md, _quotes) = run_held(feed.clone(), (1..=n).map(|id| inst(id, "S", "SPOT", "XNYS")).collect());
         lines_open(&fake, IBKR_MAX_LINES).await;
-        md.subscribe("held", vec![inst(n + 1, "S", "SPOT", "XNYS")]);
+        md.subscribe("held", Priority::Held, vec![inst(n + 1, "S", "SPOT", "XNYS")]);
         until("refused", || feed.unsubscribed_reason(n + 1).is_some()).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(feed.unsubscribed_reason(n + 1).as_deref(), Some("IBKR line limit"));
         assert_eq!(fake.subscribed.lock().unwrap().len(), IBKR_MAX_LINES, "no line dropped and reopened");
+    }
+
+    /// Whether the line of `con_id` was cancelled (its stream dropped).
+    fn cancelled(fake: &FakeTws, con_id: i64) -> bool {
+        fake.lines.lock().unwrap().get(&con_id).is_some_and(|tx| tx.is_closed())
+    }
+
+    fn cancelled_count(fake: &FakeTws) -> usize {
+        fake.lines.lock().unwrap().values().filter(|tx| tx.is_closed()).count()
+    }
+
+    /// A cap full of watchlist lines: a held listing takes the line of the
+    /// worst one (highest id at equal priority), which is refused for the cap.
+    #[tokio::test]
+    async fn ibkr_better_priority_takes_a_line_at_the_cap() {
+        let n = IBKR_MAX_LINES as i64;
+        let (fake, feed, _) = rig((1..=n + 1).map(|id| (id, stk(1000 + id))).collect());
+        let (md, _quotes, _) = run_as(feed.clone(), "watchlist", Priority::Watchlist, (1..=n).map(|id| inst(id, "S", "SPOT", "XNYS")).collect());
+        lines_open(&fake, IBKR_MAX_LINES).await;
+        md.subscribe("held", Priority::Held, vec![inst(n + 1, "S", "SPOT", "XNYS")]);
+        until("the held listing has a line", || opened(&fake, 1000 + n + 1) == 1).await;
+        until("the bumped line is cancelled", || cancelled(&fake, 1000 + n)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(cancelled_count(&fake), 1, "one watchlist line gives way");
+        assert_eq!(feed.unsubscribed_reason(n).as_deref(), Some("IBKR line limit"));
+        assert_eq!(feed.unsubscribed_reason(n + 1), None);
+    }
+
+    /// A lower priority never takes a line from a higher one.
+    #[tokio::test]
+    async fn viewed_never_bumps_held() {
+        let n = IBKR_MAX_LINES as i64;
+        let (fake, feed, _) = rig((1..=n + 1).map(|id| (id, stk(1000 + id))).collect());
+        let (md, _quotes) = run_held(feed.clone(), (1..=n).map(|id| inst(id, "S", "SPOT", "XNYS")).collect());
+        lines_open(&fake, IBKR_MAX_LINES).await;
+        md.subscribe("viewed", Priority::Viewed, vec![inst(n + 1, "S", "SPOT", "XNYS")]);
+        until("refused", || feed.unsubscribed_reason(n + 1).is_some()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(feed.unsubscribed_reason(n + 1).as_deref(), Some(LINE_LIMIT_REASON));
+        assert_eq!(cancelled_count(&fake), 0, "no held line cancelled");
+        assert_eq!(fake.subscribed.lock().unwrap().len(), IBKR_MAX_LINES);
+    }
+
+    /// A listing nobody wants any more has its line cancelled mid-session;
+    /// the other lines carry on without a rebuild.
+    #[tokio::test]
+    async fn ibkr_cancels_removed_lines() {
+        let (fake, feed, _) = rig(vec![(1, stk(AAPL)), (2, fut(ESZ6))]);
+        let (md, mut quotes) = run_held(feed, vec![inst(1, "AAPL", "SPOT", "XNAS"), inst(2, "ESZ6", "FUTURE", "XCME")]);
+        lines_open(&fake, 2).await;
+        md.unsubscribe("held", &[2]);
+        until("ESZ6 cancelled", || cancelled(&fake, ESZ6)).await;
+        fake.tick(AAPL, val(TickField::Bid, 189.5));
+        fake.tick(AAPL, val(TickField::Ask, 189.52));
+        assert_eq!(next(&mut quotes).await.instrument_id, 1);
+        assert_eq!(opened(&fake, AAPL), 1, "no rebuild");
+        assert!(!cancelled(&fake, AAPL));
+    }
+
+    /// A listing refused for the cap gets the line a removal frees.
+    #[tokio::test]
+    async fn a_capped_listing_gets_the_line_a_removal_frees() {
+        let n = IBKR_MAX_LINES as i64;
+        let (fake, feed, _) = rig((1..=n + 1).map(|id| (id, stk(1000 + id))).collect());
+        let (md, _quotes) = run_held(feed.clone(), (1..=n).map(|id| inst(id, "S", "SPOT", "XNYS")).collect());
+        lines_open(&fake, IBKR_MAX_LINES).await;
+        md.subscribe("held", Priority::Held, vec![inst(n + 1, "S", "SPOT", "XNYS")]);
+        until("refused", || feed.unsubscribed_reason(n + 1).is_some()).await;
+        md.unsubscribe("held", &[1]);
+        until("the capped listing has a line", || opened(&fake, 1000 + n + 1) == 1).await;
+        assert!(cancelled(&fake, 1001));
+        until("no longer refused", || feed.unsubscribed_reason(n + 1).is_none()).await;
+    }
+
+    /// Moving up (watchlist → held) keeps the line: it is not reopened, and
+    /// it is no longer the one a better listing bumps.
+    #[tokio::test]
+    async fn a_listing_keeps_its_line_when_its_priority_changes() {
+        let n = IBKR_MAX_LINES as i64;
+        let (fake, feed, _) = rig((1..=n + 1).map(|id| (id, stk(1000 + id))).collect());
+        let (md, _quotes, _) = run_as(feed.clone(), "watchlist", Priority::Watchlist, (1..=n).map(|id| inst(id, "S", "SPOT", "XNYS")).collect());
+        lines_open(&fake, IBKR_MAX_LINES).await;
+        md.subscribe("held", Priority::Held, vec![inst(n, "S", "SPOT", "XNYS")]);
+        md.subscribe("viewed", Priority::Viewed, vec![inst(n + 1, "S", "SPOT", "XNYS")]);
+        until("the viewed listing has a line", || opened(&fake, 1000 + n + 1) == 1).await;
+        until("the worst watchlist line gave way", || cancelled(&fake, 1000 + n - 1)).await;
+        assert!(!cancelled(&fake, 1000 + n), "the now-held line stays");
+        assert_eq!(opened(&fake, 1000 + n), 1, "and is not reopened");
+        assert_eq!(feed.unsubscribed_reason(n), None);
     }
 
     #[tokio::test]

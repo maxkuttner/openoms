@@ -16,7 +16,7 @@ use sqlx::PgConnection;
 use tracing::warn;
 use uuid::Uuid;
 
-use dataprovider::InstrumentRef;
+use dataprovider::{InstrumentRef, Priority};
 use gateway::md::MdHandle;
 
 use crate::domain::orders::commands::SubmitOrder;
@@ -141,7 +141,7 @@ pub async fn reference_mark(marks: &MarkStore, md: &MdHandle, owner: &str, inst:
     if !covered {
         return MarkLookup::NotCovered;
     }
-    md.subscribe(owner, vec![inst.clone()]);
+    md.subscribe(owner, Priority::Orders, vec![inst.clone()]);
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let fresh = marks

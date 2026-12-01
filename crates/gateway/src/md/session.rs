@@ -1,20 +1,22 @@
-//! One feed's session, driven by what the core holds.
+//! One feed's session, driven by what the core wants priced.
 //!
-//! Owns everything that is the same regardless of vendor: work out which held
-//! instruments this feed covers and what it calls them, hand them to the feed,
-//! and push newly held ones in mid-session. The feed itself only speaks its wire
+//! Owns everything that is the same regardless of vendor: work out which wanted
+//! instruments this feed covers, what it calls them and at what priority, hand
+//! them to the feed, and push changes (new ones, dropped ones, a priority that
+//! moved) in mid-session. The feed itself only speaks its wire
 //! protocol. Paired with [`crate::stream_supervisor`], a new vendor is one
 //! `impl LiveQuoteFeed`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use dataprovider::{FeedSymbology, InstrumentRef, Quote, SymbolAdds};
+use dataprovider::{FeedSymbology, Priority, Quote, SymbolChanges};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::connectors::QuoteSource;
 use crate::md::live::LiveHub;
+use crate::md::Wanted;
 use crate::stream_health::StreamHandle;
 use crate::stream_supervisor::{Session, StreamResult};
 
@@ -27,7 +29,7 @@ const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct FeedSession {
     feed: Arc<dyn QuoteSource>,
-    held: watch::Receiver<BTreeMap<i64, InstrumentRef>>,
+    held: watch::Receiver<Wanted>,
     out: mpsc::Sender<Quote>,
     live: LiveHub,
     health: StreamHandle,
@@ -36,7 +38,7 @@ pub struct FeedSession {
 impl FeedSession {
     pub fn new(
         feed: Arc<dyn QuoteSource>,
-        held: watch::Receiver<BTreeMap<i64, InstrumentRef>>,
+        held: watch::Receiver<Wanted>,
         out: mpsc::Sender<Quote>,
         live: LiveHub,
         health: StreamHandle,
@@ -45,17 +47,28 @@ impl FeedSession {
     }
 }
 
-/// The held instruments `feed` prices, as `feed_symbol -> instrument_id`.
+/// The wanted instruments `feed` prices, as `feed_symbol -> (instrument_id, priority)`.
 ///
 /// The mapping is 1:n (one feed symbol may price instruments on several venues),
 /// so a `feed_symbol` collision keeps the last instrument id, in id order.
-fn covered(feed: &dyn FeedSymbology, held: &BTreeMap<i64, InstrumentRef>) -> HashMap<String, i64> {
-    held.values().filter_map(|i| feed.feed_symbol_of(i).map(|s| (s, i.id))).collect()
+fn covered(feed: &dyn FeedSymbology, wanted: &Wanted) -> HashMap<String, (i64, Priority)> {
+    wanted.values().filter_map(|(i, p)| feed.feed_symbol_of(i).map(|s| (s, (i.id, *p)))).collect()
 }
 
-/// Wait for the held set to change. The sender lives as long as the gateway,
+/// What changed between two [`covered`] sets: symbols new or with another
+/// id or priority; ids no longer covered at all.
+fn changes(known: &HashMap<String, (i64, Priority)>, latest: &HashMap<String, (i64, Priority)>) -> SymbolChanges {
+    let added = latest.iter().filter(|(s, v)| known.get(*s) != Some(v)).map(|(s, v)| (s.clone(), *v)).collect();
+    let still: std::collections::HashSet<i64> = latest.values().map(|(id, _)| *id).collect();
+    let mut removed: Vec<i64> = known.values().map(|(id, _)| *id).filter(|id| !still.contains(id)).collect();
+    removed.sort_unstable();
+    removed.dedup();
+    SymbolChanges { added, removed }
+}
+
+/// Wait for the wanted set to change. The sender lives as long as the gateway,
 /// so a closed watch means shutdown: park rather than end the session.
-async fn changed(held: &mut watch::Receiver<BTreeMap<i64, InstrumentRef>>) {
+async fn changed(held: &mut watch::Receiver<Wanted>) {
     if held.changed().await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -89,7 +102,7 @@ impl Session for FeedSession {
         }
         info!(source = self.feed.code(), count = known.len(), "quote feed: subscribing held set");
 
-        let (add_tx, mut add_rx) = mpsc::channel::<SymbolAdds>(8);
+        let (add_tx, mut add_rx) = mpsc::channel::<SymbolChanges>(8);
 
         // The watcher never ends the session — only the feed decides that. Racing
         // them lets a new position be picked up without waiting for a reconnect.
@@ -124,25 +137,24 @@ impl Session for FeedSession {
     }
 }
 
-/// On each change to the held set, push what this feed newly covers. Removals
-/// are not sent: feeds cannot unsubscribe mid-session, and the next reconnect
-/// builds from the current set.
+/// On each change to the wanted set, push what changed for this feed: what it
+/// newly covers or covers at another priority, and what it no longer covers.
 async fn watch_held(
     feed: &dyn FeedSymbology,
-    held: &mut watch::Receiver<BTreeMap<i64, InstrumentRef>>,
-    add_tx: &mpsc::Sender<SymbolAdds>,
-    mut known: HashMap<String, i64>,
+    held: &mut watch::Receiver<Wanted>,
+    add_tx: &mpsc::Sender<SymbolChanges>,
+    mut known: HashMap<String, (i64, Priority)>,
 ) -> StreamResult {
     loop {
         changed(held).await;
         let latest = covered(feed, &held.borrow_and_update());
-        let adds: SymbolAdds = latest.into_iter().filter(|(sym, _)| !known.contains_key(sym)).collect();
-        if adds.is_empty() {
+        let changes = changes(&known, &latest);
+        if changes.is_empty() {
             continue;
         }
-        info!(source = feed.code(), count = adds.len(), "quote feed: subscribing newly-held instruments");
-        known.extend(adds.iter().map(|(s, i)| (s.clone(), *i)));
-        if add_tx.send(adds).await.is_err() {
+        info!(source = feed.code(), added = changes.added.len(), removed = changes.removed.len(), "quote feed: wanted set changed");
+        known = latest;
+        if add_tx.send(changes).await.is_err() {
             // The feed dropped its receiver: the session is ending anyway. Park
             // rather than return, so the feed's own result is what the supervisor sees.
             std::future::pending::<()>().await;
@@ -157,8 +169,8 @@ mod tests {
     use std::time::Duration;
 
     use dataprovider::{
-        DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, LiveSink, ProviderError, Quote,
-        SymbolAdds,
+        DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, LiveSink, Priority, ProviderError,
+        Quote, SymbolChanges,
     };
     use tokio::sync::{mpsc, Notify};
 
@@ -168,8 +180,8 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     enum Seen {
-        Session(HashMap<String, i64>),
-        Adds(SymbolAdds),
+        Session(HashMap<String, (i64, Priority)>),
+        Changes(SymbolChanges),
     }
 
     /// Covers venue "X" and calls a symbol by its lowercase; reports what it was
@@ -198,9 +210,9 @@ mod tests {
     impl LiveQuoteFeed for Fake {
         async fn run_session(
             &self,
-            symbols: HashMap<String, i64>,
+            symbols: HashMap<String, (i64, Priority)>,
             _out: &mpsc::Sender<Quote>,
-            add_rx: &mut mpsc::Receiver<SymbolAdds>,
+            add_rx: &mut mpsc::Receiver<SymbolChanges>,
             _health: &dyn FeedHealth,
             _events: &LiveSink,
         ) -> Result<(), ProviderError> {
@@ -208,7 +220,7 @@ mod tests {
             loop {
                 tokio::select! {
                     adds = add_rx.recv() => match adds {
-                        Some(adds) => { let _ = self.seen.send(Seen::Adds(adds)); }
+                        Some(changes) => { let _ = self.seen.send(Seen::Changes(changes)); }
                         None => std::future::pending::<()>().await,
                     },
                     _ = self.end.notified() => return Ok(()),
@@ -221,8 +233,14 @@ mod tests {
         InstrumentRef { id, symbol: symbol.into(), instrument_class: None, asset_class: None, venue: Some(venue.into()) }
     }
 
-    fn symbols(pairs: &[(&str, i64)]) -> HashMap<String, i64> {
-        pairs.iter().map(|(s, i)| (s.to_string(), *i)).collect()
+    /// Held-priority symbols.
+    fn symbols(pairs: &[(&str, i64)]) -> HashMap<String, (i64, Priority)> {
+        pairs.iter().map(|(s, i)| (s.to_string(), (*i, Priority::Held))).collect()
+    }
+
+    fn added(pairs: &[(&str, i64, Priority)]) -> Seen {
+        let added = pairs.iter().map(|(s, i, p)| (s.to_string(), (*i, *p))).collect();
+        Seen::Changes(SymbolChanges { added, removed: vec![] })
     }
 
     /// A gateway, a session of the fake feed on it, and what the fake sees.
@@ -242,13 +260,13 @@ mod tests {
     #[tokio::test]
     async fn a_feed_waits_until_something_it_covers_is_held() {
         let (md, mut session, mut rx, _end) = setup();
-        md.handle().subscribe("held", vec![held(1, "AAA", "Y")]);
+        md.handle().subscribe("held", Priority::Held, vec![held(1, "AAA", "Y")]);
         tokio::spawn(async move { session.run_once().await });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(rx.try_recv().is_err(), "no session while nothing it covers is held");
 
-        md.handle().subscribe("held", vec![held(2, "ABC", "X")]);
+        md.handle().subscribe("held", Priority::Held, vec![held(2, "ABC", "X")]);
         assert_eq!(next(&mut rx).await, Seen::Session(symbols(&[("abc", 2)])));
     }
 
@@ -268,7 +286,7 @@ mod tests {
         let s = health.snapshot().remove(0);
         assert!(s.state == StreamState::Live, "idle is not connecting");
         assert_eq!(s.last_error.as_deref(), Some(super::IDLE));
-        md.handle().subscribe("held", vec![held(2, "ABC", "X")]);
+        md.handle().subscribe("held", Priority::Held, vec![held(2, "ABC", "X")]);
         assert_eq!(next(&mut rx).await, Seen::Session(symbols(&[("abc", 2)])));
         assert!(health.snapshot()[0].state == StreamState::Connecting, "subscribing is an attempt");
     }
@@ -276,12 +294,12 @@ mod tests {
     #[tokio::test]
     async fn an_instrument_held_mid_session_is_added() {
         let (md, mut session, mut rx, _end) = setup();
-        md.handle().subscribe("held", vec![held(2, "ABC", "X")]);
+        md.handle().subscribe("held", Priority::Held, vec![held(2, "ABC", "X")]);
         tokio::spawn(async move { session.run_once().await });
         assert_eq!(next(&mut rx).await, Seen::Session(symbols(&[("abc", 2)])));
 
-        md.handle().subscribe("held", vec![held(3, "DEF", "X")]);
-        assert_eq!(next(&mut rx).await, Seen::Adds(symbols(&[("def", 3)])));
+        md.handle().subscribe("held", Priority::Held, vec![held(3, "DEF", "X")]);
+        assert_eq!(next(&mut rx).await, added(&[("def", 3, Priority::Held)]));
     }
 
     /// Another owner's interest keeps an instrument subscribed when the held
@@ -289,8 +307,8 @@ mod tests {
     #[tokio::test]
     async fn a_strategy_interest_survives_the_held_set_dropping_it() {
         let (md, mut session, mut rx, end) = setup();
-        md.handle().subscribe("held", vec![held(2, "ABC", "X")]);
-        md.handle().subscribe("strategy:s", vec![held(2, "ABC", "X")]);
+        md.handle().subscribe("held", Priority::Held, vec![held(2, "ABC", "X")]);
+        md.handle().subscribe("strategy:s", Priority::Orders, vec![held(2, "ABC", "X")]);
         tokio::spawn(async move {
             let _ = session.run_once().await;
             let _ = session.run_once().await;
@@ -298,14 +316,17 @@ mod tests {
         assert_eq!(next(&mut rx).await, Seen::Session(symbols(&[("abc", 2)])));
 
         md.handle().unsubscribe("held", &[2]);
+        // Mid-session: no removal, only the strategy's (lower) priority.
+        assert_eq!(next(&mut rx).await, added(&[("abc", 2, Priority::Orders)]));
         end.notify_one();
-        assert_eq!(next(&mut rx).await, Seen::Session(symbols(&[("abc", 2)])));
+        let strategy = [("abc".to_string(), (2, Priority::Orders))].into_iter().collect();
+        assert_eq!(next(&mut rx).await, Seen::Session(strategy));
     }
 
     #[tokio::test]
     async fn an_unsubscribed_instrument_is_not_resubscribed_on_reconnect() {
         let (md, mut session, mut rx, end) = setup();
-        md.handle().subscribe("held", vec![held(2, "ABC", "X"), held(3, "DEF", "X")]);
+        md.handle().subscribe("held", Priority::Held, vec![held(2, "ABC", "X"), held(3, "DEF", "X")]);
         tokio::spawn(async move {
             let _ = session.run_once().await;
             let _ = session.run_once().await;
@@ -313,8 +334,42 @@ mod tests {
         assert_eq!(next(&mut rx).await, Seen::Session(symbols(&[("abc", 2), ("def", 3)])));
 
         md.handle().unsubscribe("held", &[3]);
+        assert_eq!(next(&mut rx).await, Seen::Changes(SymbolChanges { added: HashMap::new(), removed: vec![3] }));
         end.notify_one();
         assert_eq!(next(&mut rx).await, Seen::Session(symbols(&[("abc", 2)])));
+    }
+
+    /// The session gets each listing at the best priority any owner wants it
+    /// at, and hears when that changes.
+    #[tokio::test]
+    async fn best_priority_wins_across_owners() {
+        let (md, mut session, mut rx, _end) = setup();
+        md.handle().subscribe("watchlist", Priority::Watchlist, vec![held(2, "ABC", "X")]);
+        md.handle().subscribe("held", Priority::Held, vec![held(2, "ABC", "X")]);
+        tokio::spawn(async move { session.run_once().await });
+        assert_eq!(next(&mut rx).await, Seen::Session(symbols(&[("abc", 2)])), "held + watchlist → held");
+
+        md.handle().unsubscribe("held", &[2]);
+        assert_eq!(next(&mut rx).await, added(&[("abc", 2, Priority::Watchlist)]));
+        md.handle().subscribe("orders", Priority::Orders, vec![held(2, "ABC", "X")]);
+        assert_eq!(next(&mut rx).await, added(&[("abc", 2, Priority::Orders)]));
+        assert_eq!(md.handle().priority(2), Some(Priority::Orders));
+    }
+
+    /// The last owner letting go reaches a running session as a removal.
+    #[tokio::test]
+    async fn removal_reaches_the_session() {
+        let (md, mut session, mut rx, _end) = setup();
+        md.handle().subscribe("held", Priority::Held, vec![held(2, "ABC", "X")]);
+        md.handle().subscribe("viewed", Priority::Viewed, vec![held(3, "DEF", "X")]);
+        tokio::spawn(async move { session.run_once().await });
+        let mut both = symbols(&[("abc", 2)]);
+        both.insert("def".into(), (3, Priority::Viewed));
+        assert_eq!(next(&mut rx).await, Seen::Session(both));
+
+        md.handle().unsubscribe_owner("viewed");
+        assert_eq!(next(&mut rx).await, Seen::Changes(SymbolChanges { added: HashMap::new(), removed: vec![3] }));
+        assert_eq!(md.handle().priority(3), None);
     }
 
     /// A feed that sends quotes and ends: every one still reaches the router, in order.
@@ -338,9 +393,9 @@ mod tests {
         impl LiveQuoteFeed for Burst {
             async fn run_session(
                 &self,
-                _symbols: HashMap<String, i64>,
+                _symbols: HashMap<String, (i64, Priority)>,
                 out: &mpsc::Sender<Quote>,
-                _add_rx: &mut mpsc::Receiver<SymbolAdds>,
+                _add_rx: &mut mpsc::Receiver<SymbolChanges>,
                 _health: &dyn FeedHealth,
                 _events: &LiveSink,
             ) -> Result<(), ProviderError> {
@@ -364,7 +419,7 @@ mod tests {
         let health = StreamHealthRegistry::new();
         let (md, mut quotes) = MarketDataGateway::new(health.clone());
         let mut session = md.session(Arc::new(Burst), health.handle("BURST", "SPOT", StreamKind::Feed));
-        md.handle().subscribe("held", vec![held(2, "ABC", "X")]);
+        md.handle().subscribe("held", Priority::Held, vec![held(2, "ABC", "X")]);
         let _ = session.run_once().await;
         for i in 0..200 {
             let q = tokio::time::timeout(Duration::from_secs(1), quotes.recv()).await.expect("quote lost").unwrap();

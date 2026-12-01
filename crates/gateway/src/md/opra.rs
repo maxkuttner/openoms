@@ -24,7 +24,7 @@ use databento::{
 };
 use dataprovider::{
     DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, LiveSink, ProviderError, Quote,
-    SymbolAdds,
+    Priority, SymbolChanges,
 };
 use crate::md::bars::{Bar, BarOrigin, BarSource, BarTier};
 use tokio::sync::mpsc;
@@ -91,15 +91,15 @@ impl FeedSymbology for DatabentoOpraFeed {
 impl LiveQuoteFeed for DatabentoOpraFeed {
     async fn run_session(
         &self,
-        symbols: HashMap<String, i64>,
+        symbols: HashMap<String, (i64, Priority)>,
         out: &mpsc::Sender<Quote>,
-        add_rx: &mut mpsc::Receiver<SymbolAdds>,
+        add_rx: &mut mpsc::Receiver<SymbolChanges>,
         health: &dyn FeedHealth,
         _events: &LiveSink,
     ) -> Result<(), ProviderError> {
         // Databento's raw_symbol is the space-padded OSI, stored verbatim in
         // instrument.symbol, so the keys here need no transform.
-        let mut sym_to_id = symbols;
+        let mut sym_to_id = dataprovider::symbol_ids(symbols);
 
         let mut client = LiveClient::builder()
             .key(self.api_key.clone())
@@ -136,10 +136,15 @@ impl LiveQuoteFeed for DatabentoOpraFeed {
             }
 
             tokio::select! {
-                adds = add_rx.recv() => match adds {
-                    Some(adds) => {
-                        pending.extend(adds.keys().cloned());
-                        sym_to_id.extend(adds);
+                changes = add_rx.recv() => match changes {
+                    // Databento's live protocol has no unsubscribe: a dropped
+                    // symbol keeps streaming until the next session, but its
+                    // records are no longer mapped, so no quote reaches us.
+                    Some(changes) => {
+                        let removed = changes.removed.clone();
+                        let (_, new) = changes.apply(&mut sym_to_id);
+                        dbn_to_id.retain(|_, ours| !removed.contains(ours));
+                        pending.extend(new);
                     }
                     // Driver gone; nothing more will be added, but keep streaming.
                     None => std::future::pending::<()>().await,

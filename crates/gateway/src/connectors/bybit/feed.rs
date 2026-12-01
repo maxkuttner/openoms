@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use chrono::Utc;
 use dataprovider::{
     DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, LiveSink, ProviderError, Quote,
-    SymbolAdds,
+    Priority, SymbolChanges,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -72,13 +72,14 @@ impl FeedSymbology for BybitFeed {
 impl LiveQuoteFeed for BybitFeed {
     async fn run_session(
         &self,
-        symbols: HashMap<String, i64>,
+        symbols: HashMap<String, (i64, Priority)>,
         out: &mpsc::Sender<Quote>,
-        add_rx: &mut mpsc::Receiver<SymbolAdds>,
+        add_rx: &mut mpsc::Receiver<SymbolChanges>,
         health: &dyn FeedHealth,
         _events: &LiveSink,
     ) -> Result<(), ProviderError> {
-        let mut sym_to_id = symbols;
+        // No line cap: priorities do not matter here.
+        let mut sym_to_id = dataprovider::symbol_ids(symbols);
         let mut books: HashMap<String, Top> = HashMap::new();
 
         let (mut ws, _) = connect_async(WS_URL)
@@ -86,7 +87,7 @@ impl LiveQuoteFeed for BybitFeed {
             .map_err(|e| ProviderError::Request(e.to_string()))?;
         info!(url = WS_URL, "Bybit feed: connected");
 
-        subscribe(&mut ws, sym_to_id.keys().cloned().collect()).await?;
+        request(&mut ws, "subscribe", sym_to_id.keys().cloned().collect()).await?;
         // Liveness: each ping is answered.
         health.on_heartbeat_every(PING_SECS);
         health.on_connected();
@@ -103,13 +104,16 @@ impl LiveQuoteFeed for BybitFeed {
                         .map_err(|e| ProviderError::Request(e.to_string()))?;
                     continue;
                 }
-                adds = add_rx.recv() => {
-                    match adds {
-                        Some(adds) => {
-                            let pairs: Vec<String> = adds.keys().cloned().collect();
-                            info!(count = pairs.len(), "Bybit feed: subscribing new symbols");
-                            sym_to_id.extend(adds);
-                            subscribe(&mut ws, pairs).await?;
+                changes = add_rx.recv() => {
+                    match changes {
+                        Some(changes) => {
+                            let (gone, new) = changes.apply(&mut sym_to_id);
+                            info!(added = new.len(), removed = gone.len(), "Bybit feed: changing symbols");
+                            for pair in &gone {
+                                books.remove(pair);
+                            }
+                            request(&mut ws, "unsubscribe", gone).await?;
+                            request(&mut ws, "subscribe", new).await?;
                         }
                         None => std::future::pending::<()>().await,
                     }
@@ -192,7 +196,8 @@ impl LiveQuoteFeed for BybitFeed {
     }
 }
 
-async fn subscribe<S>(ws: &mut S, pairs: Vec<String>) -> Result<(), ProviderError>
+/// `op` (`subscribe` / `unsubscribe`) the `orderbook.1` topic of `pairs`.
+async fn request<S>(ws: &mut S, op: &str, pairs: Vec<String>) -> Result<(), ProviderError>
 where
     S: SinkExt<Message> + Unpin,
     <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
@@ -201,7 +206,7 @@ where
         return Ok(());
     }
     let args: Vec<String> = pairs.iter().map(|p| format!("orderbook.1.{p}")).collect();
-    let msg = serde_json::json!({ "op": "subscribe", "args": args });
+    let msg = serde_json::json!({ "op": op, "args": args });
     ws.send(Message::Text(msg.to_string()))
         .await
         .map_err(|e| ProviderError::Request(e.to_string()))

@@ -103,9 +103,68 @@ impl LiveSink {
     }
 }
 
-/// New symbols to subscribe mid-session, as `external_symbol -> instrument_id`.
-/// Carries the id because the feed must map its own wire identity back to ours.
-pub type SymbolAdds = HashMap<String, i64>;
+/// Why a listing is priced, most important first (lower = more important).
+/// A feed with a cap on lines gives them out in this order: a held position
+/// before an open order, before a listing someone is looking at, before a
+/// watchlist row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Priority {
+    Held = 0,
+    Orders = 1,
+    Viewed = 2,
+    Watchlist = 3,
+}
+
+/// What changed mid-session for one feed.
+///
+/// `added`: `external_symbol -> (instrument_id, priority)` for symbols newly
+/// covered *or* whose id or priority changed (a feed already subscribed to
+/// one just updates it). Carries the id because the feed must map its own
+/// wire identity back to ours. `removed`: instrument ids nobody wants any
+/// more; a feed drops them (and unsubscribes, if its protocol allows).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SymbolChanges {
+    pub added: HashMap<String, (i64, Priority)>,
+    pub removed: Vec<i64>,
+}
+
+impl SymbolChanges {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+
+    /// Apply to a session's `symbol -> instrument_id` map: what to unsubscribe
+    /// and what to subscribe on the wire, in that order. A symbol both removed
+    /// and re-added (its id changed) stays subscribed; one already subscribed
+    /// only has its id updated.
+    pub fn apply(self, subscribed: &mut HashMap<String, i64>) -> (Vec<String>, Vec<String>) {
+        let mut unsubscribe: Vec<String> =
+            subscribed.iter().filter(|(_, id)| self.removed.contains(id)).map(|(s, _)| s.clone()).collect();
+        for s in &unsubscribe {
+            subscribed.remove(s);
+        }
+        let mut subscribe = Vec::new();
+        for (s, (id, _)) in self.added {
+            if subscribed.insert(s.clone(), id).is_none() {
+                match unsubscribe.iter().position(|u| *u == s) {
+                    Some(i) => {
+                        unsubscribe.swap_remove(i);
+                    }
+                    None => subscribe.push(s),
+                }
+            }
+        }
+        unsubscribe.sort();
+        subscribe.sort();
+        (unsubscribe, subscribe)
+    }
+}
+
+/// A session's starting symbols without their priorities, for feeds that
+/// have no cap to give out.
+pub fn symbol_ids(symbols: HashMap<String, (i64, Priority)>) -> HashMap<String, i64> {
+    symbols.into_iter().map(|(s, (id, _))| (s, id)).collect()
+}
 
 /// Liveness reporting for a feed session.
 ///
@@ -251,14 +310,15 @@ pub trait LiveQuoteFeed: DataProvider {
     /// Connect, subscribe `symbols`, and emit quotes until the session ends.
     ///
     /// `Ok(())` means the venue closed the stream cleanly; the supervisor
-    /// reconnects either way. `add_rx` delivers symbols that became interesting
-    /// after the session started (a new position opened) — each feed subscribes
-    /// them however its protocol allows.
+    /// reconnects either way. `symbols` is `external_symbol -> (instrument_id,
+    /// priority)`. `add_rx` delivers what changed after the session started
+    /// (a new position opened, a listing let go, a priority moved) — each feed
+    /// subscribes and unsubscribes however its protocol allows.
     async fn run_session(
         &self,
-        symbols: HashMap<String, i64>,
+        symbols: HashMap<String, (i64, Priority)>,
         out: &mpsc::Sender<Quote>,
-        add_rx: &mut mpsc::Receiver<SymbolAdds>,
+        add_rx: &mut mpsc::Receiver<SymbolChanges>,
         health: &dyn FeedHealth,
         events: &LiveSink,
     ) -> Result<(), ProviderError>;
@@ -304,6 +364,22 @@ mod tests {
         assert!(!covers(&SpotOnX, &held("ABC", Some("OPTION"), Some("X"))));
         assert!(!covers(&SpotOnX, &held("ABC", None, Some("X"))));
         assert!(!covers(&SpotOnX, &held("BAD", Some("SPOT"), Some("X"))));
+    }
+
+    #[test]
+    fn changes_apply_to_a_session_map() {
+        let mut subs: HashMap<String, i64> = [("A".to_string(), 1), ("B".to_string(), 2), ("C".to_string(), 3)].into_iter().collect();
+        let changes = SymbolChanges {
+            added: [("C".to_string(), (4, Priority::Held)), ("D".to_string(), (5, Priority::Viewed)), ("A".to_string(), (1, Priority::Held))]
+                .into_iter()
+                .collect(),
+            removed: vec![2, 3],
+        };
+        let (unsub, sub) = changes.apply(&mut subs);
+        assert_eq!(unsub, vec!["B".to_string()], "C re-added under another id stays subscribed");
+        assert_eq!(sub, vec!["D".to_string()], "A already subscribed: only updated");
+        let want: HashMap<String, i64> = [("A".to_string(), 1), ("C".to_string(), 4), ("D".to_string(), 5)].into_iter().collect();
+        assert_eq!(subs, want);
     }
 
     #[test]

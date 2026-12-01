@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use chrono::Utc;
 use dataprovider::{
     DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, LiveSink, MarketEvent, ProviderError, Quote,
-    Side, SymbolAdds, Trade, BookSnapshot,
+    Priority, Side, SymbolChanges, Trade, BookSnapshot,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -25,8 +25,8 @@ use tracing::{info, warn};
 
 /// Public market-data endpoint: the combined `/stream` (every message is
 /// `{"stream":..,"data":..}`), because a depth frame carries no symbol and can
-/// only be routed by its stream name. SUBSCRIBE still works on it, so symbols
-/// can be added mid-session.
+/// only be routed by its stream name. SUBSCRIBE and UNSUBSCRIBE still work on
+/// it, so symbols can be added and dropped mid-session.
 const WS_URL: &str = "wss://stream.binance.com:9443/stream";
 const SOURCE_CODE: &str = "BINANCE";
 
@@ -70,14 +70,15 @@ impl FeedSymbology for BinanceFeed {
 impl LiveQuoteFeed for BinanceFeed {
     async fn run_session(
         &self,
-        symbols: HashMap<String, i64>,
+        symbols: HashMap<String, (i64, Priority)>,
         out: &mpsc::Sender<Quote>,
-        add_rx: &mut mpsc::Receiver<SymbolAdds>,
+        add_rx: &mut mpsc::Receiver<SymbolChanges>,
         health: &dyn FeedHealth,
         events: &LiveSink,
     ) -> Result<(), ProviderError> {
         // Keys are the pair as Binance reports it in `s` (uppercase, e.g. SOLUSDT).
-        let mut sym_to_id = symbols;
+        // No line cap: priorities do not matter here.
+        let mut sym_to_id = dataprovider::symbol_ids(symbols);
 
         let url = ws_url();
         let (mut ws, _) = connect_async(&url)
@@ -86,7 +87,7 @@ impl LiveQuoteFeed for BinanceFeed {
         info!(url = %url, "Binance feed: connected");
 
         let mut req_id: u64 = 1;
-        subscribe(&mut ws, sym_to_id.keys().cloned().collect(), &mut req_id).await?;
+        request(&mut ws, "SUBSCRIBE", sym_to_id.keys().cloned().collect(), &mut req_id).await?;
         // Liveness: Binance pings every few minutes.
         health.on_heartbeat_every(180);
         health.on_connected();
@@ -94,14 +95,9 @@ impl LiveQuoteFeed for BinanceFeed {
 
         loop {
             let text = tokio::select! {
-                adds = add_rx.recv() => {
-                    match adds {
-                        Some(adds) => {
-                            let pairs: Vec<String> = adds.keys().cloned().collect();
-                            info!(count = pairs.len(), "Binance feed: subscribing new symbols");
-                            sym_to_id.extend(adds);
-                            subscribe(&mut ws, pairs, &mut req_id).await?;
-                        }
+                changes = add_rx.recv() => {
+                    match changes {
+                        Some(changes) => apply_changes(&mut ws, &mut sym_to_id, changes, &mut req_id).await?,
                         // Driver gone; nothing more will be added, but keep streaming.
                         None => std::future::pending::<()>().await,
                     }
@@ -185,10 +181,30 @@ impl LiveQuoteFeed for BinanceFeed {
     }
 }
 
+/// Apply mid-session changes: UNSUBSCRIBE the dropped pairs (all three of
+/// their streams), then SUBSCRIBE the new ones.
+async fn apply_changes<S>(ws: &mut S, sym_to_id: &mut HashMap<String, i64>, changes: SymbolChanges, req_id: &mut u64) -> Result<(), ProviderError>
+where
+    S: SinkExt<Message> + Unpin,
+    <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
+{
+    let (gone, new) = changes.apply(sym_to_id);
+    if !gone.is_empty() {
+        info!(count = gone.len(), "Binance feed: unsubscribing dropped symbols");
+    }
+    request(ws, "UNSUBSCRIBE", gone, req_id).await?;
+    if !new.is_empty() {
+        info!(count = new.len(), "Binance feed: subscribing new symbols");
+    }
+    request(ws, "SUBSCRIBE", new, req_id).await
+}
+
+/// SUBSCRIBE or UNSUBSCRIBE every stream of `pairs`.
+///
 /// Binance wants lowercase stream names (`solusdt@bookTicker`) but reports the pair
 /// uppercase in `s`. Our xref stores the uppercase form, so only the request side
 /// is lowered.
-async fn subscribe<S>(ws: &mut S, pairs: Vec<String>, req_id: &mut u64) -> Result<(), ProviderError>
+async fn request<S>(ws: &mut S, method: &str, pairs: Vec<String>, req_id: &mut u64) -> Result<(), ProviderError>
 where
     S: SinkExt<Message> + Unpin,
     <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
@@ -203,7 +219,7 @@ where
             [format!("{p}@bookTicker"), format!("{p}@trade"), format!("{p}@depth20@100ms")]
         })
         .collect();
-    let msg = serde_json::json!({ "method": "SUBSCRIBE", "params": params, "id": req_id });
+    let msg = serde_json::json!({ "method": method, "params": params, "id": req_id });
     *req_id += 1;
     ws.send(Message::Text(msg.to_string()))
         .await
@@ -311,6 +327,36 @@ mod tests {
         assert_eq!(b.asks, vec![(91234.5, 0.75), (91235.0, 3.0)]);
         assert!(!b.delayed);
         assert_eq!(b.instrument_id, 7);
+    }
+
+    /// A removed pair is unsubscribed from all three of its streams and
+    /// dropped from the session's map; an added one is subscribed.
+    #[tokio::test]
+    async fn binance_sends_unsubscribe() {
+        let mut sent: Vec<Message> = Vec::new();
+        let mut subs: HashMap<String, i64> = [("BTCUSDT".to_string(), 1), ("ETHUSDT".to_string(), 2)].into_iter().collect();
+        let mut req_id = 7;
+        let changes = SymbolChanges {
+            added: [("SOLUSDT".to_string(), (3, dataprovider::Priority::Viewed))].into_iter().collect(),
+            removed: vec![2],
+        };
+        apply_changes(&mut sent, &mut subs, changes, &mut req_id).await.unwrap();
+        let frames: Vec<serde_json::Value> = sent
+            .iter()
+            .map(|m| match m {
+                Message::Text(t) => serde_json::from_str(t).unwrap(),
+                other => panic!("not a text frame: {other:?}"),
+            })
+            .collect();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["method"], "UNSUBSCRIBE");
+        assert_eq!(frames[0]["params"], serde_json::json!(["ethusdt@bookTicker", "ethusdt@trade", "ethusdt@depth20@100ms"]));
+        assert_eq!(frames[0]["id"], 7);
+        assert_eq!(frames[1]["method"], "SUBSCRIBE");
+        assert_eq!(frames[1]["params"][0], "solusdt@bookTicker");
+        assert_eq!(req_id, 9);
+        let want: HashMap<String, i64> = [("BTCUSDT".to_string(), 1), ("SOLUSDT".to_string(), 3)].into_iter().collect();
+        assert_eq!(subs, want);
     }
 
     #[test]

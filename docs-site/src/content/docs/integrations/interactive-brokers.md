@@ -131,12 +131,16 @@ as untradeable.
 
 ### Prices
 
-The TWS connection streams live quotes for the listings you hold, within IBKR's limits.
+The TWS connection streams live quotes for the listings you hold or have open orders on,
+within IBKR's limits.
 It is one data product among those a venue can have; see
 [Market data](/concepts/market-data/).
 
-- **Line limit.** The OMS opens up to 90 market-data lines. Listings beyond that have no
-  quote and show "IBKR line limit".
+- **Line limit.** The OMS opens up to 90 market-data lines. When they are all taken, held
+  listings come first, then listings with open orders. A listing that matters more takes
+  the line of one that matters less, never the other way round. Listings left without a
+  line have no quote and show "IBKR line limit"; they get a line as soon as one frees up.
+  A listing you no longer hold or have orders on gives its line back at once.
 - **Delayed data.** Without a market-data subscription for a venue, IBKR sends delayed
   data. The OMS uses it and labels it delayed.
 - **Refused lines.** When IBKR refuses a line, the board shows IBKR's own reason.
