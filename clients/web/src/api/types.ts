@@ -389,6 +389,17 @@ export interface ResolvedEntitlement {
   plan: string | null;
   reason: string;
   checked_at: string;
+  /** Under a manual plan: the newest detected or observed evidence for the venue. */
+  evidence: PlanEvidence | null;
+}
+
+/** What detection or a feed last said about one venue. */
+export interface PlanEvidence {
+  level: "realtime" | "delayed" | "other_market" | "none";
+  source: "detected" | "observed";
+  plan: string | null;
+  reason: string;
+  checked_at: string;
 }
 
 /** GET /admin/broker-connections/{code}/data-plan. */

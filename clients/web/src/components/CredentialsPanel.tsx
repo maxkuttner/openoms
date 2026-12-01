@@ -16,7 +16,7 @@ import { describeSaveTest, describeTest } from "../credentialTest";
 import { groupFields, initialValues, missingFields, sectionStartsOpen, type Venue, type VenueField } from "../venues";
 import type { ConnectionOutcome, DataPlanView, RedactedCredentials, SaveResponse, TestResponse } from "../api/types";
 import type { UniverseStatus } from "../api/jobs";
-import { dataPlanMode, levelWords, planLine } from "../dataPlans";
+import { dataPlanMode, evidenceLine, planLabel, planLine } from "../dataPlans";
 import { loadUniverse } from "./UniverseStatus";
 
 export type CredentialsKind = "broker" | "feed";
@@ -94,7 +94,7 @@ function DataPlanSection({ code }: { code: string }) {
     onSuccess: refresh,
     onError: fail,
   });
-  const checkMut = useMutation({ mutationFn: () => api.post<DataPlanView>(`${path}/check`, undefined), onSuccess: (v) => { qc.setQueryData([path], v); refresh(); }, onError: fail });
+  const checkMut = useMutation({ mutationFn: () => api.post<DataPlanView>(`${path}/check`, undefined), onSuccess: refresh, onError: fail });
   if (isError) return <Notice>Failed to load the data plan{error instanceof ApiError ? `: ${error.message}` : ""}</Notice>;
   const mode = data ? dataPlanMode(data) : "hidden";
   if (!data || mode === "hidden") return null;
@@ -120,7 +120,8 @@ function DataPlanSection({ code }: { code: string }) {
           {data.resolved.map((r) => (
             <li key={`${r.product}/${r.venue}`}>
               <span className="text-foreground">{r.venue}</span>:{" "}
-              {planLine({ label: r.plan ?? levelWords(r.level), source: r.source, checked_at: r.checked_at }, now)}
+              {planLine({ label: planLabel(r, data.plans), source: r.source, checked_at: r.checked_at }, now)}
+              {r.evidence && <div className="pl-4 text-xs">{evidenceLine(r.evidence, data.plans, now)}</div>}
             </li>
           ))}
         </ul>
@@ -196,14 +197,16 @@ export function CredentialsPanel({ kind, code, providerCode, environment = "PAPE
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [code, providerCode, environment, specs.length, data?.state, JSON.stringify(data?.fields)]);
 
+  const invalidatePlan = () => {
+    qc.invalidateQueries({ queryKey: [`${basePath}/${code}/data-plan`] });
+    qc.invalidateQueries({ queryKey: ["/admin/venue-sources"] });
+  };
+
   const testMut = useMutation({
     mutationFn: () => api.post<TestResponse>(testPath, undefined),
     onSuccess: (resp) => {
       setLastTest(resp);
-      if (kind === "broker") {
-        qc.invalidateQueries({ queryKey: [`${basePath}/${code}/data-plan`] });
-        qc.invalidateQueries({ queryKey: ["/admin/venue-sources"] });
-      }
+      if (kind === "broker") invalidatePlan();
       if (resp.tested && resp.warning) notifyWarn(resp.message ?? "The venue is not ready yet");
       else if (resp.tested && !resp.ok) notifyError(resp.message ?? "credential test failed");
       else if (resp.tested) notifyOk(resp.message ?? "Credential test passed");
@@ -218,6 +221,8 @@ export function CredentialsPanel({ kind, code, providerCode, environment = "PAPE
       setLastSave(resp);
       setLastTest(null);
       qc.invalidateQueries({ queryKey: [credPath] });
+      // A broker save detects the new key's data plan before it answers.
+      if (kind === "broker") invalidatePlan();
       const note = describeSaveTest(resp);
       const text = `Saved. ${note.text} ${describeReload(resp.reload)}.`;
       if (note.tone === "warning") notifyWarn(text);
@@ -238,6 +243,8 @@ export function CredentialsPanel({ kind, code, providerCode, environment = "PAPE
       setLastTest(null);
       setLastSave(null);
       qc.invalidateQueries({ queryKey: [credPath] });
+      // Clearing drops the detected plan.
+      if (kind === "broker") invalidatePlan();
       notifyOk("Credential cleared");
     },
     onError: notifyError,
