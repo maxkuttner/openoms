@@ -1,0 +1,294 @@
+//! Chart bars: the sizes, the stored tiers they derive from, and the pure
+//! bucketing and aggregation that builds a larger bar from a smaller tier.
+
+use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
+
+/// Every bar size the chart offers; nothing below one minute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BarSize {
+    M1,
+    M3,
+    M5,
+    M15,
+    M30,
+    H1,
+    H2,
+    H4,
+    H8,
+    H12,
+    D1,
+    D3,
+    W1,
+    Mo1,
+}
+
+/// The tiers that are stored; every other size derives from one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BarTier {
+    M1,
+    H1,
+    D1,
+}
+
+/// Whether a bar came from the venue or was built from trades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarOrigin {
+    Venue,
+    Built,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub open_time: DateTime<Utc>,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: Option<f64>,
+    pub origin: BarOrigin,
+    pub product: String,
+}
+
+const SIZES: [(BarSize, &str); 14] = [
+    (BarSize::M1, "1m"),
+    (BarSize::M3, "3m"),
+    (BarSize::M5, "5m"),
+    (BarSize::M15, "15m"),
+    (BarSize::M30, "30m"),
+    (BarSize::H1, "1h"),
+    (BarSize::H2, "2h"),
+    (BarSize::H4, "4h"),
+    (BarSize::H8, "8h"),
+    (BarSize::H12, "12h"),
+    (BarSize::D1, "1D"),
+    (BarSize::D3, "3D"),
+    (BarSize::W1, "1W"),
+    (BarSize::Mo1, "1M"),
+];
+
+impl BarSize {
+    pub fn parse(s: &str) -> Option<Self> {
+        SIZES.iter().find(|(_, n)| *n == s).map(|(b, _)| *b)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        SIZES.iter().find(|(b, _)| b == self).map(|(_, n)| *n).unwrap()
+    }
+
+    /// The stored tier this size is built from.
+    pub fn tier(&self) -> BarTier {
+        use BarSize::*;
+        match self {
+            M1 | M3 | M5 | M15 | M30 => BarTier::M1,
+            H1 | H2 | H4 | H8 | H12 => BarTier::H1,
+            D1 | D3 | W1 | Mo1 => BarTier::D1,
+        }
+    }
+
+    /// Length in seconds for the fixed-length (minute and hour) sizes.
+    fn seconds(&self) -> Option<i64> {
+        use BarSize::*;
+        Some(match self {
+            M1 => 60,
+            M3 => 180,
+            M5 => 300,
+            M15 => 900,
+            M30 => 1800,
+            H1 => 3600,
+            H2 => 7200,
+            H4 => 14_400,
+            H8 => 28_800,
+            H12 => 43_200,
+            D1 | D3 | W1 | Mo1 => return None,
+        })
+    }
+}
+
+impl BarTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BarTier::M1 => "1m",
+            BarTier::H1 => "1h",
+            BarTier::D1 => "1d",
+        }
+    }
+}
+
+impl BarOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BarOrigin::Venue => "venue",
+            BarOrigin::Built => "built",
+        }
+    }
+}
+
+/// Start of the UTC bucket holding `t` for the minute and hour sizes, aligned
+/// to the Unix epoch (so every size divides the UTC day). Day-based sizes
+/// (D1/D3/W1/Mo1) follow session dates, not UTC time: for those this falls
+/// back to the UTC day's midnight; callers should use [`day_bucket_start`].
+pub fn bucket_start(size: BarSize, t: DateTime<Utc>) -> DateTime<Utc> {
+    let secs = size.seconds().unwrap_or(86_400);
+    let ts = t.timestamp().div_euclid(secs) * secs;
+    Utc.timestamp_opt(ts, 0).single().expect("in range")
+}
+
+/// Start (a session date) of the D1/D3/W1/Mo1 bucket holding `session`.
+/// D1 is the date itself; D3 counts Unix-epoch days / 3; W1 starts Monday; Mo1
+/// on the 1st. Minute and hour sizes return the date unchanged.
+pub fn day_bucket_start(size: BarSize, session: NaiveDate) -> NaiveDate {
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+    match size {
+        BarSize::D3 => {
+            let days = (session - epoch).num_days();
+            epoch + Duration::days(days.div_euclid(3) * 3)
+        }
+        BarSize::W1 => session - Duration::days(session.weekday().num_days_from_monday() as i64),
+        BarSize::Mo1 => session.with_day(1).unwrap(),
+        _ => session,
+    }
+}
+
+fn key(size: BarSize, t: DateTime<Utc>) -> DateTime<Utc> {
+    if size.seconds().is_some() {
+        bucket_start(size, t)
+    } else {
+        let d = day_bucket_start(size, t.date_naive());
+        Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
+    }
+}
+
+/// Build `size` bars from `tier_bars` (sorted by open time, of `size.tier()`).
+/// Open = first open, high/low = extremes, close = last close, volume = sum
+/// (`None` if any input lacks it), origin `Built` if any input is built,
+/// product = the last input's. Day-based buckets use each bar's date as its
+/// session date.
+pub fn aggregate(size: BarSize, tier_bars: &[Bar]) -> Vec<Bar> {
+    let mut out: Vec<Bar> = Vec::new();
+    let mut cur: Option<DateTime<Utc>> = None;
+    for b in tier_bars {
+        let k = key(size, b.open_time);
+        match out.last_mut() {
+            Some(a) if cur == Some(k) => {
+                a.high = a.high.max(b.high);
+                a.low = a.low.min(b.low);
+                a.close = b.close;
+                a.volume = a.volume.zip(b.volume).map(|(x, y)| x + y);
+                if b.origin == BarOrigin::Built {
+                    a.origin = BarOrigin::Built;
+                }
+                a.product = b.product.clone();
+            }
+            _ => {
+                cur = Some(k);
+                out.push(Bar { open_time: k, ..b.clone() });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+    fn d(s: &str) -> NaiveDate {
+        s.parse().unwrap()
+    }
+    fn bar(t: &str, o: f64, h: f64, l: f64, c: f64, v: Option<f64>) -> Bar {
+        Bar {
+            open_time: at(t),
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: v,
+            origin: BarOrigin::Venue,
+            product: "p".into(),
+        }
+    }
+
+    #[test]
+    fn parse_round_trips_every_size() {
+        let all = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1D", "3D", "1W", "1M"];
+        for s in all {
+            assert_eq!(BarSize::parse(s).unwrap().as_str(), s);
+        }
+        assert_eq!(BarSize::parse("2m"), None);
+        assert_eq!(BarSize::Mo1.as_str(), "1M");
+    }
+
+    #[test]
+    fn tiers_follow_the_spec() {
+        assert_eq!(BarSize::M15.tier(), BarTier::M1);
+        assert_eq!(BarSize::H4.tier(), BarTier::H1);
+        assert_eq!(BarSize::W1.tier(), BarTier::D1);
+        assert_eq!(BarTier::H1.as_str(), "1h");
+        assert_eq!(BarOrigin::Built.as_str(), "built");
+    }
+
+    #[test]
+    fn four_hour_buckets_align_to_utc() {
+        assert_eq!(bucket_start(BarSize::H4, at("2026-12-01T05:30:00Z")), at("2026-12-01T04:00:00Z"));
+    }
+
+    #[test]
+    fn week_starts_monday() {
+        assert_eq!(day_bucket_start(BarSize::W1, d("2026-12-03")), d("2026-11-30"));
+    }
+
+    #[test]
+    fn month_starts_on_the_first() {
+        assert_eq!(day_bucket_start(BarSize::Mo1, d("2026-12-17")), d("2026-12-01"));
+        assert_eq!(day_bucket_start(BarSize::D1, d("2026-12-17")), d("2026-12-17"));
+    }
+
+    #[test]
+    fn three_day_counts_from_epoch() {
+        assert_eq!(day_bucket_start(BarSize::D3, d("1970-01-04")), d("1970-01-04"));
+        assert_eq!(day_bucket_start(BarSize::D3, d("1970-01-06")), d("1970-01-04"));
+    }
+
+    #[test]
+    fn aggregate_ohlcv() {
+        let bars = [
+            bar("2026-12-01T10:00:00Z", 1.0, 5.0, 0.5, 2.0, Some(1.0)),
+            bar("2026-12-01T10:01:00Z", 2.0, 9.0, 1.5, 3.0, Some(2.0)),
+            bar("2026-12-01T10:02:00Z", 3.0, 4.0, 0.2, 3.5, Some(4.0)),
+        ];
+        let out = aggregate(BarSize::M3, &bars);
+        assert_eq!(out.len(), 1);
+        let b = &out[0];
+        assert_eq!(b.open_time, at("2026-12-01T10:00:00Z"));
+        assert_eq!((b.open, b.high, b.low, b.close), (1.0, 9.0, 0.2, 3.5));
+        assert_eq!(b.volume, Some(7.0));
+    }
+
+    #[test]
+    fn aggregate_splits_buckets_and_flags_built() {
+        let mut bars = vec![
+            bar("2026-12-01T10:02:00Z", 1.0, 1.0, 1.0, 1.0, Some(1.0)),
+            bar("2026-12-01T10:03:00Z", 2.0, 2.0, 2.0, 2.0, Some(1.0)),
+        ];
+        bars[1].origin = BarOrigin::Built;
+        bars[1].product = "q".into();
+        let out = aggregate(BarSize::M3, &bars);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].origin, BarOrigin::Built);
+        let one = aggregate(BarSize::M5, &bars);
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].origin, one[0].product.as_str()), (BarOrigin::Built, "q"));
+    }
+
+    #[test]
+    fn missing_volume_stays_none() {
+        let bars = [
+            bar("2026-12-01T10:00:00Z", 1.0, 1.0, 1.0, 1.0, Some(1.0)),
+            bar("2026-12-01T10:01:00Z", 1.0, 1.0, 1.0, 1.0, None),
+        ];
+        assert_eq!(aggregate(BarSize::M3, &bars)[0].volume, None);
+    }
+}

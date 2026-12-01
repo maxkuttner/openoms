@@ -5,6 +5,7 @@
 //! the gateway decides which feed covers what, runs the sessions and emits every
 //! [`Quote`] on the one channel [`MarketDataGateway::new`] hands back.
 
+pub mod bars;
 pub mod closes;
 pub mod opra;
 pub mod plans;
