@@ -25,7 +25,6 @@ import { Pill } from "../../components/status";
 import { api, ApiError } from "../../api/client";
 import { useSaveVenueSources, useVenueCheck, useVenueSources } from "../../api/hooks";
 import { planLine } from "../../dataPlans";
-import { StreamHealthStrip } from "../../components/StreamHealthStrip";
 import { CredentialsPanel } from "../../components/CredentialsPanel";
 import type { FeedConnectionSummary, SourceStatus, VenueProduct, VenueSources } from "../../api/types";
 import {
@@ -374,7 +373,7 @@ export function DataFeedsPage() {
           <p className="text-muted-foreground">
             Each venue's prices come from that venue: its own feed, or a source that relays exactly that venue's data.
             Another exchange's price is never used. Where several sources relay the same venue, the first wins and the
-            next takes over when it is down. Drag to reorder, × to remove, + Add source for the rest.
+            next takes over when it is down.
           </p>
         </div>
       </div>
@@ -506,8 +505,6 @@ export function DataFeedsPage() {
           </div>
         )}
       </div>
-
-      <StreamHealthStrip kind="feed" title="Live data feeds" emptyText="No data feeds running in this process." />
 
       <Drawer open={!!selected} onClose={() => setSelected(null)} title={selected ? `Credentials — ${selected.code}` : ""} className="sm:max-w-md">
         {selected && <CredentialsPanel kind="feed" code={selected.code} providerCode={selected.provider} />}
