@@ -272,9 +272,7 @@ function CheckInstrument({ rows }: { rows: VenueSources[] }) {
     if (d.pricing?.price != null) {
       trace.push({ text: `${d.pricing.price} (${d.pricing.at_close ? "at close" : d.pricing.step}${d.pricing.delayed ? ", delayed" : ""})`, className: `num ${muted}` });
     }
-    if (row?.exclusive) trace.push({ text: "only the exchange itself", className: muted });
-    else if (d.backups.length) trace.push({ text: `backup relay: ${d.backups.map((b) => b.label).join(", ")}`, className: muted });
-    else trace.push({ text: "⚠ no backup relay", className: "text-warn" });
+    if (d.backups.length) trace.push({ text: `backup: ${d.backups.map((b) => b.label).join(", ")}`, className: muted });
     for (const s of d.skipped) trace.push({ text: `${s.label} skipped: ${s.reason}`, className: "text-muted-foreground/80" });
   }
 

@@ -201,18 +201,16 @@ export function coverText(row: VenueSources, p: VenueProduct): string {
 export function pricesNow(row: VenueSources, order: string[], p: VenueProduct): string {
   if (winner(row, order)?.code === p.code) return listings(Math.min(p.covers, row.listings));
   if (p.status === "different_market") return "never (different market)";
-  if (usable(p)) return "backup relay";
+  if (usable(p)) return "backup";
   return `no (${p.enabled ? STATUS_TEXT[p.status] : "disabled"})`;
 }
 
 export type WarningTone = "muted" | "warn" | "sell";
 
-/** The notes under a venue's name: own feed only, no backup, or no price at all. */
+/** The note under a venue's name: only when no source can price it. */
 export function rowWarnings(row: VenueSources): { text: string; tone: WarningTone }[] {
   const out: { text: string; tone: WarningTone }[] = [];
   const n = row.products.filter(usable).length;
-  if (row.exclusive) out.push({ text: "exchange's own feed only", tone: "muted" });
-  else if (n === 1) out.push({ text: "⚠ no backup relay", tone: "warn" });
   if (n === 0) out.push({ text: "● no price: set up a source", tone: "sell" });
   return out;
 }

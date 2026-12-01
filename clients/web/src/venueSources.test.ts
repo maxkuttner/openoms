@@ -169,7 +169,7 @@ test("toggleProduct turns a product on or off without changing its input", () =>
 test("withDisabled overrides each product's enabled flag; the warnings follow", () => {
   const row = withDisabled(cme, ["DATABENTO"]);
   assert.deepEqual(row.products.map((p) => p.enabled), [true, false]);
-  assert.deepEqual(rowWarnings(row).map((w) => w.text), ["⚠ no backup relay"]);
+  assert.deepEqual(rowWarnings(withDisabled(cme, ["DATABENTO", "IBKR_TWS"])).map((w) => w.text), ["● no price: set up a source"]);
   assert.equal(cme.products[1].enabled, true);
 });
 
@@ -214,12 +214,12 @@ test("rowWarnings: a venue priced only by its own feed", () => {
     exclusive: true,
     products: [product({ code: "BINANCE", provider: "Binance", kind: "own_feed" })],
   });
-  assert.deepEqual(texts(binance), ["exchange's own feed only"]);
+  assert.deepEqual(texts(binance), [], "priced: no note");
 });
 
-test("rowWarnings: one usable relay has no backup", () => {
+test("rowWarnings: one usable source is no warning", () => {
   const row = venue({ products: [product({ code: "IBKR_TWS" }), product({ code: "DATABENTO", status: "not_set_up" })] });
-  assert.deepEqual(texts(row), ["⚠ no backup relay"]);
+  assert.deepEqual(texts(row), []);
 });
 
 test("rowWarnings: no usable source means no price", () => {
@@ -233,7 +233,7 @@ test("rowWarnings: no usable source means no price", () => {
   });
   assert.deepEqual(texts(row), ["● no price: set up a source"]);
   const okx = venue({ exclusive: true, products: [product({ code: "OKX", kind: "own_feed", status: "off" })] });
-  assert.deepEqual(texts(okx), ["exchange's own feed only", "● no price: set up a source"]);
+  assert.deepEqual(texts(okx), ["● no price: set up a source"]);
 });
 
 test("rowWarnings: two usable sources need no warning", () => {
@@ -325,7 +325,7 @@ test("coverText: a share of the venue's listings, or all of them for its own fee
 test("pricesNow: the winner prices its listings, the rest are backups or never", () => {
   const order = initialOrder(cme);
   assert.equal(pricesNow(cme, order, cme.products[0]), "6 listings");
-  assert.equal(pricesNow(cme, order, cme.products[1]), "backup relay");
+  assert.equal(pricesNow(cme, order, cme.products[1]), "backup");
   const dm = product({ code: "ALPACA", status: "different_market", kind: "different_market", covers: 0 });
   assert.equal(pricesNow(cme, order, dm), "never (different market)");
   assert.equal(pricesNow(cme, order, product({ code: "DATABENTO", status: "not_set_up" })), "no (not set up)");
