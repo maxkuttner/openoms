@@ -239,6 +239,17 @@ async fn usable_products(state: &AppState, venue: &str, tier: BarTier) -> Result
     Ok(out)
 }
 
+/// Forget which ranges were fetched for `venue`'s listings, so the next view
+/// asks the venue's products again (a product newly enabled or moved up gets
+/// asked for what an earlier one found empty). Stored bars stay.
+pub(crate) async fn forget_coverage(conn: &mut sqlx::PgConnection, venue: &str) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query("DELETE FROM market_bar_fetch WHERE instrument_id IN (SELECT id FROM instrument WHERE venue = $1)")
+        .bind(venue)
+        .execute(conn)
+        .await?;
+    Ok(done.rows_affected())
+}
+
 pub(crate) async fn instrument(pool: &PgPool, id: i64) -> Result<Option<InstrumentRef>, sqlx::Error> {
     let row = sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, Option<String>)>(
         "SELECT id, symbol, instrument_class, asset_class, venue FROM instrument WHERE id = $1",

@@ -678,6 +678,11 @@ pub async fn save_venue_sources(
         .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
+    let before: Vec<(String, bool)> = sqlx::query_as("SELECT product, enabled FROM venue_source WHERE venue = $1 ORDER BY rank")
+        .bind(&venue)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_db_error)?;
     sqlx::query("DELETE FROM venue_source WHERE venue = $1").bind(&venue).execute(&mut *tx).await.map_err(map_db_error)?;
     for (rank, (product, enabled)) in rows.iter().enumerate() {
         sqlx::query("INSERT INTO venue_source (venue, product, rank, enabled) VALUES ($1, $2, $3, $4)")
@@ -688,6 +693,11 @@ pub async fn save_venue_sources(
             .execute(&mut *tx)
             .await
             .map_err(map_db_error)?;
+    }
+    // Another order or enabled set: bar history fetched under the old one is
+    // asked again, so a newly enabled product gets its turn.
+    if before != rows {
+        crate::bars::forget_coverage(&mut tx, &venue).await.map_err(map_db_error)?;
     }
     tx.commit().await.map_err(map_db_error)?;
     state.venue_policy().reload(pool).await.map_err(|e| {
@@ -1293,6 +1303,39 @@ mod tests {
         assert_eq!(st.venue_policy().current().rank("XNAS", IBKR_TWS), None);
         let Json(rows) = list_venue_sources(State(st.clone())).await.unwrap();
         assert!(row(&rows, "XNAS").products.iter().all(|p| p.rank.is_none() && !p.enabled));
+    }
+
+    /// A changed order or enabled set forgets the venue's bar fetch coverage
+    /// (a newly enabled product gets asked); saving the same again does not,
+    /// and other venues keep theirs.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn changing_a_venues_sources_forgets_its_bar_coverage() {
+        let pool = migrated_db().await;
+        let f = fixture(&pool).await;
+        let st = state(pool.clone());
+        st.venue_policy().reload(&pool).await.unwrap();
+        let btc: i64 = sqlx::query_scalar("SELECT id FROM instrument WHERE symbol = 'BTCUSDT'").fetch_one(&pool).await.unwrap();
+        let cover = |id: i64| {
+            sqlx::query("INSERT INTO market_bar_fetch (instrument_id, tier, range_from, range_to, product) VALUES ($1, '1m', now() - interval '2 hours', now() - interval '1 hour', 'X')")
+                .bind(id)
+                .execute(&pool)
+        };
+        let count = |id: i64| sqlx::query_scalar::<_, i64>("SELECT count(*) FROM market_bar_fetch WHERE instrument_id = $1").bind(id).fetch_one(&pool);
+        let same = xnas(&["ALPACA", "IBKR_TWS"]);
+        save_venue_sources(State(st.clone()), Path("XNAS".into()), Json(body(&same, &["ALPACA"]))).await.unwrap();
+        cover(f.aapl).await.unwrap();
+        cover(btc).await.unwrap();
+        // The same order and enabled set as stored: nothing forgotten.
+        save_venue_sources(State(st.clone()), Path("XNAS".into()), Json(body(&same, &["ALPACA"]))).await.unwrap();
+        assert_eq!(count(f.aapl).await.unwrap(), 1);
+        // ALPACA enabled: XNAS coverage goes, BINANCE's stays.
+        save_venue_sources(State(st.clone()), Path("XNAS".into()), Json(body(&same, &[]))).await.unwrap();
+        assert_eq!((count(f.aapl).await.unwrap(), count(btc).await.unwrap()), (0, 1));
+        // A new order alone also counts.
+        cover(f.aapl).await.unwrap();
+        save_venue_sources(State(st.clone()), Path("XNAS".into()), Json(body(&xnas(&["IBKR_TWS", "ALPACA"]), &[]))).await.unwrap();
+        assert_eq!(count(f.aapl).await.unwrap(), 0);
     }
 
     /// Two saves of one venue at once: both succeed, one after the other, and
