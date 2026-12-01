@@ -23,6 +23,18 @@ pub async fn upsert(pool: &PgPool, instrument_id: i64, tier: BarTier, bars: &[Ba
     if bars.is_empty() {
         return Ok(0);
     }
+    // One row per key per statement (Postgres refuses to touch a row twice):
+    // a venue bar beats a built one, otherwise the last one wins.
+    let mut by_time: std::collections::BTreeMap<DateTime<Utc>, &Bar> = std::collections::BTreeMap::new();
+    for b in bars {
+        match by_time.get(&b.open_time) {
+            Some(prev) if prev.origin == BarOrigin::Venue && b.origin == BarOrigin::Built => {}
+            _ => {
+                by_time.insert(b.open_time, b);
+            }
+        }
+    }
+    let bars: Vec<&Bar> = by_time.into_values().collect();
     let times: Vec<DateTime<Utc>> = bars.iter().map(|b| b.open_time).collect();
     let open: Vec<f64> = bars.iter().map(|b| b.open).collect();
     let high: Vec<f64> = bars.iter().map(|b| b.high).collect();
@@ -209,6 +221,28 @@ mod tests {
         upsert(&pool, id, BarTier::M1, &[bar(t3, 2.0, BarOrigin::Built, "B")]).await.unwrap();
         let got = range(&pool, id, BarTier::M1, t3, t3 + Duration::minutes(1)).await.unwrap();
         assert_eq!(got[0].close, 2.0);
+        sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn duplicate_open_times_in_one_batch() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let t = at(2026, 1, 5, 10, 0);
+        let t2 = t + Duration::minutes(1);
+        let batch = [
+            bar(t, 1.0, BarOrigin::Venue, "V"),
+            bar(t, 2.0, BarOrigin::Built, "B"),
+            bar(t2, 3.0, BarOrigin::Venue, "V"),
+            bar(t2, 4.0, BarOrigin::Venue, "V2"),
+        ];
+        assert_eq!(upsert(&pool, id, BarTier::M1, &batch).await.unwrap(), 2);
+        let got = range(&pool, id, BarTier::M1, t, t2 + Duration::minutes(1)).await.unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].close, got[0].origin), (1.0, BarOrigin::Venue));
+        assert_eq!((got[1].close, got[1].product.as_str()), (4.0, "V2"));
         sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
     }
 

@@ -18,3 +18,6 @@ CREATE TABLE market_bar (
     updated_at    TIMESTAMPTZ      NOT NULL DEFAULT now(),
     PRIMARY KEY (instrument_id, tier, open_time)
 );
+
+-- the retention prune scans by tier and age across all listings
+CREATE INDEX market_bar_tier_open_time ON market_bar (tier, open_time);
