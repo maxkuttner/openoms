@@ -14,11 +14,14 @@ use tokio::sync::{mpsc, watch};
 use tracing::info;
 
 use crate::connectors::QuoteSource;
+use crate::md::live::LiveHub;
 use crate::stream_health::StreamHandle;
 use crate::stream_supervisor::{Session, StreamResult};
 
 /// The health reason of a feed with nothing held to price.
 pub(crate) const IDLE: &str = "idle: nothing held to price";
+/// Quotes buffered between a feed and the hub tee.
+const QUOTE_TEE_CAPACITY: usize = 256;
 /// How often an idle feed checks in (well under any feed's heartbeat).
 const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -26,6 +29,7 @@ pub struct FeedSession {
     feed: Arc<dyn QuoteSource>,
     held: watch::Receiver<BTreeMap<i64, InstrumentRef>>,
     out: mpsc::Sender<Quote>,
+    live: LiveHub,
     health: StreamHandle,
 }
 
@@ -34,9 +38,10 @@ impl FeedSession {
         feed: Arc<dyn QuoteSource>,
         held: watch::Receiver<BTreeMap<i64, InstrumentRef>>,
         out: mpsc::Sender<Quote>,
+        live: LiveHub,
         health: StreamHandle,
     ) -> Self {
-        Self { feed, held, out, health }
+        Self { feed, held, out, live, health }
     }
 }
 
@@ -88,9 +93,25 @@ impl Session for FeedSession {
 
         // The watcher never ends the session — only the feed decides that. Racing
         // them lets a new position be picked up without waiting for a reconnect.
+        // Quotes pass through here on their way to the mark router so the hub
+        // sees each one (one-level books for top-of-book products).
+        let (quote_tx, mut quote_rx) = mpsc::channel::<Quote>(QUOTE_TEE_CAPACITY);
+        let events = self.live.sink();
+        let live = self.live.clone();
+        let out = self.out.clone();
+        let forward = async move {
+            while let Some(q) = quote_rx.recv().await {
+                live.tee_quote(&q);
+                if out.send(q).await.is_err() {
+                    break;
+                }
+            }
+        };
         tokio::select! {
-            r = self.feed.run_session(known.clone(), &self.out, &mut add_rx, &self.health) => r.map_err(Into::into),
+            r = self.feed.run_session(known.clone(), &quote_tx, &mut add_rx, &self.health, &events) => r.map_err(Into::into),
             r = watch_held(self.feed.as_ref(), &mut self.held, &add_tx, known) => r,
+            // The mark router is gone: end the session, as a feed would on a failed send.
+            _ = forward => Ok(()),
         }
     }
 }
@@ -128,7 +149,7 @@ mod tests {
     use std::time::Duration;
 
     use dataprovider::{
-        DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, ProviderError, Quote,
+        DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, LiveSink, ProviderError, Quote,
         SymbolAdds,
     };
     use tokio::sync::{mpsc, Notify};
@@ -173,6 +194,7 @@ mod tests {
             _out: &mpsc::Sender<Quote>,
             add_rx: &mut mpsc::Receiver<SymbolAdds>,
             _health: &dyn FeedHealth,
+            _events: &LiveSink,
         ) -> Result<(), ProviderError> {
             let _ = self.seen.send(Seen::Session(symbols));
             loop {

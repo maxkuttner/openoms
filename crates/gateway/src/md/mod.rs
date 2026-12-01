@@ -7,6 +7,7 @@
 
 pub mod bars;
 pub mod closes;
+pub mod live;
 pub mod opra;
 pub mod plans;
 pub mod products;
@@ -104,6 +105,7 @@ impl MdHandle {
 pub struct MarketDataGateway {
     quote_tx: mpsc::Sender<Quote>,
     held: MdHandle,
+    live: live::LiveHub,
     health: StreamHealthRegistry,
 }
 
@@ -111,7 +113,12 @@ impl MarketDataGateway {
     /// The gateway and the one receiver of every quote it emits (the mark router's input).
     pub fn new(health: StreamHealthRegistry) -> (Self, mpsc::Receiver<Quote>) {
         let (quote_tx, quote_rx) = mpsc::channel(QUOTE_CHANNEL_CAPACITY);
-        (Self { quote_tx, held: MdHandle::new(), health }, quote_rx)
+        (Self { quote_tx, held: MdHandle::new(), live: live::LiveHub::new(), health }, quote_rx)
+    }
+
+    /// Live trades and books, fanned out per listing.
+    pub fn live(&self) -> live::LiveHub {
+        self.live.clone()
     }
 
     pub fn handle(&self) -> MdHandle {
@@ -141,6 +148,6 @@ impl MarketDataGateway {
     }
 
     pub(crate) fn session(&self, source: Arc<dyn QuoteSource>, health: StreamHandle) -> FeedSession {
-        FeedSession::new(source, self.held.watch(), self.quote_tx.clone(), health)
+        FeedSession::new(source, self.held.watch(), self.quote_tx.clone(), self.live.clone(), health)
     }
 }

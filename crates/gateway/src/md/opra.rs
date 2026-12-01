@@ -23,7 +23,7 @@ use databento::{
     LiveClient,
 };
 use dataprovider::{
-    DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, ProviderError, Quote,
+    DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, LiveSink, ProviderError, Quote,
     SymbolAdds,
 };
 use crate::md::bars::{Bar, BarOrigin, BarSource, BarTier};
@@ -95,6 +95,7 @@ impl LiveQuoteFeed for DatabentoOpraFeed {
         out: &mpsc::Sender<Quote>,
         add_rx: &mut mpsc::Receiver<SymbolAdds>,
         health: &dyn FeedHealth,
+        _events: &LiveSink,
     ) -> Result<(), ProviderError> {
         // Databento's raw_symbol is the space-padded OSI, stored verbatim in
         // instrument.symbol, so the keys here need no transform.

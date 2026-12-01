@@ -45,6 +45,64 @@ impl Quote {
     }
 }
 
+/// Which side took liquidity: the aggressor of a trade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+/// One print from a venue's trade stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trade {
+    pub instrument_id: i64,
+    pub price: f64,
+    pub size: f64,
+    /// `None` when the venue does not say who aggressed.
+    pub aggressor: Option<Side>,
+    pub ts: DateTime<Utc>,
+    pub source_code: &'static str,
+}
+
+/// An order-book snapshot: best level first on each side.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BookSnapshot {
+    pub instrument_id: i64,
+    pub bids: Vec<(f64, f64)>,
+    pub asks: Vec<(f64, f64)>,
+    pub ts: DateTime<Utc>,
+    pub source_code: &'static str,
+    pub delayed: bool,
+}
+
+/// What a feed emits beyond quotes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MarketEvent {
+    Trade(Trade),
+    Book(BookSnapshot),
+}
+
+/// A cheap, clonable, never-blocking sender of [`MarketEvent`]s. Feeds that only
+/// quote ignore it; the host decides where events go (a drop-on-full hub), so a
+/// slow consumer can never stall a feed.
+#[derive(Clone)]
+pub struct LiveSink(std::sync::Arc<dyn Fn(MarketEvent) + Send + Sync>);
+
+impl LiveSink {
+    pub fn new(f: impl Fn(MarketEvent) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    /// A sink that discards everything.
+    pub fn none() -> Self {
+        Self::new(|_| {})
+    }
+
+    pub fn send(&self, event: MarketEvent) {
+        (self.0)(event)
+    }
+}
+
 /// New symbols to subscribe mid-session, as `external_symbol -> instrument_id`.
 /// Carries the id because the feed must map its own wire identity back to ours.
 pub type SymbolAdds = HashMap<String, i64>;
@@ -202,6 +260,7 @@ pub trait LiveQuoteFeed: DataProvider {
         out: &mpsc::Sender<Quote>,
         add_rx: &mut mpsc::Receiver<SymbolAdds>,
         health: &dyn FeedHealth,
+        events: &LiveSink,
     ) -> Result<(), ProviderError>;
 }
 

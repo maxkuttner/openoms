@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
-use dataprovider::{DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, ProviderError, Quote, SymbolAdds};
+use dataprovider::{DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, LiveSink, ProviderError, Quote, SymbolAdds};
 use futures_util::stream::{BoxStream, SelectAll};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -459,6 +459,7 @@ impl LiveQuoteFeed for IbkrQuotes {
         out: &mpsc::Sender<Quote>,
         add_rx: &mut mpsc::Receiver<SymbolAdds>,
         health: &dyn FeedHealth,
+        _events: &LiveSink,
     ) -> Result<(), ProviderError> {
         let client = (self.client)().ok_or_else(|| ProviderError::Request("no IBKR gateway connected".into()))?;
         // The connection this session's lines are of, fixed with the client:

@@ -24,6 +24,6 @@ pub use error::ProviderError;
 pub use instrument::{DerivativeDef, InstrumentDef, OptionKind};
 pub use provider::DataProvider;
 pub use quote::{
-    covers, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, NoFeedHealth, Quote,
-    SymbolAdds,
+    covers, BookSnapshot, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, LiveSink, MarketEvent, NoFeedHealth, Quote,
+    Side, SymbolAdds, Trade,
 };

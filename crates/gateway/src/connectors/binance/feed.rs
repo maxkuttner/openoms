@@ -1,6 +1,7 @@
 //! Binance spot top-of-book, as a [`LiveQuoteFeed`].
 //!
-//! Subscribes to `<pair>@bookTicker` — best bid/ask pushed on every change. This
+//! Subscribes to `<pair>@bookTicker` — best bid/ask pushed on every change — plus
+//! `<pair>@trade` and `<pair>@depth20@100ms` for the live tape and book. This
 //! is a public stream: no key, no signing, nothing in common with the authenticated
 //! WS-API the order stream uses (`binance_stream.rs`).
 //!
@@ -14,17 +15,19 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use dataprovider::{
-    DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, ProviderError, Quote,
-    SymbolAdds,
+    DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, LiveSink, MarketEvent, ProviderError, Quote,
+    Side, SymbolAdds, Trade, BookSnapshot,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{info, warn};
 
-/// Public market-data endpoint. Raw (`/ws`) rather than combined (`/stream`), so
-/// symbols can be added mid-session with a SUBSCRIBE frame.
-const WS_URL: &str = "wss://stream.binance.com:9443/ws";
+/// Public market-data endpoint: the combined `/stream` (every message is
+/// `{"stream":..,"data":..}`), because a depth frame carries no symbol and can
+/// only be routed by its stream name. SUBSCRIBE still works on it, so symbols
+/// can be added mid-session.
+const WS_URL: &str = "wss://stream.binance.com:9443/stream";
 const SOURCE_CODE: &str = "BINANCE";
 
 /// Override the endpoint — for pointing at a mock, or at testnet's book if you ever
@@ -71,6 +74,7 @@ impl LiveQuoteFeed for BinanceFeed {
         out: &mpsc::Sender<Quote>,
         add_rx: &mut mpsc::Receiver<SymbolAdds>,
         health: &dyn FeedHealth,
+        events: &LiveSink,
     ) -> Result<(), ProviderError> {
         // Keys are the pair as Binance reports it in `s` (uppercase, e.g. SOLUSDT).
         let mut sym_to_id = symbols;
@@ -130,9 +134,27 @@ impl LiveQuoteFeed for BinanceFeed {
                 }
             };
 
-            // SUBSCRIBE acks look like {"result":null,"id":1} — no `s` field.
-            let Some(pair) = v["s"].as_str() else { continue };
-            let Some(&instrument_id) = sym_to_id.get(pair) else { continue };
+            // SUBSCRIBE acks look like {"result":null,"id":1}: no `stream`.
+            let (Some(stream), data) = (v["stream"].as_str(), &v["data"]) else { continue };
+            let Some((pair, kind)) = split_stream(stream) else { continue };
+            let Some(&instrument_id) = sym_to_id.get(&pair) else { continue };
+            match kind {
+                "trade" => {
+                    if let Some(t) = decode_trade(data, instrument_id) {
+                        events.send(MarketEvent::Trade(t));
+                    }
+                    continue;
+                }
+                "depth20@100ms" => {
+                    if let Some(b) = decode_depth(data, instrument_id) {
+                        events.send(MarketEvent::Book(b));
+                    }
+                    continue;
+                }
+                "bookTicker" => {}
+                _ => continue,
+            }
+            let v = data;
 
             // bookTicker sends prices as strings; a malformed one is not a reason to
             // drop the session, but it must not become a 0.0 mark either.
@@ -176,13 +198,53 @@ where
     }
     let params: Vec<String> = pairs
         .iter()
-        .map(|p| format!("{}@bookTicker", p.to_lowercase()))
+        .flat_map(|p| {
+            let p = p.to_lowercase();
+            [format!("{p}@bookTicker"), format!("{p}@trade"), format!("{p}@depth20@100ms")]
+        })
         .collect();
     let msg = serde_json::json!({ "method": "SUBSCRIBE", "params": params, "id": req_id });
     *req_id += 1;
     ws.send(Message::Text(msg.to_string()))
         .await
         .map_err(|e| ProviderError::Request(e.to_string()))
+}
+
+/// `btcusdt@depth20@100ms` -> (`BTCUSDT`, `depth20@100ms`).
+fn split_stream(stream: &str) -> Option<(String, &str)> {
+    let (pair, kind) = stream.split_once('@')?;
+    Some((pair.to_uppercase(), kind))
+}
+
+/// Buyer is maker means a seller hit the bid.
+fn aggressor(buyer_is_maker: bool) -> Option<Side> {
+    Some(if buyer_is_maker { Side::Sell } else { Side::Buy })
+}
+
+fn decode_trade(d: &serde_json::Value, instrument_id: i64) -> Option<Trade> {
+    Some(Trade {
+        instrument_id,
+        price: num(&d["p"])?,
+        size: num(&d["q"])?,
+        aggressor: aggressor(d["m"].as_bool()?),
+        ts: chrono::DateTime::from_timestamp_millis(d["T"].as_i64()?)?,
+        source_code: SOURCE_CODE,
+    })
+}
+
+fn levels(v: &serde_json::Value) -> Option<Vec<(f64, f64)>> {
+    v.as_array()?.iter().map(|l| Some((num(&l[0])?, num(&l[1])?))).collect()
+}
+
+fn decode_depth(d: &serde_json::Value, instrument_id: i64) -> Option<BookSnapshot> {
+    Some(BookSnapshot {
+        instrument_id,
+        bids: levels(&d["bids"])?,
+        asks: levels(&d["asks"])?,
+        ts: Utc::now(),
+        source_code: SOURCE_CODE,
+        delayed: false,
+    })
 }
 
 /// Binance encodes every number as a JSON string.
@@ -216,5 +278,45 @@ mod tests {
         assert_eq!(v["s"].as_str(), Some("SOLUSDT"));
         assert_eq!(num(&v["b"]), Some(25.3519));
         assert_eq!(num(&v["a"]), Some(25.3652));
+    }
+
+    const TRADE: &str = include_str!("testdata/trade.json");
+    const DEPTH: &str = include_str!("testdata/depth20.json");
+
+    fn data(raw: &str) -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        v["data"].clone()
+    }
+
+    #[test]
+    fn decodes_a_trade_frame() {
+        let t = decode_trade(&data(TRADE), 7).unwrap();
+        assert_eq!((t.instrument_id, t.price, t.size), (7, 91234.5, 0.0025));
+        assert_eq!(t.ts.timestamp_millis(), 1764590000120);
+        assert_eq!(t.source_code, "BINANCE");
+    }
+
+    #[test]
+    fn aggressor_from_maker_flag() {
+        use dataprovider::Side;
+        assert_eq!(aggressor(true), Some(Side::Sell));
+        assert_eq!(aggressor(false), Some(Side::Buy));
+        assert_eq!(decode_trade(&data(TRADE), 7).unwrap().aggressor, Some(Side::Sell));
+    }
+
+    #[test]
+    fn decodes_a_depth20_frame() {
+        let b = decode_depth(&data(DEPTH), 7).unwrap();
+        assert_eq!(b.bids, vec![(91234.0, 1.5), (91233.5, 0.2)]);
+        assert_eq!(b.asks, vec![(91234.5, 0.75), (91235.0, 3.0)]);
+        assert!(!b.delayed);
+        assert_eq!(b.instrument_id, 7);
+    }
+
+    #[test]
+    fn stream_name_gives_the_pair_and_kind() {
+        assert_eq!(split_stream("btcusdt@depth20@100ms"), Some(("BTCUSDT".to_string(), "depth20@100ms")));
+        assert_eq!(split_stream("btcusdt@trade"), Some(("BTCUSDT".to_string(), "trade")));
+        assert_eq!(split_stream("nonsense"), None);
     }
 }

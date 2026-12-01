@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use dataprovider::{
-    DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, ProviderError, Quote,
+    DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, LiveSink, ProviderError, Quote,
     SymbolAdds,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -110,6 +110,7 @@ impl LiveQuoteFeed for CoinbaseFeed {
         out: &mpsc::Sender<Quote>,
         add_rx: &mut mpsc::Receiver<SymbolAdds>,
         health: &dyn FeedHealth,
+        _events: &LiveSink,
     ) -> Result<(), ProviderError> {
         let mut sym_to_id = symbols;
 
