@@ -76,12 +76,16 @@ from the terminal: `oms setup sync-broker --broker alpaca --underlyings SPY,QQQ`
 
 Alpaca's market data depends on your subscription. **Basic** gives the IEX feed, which is
 a different market from the exchange you trade on, so it is never used for marks.
-**Algo Trader Plus** gives the SIP feed (the consolidated tape), which can price US
-listings.
+**Algo Trader Plus** gives the SIP feed (the consolidated tape), which could price US
+listings. The OMS has no Alpaca feed yet, so with Algo Trader Plus the Data feeds board
+shows Alpaca as a broker relay that is **listed only**: it is not used for marks or
+closes.
 
-Press **Test** in the connection's drawer and the OMS detects your plan. The drawer's
+When you **Save** or **Test** the credential, the OMS detects your plan. The drawer's
 **Data plan** section shows it, with a **Re-check** button, and lets you choose **Auto
-(detect)** or set a plan by hand. See [Market data](/concepts/market-data/#data-plans).
+(detect)** or set a plan by hand. A plan set by hand still shows what was last detected
+beneath it. Clearing the credential forgets the detected plan. See
+[Market data](/concepts/market-data/#data-plans).
 
 ## Trading on Alpaca
 

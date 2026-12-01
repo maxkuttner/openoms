@@ -6091,6 +6091,37 @@
           "limit"
         ]
       },
+      "PlanEvidence": {
+        "type": "object",
+        "description": "What detection or a feed last said about one venue.",
+        "required": [
+          "level",
+          "source",
+          "reason",
+          "checked_at"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "level": {
+            "type": "string",
+            "description": "`realtime`, `delayed`, `other_market` or `none`."
+          },
+          "plan": {
+            "type": "string",
+            "nullable": true
+          },
+          "reason": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "`detected` or `observed`."
+          }
+        }
+      },
       "PlanInfo": {
         "type": "object",
         "description": "What a product is entitled to on a venue, and where that is known from.",
@@ -6398,6 +6429,14 @@
           "checked_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "evidence": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PlanEvidence"
+              }
+            ],
+            "nullable": true
           },
           "level": {
             "type": "string",

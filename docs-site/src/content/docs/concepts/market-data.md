@@ -23,8 +23,8 @@ never uses it for a mark; the board shows it as **different market**.
 Each broker connection has a **data plan**: what market data its account is entitled to.
 The OMS learns it one of three ways, shown on the Data feeds board next to the product:
 
-- **Detected**: the connection asks the broker (Alpaca, when you press **Test** or
-  **Re-check**).
+- **Detected**: the connection asks the broker (Alpaca, when you save or **Test** its
+  credential, press **Re-check**, at startup and daily).
 - **Observed**: learned from the quotes the connection receives (IBKR).
 - **Set manually**: you pick the plan in the connection drawer's **Data plan** section.
 
