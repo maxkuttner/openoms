@@ -16,7 +16,7 @@ import { describeSaveTest, describeTest } from "../credentialTest";
 import { groupFields, initialValues, missingFields, sectionStartsOpen, type Venue, type VenueField } from "../venues";
 import type { ConnectionOutcome, DataPlanView, RedactedCredentials, SaveResponse, TestResponse } from "../api/types";
 import type { UniverseStatus } from "../api/jobs";
-import { planLine } from "../dataPlans";
+import { dataPlanMode, levelWords, planLine } from "../dataPlans";
 import { loadUniverse } from "./UniverseStatus";
 
 export type CredentialsKind = "broker" | "feed";
@@ -83,29 +83,26 @@ function DataPlanSection({ code }: { code: string }) {
   const qc = useQueryClient();
   const { data, isError, error } = useQuery<DataPlanView>({ queryKey: [path], queryFn: () => api.get<DataPlanView>(path) });
   const [err, setErr] = useState<string | null>(null);
-  const done = (v: DataPlanView) => {
+  const refresh = () => {
     setErr(null);
-    qc.setQueryData([path], v);
+    qc.invalidateQueries({ queryKey: [path] });
     qc.invalidateQueries({ queryKey: ["/admin/venue-sources"] });
   };
   const fail = (e: unknown) => setErr(e instanceof ApiError ? e.message : String(e));
   const setMut = useMutation({
     mutationFn: (plan: string) => api.put<unknown>(path, { plan }),
-    onSuccess: () => {
-      setErr(null);
-      qc.invalidateQueries({ queryKey: [path] });
-      qc.invalidateQueries({ queryKey: ["/admin/venue-sources"] });
-    },
+    onSuccess: refresh,
     onError: fail,
   });
-  const checkMut = useMutation({ mutationFn: () => api.post<DataPlanView>(`${path}/check`, undefined), onSuccess: done, onError: fail });
+  const checkMut = useMutation({ mutationFn: () => api.post<DataPlanView>(`${path}/check`, undefined), onSuccess: (v) => { qc.setQueryData([path], v); refresh(); }, onError: fail });
   if (isError) return <Notice>Failed to load the data plan{error instanceof ApiError ? `: ${error.message}` : ""}</Notice>;
-  if (!data || (data.plans.length === 0 && !data.can_detect)) return null;
+  const mode = data ? dataPlanMode(data) : "hidden";
+  if (!data || mode === "hidden") return null;
   const now = new Date();
   return (
     <section aria-label="Data plan" className="flex flex-col gap-2 rounded-md border p-3">
       <h3 className="font-medium">Data plan</h3>
-      <div className="flex items-center gap-2">
+      {mode === "editable" && <div className="flex items-center gap-2">
         <Select value={data.setting} onValueChange={(v) => setMut.mutate(v)} disabled={setMut.isPending}>
           <SelectTrigger className="w-64" aria-label="Data plan"><SelectValue /></SelectTrigger>
           <SelectContent>
@@ -116,14 +113,14 @@ function DataPlanSection({ code }: { code: string }) {
         {data.can_detect && (
           <Button type="button" variant="secondary" disabled={checkMut.isPending} onClick={() => checkMut.mutate()}>Re-check</Button>
         )}
-      </div>
+      </div>}
       {err && <p className="text-sm text-sell" role="alert">{err}</p>}
       {data.resolved.length > 0 && (
         <ul className="flex flex-col gap-0.5 text-sm text-muted-foreground">
           {data.resolved.map((r) => (
             <li key={`${r.product}/${r.venue}`}>
               <span className="text-foreground">{r.venue}</span>:{" "}
-              {planLine({ label: r.plan ?? r.level.replace("_", " "), source: r.source, checked_at: r.checked_at }, now)}
+              {planLine({ label: r.plan ?? levelWords(r.level), source: r.source, checked_at: r.checked_at }, now)}
             </li>
           ))}
         </ul>

@@ -16,3 +16,21 @@ test("planLine: ages", () => {
   assert.equal(planLine({ label: "X", source: "detected", checked_at: at(5 * 60_000) }, now), "X · detected 5 min ago");
   assert.equal(planLine({ label: "X", source: "detected", checked_at: at(3 * 3600_000) }, now), "X · detected 3 h ago");
 });
+
+import { dataPlanMode, levelWords } from "./dataPlans.ts";
+
+const view = (over: object) => ({ setting: "auto", plans: [], can_detect: false, resolved: [], ...over }) as never;
+const row = { product: "P", venue: "V", level: "realtime", source: "observed", plan: null, reason: "", checked_at: "" };
+
+test("dataPlanMode: hidden, read-only or editable", () => {
+  assert.equal(dataPlanMode(view({})), "hidden");
+  assert.equal(dataPlanMode(view({ resolved: [row] })), "read-only");
+  assert.equal(dataPlanMode(view({ plans: [{ id: "a", label: "A" }] })), "editable");
+  assert.equal(dataPlanMode(view({ can_detect: true })), "editable");
+});
+
+test("levelWords", () => {
+  assert.equal(levelWords("realtime"), "real-time");
+  assert.equal(levelWords("other_market"), "other market");
+  assert.equal(levelWords("none"), "not subscribed");
+});
