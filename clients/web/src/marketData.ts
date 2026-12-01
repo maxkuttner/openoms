@@ -5,7 +5,13 @@
 // with `sample: true` must say so on screen.
 
 export type Timeframe = "1m" | "5m" | "1h" | "4h" | "1d";
-export type Candle = { time: number; open: number; high: number; low: number; close: number; volume: number };
+export type Candle = {
+  time: number; open: number; high: number; low: number; close: number; volume: number;
+  /** Where a stored or live bar came from: `venue` (the venue's own) or `built` (from trades). */
+  origin?: string;
+  /** The data product that supplied the bar. */
+  product?: string;
+};
 export type BookLevel = { price: number; size: number };
 export type Book = { bids: BookLevel[]; asks: BookLevel[] };
 export type Ticker = { last: number; changePct: number; bid: number; ask: number };
@@ -110,32 +116,4 @@ export function bookRows(levels: BookLevel[], maxTotal: number): BookRow[] {
     const widthPct = maxTotal > 0 ? Math.min(100, (total / maxTotal) * 100) : 0;
     return { price: l.price, size: l.size, total, widthPct };
   });
-}
-
-export function movingAverage(closes: number[], period: number): (number | null)[] {
-  let sum = 0;
-  return closes.map((c, i) => {
-    sum += c;
-    if (i >= period) sum -= closes[i - period];
-    return i >= period - 1 ? sum / period : null;
-  });
-}
-
-export type DepthPoint = { x: number; price: number; total: number };
-
-/**
- * The depth curve as points on a rank axis (1, 2, 3, … from the lowest bid to the highest
- * ask), so levels of any price or tick size stay distinct; `price` labels each point.
- * Bid totals accumulate from the best bid outward, ask totals from the best ask outward.
- */
-export function depthPoints(book: Book): { bids: DepthPoint[]; asks: DepthPoint[] } {
-  let t = 0;
-  const bidsOut = book.bids.map((l) => ({ price: l.price, total: (t += l.size) })).reverse();
-  t = 0;
-  const asksOut = book.asks.map((l) => ({ price: l.price, total: (t += l.size) }));
-  let x = 0;
-  return {
-    bids: bidsOut.map((p) => ({ x: ++x, ...p })),
-    asks: asksOut.map((p) => ({ x: ++x, ...p })),
-  };
 }

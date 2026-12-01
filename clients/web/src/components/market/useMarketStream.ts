@@ -21,7 +21,7 @@ export function useMarketStream(instrumentId: number | null): StreamState {
   return tagged.id === instrumentId ? tagged.state : emptyStream();
 }
 
-type BarRow = { t: number; o: number; h: number; l: number; c: number; v?: number | null };
+type BarRow = { t: number; o: number; h: number; l: number; c: number; v?: number | null; origin?: string; product?: string };
 
 /** Stored candle history, oldest first, with the server's note when there is none. */
 export async function fetchBars(instrumentId: number, size: string, to?: number, limit?: number): Promise<{ bars: Candle[]; note: string | null }> {
@@ -30,7 +30,7 @@ export async function fetchBars(instrumentId: number, size: string, to?: number,
   if (limit !== undefined) q.set("limit", String(limit));
   const r = await api.get<{ bars: BarRow[]; note?: string | null }>(`/market/bars?${q}`);
   return {
-    bars: r.bars.map((b) => ({ time: b.t, open: b.o, high: b.h, low: b.l, close: b.c, volume: b.v ?? 0 })),
+    bars: r.bars.map((b) => ({ time: b.t, open: b.o, high: b.h, low: b.l, close: b.c, volume: b.v ?? 0, origin: b.origin, product: b.product })),
     note: r.note ?? null,
   };
 }

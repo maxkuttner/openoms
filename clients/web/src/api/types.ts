@@ -178,6 +178,8 @@ export interface BlotterRow {
   leaves_qty: number;
   cum_qty: number;
   avg_px: number | null;
+  /** The order's limit price; null for market orders. */
+  limit_price: number | null;
   fees: FeeAmount[];
   created_at: string;
   /** When the order was placed; the first sighting when `placed_is_first_seen`. */

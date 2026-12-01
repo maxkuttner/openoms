@@ -57,7 +57,7 @@ export function reduceFrame(s: StreamState, f: MarketFrame): StreamState {
       // the server sends a fresh book on open and may replay trades: drop both
       return { ...s, trades: [], book: null };
     case "bar":
-      return { ...s, bar: { time: f.t, open: f.o, high: f.h, low: f.l, close: f.c, volume: f.v ?? 0 } };
+      return { ...s, bar: { time: f.t, open: f.o, high: f.h, low: f.l, close: f.c, volume: f.v ?? 0, origin: f.origin, product: f.product } };
     default:
       return s;
   }

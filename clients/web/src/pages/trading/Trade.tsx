@@ -90,7 +90,7 @@ export function TradePage({ me }: { me: Me }) {
           chart={
             <>
             {selectedInstrument ? (
-              <PriceChart instrumentId={Number(selectedInstrument.id)} stream={stream} />
+              <PriceChart instrumentId={Number(selectedInstrument.id)} stream={stream} portfolioIds={me.portfolios.filter((p) => p.can_view).map((p) => p.portfolio_id)} />
             ) : (
               <Notice tone="info">Pick an instrument to see its chart and order book.</Notice>
             )}

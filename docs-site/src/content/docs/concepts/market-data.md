@@ -18,6 +18,28 @@ their own feed only.
 Alpaca's free IEX feed is a different market from the exchange you trade on. The OMS
 never uses it for a mark; the board shows it as **different market**.
 
+## Bars, the book and trades
+
+What a source offers differs, and the Trade page says so rather than filling gaps:
+
+| Source | Bars | Trades | Book |
+| --- | --- | --- | --- |
+| Binance | stored | yes | 20 levels |
+| IBKR (TWS) | stored | yes | top of book only |
+| Databento OPRA | stored | yes | top of book only |
+| Bybit, OKX, Coinbase | none | none | top of book only |
+
+Bars of a source that stores them are kept by the OMS: **1m** for 30 days, **1h** for a
+year and **1D** indefinitely. Other sizes are built from these: 3m, 5m, 15m and 30m from
+1m; 2h, 4h, 8h and 12h from 1h; 3D, 1W and 1M from 1D. Nothing is shown below 1m. 1m and
+1h bars align to UTC; 1D bars to the venue's session date; weeks start on Monday and months
+on the 1st. A bar is either a **venue** bar (the venue's own) or a **built** one (made from
+the trade stream); a venue bar replaces a built one, never the reverse, and each bar keeps
+the product it came from. A source with only quote updates and no trade stream shows live
+candles built from the last price, but they are never stored.
+
+Daily bars are for the chart only. The official close below stays the figure Day P&L uses.
+
 ## Data plans
 
 Each broker connection has a **data plan**: what market data its account is entitled to.

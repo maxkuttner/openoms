@@ -29,7 +29,7 @@ test("book frame maps levels and flags", () => {
 test("bar frame becomes a candle; heartbeat and junk change nothing", () => {
   const f = parseFrame(JSON.stringify({ type: "bar", t: 60, o: 1, h: 3, l: 0.5, c: 2, v: null, origin: "built", product: "p" }));
   const s = reduceFrame(emptyStream(), f!);
-  assert.deepEqual(s.bar, { time: 60, open: 1, high: 3, low: 0.5, close: 2, volume: 0 });
+  assert.deepEqual(s.bar, { time: 60, open: 1, high: 3, low: 0.5, close: 2, volume: 0, origin: "built", product: "p" });
   assert.equal(reduceFrame(s, { type: "heartbeat" }), s);
   assert.equal(parseFrame("nonsense"), null);
 });

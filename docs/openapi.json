@@ -4728,6 +4728,12 @@
             "type": "number",
             "format": "double"
           },
+          "limit_price": {
+            "type": "number",
+            "format": "double",
+            "description": "The order's limit price; None for market orders.",
+            "nullable": true
+          },
           "order_id": {
             "type": "string",
             "format": "uuid"

@@ -1112,6 +1112,8 @@ pub struct BlotterRow {
     pub leaves_qty: f64,
     pub cum_qty: f64,
     pub avg_px: Option<f64>,
+    /// The order's limit price; None for market orders.
+    pub limit_price: Option<f64>,
     /// Same instant as `booked_at`; kept for existing clients.
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -1165,6 +1167,7 @@ async fn load_blotter(
                 os.leaves_qty::double precision   AS leaves_qty, \
                 os.cum_qty::double precision      AS cum_qty, \
                 os.avg_px::double precision       AS avg_px, \
+                os.limit_price::double precision  AS limit_price, \
                 os.created_at, os.updated_at, os.parent_order_id, {TIMES_SELECT} \
          FROM (SELECT * FROM order_state os WHERE TRUE",
     ));
@@ -1240,6 +1243,7 @@ async fn load_blotter(
             leaves_qty: r.get("leaves_qty"),
             cum_qty: r.get("cum_qty"),
             avg_px: r.get("avg_px"),
+            limit_price: r.get("limit_price"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
             placed_at: r.get("placed_at"),

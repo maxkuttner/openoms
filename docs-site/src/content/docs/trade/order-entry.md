@@ -17,6 +17,28 @@ Open **Trade → Order entry**.
 A portfolio with no granted venue cannot trade; ask an admin to
 [grant one](/configuration/login/#grants).
 
+## Chart, order book and trades
+
+Pick an instrument and the Trade page shows its **chart**, **Order Book** and **Trades**,
+all from the products that relay that listing's own venue, in the order set on the
+[Data feeds board](/concepts/market-data/#the-data-feeds-board). A listing with no source
+shows "No market data for this listing: set up a source", linking to Data feeds.
+
+**Chart.** Candles with volume. The size tabs are `1m 5m 15m 1h 4h 1D`; the **More** menu
+adds `3m 30m 2h 8h 12h 3D 1W 1M`. The chart loads 500 bars and loads 500 more when you
+scroll to the left edge, keeping your place. The newest candle moves with the live feed.
+Toggle **MA(20)**, **EMA(20)** and **VWAP**: they are computed in your browser from the
+bars on screen, and VWAP starts afresh at 00:00 UTC each day. Hover a bar to see its
+**origin** (`venue`: the venue's own bar; `built`: built from trades) and the product that
+supplied it. Your open limit orders are drawn as dashed lines (`BUY 2 @ 100`) and your
+position's average entry as a solid line (`Entry 4`); the lines only display, you cannot
+drag them. "No bar history from this source" means the source offers no stored bars.
+
+**Order Book** shows up to 20 levels per side, grouped by tick-size multiples you pick.
+A source with only the best bid and ask says "top of book only". **Trades** lists the last
+50 fills, newest first, and is not stored; a source without a trade stream says "No trades
+from this source". Data from a delayed product is labelled "Delayed".
+
 Working orders, fills and positions show below the chart. Cancel an order from the
 blotter. Drag the handles to resize the chart and side column.
 
