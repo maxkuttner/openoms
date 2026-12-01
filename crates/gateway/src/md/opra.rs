@@ -26,7 +26,7 @@ use dataprovider::{
     DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, LiveSink, ProviderError, Quote,
     Priority, SymbolChanges,
 };
-use crate::md::bars::{Bar, BarOrigin, BarSource, BarTier};
+use crate::md::bars::{Bar, BarOrigin, BarSource, BarTier, FetchError};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -400,33 +400,81 @@ impl BarSource for OpraBars {
         SOURCE_CODE
     }
 
-    async fn bars(&self, inst: &dataprovider::InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, String> {
+    /// Asks newest first, so a failure keeps the newer bars and says from
+    /// where on they are complete; Databento saying the range starts before
+    /// its history ends the listing's history there.
+    async fn bars(&self, inst: &dataprovider::InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, FetchError> {
         let feed = DatabentoOpraFeed::new(String::new());
         if !dataprovider::covers(&feed, inst) {
             return Ok(Vec::new());
         }
         let Some(raw) = feed.to_feed_symbol(&inst.symbol) else { return Ok(Vec::new()) };
-        let mut out = Vec::new();
-        for (start, end) in crate::md::bars::request_chunks(tier, from, to) {
-            let resp = self
-                .http
-                .get(bars_url(&raw, tier, start, end))
-                .basic_auth(&self.api_key, Some(""))
-                .send()
-                .await
-                .map_err(|e| format!("Databento bar request failed: {e}"))?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err("Databento rate limited (429); retrying later".into());
+        let mut out: Vec<Bar> = Vec::new();
+        // Answered so far: [answered_from, to).
+        let mut answered_from = to;
+        for (start, end) in crate::md::bars::request_chunks(tier, from, to).into_iter().rev() {
+            match self.chunk(&raw, tier, start, end).await {
+                Chunk::Bars(page) => out.extend(page.into_iter().filter(|b| b.open_time >= from && b.open_time < to)),
+                Chunk::BeforeHistory => break,
+                Chunk::Failed(message) => {
+                    out.sort_by_key(|b| b.open_time);
+                    let covered = (answered_from < to).then_some((answered_from, to));
+                    return Err(FetchError::partial(message, out, covered));
+                }
             }
-            let body = resp.text().await.map_err(|e| format!("Databento answer unreadable: {e}"))?;
-            if !status.is_success() {
-                return Err(format!("Databento answered {status}: {}", parse_bars(&body).err().unwrap_or_default()));
-            }
-            out.extend(parse_bars(&body)?.into_iter().filter(|b| b.open_time >= from && b.open_time < to));
+            answered_from = start;
         }
+        out.sort_by_key(|b| b.open_time);
         Ok(out)
     }
+}
+
+/// One Databento request's answer.
+enum Chunk {
+    Bars(Vec<Bar>),
+    /// The range starts before Databento's history of the dataset: nothing older exists.
+    BeforeHistory,
+    Failed(String),
+}
+
+impl OpraBars {
+    async fn chunk(&self, raw: &str, tier: BarTier, start: DateTime<Utc>, end: DateTime<Utc>) -> Chunk {
+        let resp = match self.http.get(bars_url(raw, tier, start, end)).basic_auth(&self.api_key, Some("")).send().await {
+            Ok(r) => r,
+            Err(e) => return Chunk::Failed(format!("Databento bar request failed: {e}")),
+        };
+        let status = resp.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Chunk::Failed("Databento rate limited (429); retrying later".into());
+        }
+        let body = match resp.text().await {
+            Ok(b) => b,
+            Err(e) => return Chunk::Failed(format!("Databento answer unreadable: {e}")),
+        };
+        classify(status, &body)
+    }
+}
+
+/// What a Databento bar answer means. Out-of-range answers (422) are not
+/// failures: a start before the dataset's history ends the history; an end
+/// past what is published yet is an empty answer (asked again once the range
+/// is no longer settled-recent, see the bars service).
+fn classify(status: reqwest::StatusCode, body: &str) -> Chunk {
+    if status.is_success() {
+        return match parse_bars(body) {
+            Ok(b) => Chunk::Bars(b),
+            Err(e) => Chunk::Failed(e),
+        };
+    }
+    if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        if body.contains("before_available_start") {
+            return Chunk::BeforeHistory;
+        }
+        if body.contains("after_available_end") {
+            return Chunk::Bars(Vec::new());
+        }
+    }
+    Chunk::Failed(format!("Databento answered {status}: {}", parse_bars(body).err().unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -538,6 +586,20 @@ mod tests {
         let chunks = request_chunks(BarTier::M1, from, from + chrono::Duration::hours(50));
         assert_eq!(chunks.last().unwrap().1, from + chrono::Duration::hours(50), "the last window ends at `to`");
         assert!(chunks.windows(2).all(|w| w[0].1 == w[1].0), "no gap, no overlap");
+    }
+
+    /// Out-of-range answers are not failures: before the dataset's history
+    /// ends the history; past what is published is empty; others fail.
+    #[test]
+    fn opra_bar_answers_classify() {
+        use reqwest::StatusCode;
+        let before = r#"{"detail":{"case":"data_start_before_available_start","message":"x"}}"#;
+        let after = r#"{"detail":{"case":"data_end_after_available_end","message":"x"}}"#;
+        assert!(matches!(classify(StatusCode::UNPROCESSABLE_ENTITY, before), Chunk::BeforeHistory));
+        assert!(matches!(classify(StatusCode::UNPROCESSABLE_ENTITY, after), Chunk::Bars(b) if b.is_empty()));
+        assert!(matches!(classify(StatusCode::UNPROCESSABLE_ENTITY, r#"{"detail":"bad symbol"}"#), Chunk::Failed(_)));
+        assert!(matches!(classify(StatusCode::INTERNAL_SERVER_ERROR, ""), Chunk::Failed(_)));
+        assert!(matches!(classify(StatusCode::OK, ""), Chunk::Bars(b) if b.is_empty()));
     }
 
     #[test]

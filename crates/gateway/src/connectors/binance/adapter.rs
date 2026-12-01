@@ -731,7 +731,7 @@ impl crate::md::bars::BarSource for BinanceBars {
         "BINANCE"
     }
 
-    async fn bars(&self, inst: &dataprovider::InstrumentRef, tier: crate::md::bars::BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<crate::md::bars::Bar>, String> {
+    async fn bars(&self, inst: &dataprovider::InstrumentRef, tier: crate::md::bars::BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<crate::md::bars::Bar>, crate::md::bars::FetchError> {
         // Own venue only: the same pair on another exchange has that exchange's bars.
         if inst.venue.as_deref() != Some(self.product()) {
             return Ok(Vec::new());
@@ -740,8 +740,19 @@ impl crate::md::bars::BarSource for BinanceBars {
         let (to_ms, mut start) = (to.timestamp_millis(), from.timestamp_millis());
         let mut out = Vec::new();
         while start < to_ms {
-            let body = crate::md::closes::get_json(&self.http, &klines_url(&inst.symbol, tier, start, to_ms - 1)).await?;
-            let page = parse_klines(&body)?;
+            // A failure keeps the pages already read: they answer [from, start).
+            let stop = |message: String, out: Vec<crate::md::bars::Bar>| {
+                let covered = DateTime::from_timestamp_millis(start).filter(|_| start > from.timestamp_millis()).map(|s| (from, s));
+                crate::md::bars::FetchError::partial(message, out, covered)
+            };
+            let body = match crate::md::closes::get_json(&self.http, &klines_url(&inst.symbol, tier, start, to_ms - 1)).await {
+                Ok(b) => b,
+                Err(e) => return Err(stop(e, out)),
+            };
+            let page = match parse_klines(&body) {
+                Ok(p) => p,
+                Err(e) => return Err(stop(e, out)),
+            };
             let Some(last) = page.last().map(|b| b.open_time.timestamp_millis()) else { break };
             out.extend(page.into_iter().filter(|b| b.open_time >= from && b.open_time < to));
             if last + step <= start {

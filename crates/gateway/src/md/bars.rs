@@ -54,6 +54,44 @@ pub struct Bar {
     pub product: String,
 }
 
+/// A history fetch that stopped short (a failed request, or a pacing wait too
+/// long to hold the caller): the bars it did get and the range they are
+/// complete for, so the caller can keep them and ask again for the rest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FetchError {
+    pub message: String,
+    /// Bars fetched before the stop, inside the requested range.
+    pub partial: Vec<Bar>,
+    /// `[a, b)` of the requested range fully answered by `partial` (no other
+    /// bars exist there); `None` when nothing was answered.
+    pub covered: Option<(DateTime<Utc>, DateTime<Utc>)>,
+}
+
+impl FetchError {
+    /// A stop after answering `covered` with `partial`.
+    pub fn partial(message: impl Into<String>, partial: Vec<Bar>, covered: Option<(DateTime<Utc>, DateTime<Utc>)>) -> Self {
+        Self { message: message.into(), partial, covered }
+    }
+}
+
+impl From<String> for FetchError {
+    fn from(message: String) -> Self {
+        Self { message, partial: Vec::new(), covered: None }
+    }
+}
+
+impl From<&str> for FetchError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// One data product's way of fetching bar history.
 #[async_trait]
 pub trait BarSource: Send + Sync {
@@ -61,8 +99,9 @@ pub trait BarSource: Send + Sync {
     fn product(&self) -> &'static str;
     /// Venue bars of `tier` with open time in `[from, to)`, oldest first, origin
     /// `Venue`, product = `self.product()`. For `D1` the open time is the session
-    /// date at 00:00 UTC. `Err` = the fetch failed; empty = no data in the range.
-    async fn bars(&self, inst: &InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, String>;
+    /// date at 00:00 UTC. `Err` = the fetch failed or stopped short (keeping
+    /// what it got, see [`FetchError`]); empty = no data in the range.
+    async fn bars(&self, inst: &InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, FetchError>;
 }
 
 /// The bar sources currently live, by product code. Cheap to clone.

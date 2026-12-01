@@ -141,6 +141,9 @@ pub async fn run(
     // feed needs its conId: follow the gateway's wanted set.
     let listings = gateway::connectors::ibkr_tws::feed::listings();
     let read = listings_reader(pool.clone());
+    // A listing wanted before the next refresh (just opened in Trade) is read
+    // on demand by the IBKR history and close sources.
+    listings.set_reader(std::sync::Arc::new(read.clone()));
     tokio::spawn(gateway::connectors::ibkr_tws::feed::follow_listings(md.clone(), listings.clone(), read.clone()));
     let (mut held, mut orders) = (Vec::new(), Vec::new());
     let (mut sent_held, mut sent_orders) = (BTreeSet::new(), BTreeSet::new());

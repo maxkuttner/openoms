@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use dataprovider::{
     DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, LiveSink, MarketEvent, Priority, ProviderError, Quote,
     SymbolChanges, Trade, TradeStream, Watched,
@@ -28,7 +28,7 @@ use tracing::{info, warn};
 
 use super::client::{LineCancel, SecType, TickField, TickStream, TwsClient, TwsError, TwsEvent, TwsTick, TwsTrade};
 use super::exchanges;
-use crate::md::bars::{aggregate, request_chunks, Bar, BarOrigin, BarSize, BarSource, BarTier};
+use crate::md::bars::{aggregate, request_chunks, Bar, BarOrigin, BarSize, BarSource, BarTier, FetchError};
 use crate::md::closes::{CloseKind, CloseSource};
 use crate::md::plans::{observations, Level, Observation};
 use crate::md::MdHandle;
@@ -104,7 +104,12 @@ pub struct Listings {
     known: RwLock<Option<HashMap<i64, IbkrListing>>>,
     /// One refresh at a time, so the last one written is of the latest wanted set.
     refreshing: tokio::sync::Mutex<()>,
+    /// The core's read, for looking up one listing on demand (see [`Listings::resolve`]).
+    reader: RwLock<Option<ListingsRead>>,
 }
+
+/// The core's read of the IBKR contracts of some instrument ids.
+pub type ListingsRead = Arc<dyn Fn(Vec<i64>) -> futures_util::future::BoxFuture<'static, Result<HashMap<i64, IbkrListing>, String>> + Send + Sync>;
 
 /// A [`Listings`] lookup.
 #[derive(Debug, PartialEq)]
@@ -130,6 +135,25 @@ impl Listings {
             None => Lookup::NotLoaded,
             Some(m) => m.get(&instrument_id).cloned().map_or(Lookup::Unknown, Lookup::Known),
         }
+    }
+
+    /// Let [`Listings::resolve`] read a listing the last refresh did not have.
+    pub fn set_reader(&self, read: ListingsRead) {
+        *self.reader.write().unwrap() = Some(read);
+    }
+
+    /// `instrument_id`'s contract: from the last refresh, else read now for
+    /// this one id (a listing just opened in Trade, or just held, is wanted
+    /// before the next refresh has run). Without a reader, as [`Listings::get`].
+    pub async fn resolve(&self, instrument_id: i64) -> Result<Lookup, String> {
+        let had = self.get(instrument_id);
+        if matches!(had, Lookup::Known(_)) {
+            return Ok(had);
+        }
+        let read = self.reader.read().unwrap().clone();
+        let Some(read) = read else { return Ok(had) };
+        let found = read(vec![instrument_id]).await?;
+        Ok(found.get(&instrument_id).cloned().map_or(Lookup::Unknown, Lookup::Known))
     }
 }
 
@@ -1028,8 +1052,15 @@ pub(crate) struct Pacer {
 }
 
 /// What makes two history requests identical to IBKR: contract, kind of
-/// request (0 = daily close, 1 = 1m, 2 = 1h, 3 = 1D bars) and end date.
-pub(crate) type PaceKey = (i64, u8, NaiveDate);
+/// request (0 = daily close, 1 = 1m, 2 = 1h, 3 = 1D bars), and the requested
+/// window (bars: start and end in Unix seconds; a close: its session's day
+/// number and 0).
+pub(crate) type PaceKey = (i64, u8, i64, i64);
+
+/// The [`PaceKey`] of a daily-close request for `session`.
+pub(crate) fn close_key(con_id: i64, session: NaiveDate) -> PaceKey {
+    (con_id, 0, session.num_days_from_ce() as i64, 0)
+}
 
 /// The pacer every history source of the process shares, so closes and bars
 /// together never exceed IBKR's limit.
@@ -1119,7 +1150,7 @@ impl CloseSource for IbkrCloses {
         if !inst.venue.as_deref().is_some_and(exchanges::knows_mic) {
             return Ok(None);
         }
-        let l = match self.listings.get(inst.id) {
+        let l = match self.listings.resolve(inst.id).await? {
             Lookup::Known(l) => l,
             Lookup::Unknown => return Ok(None),
             Lookup::NotLoaded => return Err("IBKR listings not loaded yet".into()),
@@ -1129,7 +1160,7 @@ impl CloseSource for IbkrCloses {
             return Ok(None);
         }
         let client = (self.client)().ok_or("no IBKR gateway connected")?;
-        if let Err(wait) = self.pacer.lock().unwrap().admit((l.con_id, 0, session), Instant::now()) {
+        if let Err(wait) = self.pacer.lock().unwrap().admit(close_key(l.con_id, session), Instant::now()) {
             return Err(format!("IBKR history pacing: next request in {}s", wait.as_secs().max(1)));
         }
         let close = client.daily_close(l.con_id, l.sec_type, &l.exchange, session).await.map_err(|e| e.to_string())?;
@@ -1153,6 +1184,28 @@ pub struct IbkrBars {
     pacer: SharedPacer,
 }
 
+/// The longest a bar request waits for a pacing slot. A chart request must
+/// not hang: past this, what was fetched is returned and the rest is asked
+/// for again later (see [`FetchError`]).
+const BAR_PACING_WAIT: Duration = Duration::from_secs(5);
+
+/// Consecutive empty answers (no bars, or IBKR's "HMDS query returned no
+/// data") after which older history is taken not to exist: newest-first, an
+/// empty month of hours or a year of days is the start of the listing's
+/// history; for minutes, four empty days (a long weekend plus a holiday) are.
+fn empty_run_ends(tier: BarTier) -> usize {
+    match tier {
+        BarTier::M1 => 4,
+        BarTier::H1 | BarTier::D1 => 1,
+    }
+}
+
+/// Whether IBKR answered "no data" (error 162, "HMDS query returned no data"),
+/// which is an empty answer, not a failure. Other 162s (a pacing violation) are failures.
+fn no_data(e: &TwsError) -> bool {
+    matches!(e, TwsError::Api { code: 162, message } if message.to_ascii_lowercase().contains("no data"))
+}
+
 impl IbkrBars {
     pub(crate) fn new(client: ClientFn, listings: Arc<Listings>, pacer: SharedPacer) -> Self {
         Self { client, listings, pacer }
@@ -1163,16 +1216,28 @@ impl IbkrBars {
         Self::new(process_client(), listings(), process_pacer())
     }
 
-    /// Wait until the pacer admits a request for `key`.
-    async fn paced(&self, key: PaceKey) {
+    /// Wait for the pacer to admit a request for `key`, at most
+    /// [`BAR_PACING_WAIT`]; else how long until it would.
+    async fn paced(&self, key: PaceKey) -> Result<(), Duration> {
+        let deadline = tokio::time::Instant::now() + BAR_PACING_WAIT;
         loop {
-            let wait = self.pacer.lock().unwrap().admit_bar(key, tokio::time::Instant::now().into_std());
+            let now = tokio::time::Instant::now();
+            let wait = self.pacer.lock().unwrap().admit_bar(key, now.into_std());
             match wait {
-                Ok(()) => return,
-                Err(wait) => tokio::time::sleep(wait).await,
+                Ok(()) => return Ok(()),
+                Err(wait) if now + wait <= deadline => tokio::time::sleep(wait).await,
+                Err(wait) => return Err(wait),
             }
         }
     }
+}
+
+/// The request windows for `[from, to)`, newest first: one for daily bars
+/// (IBKR takes a duration in years), else [`request_chunks`].
+fn ibkr_chunks(tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut chunks = if tier == BarTier::D1 { vec![(from, to)] } else { request_chunks(tier, from, to) };
+    chunks.reverse();
+    chunks
 }
 
 #[async_trait::async_trait]
@@ -1181,11 +1246,14 @@ impl BarSource for IbkrBars {
         SOURCE_CODE
     }
 
-    async fn bars(&self, inst: &InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, String> {
+    /// Asks newest first, so a stop (a failure, or pacing) keeps the newest
+    /// bars and says from where on they are complete; a run of empty answers
+    /// ends the listing's history (see [`empty_run_ends`]).
+    async fn bars(&self, inst: &InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, FetchError> {
         if !inst.venue.as_deref().is_some_and(exchanges::knows_mic) {
             return Ok(Vec::new());
         }
-        let l = match self.listings.get(inst.id) {
+        let l = match self.listings.resolve(inst.id).await? {
             Lookup::Known(l) => l,
             Lookup::Unknown => return Ok(Vec::new()),
             Lookup::NotLoaded => return Err("IBKR listings not loaded yet".into()),
@@ -1199,10 +1267,33 @@ impl BarSource for IbkrBars {
         // IBKR's hourly bars open at session offsets, so for H1 it is asked for
         // 30-minute bars (see `TwsClient::historical_bars`) that are summed into
         // UTC hours below.
+        let finish = |got: BTreeMap<DateTime<Utc>, Bar>, lo: DateTime<Utc>| -> Vec<Bar> {
+            let bars: Vec<Bar> = got.into_values().collect();
+            if tier == BarTier::H1 {
+                aggregate(BarSize::H1, &bars).into_iter().filter(|b| b.open_time >= lo && b.open_time < to).collect()
+            } else {
+                bars
+            }
+        };
         let mut got: BTreeMap<DateTime<Utc>, Bar> = BTreeMap::new();
-        for (start, end) in request_chunks(tier, from, to) {
-            self.paced((l.con_id, kind, end.date_naive())).await;
-            let page = client.historical_bars(l.con_id, l.sec_type, &l.exchange, tier, start, end).await.map_err(|e| e.to_string())?;
+        // Answered so far: [answered_from, to).
+        let mut answered_from = to;
+        let mut empty_run = 0;
+        for (start, end) in ibkr_chunks(tier, from, to) {
+            let stop = |message: String, got: BTreeMap<DateTime<Utc>, Bar>| {
+                let covered = (answered_from < to).then_some((answered_from, to));
+                FetchError::partial(message, finish(got, answered_from), covered)
+            };
+            if let Err(wait) = self.paced((l.con_id, kind, start.timestamp(), end.timestamp())).await {
+                return Err(stop(format!("IBKR history pacing: next request in {}s", wait.as_secs().max(1)), got));
+            }
+            let page = match client.historical_bars(l.con_id, l.sec_type, &l.exchange, tier, start, end).await {
+                Ok(page) => page,
+                Err(e) if no_data(&e) => Vec::new(),
+                Err(e) => return Err(stop(e.to_string(), got)),
+            };
+            answered_from = start;
+            let before = got.len();
             for b in page.into_iter().filter(|b| b.time >= from && b.time < to) {
                 got.entry(b.time).or_insert(Bar {
                     open_time: b.time,
@@ -1215,10 +1306,12 @@ impl BarSource for IbkrBars {
                     product: SOURCE_CODE.to_string(),
                 });
             }
+            empty_run = if got.len() == before { empty_run + 1 } else { 0 };
+            if empty_run >= empty_run_ends(tier) {
+                break;
+            }
         }
-        let bars: Vec<Bar> = got.into_values().collect();
-        let out = if tier == BarTier::H1 { aggregate(BarSize::H1, &bars).into_iter().filter(|b| b.open_time >= from && b.open_time < to).collect() } else { bars };
-        Ok(out)
+        Ok(finish(got, from))
     }
 }
 
@@ -2095,17 +2188,17 @@ mod tests {
         // An identical request inside 15 s is refused too, before IBKR sees it.
         let mut p = Pacer::default();
         let t0 = std::time::Instant::now();
-        assert!(p.admit((1, 0, day(23)), t0).is_ok());
-        assert!(p.admit((1, 0, day(23)), t0 + Duration::from_secs(5)).is_err());
-        assert!(p.admit((2, 0, day(23)), t0 + Duration::from_secs(5)).is_ok(), "another contract may go");
-        assert!(p.admit((1, 0, day(23)), t0 + Duration::from_secs(16)).is_ok());
+        assert!(p.admit(close_key(1, day(23)), t0).is_ok());
+        assert!(p.admit(close_key(1, day(23)), t0 + Duration::from_secs(5)).is_err());
+        assert!(p.admit(close_key(2, day(23)), t0 + Duration::from_secs(5)).is_ok(), "another contract may go");
+        assert!(p.admit(close_key(1, day(23)), t0 + Duration::from_secs(16)).is_ok());
         // The window slides: after 10 minutes the oldest requests no longer count.
         let mut p = Pacer::default();
         for i in 0..HISTORY_MAX_REQUESTS as i64 {
-            p.admit((i, 0, day(23)), t0).unwrap();
+            p.admit(close_key(i, day(23)), t0).unwrap();
         }
-        assert!(p.admit((999, 0, day(23)), t0 + Duration::from_secs(60)).is_err());
-        assert!(p.admit((999, 0, day(23)), t0 + Duration::from_secs(601)).is_ok());
+        assert!(p.admit(close_key(999, day(23)), t0 + Duration::from_secs(60)).is_err());
+        assert!(p.admit(close_key(999, day(23)), t0 + Duration::from_secs(601)).is_ok());
     }
 
     fn bars_on(fake: &Arc<FakeTws>, dir: Arc<Listings>, pacer: SharedPacer) -> IbkrBars {
@@ -2141,15 +2234,20 @@ mod tests {
         assert!(got.iter().all(|b| b.origin == BarOrigin::Venue && b.product == "IBKR_TWS"));
         assert_eq!((got[0].open, got[0].volume), (100.0, Some(10.0)));
 
-        // 1h: up to a month per request; 45 days is two.
+        // Asked newest first.
+        let ends: Vec<_> = fake.bar_requests.lock().unwrap().iter().map(|r| r.3).collect();
+        assert_eq!(ends, [from + chrono::Duration::days(3), from + chrono::Duration::days(2), from + chrono::Duration::days(1)]);
+
+        // 1h: up to a month per request; 45 days is two (bars in both).
+        fake.bars.lock().unwrap().insert(AAPL, (0..45).map(|d| tws_bar(from + chrono::Duration::days(d) + chrono::Duration::hours(15), 1.0)).collect());
         fake.history_requests.store(0, std::sync::atomic::Ordering::SeqCst);
         src.bars(&a, BarTier::H1, from, from + chrono::Duration::days(45)).await.unwrap();
         assert_eq!(requests(), 2);
 
-        // 1D: up to a year per request; 400 days is two. Daily bars are dated at 00:00 UTC.
+        // 1D: one request for any span (IBKR takes years). Daily bars are dated at 00:00 UTC.
         fake.history_requests.store(0, std::sync::atomic::Ordering::SeqCst);
-        src.bars(&a, BarTier::D1, from, from + chrono::Duration::days(400)).await.unwrap();
-        assert_eq!(requests(), 2);
+        src.bars(&a, BarTier::D1, from - chrono::Duration::days(3000), from + chrono::Duration::days(400)).await.unwrap();
+        assert_eq!(requests(), 1);
 
         // Not an IBKR listing: nothing, and IBKR is not asked.
         fake.history_requests.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -2157,29 +2255,117 @@ mod tests {
         assert_eq!(requests(), 0);
     }
 
+    /// A short pacing wait is waited out; a long one does not hold the
+    /// request: it stops with what it has and nothing covered.
     #[tokio::test(start_paused = true)]
-    async fn ibkr_history_waits_for_pacing() {
+    async fn ibkr_history_waits_briefly_for_pacing() {
         use crate::md::bars::{BarSource, BarTier};
         let (fake, _, dir) = rig(vec![(1, stk(AAPL))]);
         let pacer = SharedPacer::default();
         let src = Arc::new(bars_on(&fake, dir, pacer.clone()));
-        // The window is full (closes and bars share it): the next request waits.
+        let a = inst(1, "AAPL", "SPOT", "XNAS");
+        let from = utc(2026, 11, 20, 0);
+        // The window is full (closes and bars share it) for 10 minutes: no wait, an error.
         let now = tokio::time::Instant::now().into_std();
         for i in 0..HISTORY_MAX_REQUESTS as i64 {
-            pacer.lock().unwrap().admit((5000 + i, 0, day(23)), now).unwrap();
+            pacer.lock().unwrap().admit(close_key(5000 + i, day(23)), now).unwrap();
         }
-        let from = utc(2026, 11, 20, 0);
-        let task = tokio::spawn({
-            let src = src.clone();
-            async move { src.bars(&inst(1, "AAPL", "SPOT", "XNAS"), BarTier::D1, from, from + chrono::Duration::days(3)).await }
-        });
-        tokio::time::advance(Duration::from_secs(60)).await;
-        tokio::task::yield_now().await;
-        assert!(!task.is_finished(), "inside the window it waits, it does not fail");
+        let started = tokio::time::Instant::now();
+        let err = src.bars(&a, BarTier::D1, from, from + chrono::Duration::days(3)).await.unwrap_err();
+        assert!(err.message.contains("pacing"), "{}", err.message);
+        assert_eq!((err.partial.len(), err.covered), (0, None));
+        assert!(started.elapsed() < Duration::from_secs(1), "a long wait is not waited");
         assert_eq!(fake.history_requests.load(std::sync::atomic::Ordering::SeqCst), 0);
-        tokio::time::advance(Duration::from_secs(600)).await;
+
+        // An identical request 12 s ago: the 3 s left are waited out.
+        let pacer = SharedPacer::default();
+        let src = Arc::new(bars_on(&fake, rig(vec![(1, stk(AAPL))]).2, pacer.clone()));
+        let to = from + chrono::Duration::days(3);
+        pacer.lock().unwrap().admit_bar((AAPL, 3, from.timestamp(), to.timestamp()), tokio::time::Instant::now().into_std()).unwrap();
+        tokio::time::advance(Duration::from_secs(12)).await;
+        let task = tokio::spawn({
+            let (src, a) = (src.clone(), a.clone());
+            async move { src.bars(&a, BarTier::D1, from, to).await }
+        });
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "inside the short wait it waits");
+        tokio::time::advance(Duration::from_secs(3)).await;
         task.await.unwrap().unwrap();
         assert_eq!(fake.history_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A failing older chunk keeps the newer bars, complete from the failed
+    /// chunk's end; IBKR's "no data" is an empty answer, and a run of them
+    /// ends the history (the rest counts as answered).
+    #[tokio::test]
+    async fn ibkr_history_keeps_newer_bars_and_ends_on_no_data() {
+        use crate::md::bars::{BarSource, BarTier};
+        let (fake, _, dir) = rig(vec![(1, stk(AAPL))]);
+        let src = bars_on(&fake, dir, SharedPacer::default());
+        let a = inst(1, "AAPL", "SPOT", "XNAS");
+        let day0 = utc(2026, 11, 10, 0);
+        let d = |n| day0 + chrono::Duration::days(n);
+        fake.bars.lock().unwrap().insert(AAPL, (0..10).map(|n| tws_bar(d(n) + chrono::Duration::hours(15), n as f64)).collect());
+        // The chunk ending day 7 fails: days 7..10 are kept and complete.
+        fake.bar_errors.lock().unwrap().insert((AAPL, d(7)), (504, "Not connected".into()));
+        let err = src.bars(&a, BarTier::M1, d(0), d(10)).await.unwrap_err();
+        assert_eq!(err.partial.iter().map(|b| b.open_time).collect::<Vec<_>>(), [d(7), d(8), d(9)].map(|t| t + chrono::Duration::hours(15)));
+        assert_eq!(err.covered, Some((d(7), d(10))));
+
+        // "No data" for four days in a row (days 3..7): older days are not asked, and the whole range is answered.
+        let no_data = (162, "Historical Market Data Service error message:HMDS query returned no data: AAPL@SMART Trades".to_string());
+        let mut errors = fake.bar_errors.lock().unwrap();
+        errors.clear();
+        for n in 4..=7 {
+            errors.insert((AAPL, d(n)), no_data.clone());
+        }
+        drop(errors);
+        fake.bar_requests.lock().unwrap().clear();
+        // (a fresh pacer: these are the same requests again within 15 s)
+        let src = bars_on(&fake, rig(vec![(1, stk(AAPL))]).2, SharedPacer::default());
+        let got = src.bars(&a, BarTier::M1, d(0), d(10)).await.unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(fake.bar_requests.lock().unwrap().last().map(|r| r.2), Some(d(3)), "stopped after the fourth empty day");
+
+        // A pacing violation (also 162) is a failure, not an empty answer.
+        fake.bar_errors.lock().unwrap().insert((AAPL, d(10)), (162, "Historical data request pacing violation".into()));
+        let src = bars_on(&fake, rig(vec![(1, stk(AAPL))]).2, SharedPacer::default());
+        let err = src.bars(&a, BarTier::M1, d(9), d(10)).await.unwrap_err();
+        assert!(err.message.contains("pacing violation"), "{}", err.message);
+    }
+
+    /// A listing the last refresh did not have (just opened in Trade) is read
+    /// on demand, not answered as "no IBKR contract".
+    #[tokio::test]
+    async fn ibkr_history_reads_an_unloaded_listing_on_demand() {
+        use crate::md::bars::{BarSource, BarTier};
+        let (fake, _, dir) = rig(vec![]);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
+        dir.set_reader(Arc::new(move |ids: Vec<i64>| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(ids.into_iter().filter(|id| *id == 1).map(|id| (id, stk(AAPL))).collect()) })
+        }));
+        let from = utc(2026, 11, 20, 0);
+        fake.bars.lock().unwrap().insert(AAPL, vec![tws_bar(from, 1.0)]);
+        let src = bars_on(&fake, dir.clone(), SharedPacer::default());
+        let got = src.bars(&inst(1, "AAPL", "SPOT", "XNAS"), BarTier::D1, from, from + chrono::Duration::days(1)).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Truly no contract: empty, still not an error.
+        assert!(src.bars(&inst(2, "MSFT", "SPOT", "XNAS"), BarTier::D1, from, from + chrono::Duration::days(1)).await.unwrap().is_empty());
+        // The close source reads it the same way.
+        fake.daily_bars.lock().unwrap().insert(AAPL, vec![(day(23), 189.98)]);
+        let closes = IbkrCloses::with_pacer(
+            {
+                let c = fake.clone();
+                Arc::new(move || Some(c.clone() as Arc<dyn TwsClient>))
+            },
+            dir,
+            SharedPacer::default(),
+        );
+        assert_eq!(closes.close(&inst(1, "AAPL", "SPOT", "XNAS"), day(23)).await.unwrap(), Some((189.98, CloseKind::OfficialClose)));
     }
 
     #[test]
@@ -2187,12 +2373,12 @@ mod tests {
         let mut p = Pacer::default();
         let t0 = std::time::Instant::now();
         for i in 0..HISTORY_BAR_REQUESTS as i64 {
-            p.admit_bar((i, 1, day(23)), t0).unwrap();
+            p.admit_bar((i, 1, 0, 23), t0).unwrap();
         }
         assert_eq!(HISTORY_BAR_REQUESTS, 50);
-        assert!(p.admit((900, 0, day(23)), t0).is_ok(), "a close still gets a slot at once");
-        assert!(p.admit_bar((901, 1, day(23)), t0).is_err(), "the 51st bar request waits");
-        assert!(p.admit_bar((901, 1, day(23)), t0 + Duration::from_secs(601)).is_ok());
+        assert!(p.admit(close_key(900, day(23)), t0).is_ok(), "a close still gets a slot at once");
+        assert!(p.admit_bar((901, 1, 0, 23), t0).is_err(), "the 51st bar request waits");
+        assert!(p.admit_bar((901, 1, 0, 23), t0 + Duration::from_secs(601)).is_ok());
     }
 
     #[tokio::test]
@@ -2201,7 +2387,7 @@ mod tests {
         let (fake, _, dir) = rig(vec![(1, stk(AAPL))]);
         let src = bars_on(&fake, dir, SharedPacer::default());
         // IBKR's regular session opens at 14:30Z: half-hour bars from there.
-        let mut half = |t, o: f64, h, l, c, v| crate::connectors::ibkr_tws::client::TwsBar { time: t, open: o, high: h, low: l, close: c, volume: Some(v) };
+        let half = |t, o: f64, h, l, c, v| crate::connectors::ibkr_tws::client::TwsBar { time: t, open: o, high: h, low: l, close: c, volume: Some(v) };
         fake.bars.lock().unwrap().insert(
             AAPL,
             vec![half(utc_m(14, 30), 10.0, 12.0, 9.0, 11.0, 100.0), half(utc_m(15, 0), 11.0, 15.0, 10.0, 14.0, 50.0), half(utc_m(15, 30), 14.0, 16.0, 8.0, 9.0, 25.0)],

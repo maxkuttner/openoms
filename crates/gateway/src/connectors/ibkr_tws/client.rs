@@ -1008,7 +1008,17 @@ impl TwsClient for IbapiClient {
         let (size, duration) = match tier {
             BarTier::M1 => (BarSize::Min, ibapi::market_data::historical::Duration::seconds(secs as i32)),
             BarTier::H1 => (BarSize::Min30, ibapi::market_data::historical::Duration::days(((secs + 86_399) / 86_400) as i32)),
-            BarTier::D1 => (BarSize::Day, ibapi::market_data::historical::Duration::days(((secs + 86_399) / 86_400) as i32)),
+            // One request for any span: IBKR takes at most 365 D, so longer is
+            // asked in years (rounded up; the extra is filtered out below).
+            BarTier::D1 => {
+                let days = (secs + 86_399) / 86_400;
+                let duration = if days <= 365 {
+                    ibapi::market_data::historical::Duration::days(days as i32)
+                } else {
+                    ibapi::market_data::historical::Duration::years(((days + 364) / 365) as i32)
+                };
+                (BarSize::Day, duration)
+            }
         };
         let ending = time::OffsetDateTime::from_unix_timestamp(end.timestamp()).map_err(|e| TwsError::Other(e.to_string()))?;
         let data = self
@@ -1164,6 +1174,8 @@ pub(crate) struct FakeTws {
     pub bars: Mutex<HashMap<i64, Vec<TwsBar>>>,
     /// Bar requests answered: (conId, tier, start, end).
     pub bar_requests: Mutex<Vec<(i64, BarTier, DateTime<Utc>, DateTime<Utc>)>>,
+    /// Scripted IBKR errors for bar requests, by (conId, request end).
+    pub bar_errors: Mutex<HashMap<(i64, DateTime<Utc>), (i32, String)>>,
     /// Historical requests answered (`daily_close` and `historical_bars` calls).
     pub history_requests: std::sync::atomic::AtomicUsize,
     /// Open market-data lines by conId: send ticks into a line with [`FakeTws::tick`].
@@ -1199,6 +1211,7 @@ impl FakeTws {
             daily_bars: Mutex::default(),
             bars: Mutex::default(),
             bar_requests: Mutex::default(),
+            bar_errors: Mutex::default(),
             history_requests: Default::default(),
             lines: Mutex::default(),
             subscribed: Mutex::default(),
@@ -1324,6 +1337,9 @@ impl TwsClient for FakeTws {
         self.up()?;
         self.history_requests.fetch_add(1, Ordering::SeqCst);
         self.bar_requests.lock().unwrap().push((con_id, tier, start, end));
+        if let Some((code, message)) = self.bar_errors.lock().unwrap().get(&(con_id, end)).cloned() {
+            return Err(TwsError::Api { code, message });
+        }
         let all = self.bars.lock().unwrap().get(&con_id).cloned().unwrap_or_default();
         Ok(all.into_iter().filter(|b| b.time >= start && b.time < end).collect())
     }

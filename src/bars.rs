@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use dataprovider::InstrumentRef;
-use gateway::md::bars::{aggregate, bucket_key, Bar, BarSize, BarSource, BarTier};
+use gateway::md::bars::{aggregate, bucket_key, Bar, BarOrigin, BarSize, BarSource, BarTier};
 use gateway::md::products::products;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -201,6 +201,18 @@ fn gaps(
     out
 }
 
+/// The tier buckets of `stored` that count as filled for gap detection: venue
+/// bars, and built bars still inside the settle window. A settled built bar
+/// (made from the live trade stream) is asked of the venue once; the recorded
+/// fetch then stops repeats, and a venue bar replaces the built one.
+fn filled(tier: BarTier, hours: &Hours, stored: &[Bar], now: DateTime<Utc>) -> HashSet<DateTime<Utc>> {
+    stored
+        .iter()
+        .filter(|b| b.origin == BarOrigin::Venue || hours.bucket_end(tier, b.open_time) + settle(tier) > now)
+        .map(|b| b.open_time)
+        .collect()
+}
+
 /// The products to ask for `tier` history of `venue`, best first: in the
 /// venue's order, enabled and of the venue's own market, declaring the tier,
 /// with a registered source, and not known to be unentitled (no data or
@@ -280,11 +292,13 @@ async fn fill_gap(
 }
 
 /// Ask each product in turn, falling through on an error or an empty answer;
-/// store the first bars. Coverage recorded:
+/// store the first bars. A product that stopped short (see `FetchError`) is
+/// the answer for the part it covered: its bars are stored and the rest is
+/// asked again on a later request. Coverage recorded over the answered range:
 /// - bars came back: up to the newest bar's bucket; the tail past it only once
 ///   it has settled (the source may publish it late);
 /// - all answered empty, none failed: the whole gap once settled;
-/// - a product failed and none had bars: nothing (the error may hide bars).
+/// - a product failed and none had bars or covered a part: nothing (the error may hide bars).
 async fn fetch_gap(
     pool: &PgPool,
     inst: &InstrumentRef,
@@ -296,41 +310,47 @@ async fn fetch_gap(
 ) -> Result<bool, sqlx::Error> {
     // An earlier fetch of this gap may have filled it.
     let (stored, covered) = known(pool, inst.id, tier, from, to).await?;
-    let have: HashSet<_> = stored.iter().map(|b| b.open_time).collect();
-    if gaps(tier, hours, from, to, &have, &covered, now).is_empty() {
+    if gaps(tier, hours, from, to, &filled(tier, hours, &stored, now), &covered, now).is_empty() {
         return Ok(true);
     }
     let step = tier_size(tier).span();
-    let (mut answered, mut failed, mut newest) = (None, false, None);
+    let (mut failed, mut empty_by, mut answer) = (false, None, None);
     for (code, source) in sources {
-        match source.bars(inst, tier, from, to).await {
+        let (bars, range) = match source.bars(inst, tier, from, to).await {
+            Ok(bars) => (bars, (from, to)),
             Err(e) => {
                 warn!(product = %code, instrument_id = inst.id, tier = tier.as_str(), error = %e, "bar history fetch failed");
                 failed = true;
+                match e.covered {
+                    Some((a, b)) if a.max(from) < b.min(to) => (e.partial, (a.max(from), b.min(to))),
+                    _ => continue,
+                }
             }
-            Ok(bars) => {
-                answered.get_or_insert(code.clone());
-                let bars: Vec<Bar> = bars.into_iter().filter(|b| b.open_time >= from && b.open_time < to).collect();
-                let Some(last) = bars.iter().map(|b| b.open_time).max() else { continue };
-                bar_store::upsert(pool, inst.id, tier, &bars).await?;
-                answered = Some(code.clone());
-                newest = Some(last);
-                break;
-            }
+        };
+        let bars: Vec<Bar> = bars.into_iter().filter(|b| b.open_time >= from && b.open_time < to).collect();
+        let newest = bars.iter().map(|b| b.open_time).max();
+        if newest.is_none() && range == (from, to) {
+            empty_by.get_or_insert(code.clone());
+            continue;
         }
+        bar_store::upsert(pool, inst.id, tier, &bars).await?;
+        answer = Some((code.clone(), range, newest));
+        break;
     }
-    let Some(product) = answered else { return Ok(!failed) };
-    let settled = hours.bucket_end(tier, to - step) + settle(tier) <= now;
-    let covered_to = match newest {
-        _ if settled && (newest.is_some() || !failed) => Some(to),
-        Some(last) => Some((last + step).min(to)),
-        None => None,
+    let partial = answer.as_ref().is_some_and(|(_, r, _)| *r != (from, to));
+    let (product, (a, b), newest) = match (answer, empty_by) {
+        (Some(x), _) => x,
+        (None, Some(code)) => (code, (from, to), None),
+        (None, None) => return Ok(!failed),
     };
-    if let Some(covered_to) = covered_to {
+    let settled = hours.bucket_end(tier, b - step) + settle(tier) <= now;
+    // An empty stretch counts once settled, unless a failure may hide bars in it.
+    let covered_to = if settled && (newest.is_some() || partial || !failed) { Some(b) } else { newest.map(|n| (n + step).min(b)) };
+    if let Some(covered_to) = covered_to.filter(|t| *t > a) {
         sqlx::query("INSERT INTO market_bar_fetch (instrument_id, tier, range_from, range_to, product) VALUES ($1, $2, $3, $4, $5)")
             .bind(inst.id)
             .bind(tier.as_str())
-            .bind(from)
+            .bind(a)
             .bind(covered_to)
             .bind(product)
             .execute(pool)
@@ -399,8 +419,7 @@ pub async fn bars(
     if !sources.is_empty() {
         let calendars = state.calendars().get(pool).await.map_err(BarsError::Calendars)?;
         let hours = Hours::new(inst.venue.as_deref().and_then(|v| calendars.get(v)), from, to);
-        let have: HashSet<_> = stored.iter().map(|b| b.open_time).collect();
-        let missing = gaps(tier, &hours, from, to, &have, &covered, now);
+        let missing = gaps(tier, &hours, from, to, &filled(tier, &hours, &stored, now), &covered, now);
         for gap in &missing {
             fill_gap(state, &inst, tier, &hours, &sources, *gap, now).await?;
         }
@@ -553,6 +572,8 @@ mod tests {
         Lagging(Duration),
         Empty,
         Fail,
+        /// Stops short: bars and coverage for the newer half only.
+        Partial,
     }
 
     /// A bar source that counts its calls and answers every tier bucket in the
@@ -579,7 +600,7 @@ mod tests {
         fn product(&self) -> &'static str {
             self.product
         }
-        async fn bars(&self, _: &InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, String> {
+        async fn bars(&self, _: &InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, gateway::md::bars::FetchError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.asked.lock().unwrap().push((tier, from, to));
             tokio::time::sleep(self.delay).await;
@@ -588,10 +609,12 @@ mod tests {
                 BarTier::H1 => Duration::hours(1),
                 BarTier::D1 => Duration::days(1),
             };
+            let mid = from + (to - from) / 2;
+            let from = if matches!(self.answer, Answer::Partial) { mid } else { from };
             match self.answer {
                 Answer::Fail => Err("down".into()),
                 Answer::Empty => Ok(vec![]),
-                Answer::Bars | Answer::Lagging(_) => {
+                Answer::Bars | Answer::Lagging(_) | Answer::Partial => {
                     let to = match self.answer {
                         Answer::Lagging(lag) => to.min(Utc::now() - lag),
                         _ => to,
@@ -612,6 +635,9 @@ mod tests {
                         });
                         t += step;
                         i += 1.0;
+                    }
+                    if matches!(self.answer, Answer::Partial) {
+                        return Err(gateway::md::bars::FetchError::partial("pacing", out, Some((mid, to))));
                     }
                     Ok(out)
                 }
@@ -965,5 +991,60 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert!(asked[0].2 <= gateway::md::bars::bucket_start(BarSize::M1, Utc::now()));
         drop_instrument(&pool, id).await;
+    }
+
+    /// A source that stops short: its newer bars are kept and covered, the
+    /// older part is asked again next time (and only that part).
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn partial_answer_keeps_bars_and_asks_the_rest_again() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let ib = Fake::new("IBKR_TWS", Answer::Partial);
+        let st = state(&pool, BOTH, &[ib.clone()], xnys());
+        let (from, to) = hour();
+        let mid = from + Duration::minutes(30);
+        let got = bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        assert_eq!(got.bars.len(), 30);
+        assert_eq!(got.bars[0].open_time, mid);
+        let recorded: Vec<(DateTime<Utc>, DateTime<Utc>)> =
+            sqlx::query_as("SELECT range_from, range_to FROM market_bar_fetch WHERE instrument_id = $1").bind(id).fetch_all(&pool).await.unwrap();
+        assert_eq!(recorded, vec![(mid, to)]);
+        bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        let asked = ib.asked.lock().unwrap().clone();
+        assert_eq!(asked, vec![(BarTier::M1, from, to), (BarTier::M1, from, mid)], "only the unanswered part is asked again");
+        drop_instrument(&pool, id).await;
+    }
+
+    /// Settled minutes built from the trade stream are asked of the venue
+    /// once and replaced by its bars; recent built minutes are left alone.
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn settled_built_minutes_are_replaced_by_venue_bars_once() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let built = |t: DateTime<Utc>| Bar { open_time: t, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: Some(1.0), origin: BarOrigin::Built, product: "IBKR_TWS".into() };
+        let (from, to) = hour();
+        let old: Vec<Bar> = (0..60).map(|m| built(from + Duration::minutes(m))).collect();
+        crate::bar_store::upsert(&pool, id, BarTier::M1, &old).await.unwrap();
+        let ib = Fake::new("IBKR_TWS", Answer::Bars);
+        let st = state(&pool, BOTH, &[ib.clone()], xnys());
+        let got = bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        assert_eq!(ib.calls(), 1);
+        assert!(got.bars.iter().all(|b| b.origin == BarOrigin::Venue) && got.bars.len() == 60);
+        bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        assert_eq!(ib.calls(), 1, "asked once");
+        // A built minute inside the settle window (a 24/7 listing, 20 minutes ago) is not asked for.
+        let id2 = instrument(&pool).await;
+        let recent = gateway::md::bars::bucket_start(BarSize::M1, Utc::now() - Duration::minutes(20));
+        crate::bar_store::upsert(&pool, id2, BarTier::M1, &[built(recent)]).await.unwrap();
+        let fresh = Fake::new("IBKR_TWS", Answer::Bars);
+        let st = state(&pool, BOTH, &[fresh.clone()], HashMap::new());
+        bars(&st, id2, BarSize::M1, recent, recent + Duration::minutes(1)).await.unwrap();
+        assert_eq!(fresh.calls(), 0);
+        drop_instrument(&pool, id).await;
+        drop_instrument(&pool, id2).await;
     }
 }
