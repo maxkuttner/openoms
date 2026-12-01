@@ -529,6 +529,152 @@
         ]
       }
     },
+    "/admin/broker-connections/{code}/data-plan": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "A broker connection's data plan setting, its connector's plans, and what",
+        "description": "it resolves to per product and venue.",
+        "operationId": "get_data_plan",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Broker connection code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The data plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataPlanView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Set a broker connection's data plan: `auto` (detect and observe) or one of",
+        "description": "its connector's plans.",
+        "operationId": "put_data_plan",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Broker connection code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDataPlan"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The data plan after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataPlanView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "422": {
+            "description": "Not a plan this connection's connector declares"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/broker-connections/{code}/data-plan/check": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Detect the connection's plan now (Re-check). On a failed check the stored",
+        "description": "evidence is kept and the error returned.",
+        "operationId": "check_data_plan",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Broker connection code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The data plan after the check",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataPlanView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "This connection's connector cannot detect a plan"
+          },
+          "502": {
+            "description": "The check failed; stored evidence is unchanged"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/admin/broker-connections/{code}/universe": {
       "get": {
         "tags": [
@@ -5087,6 +5233,38 @@
           }
         }
       },
+      "DataPlanView": {
+        "type": "object",
+        "description": "A connection's data plan: the setting, its choices and what it resolves to.",
+        "required": [
+          "setting",
+          "plans",
+          "can_detect",
+          "resolved"
+        ],
+        "properties": {
+          "can_detect": {
+            "type": "boolean",
+            "description": "Whether the connector can detect a plan (Re-check)."
+          },
+          "plans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanRef"
+            }
+          },
+          "resolved": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResolvedEntitlement"
+            }
+          },
+          "setting": {
+            "type": "string",
+            "description": "`auto` or one of `plans`' ids."
+          }
+        }
+      },
       "ExpirySweepResult": {
         "type": "object",
         "required": [
@@ -5913,6 +6091,22 @@
           "limit"
         ]
       },
+      "PlanRef": {
+        "type": "object",
+        "description": "A plan a connector sells.",
+        "required": [
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
       "Portfolio": {
         "type": "object",
         "required": [
@@ -6163,6 +6357,45 @@
             "type": "string",
             "description": "The stored value, when it is safe to echo and safe to submit back\nunchanged. `None` for both secrets and masked identifiers — in either\ncase the cockpit must leave the input blank, so that an untouched\nfield submits empty and the merge rule keeps what is stored.",
             "nullable": true
+          }
+        }
+      },
+      "ResolvedEntitlement": {
+        "type": "object",
+        "description": "What one connection may see of one venue, and why.",
+        "required": [
+          "product",
+          "venue",
+          "level",
+          "source",
+          "reason",
+          "checked_at"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "level": {
+            "type": "string",
+            "description": "`realtime`, `delayed`, `other_market` or `none`."
+          },
+          "plan": {
+            "type": "string",
+            "nullable": true
+          },
+          "product": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "`detected`, `observed` or `manual`."
+          },
+          "venue": {
+            "type": "string"
           }
         }
       },
@@ -6457,6 +6690,19 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "SetDataPlan": {
+        "type": "object",
+        "description": "Body of `PUT .../data-plan`.",
+        "required": [
+          "plan"
+        ],
+        "properties": {
+          "plan": {
+            "type": "string",
+            "description": "`auto` or a plan id the connector declares."
           }
         }
       },
@@ -6836,6 +7082,19 @@
             "type": "boolean",
             "description": "Only meaningful when `tested` is `true`: whether it passed."
           },
+          "plan": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TestedPlan"
+              }
+            ],
+            "nullable": true
+          },
+          "plan_error": {
+            "type": "string",
+            "description": "Why detection failed after a passing test; stored evidence is kept.",
+            "nullable": true
+          },
           "tested": {
             "type": "boolean",
             "description": "Whether a check was actually attempted — `false` for FIX."
@@ -6843,6 +7102,22 @@
           "warning": {
             "type": "boolean",
             "description": "`tested`, not `ok`, yet not a failure: the venue is not ready (say, IB\nGateway not running yet) and saving is allowed; shown as a warning.\nOmitted when `false`, so other connectors' responses are unchanged."
+          }
+        }
+      },
+      "TestedPlan": {
+        "type": "object",
+        "description": "A detected data plan, as the broker Test reports it.",
+        "required": [
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
           }
         }
       },

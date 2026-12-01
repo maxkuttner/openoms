@@ -842,6 +842,18 @@ pub struct TestResponse {
     /// Omitted when `false`, so other connectors' responses are unchanged.
     #[serde(skip_serializing_if = "is_false")]
     pub warning: bool,
+    /// The data plan detected after a passing test, where the connector can
+    /// detect one; `null` otherwise.
+    pub plan: Option<TestedPlan>,
+    /// Why detection failed after a passing test; stored evidence is kept.
+    pub plan_error: Option<String>,
+}
+
+/// A detected data plan, as the broker Test reports it.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct TestedPlan {
+    pub id: String,
+    pub label: String,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -853,11 +865,11 @@ fn is_false(b: &bool) -> bool {
 /// what counts as tested.
 fn test_response(outcome: &TestOutcome) -> TestResponse {
     match outcome {
-        TestOutcome::Passed => TestResponse { tested: true, ok: true, message: None, warning: false },
-        TestOutcome::PassedWith(msg) => TestResponse { tested: true, ok: true, message: Some(msg.clone()), warning: false },
-        TestOutcome::Failed(msg) => TestResponse { tested: true, ok: false, message: Some(msg.clone()), warning: false },
-        TestOutcome::Warning(msg) => TestResponse { tested: true, ok: false, message: Some(msg.clone()), warning: true },
-        TestOutcome::NotTestable(why) => TestResponse { tested: false, ok: false, message: Some(why.to_string()), warning: false },
+        TestOutcome::Passed => TestResponse { tested: true, ok: true, message: None, warning: false, plan: None, plan_error: None },
+        TestOutcome::PassedWith(msg) => TestResponse { tested: true, ok: true, message: Some(msg.clone()), warning: false, plan: None, plan_error: None },
+        TestOutcome::Failed(msg) => TestResponse { tested: true, ok: false, message: Some(msg.clone()), warning: false, plan: None, plan_error: None },
+        TestOutcome::Warning(msg) => TestResponse { tested: true, ok: false, message: Some(msg.clone()), warning: true, plan: None, plan_error: None },
+        TestOutcome::NotTestable(why) => TestResponse { tested: false, ok: false, message: Some(why.to_string()), warning: false, plan: None, plan_error: None },
     }
 }
 
@@ -1116,7 +1128,22 @@ pub async fn test_broker_connection_credentials(
     };
 
     let outcome = credentials_api::test_broker(&creds, &environment).await;
-    Ok(Json(test_response(&outcome)))
+    let mut response = test_response(&outcome);
+    // A passing credential can also tell which data plan it is on.
+    if matches!(outcome, TestOutcome::Passed | TestOutcome::PassedWith(_)) {
+        match crate::data_plans::detect_and_record(state.pool(), &code, &environment, &creds).await {
+            None => {}
+            Some(Ok(d)) => {
+                let plans = gateway::connectors::by_credential_kind(&creds.kind).map_or(&[][..], |c| c.data_plans());
+                response.plan = d
+                    .plan
+                    .and_then(|id| plans.iter().find(|p| p.id == id))
+                    .map(|p| TestedPlan { id: p.id.into(), label: p.label.into() });
+            }
+            Some(Err(e)) => response.plan_error = Some(e),
+        }
+    }
+    Ok(Json(response))
 }
 
 /// Re-read the credential store and apply what can be applied without a
@@ -1166,7 +1193,10 @@ pub(crate) async fn reload_with_key(
     state: AppState,
     master: Option<crate::secrets::MasterKey>,
 ) -> Result<Json<reload::ReloadReport>, AdminError> {
-    reload_using(state, master, reload::LiveReloadStreams).await
+    let report = reload_using(state.clone(), master.clone(), reload::LiveReloadStreams).await?;
+    // Connections may have (re)connected: re-detect their data plans, off the request.
+    tokio::spawn(async move { crate::data_plans::detect_all(&state, master).await });
+    Ok(report)
 }
 
 pub(crate) async fn reload_using(
@@ -2532,22 +2562,23 @@ mod tests {
 
     /// Only a warning carries `warning`, and the field is left out of every
     /// other response, so connectors that never warn send the same JSON as before.
+    /// `plan` and `plan_error` are always present: the handler fills them after a pass.
     #[test]
     fn test_response_marks_only_a_warning() {
         let json = |o: TestOutcome| serde_json::to_value(test_response(&o)).unwrap();
-        assert_eq!(json(TestOutcome::Passed), serde_json::json!({"tested": true, "ok": true, "message": null}));
-        assert_eq!(json(TestOutcome::Failed("401".into())), serde_json::json!({"tested": true, "ok": false, "message": "401"}));
+        assert_eq!(json(TestOutcome::Passed), serde_json::json!({"tested": true, "ok": true, "message": null, "plan": null, "plan_error": null}));
+        assert_eq!(json(TestOutcome::Failed("401".into())), serde_json::json!({"tested": true, "ok": false, "message": "401", "plan": null, "plan_error": null}));
         assert_eq!(
             json(TestOutcome::NotTestable("at logon".into())),
-            serde_json::json!({"tested": false, "ok": false, "message": "at logon"})
+            serde_json::json!({"tested": false, "ok": false, "message": "at logon", "plan": null, "plan_error": null})
         );
         assert_eq!(
             json(TestOutcome::PassedWith("logged into DU1".into())),
-            serde_json::json!({"tested": true, "ok": true, "message": "logged into DU1"})
+            serde_json::json!({"tested": true, "ok": true, "message": "logged into DU1", "plan": null, "plan_error": null})
         );
         assert_eq!(
             json(TestOutcome::Warning("not reachable".into())),
-            serde_json::json!({"tested": true, "ok": false, "message": "not reachable", "warning": true})
+            serde_json::json!({"tested": true, "ok": false, "message": "not reachable", "warning": true, "plan": null, "plan_error": null})
         );
     }
 

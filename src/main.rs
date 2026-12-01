@@ -75,6 +75,8 @@ mod order_engine;
 mod venues;
 mod venue_sources;
 mod venue_sources_api;
+mod data_plans;
+mod data_plans_api;
 mod marks;
 mod venue_calendar;
 mod valuation;
@@ -178,6 +180,9 @@ mod first_run_tests;
         venue_sources_api::list_venue_sources,
         venue_sources_api::save_venue_sources,
         venue_sources_api::check_instrument,
+        data_plans_api::get_data_plan,
+        data_plans_api::put_data_plan,
+        data_plans_api::check_data_plan,
         admin::expiry_sweep,
         users_api::setup_status,
         strategies::admin::list_strategies,
@@ -233,6 +238,7 @@ mod first_run_tests;
         venue_sources_api::VenueSources, venue_sources_api::VenueProduct, venue_sources_api::SourceStatus, venue_sources_api::SourceKind,
         venue_sources_api::SaveVenueSources, venue_sources_api::SourceCheck, venue_sources_api::CheckedListing,
         venue_sources_api::CheckedProduct, venue_sources_api::SkippedProduct, venue_sources_api::CheckPricing,
+        data_plans_api::DataPlanView, data_plans_api::PlanRef, data_plans_api::ResolvedEntitlement, data_plans_api::SetDataPlan, admin::TestedPlan,
         instruments_api::ChainLeg, instruments_api::ChainRow,
         admin::ExpirySweepResult,
         users_api::SetupStatus,
@@ -1121,6 +1127,7 @@ fn build_app(
         .merge(instruments_import::routes())
         .route("/admin/futures/sync", post(futures::sync::sync_now))
         .merge(venue_sources_api::routes())
+        .merge(data_plans_api::routes())
         .route("/admin/instruments/expiry-sweep", post(admin::expiry_sweep))
         .layer(middleware::from_fn_with_state(state.clone(), auth::admin_middleware));
 
@@ -1705,6 +1712,8 @@ async fn serve() {
     ));
     // Official daily closes: fetched after each venue's session ends (providers fill `close_sources`).
     tokio::spawn(closes::run(state.pool().clone(), state.close_sources().clone(), state.venue_policy().clone()));
+    // Data plans: store what running feeds observe; detect each `auto` connection now and daily.
+    tokio::spawn(data_plans::run(state.clone(), master.clone()));
 
     // Load each credentialed broker's never-loaded instrument universe as a
     // background job, after everything above so the load never delays the server
