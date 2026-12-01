@@ -474,6 +474,11 @@ impl Owners {
         true
     }
 
+    /// The ids of `ids` whose close backfill is due (see [`Owners::backfill_due`]), claiming each.
+    pub fn backfills_due(&self, ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
+        ids.into_iter().filter(|id| self.backfill_due(*id)).collect()
+    }
+
     /// Hold `owner`, wanting exactly `instruments` at `priority`.
     pub fn acquire(&self, owner: &str, priority: Priority, instruments: Vec<InstrumentRef>) -> Held {
         {
@@ -640,18 +645,20 @@ pub async fn ws_market_stream(
         tracing::warn!(error = %e, "market stream: could not read the watchlist");
         Vec::new()
     });
+    // the header's change % needs the previous close, for the viewed listing
+    // and the watched ones; backfill fetches only missing sessions, and a
+    // listing is asked about at most once per cooldown
+    let backfill = {
+        let (pool, closes, policy, owners) = (pool.clone(), state.close_sources().clone(), state.venue_policy().clone(), owners.clone());
+        move |ids: Vec<i64>| {
+            let due = owners.backfills_due(ids);
+            if !due.is_empty() {
+                tokio::spawn(crate::closes::backfill(pool.clone(), closes.clone(), policy.clone(), due, chrono::Utc::now()));
+            }
+        }
+    };
+    backfill(std::iter::once(inst.id).chain(watched.iter().map(|i| i.id)).collect());
     let watch = owners.acquire(&watch_owner, Priority::Watchlist, watched);
-    // the header's change % needs the previous close; backfill fetches only
-    // missing sessions, and a listing is asked about at most once per cooldown
-    if owners.backfill_due(inst.id) {
-        tokio::spawn(crate::closes::backfill(
-            pool.clone(),
-            state.close_sources().clone(),
-            state.venue_policy().clone(),
-            vec![inst.id],
-            chrono::Utc::now(),
-        ));
-    }
 
     // subscribe before the handshake completes, so nothing published in between is missed
     let (live, book) = state.market_data().live().watch_with_book(inst.id);
@@ -664,13 +671,14 @@ pub async fn ws_market_stream(
     };
     let principal_id = auth.principal_id;
     let recheck = move || {
-        let (pool, credential, owners, watch_owner) = (pool.clone(), credential.clone(), owners.clone(), watch_owner.clone());
+        let (pool, credential, owners, watch_owner, backfill) = (pool.clone(), credential.clone(), owners.clone(), watch_owner.clone(), backfill.clone());
         async move {
             if !credential.recheck(&pool, principal_id).await {
                 return false;
             }
             // pick up watchlist edits; a DB hiccup keeps the last set
             if let Ok(w) = watchlist(&pool, principal_id).await {
+                backfill(w.iter().map(|i| i.id).collect());
                 owners.set(&watch_owner, Priority::Watchlist, w);
             }
             true
@@ -1002,6 +1010,9 @@ mod tests {
         assert!(!owners.backfill_due(1), "still within the cooldown");
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(owners.backfill_due(1), "asked again once the cooldown passed");
+        // a viewed listing and its watchlist together: each due once
+        assert_eq!(owners.backfills_due([1, 3, 4, 3]), [3, 4]);
+        assert!(owners.backfills_due([3, 4]).is_empty(), "the watchlist re-read within the cooldown asks nothing");
     }
 
     #[test]
@@ -1074,15 +1085,31 @@ mod tests {
         assert!(md.wanted_ids().is_empty(), "a late refresh never resurrects a released owner");
     }
 
+    /// A pool on the disposable test database (never the `.env` one).
+    async fn isolated_pool() -> sqlx::PgPool {
+        let url = std::env::var("OMS_TEST_DATABASE_URL").expect("set OMS_TEST_DATABASE_URL to a disposable database");
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .expect("connect isolated test database")
+    }
+
     /// Against a migrated database: the real route answers 404 for an unknown
     /// listing, and otherwise sends status first and holds the listing and the
     /// principal's watchlist while the socket is open.
     #[tokio::test]
-    #[ignore = "needs a live Postgres; run with --ignored"]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn socket_sends_status_and_holds_view_and_watchlist() {
-        use crate::handlers::tests::{seed_instrument, seed_principal, test_app_state, test_pool};
+        use crate::handlers::tests::{seed_instrument, seed_principal, test_app_state};
 
-        let pool = test_pool().await;
+        let pool = isolated_pool().await;
         let (me, code) = seed_principal(&pool, "mkt-stream").await;
         let viewed = seed_instrument(&pool, "MS").await;
         let listed = seed_instrument(&pool, "MW").await;
