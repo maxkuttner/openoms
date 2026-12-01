@@ -14,7 +14,6 @@ use axum::Json;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use dataprovider::InstrumentRef;
 use gateway::md::bars::{aggregate, bucket_key, Bar, BarSize, BarSource, BarTier};
-use gateway::md::plans::Level;
 use gateway::md::products::products;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -220,7 +219,7 @@ async fn usable_products(state: &AppState, venue: &str, tier: BarTier) -> Result
             entitlements = Some(crate::data_plans::entitlements(state.pool()).await?);
         }
         let level = entitlements.as_ref().and_then(|e| e.get(&(code.clone(), venue.to_string()))).map(|e| e.level);
-        if matches!(level, Some(Level::None | Level::OtherMarket)) {
+        if crate::data_plans::unentitled(level) {
             continue;
         }
         out.push((code, source));

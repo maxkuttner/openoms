@@ -253,6 +253,12 @@ pub async fn entitlements(pool: &PgPool) -> sqlx::Result<HashMap<(String, String
     Ok(best)
 }
 
+/// Whether a resolved level rules a product out for a venue: known to carry
+/// no data, or another market's. An unknown entitlement is allowed.
+pub fn unentitled(level: Option<Level>) -> bool {
+    matches!(level, Some(Level::None | Level::OtherMarket))
+}
+
 /// The best resolved level for `product` on `venue` across every connection.
 pub async fn entitlement(pool: &PgPool, product: &str, venue: &str) -> sqlx::Result<Option<Evidence>> {
     Ok(entitlements(pool).await?.remove(&(product.to_string(), venue.to_string())))

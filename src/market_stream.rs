@@ -56,6 +56,9 @@ const MAX_TRADES: usize = 50;
 const BURST: usize = 256;
 /// A better-ranked source silent this long lets the next one through.
 const STALE: Duration = Duration::from_secs(5);
+/// A listing's previous close is backfilled at most this often, however many
+/// sockets open on it (reloads, tabs, reconnect loops).
+const BACKFILL_COOLDOWN: Duration = Duration::from_secs(600);
 /// Honest label when the venue has no usable data product.
 pub const NO_SOURCE_NOTE: &str = "No market data for this listing: set up a source";
 
@@ -102,7 +105,9 @@ pub enum Frame {
 }
 
 /// The venue's ranked, enabled products in Data feeds order, with their
-/// capabilities and whether the data plan makes them delayed.
+/// capabilities and whether the data plan makes them delayed. A product the
+/// data plan rules out (no data, another market) is left out, so its events
+/// never reach the socket either ([`Sources`] is built from this list).
 pub fn venue_products(venue: Option<&str>, policy: &VenuePolicy, entitlements: &HashMap<(String, String), Evidence>) -> Vec<ProductStatus> {
     let Some(venue) = venue else { return Vec::new() };
     let catalog = products();
@@ -113,6 +118,10 @@ pub fn venue_products(venue: Option<&str>, policy: &VenuePolicy, entitlements: &
             let rank = policy.rank(venue, &code)?;
             let p = catalog.iter().find(|p| p.code == code)?;
             let level = entitlements.get(&(code.clone(), venue.to_string())).map(|e| e.level);
+            // as bar history: a product known to carry no data or another market's is no source
+            if crate::data_plans::unentitled(level) {
+                return None;
+            }
             Some(ProductStatus {
                 code,
                 label: p.label.to_string(),
@@ -399,6 +408,8 @@ pub struct Owners {
     md: MdHandle,
     grace: Duration,
     inner: Arc<Mutex<HashMap<String, Entry>>>,
+    /// When each listing's close backfill last started.
+    backfills: Arc<Mutex<HashMap<i64, Instant>>>,
 }
 
 struct Entry {
@@ -416,7 +427,21 @@ pub struct Held {
 
 impl Owners {
     pub fn new(md: MdHandle, grace: Duration) -> Self {
-        Self { md, grace, inner: Arc::default() }
+        Self { md, grace, inner: Arc::default(), backfills: Arc::default() }
+    }
+
+    /// Whether to start a close backfill for `instrument_id` now: not when one
+    /// started (and so may still be running) within [`BACKFILL_COOLDOWN`].
+    /// Claims the slot when it says yes.
+    pub fn backfill_due(&self, instrument_id: i64) -> bool {
+        let now = Instant::now();
+        let mut last = self.backfills.lock().unwrap();
+        last.retain(|_, at| now.duration_since(*at) < BACKFILL_COOLDOWN);
+        if last.contains_key(&instrument_id) {
+            return false;
+        }
+        last.insert(instrument_id, now);
+        true
     }
 
     /// Hold `owner`, wanting exactly `instruments` at `priority`.
@@ -577,14 +602,17 @@ pub async fn ws_market_stream(
         Vec::new()
     });
     let watch = owners.acquire(&watch_owner, Priority::Watchlist, watched);
-    // the header's change % needs the previous close; backfill fetches only missing sessions
-    tokio::spawn(crate::closes::backfill(
-        pool.clone(),
-        state.close_sources().clone(),
-        state.venue_policy().clone(),
-        vec![inst.id],
-        chrono::Utc::now(),
-    ));
+    // the header's change % needs the previous close; backfill fetches only
+    // missing sessions, and a listing is asked about at most once per cooldown
+    if owners.backfill_due(inst.id) {
+        tokio::spawn(crate::closes::backfill(
+            pool.clone(),
+            state.close_sources().clone(),
+            state.venue_policy().clone(),
+            vec![inst.id],
+            chrono::Utc::now(),
+        ));
+    }
 
     // subscribe before the handshake completes, so nothing published in between is missed
     let (live, book) = state.market_data().live().watch_with_book(inst.id);
@@ -880,6 +908,47 @@ mod tests {
         assert!(listed[0].delayed);
         let b = book_frame(&book(1.0), &listed[0]);
         assert!(matches!(b, Frame::Book { delayed: true, .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_market_entitlement_is_not_streamed() {
+        const GLBX: &str = "DATABENTO_GLBX_MDP3";
+        let policy = VenuePolicy::from_rows(&[("XCME", GLBX, 0, true), ("XCME", "IBKR_TWS", 1, true)]);
+        let ev = |level| Evidence { level, source: Source::Manual, plan: None, reason: String::new(), at: Utc::now() };
+        for level in [Level::OtherMarket, Level::None] {
+            let ents = HashMap::from([((GLBX.to_string(), "XCME".to_string()), ev(level))]);
+            let listed = venue_products(Some("XCME"), &policy, &ents);
+            assert_eq!(listed.iter().map(|s| s.code.as_str()).collect::<Vec<_>>(), ["IBKR_TWS"], "{level:?}");
+            let mut p = Pending {
+                sources: Sources::new(&listed),
+                book: None,
+                book_from: Preferred::default(),
+                trades: Vec::new(),
+                trades_from: Preferred::default(),
+                bars: Vec::new(),
+            };
+            p.on_book(&BookSnapshot { source_code: GLBX, ..book(1.0) });
+            p.on_trade(&Trade { instrument_id: 1, price: 1.0, size: 1.0, aggressor: None, ts: Utc::now(), source_code: GLBX });
+            assert_eq!((p.book.is_none(), p.trades.len()), (true, 0), "{level:?}: its events never reach the socket");
+        }
+        // unknown or delayed entitlements still count
+        let ents = HashMap::from([((GLBX.to_string(), "XCME".to_string()), ev(Level::Delayed))]);
+        assert_eq!(venue_products(Some("XCME"), &policy, &ents).len(), 2);
+        let none_left = VenuePolicy::from_rows(&[("XCME", GLBX, 0, true)]);
+        let ents = HashMap::from([((GLBX.to_string(), "XCME".to_string()), ev(Level::OtherMarket))]);
+        assert!(matches!(status_frame(venue_products(Some("XCME"), &none_left, &ents)), Frame::Status { note: Some(_), .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_is_not_repeated_within_cooldown() {
+        let owners = Owners::new(md(), VIEW_GRACE);
+        assert!(owners.backfill_due(1), "the first open backfills");
+        assert!(!owners.backfill_due(1), "a reload right after does not");
+        assert!(owners.backfill_due(2), "another listing is independent");
+        tokio::time::advance(BACKFILL_COOLDOWN - Duration::from_secs(1)).await;
+        assert!(!owners.backfill_due(1), "still within the cooldown");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(owners.backfill_due(1), "asked again once the cooldown passed");
     }
 
     #[test]
