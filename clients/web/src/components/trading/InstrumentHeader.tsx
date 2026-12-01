@@ -9,9 +9,8 @@ import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useDebounced } from "@/lib/useDebounced";
 import { api } from "../../api/client";
-import type { MarketDataSource } from "../../marketData";
-import { SampleBadge } from "../market/SampleBadge";
-import { useMarketTick } from "../market/useMarketTick";
+import { headerQuote, type StreamState } from "../../marketStream";
+import type { MarkRow } from "./types";
 import type { SearchInstrument } from "./types";
 
 export type PickedInstrument = { id: string; symbol: string; venue: string; name: string };
@@ -137,30 +136,35 @@ function InstrumentPicker({
 
 /** The trade screen's header strip: the instrument search and the instrument's quote. */
 export function InstrumentHeader({
-  source, instrument, onPick, onOpenSearch,
+  stream, instrument, onPick, onOpenSearch,
 }: {
-  source: MarketDataSource;
+  stream: StreamState;
   instrument: PickedInstrument | null;
   onPick: (i: PickedInstrument) => void;
   onOpenSearch: () => void;
 }) {
-  const key = instrument?.symbol ?? "";
-  useMarketTick(source, key);
-  const t = instrument ? source.ticker(key) : null;
+  const id = instrument ? Number(instrument.id) : null;
+  const marks = useQuery<MarkRow[]>({
+    queryKey: ["/marks", id === null ? [] : [String(id)]],
+    queryFn: () => api.get<MarkRow[]>(`/marks?instrument_ids=${id}`),
+    enabled: id !== null,
+  });
+  const q = headerQuote(marks.data?.find((m) => m.instrument_id === id) ?? null, stream);
 
   return (
     <header className="flex flex-wrap items-center gap-x-7 gap-y-3 rounded-md border bg-card px-4 py-3">
       <InstrumentPicker instrument={instrument} onPick={onPick} onOpenSearch={onOpenSearch} />
-      {t && (
+      {instrument && (
         <>
           <div className="flex flex-col gap-0.5">
-            <span className="num text-xl font-medium">{fmt(t.last)}</span>
-            <span className={`num text-xs ${t.changePct >= 0 ? "text-buy" : "text-sell"}`}>
-              {t.changePct >= 0 ? "+" : ""}{t.changePct.toFixed(2)}% 24h
-            </span>
+            <span className="num text-xl font-medium">{q.last === null ? "—" : fmt(q.last)}</span>
+            {q.changePct !== null && (
+              <span className={`num text-xs ${q.changePct >= 0 ? "text-buy" : "text-sell"}`}>
+                {q.changePct >= 0 ? "+" : ""}{q.changePct.toFixed(2)}% vs prev close
+              </span>
+            )}
           </div>
-          <Stat label="Bid / Ask">{fmt(t.bid)} / {fmt(t.ask)}</Stat>
-          {source.sample && <SampleBadge />}
+          <Stat label="Bid / Ask">{q.bid === null ? "—" : fmt(q.bid)} / {q.ask === null ? "—" : fmt(q.ask)}</Stat>
         </>
       )}
     </header>

@@ -13,7 +13,9 @@ import { InstrumentHeader } from "../../components/trading/InstrumentHeader";
 import { OrderBook } from "../../components/market/OrderBook";
 import { PriceChart } from "../../components/market/PriceChart";
 import { Notice } from "../../components/common";
-import { sampleMarketData } from "../../marketData";
+import { TradesTape } from "../../components/market/TradesTape";
+import { useMarketStream } from "../../components/market/useMarketStream";
+import { StatusNote } from "../../components/market/OrderBook";
 import { PositionsPage } from "./Positions";
 import type { Side, StrategyLeg } from "../../components/trading/types";
 
@@ -55,6 +57,8 @@ export function TradePage({ me }: { me: Me }) {
   // the unmodified OrderTicket via selectedInstrument above.
   const [pendingLegs, setPendingLegs] = useState<StrategyLeg[] | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const instrumentId = selectedInstrument ? Number(selectedInstrument.id) : null;
+  const stream = useMarketStream(instrumentId);
 
   function onOrdersSubmitted(latestOrderId: string) {
     setFollowOrderId(latestOrderId);
@@ -76,7 +80,7 @@ export function TradePage({ me }: { me: Me }) {
       <div className="flex flex-col gap-3">
         <AlertBanner me={me} />
         <InstrumentHeader
-          source={sampleMarketData}
+          stream={stream}
           instrument={selectedInstrument}
           onPick={(i) => { setPendingLegs(null); setSelectedInstrument(i); }}
           onOpenSearch={() => setSearchOpen(true)}
@@ -85,14 +89,22 @@ export function TradePage({ me }: { me: Me }) {
           chart={
             <>
             {selectedInstrument ? (
-              // Sample prices only: nothing here feeds the ticket below.
-              <PriceChart source={sampleMarketData} instrumentId={selectedInstrument.symbol} />
+              <PriceChart instrumentId={Number(selectedInstrument.id)} stream={stream} />
             ) : (
               <Notice tone="info">Pick an instrument to see its chart and order book.</Notice>
             )}
             </>
           }
-          book={selectedInstrument ? <OrderBook source={sampleMarketData} instrumentId={selectedInstrument.symbol} /> : null}
+          book={selectedInstrument ? (
+            <div className="flex h-full flex-col gap-2 overflow-auto rounded-md border bg-card p-3">
+              <StatusNote note={stream.status?.note} />
+              <Tabs defaultValue="book">
+                <TabsList><TabsTrigger value="book">Order Book</TabsTrigger><TabsTrigger value="trades">Trades</TabsTrigger></TabsList>
+                <TabsContent value="book" className="pt-2"><OrderBook stream={stream} /></TabsContent>
+                <TabsContent value="trades" className="pt-2"><TradesTape trades={stream.trades} /></TabsContent>
+              </Tabs>
+            </div>
+          ) : null}
           ticket={
         <div>
           {pendingLegs ? (

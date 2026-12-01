@@ -4,9 +4,11 @@ import {
   type IChartApi, type UTCTimestamp,
 } from "lightweight-charts";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { depthPoints, movingAverage, type DepthPoint, type MarketDataSource, type Timeframe } from "../../marketData";
-import { SampleBadge } from "./SampleBadge";
-import { cssVar, useMarketTick } from "./useMarketTick";
+import { useQuery } from "@tanstack/react-query";
+import { depthPoints, movingAverage, type DepthPoint, type Timeframe } from "../../marketData";
+import type { StreamState } from "../../marketStream";
+import { cssVar } from "./useMarketTick";
+import { fetchBars } from "./useMarketStream";
 import { useTheme } from "../../theme";
 
 const TIMEFRAMES: Timeframe[] = ["1m", "5m", "1h", "4h", "1d"];
@@ -15,14 +17,23 @@ const MA_PERIOD = 20;
 type View = "price" | "depth";
 
 /** Candles + volume + MA, or the depth curve, drawn with TradingView Lightweight Charts. */
-export function PriceChart({ source, instrumentId }: { source: MarketDataSource; instrumentId: string }) {
+export function PriceChart({ instrumentId, stream }: { instrumentId: number; stream: StreamState }) {
   const box = useRef<HTMLDivElement>(null);
   const chart = useRef<IChartApi | null>(null);
   const [tf, setTf] = useState<Timeframe>("1h");
   const [view, setView] = useState<View>("price");
-  const tick = useMarketTick(source, instrumentId);
+  const bars = useQuery({
+    queryKey: ["/market/bars", instrumentId, tf],
+    queryFn: () => fetchBars(instrumentId, tf === "1d" ? "1D" : tf, undefined, CANDLES),
+  });
+  const candlesData = bars.data?.bars;
+  const book = stream.book;
   const theme = useTheme(); // the chart reads colours once; rebuild on a theme change
-  const live = useRef<((t: number) => void) | null>(null);
+  const streamBar = useRef(stream.bar);
+  streamBar.current = stream.bar;
+  const streamBook = useRef(book);
+  streamBook.current = book;
+  const live = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const el = box.current;
@@ -41,7 +52,7 @@ export function PriceChart({ source, instrumentId }: { source: MarketDataSource;
     live.current = null;
 
     if (view === "price") {
-      const candles = source.candles(instrumentId, tf, CANDLES);
+      const candles = candlesData ?? [];
       const time = (t: number) => t as UTCTimestamp;
       const price = c.addSeries(CandlestickSeries, {
         upColor: buy, downColor: sell, borderUpColor: buy, borderDownColor: sell, wickUpColor: buy, wickDownColor: sell,
@@ -55,8 +66,12 @@ export function PriceChart({ source, instrumentId }: { source: MarketDataSource;
         .setData(candles.flatMap((k, i) => (ma[i] === null ? [] : [{ time: time(k.time), value: ma[i]! }])));
       const last = candles[candles.length - 1];
       live.current = () => {
-        const close = source.ticker(instrumentId).last;
-        price.update({ time: time(last.time), open: last.open, high: Math.max(last.high, close), low: Math.min(last.low, close), close });
+        const b = streamBar.current;
+        if (!b || !last) return;
+        // the live bar is a 1m candle: it replaces the 1m series' bar, and moves the
+        // close of whichever larger candle is open
+        if (tf === "1m") price.update({ time: time(b.time), open: b.open, high: b.high, low: b.low, close: b.close });
+        else price.update({ time: time(last.time), open: last.open, high: Math.max(last.high, b.close), low: Math.min(last.low, b.close), close: b.close });
       };
     } else {
       // Depth: cumulative size against price, bids left of mid, asks right. The x axis is a
@@ -70,7 +85,7 @@ export function PriceChart({ source, instrumentId }: { source: MarketDataSource;
       const bidSeries = c.addSeries(AreaSeries, { lineColor: buy, topColor: buy + "55", bottomColor: buy + "08", lineWidth: 2 });
       const askSeries = c.addSeries(AreaSeries, { lineColor: sell, topColor: sell + "55", bottomColor: sell + "08", lineWidth: 2 });
       const put = () => {
-        const { bids, asks } = depthPoints(source.book(instrumentId, 40));
+        const { bids, asks } = depthPoints(streamBook.current ?? { bids: [], asks: [] });
         priceAt.clear();
         for (const p of [...bids, ...asks]) priceAt.set(p.x, p.price);
         const pt = (p: DepthPoint) => ({ time: p.x as UTCTimestamp, value: p.total });
@@ -82,9 +97,9 @@ export function PriceChart({ source, instrumentId }: { source: MarketDataSource;
       live.current = put;
     }
     return () => { c.remove(); chart.current = null; live.current = null; };
-  }, [source, instrumentId, tf, view, theme]);
+  }, [candlesData, tf, view, theme]);
 
-  useEffect(() => { live.current?.(tick); }, [tick]);
+  useEffect(() => { live.current?.(); }, [stream.bar, book]);
 
   return (
     <div className="flex h-full flex-col rounded-md border bg-card">
@@ -96,12 +111,14 @@ export function PriceChart({ source, instrumentId }: { source: MarketDataSource;
         )}
         <span className="text-xs text-warn">MA({MA_PERIOD})</span>
         <div className="ml-auto flex items-center gap-2">
-          {source.sample && <SampleBadge />}
           <Tabs value={view} onValueChange={(v) => setView(v as View)}>
             <TabsList><TabsTrigger value="price">Price</TabsTrigger><TabsTrigger value="depth">Depth</TabsTrigger></TabsList>
           </Tabs>
         </div>
       </div>
+      {view === "price" && bars.data && bars.data.bars.length === 0 && (
+        <p className="px-3 py-2 text-xs text-muted-foreground">{bars.data.note ?? "No bar history from this source"}</p>
+      )}
       <div ref={box} className="min-h-0 flex-1" aria-label={view === "price" ? "Price chart" : "Depth chart"} role="img" />
     </div>
   );

@@ -1,67 +1,88 @@
+import { useState } from "react";
+import { Link } from "react-router-dom";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { bookRows, type BookRow, type MarketDataSource } from "../../marketData";
+import { Badge } from "@/components/ui/badge";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
-import { SampleBadge } from "./SampleBadge";
-import { useMarketTick } from "./useMarketTick";
-import { useThrottled } from "./useThrottled";
+import { groupBook, groupSteps, inferTick, type GroupedLevel } from "../../bookGrouping";
+import type { StreamState } from "../../marketStream";
 
 const fmt = (n: number, d: number) => n.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+const places = (step: number) => Math.min(8, (String(step).split(".")[1] ?? "").length);
 
-function Rows({ rows, side, priceDigits }: { rows: BookRow[]; side: "bid" | "ask"; priceDigits: number }) {
+/** Where the status note points: the Data feeds admin page. */
+export function StatusNote({ note }: { note: string | null | undefined }) {
+  if (!note) return null;
+  return (
+    <p className="rounded-md border border-warn px-3 py-2 text-sm text-warn">
+      {note} <Link to="/admin/data-feeds" className="underline">Data feeds</Link>
+    </p>
+  );
+}
+
+function Rows({ rows, side, digits, max, sizeDigits }: { rows: GroupedLevel[]; side: "bid" | "ask"; digits: number; max: number; sizeDigits: number }) {
   return rows.map((r) => (
     <TableRow key={`${side}${r.price}`} className="relative border-0 hover:bg-transparent">
       <TableCell className={cn("num py-0.5", side === "bid" ? "text-buy" : "text-sell")}>
-        <span
-          aria-hidden
-          className={cn("pointer-events-none absolute inset-y-0 right-0", side === "bid" ? "bg-buy/15" : "bg-sell/15")}
-          style={{ width: `${r.widthPct}%` }}
-        />
-        <span className="relative">{fmt(r.price, priceDigits)}</span>
+        <span aria-hidden className={cn("pointer-events-none absolute inset-y-0 right-0", side === "bid" ? "bg-buy/15" : "bg-sell/15")}
+          style={{ width: `${max > 0 ? Math.min(100, (r.total / max) * 100) : 0}%` }} />
+        <span className="relative">{fmt(r.price, digits)}</span>
       </TableCell>
-      <TableCell className="num relative py-0.5 text-right">{fmt(r.size, 4)}</TableCell>
-      <TableCell className="num relative py-0.5 text-right text-muted-foreground">{fmt(r.total, 3)}</TableCell>
+      <TableCell className="num relative py-0.5 text-right">{fmt(r.size, sizeDigits)}</TableCell>
+      <TableCell className="num relative py-0.5 text-right text-muted-foreground">{fmt(r.total, sizeDigits)}</TableCell>
     </TableRow>
   ));
 }
 
-/** Price ladder with cumulative depth bars; redraws at most 10×/s. */
-export function OrderBook({ source, instrumentId, depth = 7 }: { source: MarketDataSource; instrumentId: string; depth?: number }) {
-  const tick = useThrottled(useMarketTick(source, instrumentId), 100);
-  const book = source.book(instrumentId, depth);
-  void tick;
-  const sumOf = (xs: { size: number }[]) => xs.reduce((a, l) => a + l.size, 0);
-  const max = Math.max(sumOf(book.bids), sumOf(book.asks));
-  const asks = bookRows(book.asks, max).reverse();
-  const bids = bookRows(book.bids, max);
-  const mid = book.bids.length && book.asks.length ? (book.bids[0].price + book.asks[0].price) / 2 : null;
-  const spread = book.bids.length && book.asks.length ? book.asks[0].price - book.bids[0].price : null;
-  const priceDigits = mid !== null && mid < 10 ? 4 : 2;
+/** Price ladder from the live book: grouping, base/quote sizes, cumulative depth bars, spread. */
+export function OrderBook({ stream, tick }: { stream: StreamState; tick?: number }) {
+  const book = stream.book;
+  const base = tick && tick > 0 ? tick : book ? inferTick(book) : 0.01;
+  const steps = groupSteps(base);
+  const [step, setStep] = useState<number | null>(null);
+  const [side, setSide] = useState<"base" | "quote">("base");
+  const active = step !== null && steps.includes(step) ? step : steps[0];
+  const g = book ? groupBook(book, active, side) : null;
+  const max = g ? Math.max(g.bids[g.bids.length - 1]?.total ?? 0, g.asks[g.asks.length - 1]?.total ?? 0) : 0;
+  const digits = places(active);
+  const sizeDigits = side === "quote" ? 2 : 4;
 
   return (
-    <section aria-label="Order book" className="rounded-md border bg-card p-3">
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold">Order book</h2>
-        {source.sample && <SampleBadge />}
+    <section aria-label="Order book" className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <Select value={String(active)} onValueChange={(v) => setStep(Number(v))}>
+          <SelectTrigger size="sm" className="w-24" aria-label="Group by"><SelectValue /></SelectTrigger>
+          <SelectContent>{steps.map((s) => <SelectItem key={s} value={String(s)}>{s}</SelectItem>)}</SelectContent>
+        </Select>
+        <ToggleGroup type="single" variant="outline" size="sm" value={side} onValueChange={(v) => v && setSide(v as "base" | "quote")}>
+          <ToggleGroupItem value="base" aria-label="Size in base">Base</ToggleGroupItem>
+          <ToggleGroupItem value="quote" aria-label="Size in quote">Quote</ToggleGroupItem>
+        </ToggleGroup>
+        {book?.delayed && <Badge variant="outline" className="border-warn text-warn">Delayed</Badge>}
+        {book?.topOnly && <Badge variant="outline">top of book only</Badge>}
       </div>
-      <Table className="text-xs">
-        <TableHeader>
-          <TableRow className="hover:bg-transparent">
-            <TableHead className="h-6">Price</TableHead>
-            <TableHead className="h-6 text-right">Size</TableHead>
-            <TableHead className="h-6 text-right">Total</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          <Rows rows={asks} side="ask" priceDigits={priceDigits} />
-          <TableRow className="hover:bg-transparent">
-            <TableCell colSpan={3} className="py-1.5">
-              <span className="num text-base font-semibold text-buy">{mid === null ? "—" : fmt(mid, priceDigits)}</span>
-              <span className="ml-2 text-muted-foreground">spread {spread === null ? "—" : fmt(spread, priceDigits)}</span>
-            </TableCell>
-          </TableRow>
-          <Rows rows={bids} side="bid" priceDigits={priceDigits} />
-        </TableBody>
-      </Table>
+      {g && (
+        <Table className="text-xs">
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className="h-6">Price</TableHead>
+              <TableHead className="h-6 text-right">Size</TableHead>
+              <TableHead className="h-6 text-right">Total</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            <Rows rows={[...g.asks].reverse()} side="ask" digits={digits} max={max} sizeDigits={sizeDigits} />
+            <TableRow className="hover:bg-transparent">
+              <TableCell colSpan={3} className="py-1.5 text-muted-foreground">
+                spread <span className="num">{g.spread === null ? "—" : fmt(g.spread, Math.max(digits, places(inferTick(book!))))}</span>
+                {g.spreadPct !== null && <span className="num"> ({g.spreadPct.toFixed(3)}%)</span>}
+              </TableCell>
+            </TableRow>
+            <Rows rows={g.bids} side="bid" digits={digits} max={max} sizeDigits={sizeDigits} />
+          </TableBody>
+        </Table>
+      )}
     </section>
   );
 }
