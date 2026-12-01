@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use dataprovider::{FeedSymbology, InstrumentRef, Quote, SymbolAdds};
 use tokio::sync::{mpsc, watch};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::connectors::QuoteSource;
 use crate::md::live::LiveHub;
@@ -103,16 +103,24 @@ impl Session for FeedSession {
             while let Some(q) = quote_rx.recv().await {
                 live.tee_quote(&q);
                 if out.send(q).await.is_err() {
+                    warn!("quote feed: mark router gone, ending session");
                     break;
                 }
             }
         };
-        tokio::select! {
-            r = self.feed.run_session(known.clone(), &quote_tx, &mut add_rx, &self.health, &events) => r.map_err(Into::into),
-            r = watch_held(self.feed.as_ref(), &mut self.held, &add_tx, known) => r,
-            // The mark router is gone: end the session, as a feed would on a failed send.
-            _ = forward => Ok(()),
-        }
+        let session = async {
+            let r = tokio::select! {
+                r = self.feed.run_session(known.clone(), &quote_tx, &mut add_rx, &self.health, &events) => r.map_err(Into::into),
+                r = watch_held(self.feed.as_ref(), &mut self.held, &add_tx, known) => r,
+                // The forwarder stopped (mark router gone): end the session.
+                _ = quote_tx.closed() => Ok(()),
+            };
+            // Close the tee so the forwarder drains what the feed already sent.
+            drop(quote_tx);
+            r
+        };
+        let (r, ()) = tokio::join!(session, forward);
+        r
     }
 }
 
@@ -307,5 +315,60 @@ mod tests {
         md.handle().unsubscribe("held", &[3]);
         end.notify_one();
         assert_eq!(next(&mut rx).await, Seen::Session(symbols(&[("abc", 2)])));
+    }
+
+    /// A feed that sends quotes and ends: every one still reaches the router, in order.
+    #[tokio::test]
+    async fn quotes_sent_before_session_end_all_reach_the_router() {
+        struct Burst;
+        impl DataProvider for Burst {
+            fn code(&self) -> &'static str {
+                "BURST"
+            }
+        }
+        impl FeedSymbology for Burst {
+            fn candidates(&self) -> InstrumentFilter {
+                InstrumentFilter { venue: Some("X"), ..Default::default() }
+            }
+            fn to_feed_symbol(&self, symbol: &str) -> Option<String> {
+                Some(symbol.to_lowercase())
+            }
+        }
+        #[async_trait::async_trait]
+        impl LiveQuoteFeed for Burst {
+            async fn run_session(
+                &self,
+                _symbols: HashMap<String, i64>,
+                out: &mpsc::Sender<Quote>,
+                _add_rx: &mut mpsc::Receiver<SymbolAdds>,
+                _health: &dyn FeedHealth,
+                _events: &LiveSink,
+            ) -> Result<(), ProviderError> {
+                for i in 0..200 {
+                    let q = Quote {
+                        instrument_id: i,
+                        bid: 1.0,
+                        ask: 2.0,
+                        bid_size: 1,
+                        ask_size: 1,
+                        ts_recv: chrono::Utc::now(),
+                        source_code: "BURST",
+                        last: None,
+                        delayed: false,
+                    };
+                    out.send(q).await.unwrap();
+                }
+                Ok(())
+            }
+        }
+        let health = StreamHealthRegistry::new();
+        let (md, mut quotes) = MarketDataGateway::new(health.clone());
+        let mut session = md.session(Arc::new(Burst), health.handle("BURST", "SPOT", StreamKind::Feed));
+        md.handle().subscribe("held", vec![held(2, "ABC", "X")]);
+        let _ = session.run_once().await;
+        for i in 0..200 {
+            let q = tokio::time::timeout(Duration::from_secs(1), quotes.recv()).await.expect("quote lost").unwrap();
+            assert_eq!(q.instrument_id, i);
+        }
     }
 }
