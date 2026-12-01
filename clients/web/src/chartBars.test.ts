@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { barBucket, foldLive, mergeOlder, orderLines, positionLine, utcDay, type Live } from "./chartBars.ts";
+import { barBucket, foldLive, mergeNewest, mergeOlder, orderLines, positionLines, utcDay, type Live } from "./chartBars.ts";
 
 const c = (time: number, o: number, h: number, l: number, cl: number, volume = 1) => ({ time, open: o, high: h, low: l, close: cl, volume });
 const none: Live = { bucket: -1, minutes: new Map() };
@@ -74,9 +74,25 @@ test("order_lines_open_limit_orders_of_this_listing", () => {
   ]);
 });
 
+const p = (portfolio_id: string, net_qty: number, avg_cost: number, instrument_id = "7") => ({ portfolio_id, instrument_id, net_qty, avg_cost });
+
 test("position_line_is_the_weighted_average_entry", () => {
-  const p = (instrument_id: string, net_qty: number, avg_cost: number) => ({ instrument_id, net_qty, avg_cost });
-  assert.deepEqual(positionLine([p("7", 1, 100), p("7", 3, 200), p("8", 5, 1)], 7), { price: 175, title: "Entry 4" });
-  assert.equal(positionLine([p("7", 0, 100)], 7), null);
-  assert.equal(positionLine([], 7), null);
+  assert.deepEqual(positionLines([p("a", 1, 100), p("b", 3, 200), p("a", 5, 1, "8")], 7), [{ price: 175, title: "Entry 4" }]);
+  assert.deepEqual(positionLines([p("a", 0, 100)], 7), []);
+  assert.deepEqual(positionLines([], 7), []);
+});
+
+test("position_lines_do_not_blend_long_and_short_portfolios", () => {
+  assert.deepEqual(positionLines([p("a", 2, 100), p("b", -3, 120)], 7), [
+    { price: 100, title: "Entry 2" },
+    { price: 120, title: "Entry -3" },
+  ]);
+});
+
+test("merge_newest_keeps_paged_older_bars", () => {
+  const cur = [c(10, 1, 1, 1, 1), c(20, 1, 1, 1, 1), c(30, 1, 1, 1, 1)];
+  const out = mergeNewest(cur, [c(20, 2, 2, 2, 2), c(30, 2, 2, 2, 2), c(40, 2, 2, 2, 2)]);
+  assert.deepEqual(out.map((b) => [b.time, b.close]), [[10, 1], [20, 2], [30, 2], [40, 2]]);
+  assert.deepEqual(mergeNewest([], [c(5, 1, 1, 1, 1)]).map((b) => b.time), [5]);
+  assert.deepEqual(mergeNewest(cur, []).map((b) => b.time), [10, 20, 30]);
 });

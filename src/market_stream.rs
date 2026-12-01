@@ -89,11 +89,31 @@ pub struct TradeItem {
     pub t: i64,
 }
 
+/// The listing's venue session as local clock times, for the chart's VWAP reset.
+/// `close` before `open` means the session crosses midnight (CME: 17:00 to 16:00).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Session {
+    /// IANA time zone of `open` and `close`.
+    pub tz: String,
+    /// `HH:MM`.
+    pub open: String,
+    /// `HH:MM`.
+    pub close: String,
+}
+
+impl Session {
+    /// None for a venue open 24/7, without a calendar or with a broken one.
+    pub fn of(cal: Option<&crate::venue_calendar::VenueCalendar>) -> Option<Session> {
+        let cal = cal.filter(|c| !c.closed && !c.is_24_7())?;
+        Some(Session { tz: cal.tz.name().to_string(), open: cal.open?.format("%H:%M").to_string(), close: cal.close?.format("%H:%M").to_string() })
+    }
+}
+
 /// What the socket sends, one JSON text frame each.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Frame {
-    Status { products: Vec<ProductStatus>, note: Option<String> },
+    Status { products: Vec<ProductStatus>, note: Option<String>, session: Option<Session> },
     /// `[price, size]` levels, best first; `ts` in Unix milliseconds.
     Book { bids: Vec<(f64, f64)>, asks: Vec<(f64, f64)>, top_only: bool, delayed: bool, ts: i64 },
     Trades { items: Vec<TradeItem> },
@@ -143,7 +163,17 @@ pub fn status_frame(products: Vec<ProductStatus>) -> Frame {
         catalog.iter().any(|p| p.code == s.code && (p.quotes || p.trades || p.depth > 0 || !p.bars.is_empty()))
     });
     let note = (!any).then(|| NO_SOURCE_NOTE.to_string());
-    Frame::Status { products, note }
+    Frame::Status { products, note, session: None }
+}
+
+impl Frame {
+    /// A status frame carrying the venue session (other frames are unchanged).
+    pub fn with_session(self, session: Option<Session>) -> Frame {
+        match self {
+            Frame::Status { products, note, .. } => Frame::Status { products, note, session },
+            other => other,
+        }
+    }
 }
 
 /// What a socket accepts from each source: only the venue's ranked, enabled
@@ -538,11 +568,13 @@ async fn watchlist(pool: &sqlx::PgPool, principal_id: Uuid) -> Result<Vec<Instru
 /// origin and credential checks as `/updates` apply, and any signed-in
 /// principal may watch any listing. JSON text frames, each with a `type`:
 ///
-/// - `status` (always first): `{"type":"status","products":[{code,label,rank,bars,trades,depth,delayed}],"note"}`.
+/// - `status` (always first): `{"type":"status","products":[{code,label,rank,bars,trades,depth,delayed}],"note","session"}`.
 ///   The venue's enabled data products in Data feeds order; `bars` lists the
 ///   stored tiers it serves (`1m`, `1h`, `1d`), `depth` its book levels (1 =
 ///   top of book only), `delayed` whether the data plan is delayed. `note` is
 ///   "No market data for this listing: set up a source" when none can serve it.
+///   `session` is the venue's `{tz, open, close}` (IANA zone, `HH:MM`; close before
+///   open means it crosses midnight), or null for a 24/7 venue or one without a calendar.
 /// - `book`: `{"type":"book","bids":[[p,s]],"asks":[[p,s]],"top_only","delayed","ts"}`,
 ///   up to 20 levels per side, at most every 500 ms (latest wins); `ts` Unix ms.
 /// - `trades`: `{"type":"trades","items":[{p,s,side,t}]}`, batched per 250 ms;
@@ -592,7 +624,14 @@ pub async fn ws_market_stream(
     });
     let listed = venue_products(inst.venue.as_deref(), &state.venue_policy().current(), &entitlements);
     let sources = Sources::new(&listed);
-    let status = status_frame(listed);
+    let session = match state.calendars().get(&pool).await {
+        Ok(cals) => Session::of(inst.venue.as_deref().and_then(|v| cals.get(v))),
+        Err(e) => {
+            tracing::warn!(error = ?e, "market stream: no venue calendars; VWAP resets per UTC day");
+            None
+        }
+    };
+    let status = status_frame(listed).with_session(session);
 
     let owners = state.market_owners().clone();
     let view = owners.acquire(&format!("view:{}", inst.id), Priority::Viewed, vec![inst.clone()]);
@@ -744,7 +783,7 @@ mod tests {
     async fn first_frame_is_status() {
         let mut rig = start(Some(book(100.0)));
         let first = rig.rx.recv().await.unwrap();
-        let Frame::Status { products, note } = first else { panic!("first frame {first:?}") };
+        let Frame::Status { products, note, .. } = first else { panic!("first frame {first:?}") };
         assert_eq!(note, None);
         assert_eq!(products.len(), 1);
         assert_eq!((products[0].code.as_str(), products[0].rank, products[0].trades, products[0].depth), (BIN, 0, true, 20));
@@ -890,9 +929,23 @@ mod tests {
     }
 
     #[test]
+    fn status_session_comes_from_the_venue_calendar() {
+        use crate::venue_calendar::VenueCalendar;
+        let t = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        let cme = VenueCalendar { tz: chrono_tz::America::Chicago, open: Some(t(17, 0)), close: Some(t(16, 0)), holidays: Default::default(), closed: false };
+        let crypto = VenueCalendar { tz: chrono_tz::UTC, open: None, close: None, holidays: Default::default(), closed: false };
+        assert_eq!(Session::of(Some(&cme)), Some(Session { tz: "America/Chicago".into(), open: "17:00".into(), close: "16:00".into() }));
+        assert_eq!(Session::of(Some(&crypto)), None, "24/7");
+        assert_eq!(Session::of(None), None, "no calendar");
+        let json = serde_json::to_value(status_frame(vec![]).with_session(Session::of(Some(&cme)))).unwrap();
+        assert_eq!(json["session"], serde_json::json!({ "tz": "America/Chicago", "open": "17:00", "close": "16:00" }));
+        assert!(serde_json::to_value(status_frame(vec![])).unwrap()["session"].is_null());
+    }
+
+    #[test]
     fn no_source_note() {
         let none = status_frame(venue_products(Some("XNAS"), &policy(), &HashMap::new()));
-        assert_eq!(none, Frame::Status { products: vec![], note: Some(NO_SOURCE_NOTE.into()) }, "a disabled product is no source");
+        assert_eq!(none, Frame::Status { products: vec![], note: Some(NO_SOURCE_NOTE.into()), session: None }, "a disabled product is no source");
         let unknown_venue = status_frame(venue_products(None, &policy(), &HashMap::new()));
         assert!(matches!(unknown_venue, Frame::Status { note: Some(_), .. }));
         let json = serde_json::to_value(&none).unwrap();

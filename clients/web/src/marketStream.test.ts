@@ -66,3 +66,9 @@ test("ordering_is_enforced_whatever_the_server_sends", () => {
   s = reduceFrame(s, { type: "trades", items: [{ p: 3, s: 1, side: null, t: 20 }] });
   assert.deepEqual(s.trades.map((t) => t.t), [30, 20, 10]);
 });
+
+test("status_session_surfaces", () => {
+  const session = { tz: "America/Chicago", open: "17:00", close: "16:00" };
+  assert.deepEqual(reduceFrame(emptyStream(), { type: "status", products: [], note: null, session }).status?.session, session);
+  assert.equal(reduceFrame(emptyStream(), { type: "status", products: [], note: null, session: null }).status?.session, null);
+});

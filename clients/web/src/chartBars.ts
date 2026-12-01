@@ -2,6 +2,7 @@
 // older history, and the order / position lines. No browser or api imports (node tests).
 
 import type { Candle } from "./marketData.ts";
+import type { Session } from "./marketStream.ts";
 
 export const FAVOURITE_SIZES = ["1m", "5m", "15m", "1h", "4h", "1D"] as const;
 export const MORE_SIZES = ["3m", "30m", "2h", "8h", "12h", "3D", "1W", "1M"] as const;
@@ -16,6 +17,29 @@ const DAY = 86400;
 
 /** Sessions for VWAP: one per UTC day. (The cockpit has no venue calendar, so 24/7 and exchange venues alike reset at 00:00 UTC.) */
 export const utcDay = (t: number): number => Math.floor(t / DAY) * DAY;
+
+const parts = new Map<string, Intl.DateTimeFormat>();
+
+/**
+ * Which VWAP session a time belongs to: the venue's, from its open (in its own time zone,
+ * so a session crossing midnight, like CME's 17:00 open, does not reset at 00:00); with no
+ * session (24/7 or no calendar) the UTC day. The key is the local date the session opened.
+ */
+export function sessionKey(session: Session | null): (t: number) => number {
+  if (!session) return utcDay;
+  const [oh, om] = session.open.split(":").map(Number);
+  const openMin = oh * 60 + om;
+  let fmt = parts.get(session.tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-US", { timeZone: session.tz, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric" });
+    parts.set(session.tz, fmt);
+  }
+  return (t) => {
+    const p = Object.fromEntries(fmt.formatToParts(new Date(t * 1000)).map((x) => [x.type, Number(x.value)]));
+    const day = Date.UTC(p.year, p.month - 1, p.day) / 1000;
+    return p.hour * 60 + p.minute >= openMin ? day : day - DAY;
+  };
+}
 
 const isDaily = (size: BarSize) => size === "1D" || size === "3D" || size === "1W" || size === "1M";
 
@@ -83,6 +107,12 @@ export function mergeOlder(current: Candle[], older: Candle[]): { bars: Candle[]
   return { bars: [...uniq, ...current], added: uniq.length };
 }
 
+/** Refreshed history over what is loaded: older bars already paged in are kept, newer ones replaced. */
+export function mergeNewest(current: Candle[], fresh: Candle[]): Candle[] {
+  if (fresh.length === 0) return current;
+  return [...current.filter((b) => b.time < fresh[0].time), ...fresh];
+}
+
 type OrderLike = { instrument_id: string; side: string; status: string; limit_price: number | null; leaves_qty: number };
 const DONE = new Set(["filled", "canceled", "rejected", "expired"]);
 
@@ -95,13 +125,19 @@ export function orderLines(rows: OrderLike[], instrumentId: number): (PriceLine 
     .map((o) => ({ price: o.limit_price!, side: o.side.toLowerCase(), title: `${o.side.toUpperCase()} ${o.leaves_qty} @ ${o.limit_price}` }));
 }
 
-type PositionLike = { instrument_id: string; net_qty: number; avg_cost: number };
+type PositionLike = { portfolio_id: string; instrument_id: string; net_qty: number; avg_cost: number };
 
-/** Average entry of the listing's position (across the portfolios given) as `"Entry <qty>"`; null when flat. */
-export function positionLine(rows: PositionLike[], instrumentId: number): PriceLine | null {
+/**
+ * The listing's average-entry lines as `"Entry <qty>"`. Portfolios on one side combine into
+ * one line (quantity-weighted); when some are long and some short, each gets its own line.
+ */
+export function positionLines(rows: PositionLike[], instrumentId: number): PriceLine[] {
   const mine = rows.filter((p) => p.instrument_id === String(instrumentId) && p.net_qty !== 0);
-  const net = mine.reduce((s, p) => s + p.net_qty, 0);
-  const gross = mine.reduce((s, p) => s + Math.abs(p.net_qty), 0);
-  if (mine.length === 0 || net === 0) return null;
-  return { price: mine.reduce((s, p) => s + Math.abs(p.net_qty) * p.avg_cost, 0) / gross, title: `Entry ${net}` };
+  const line = (ps: PositionLike[]): PriceLine => {
+    const gross = ps.reduce((s, p) => s + Math.abs(p.net_qty), 0);
+    return { price: ps.reduce((s, p) => s + Math.abs(p.net_qty) * p.avg_cost, 0) / gross, title: `Entry ${ps.reduce((s, p) => s + p.net_qty, 0)}` };
+  };
+  if (mine.length === 0) return [];
+  if (mine.every((p) => p.net_qty > 0) || mine.every((p) => p.net_qty < 0)) return [line(mine)];
+  return mine.map((p) => line([p]));
 }

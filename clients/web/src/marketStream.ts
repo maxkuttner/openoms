@@ -5,9 +5,11 @@ import { reconnectDelayMs, WATCHDOG_MS } from "./api/liveUpdatesCore.ts";
 import type { Book, Candle } from "./marketData.ts";
 
 export type ProductStatus = { code: string; label: string; rank: number; bars: string[]; trades: boolean; depth: number; delayed: boolean };
+/** The venue's session in its own time zone (IANA, `HH:MM`); close before open crosses midnight. */
+export type Session = { tz: string; open: string; close: string };
 export type TradeItem = { p: number; s: number; side: string | null; t: number };
 export type MarketFrame =
-  | { type: "status"; products: ProductStatus[]; note: string | null }
+  | { type: "status"; products: ProductStatus[]; note: string | null; session?: Session | null }
   | { type: "book"; bids: [number, number][]; asks: [number, number][]; top_only: boolean; delayed: boolean; ts: number }
   | { type: "trades"; items: TradeItem[] }
   | { type: "bar"; t: number; o: number; h: number; l: number; c: number; v: number | null; origin: string; product: string }
@@ -17,7 +19,7 @@ export type MarketFrame =
 
 export type LiveBook = Book & { topOnly: boolean; delayed: boolean; ts: number };
 export type StreamState = {
-  status: { products: ProductStatus[]; note: string | null } | null;
+  status: { products: ProductStatus[]; note: string | null; session: Session | null } | null;
   book: LiveBook | null;
   /** At most 50, newest first. */
   trades: TradeItem[];
@@ -39,7 +41,7 @@ export function parseFrame(raw: string): MarketFrame | null {
 export function reduceFrame(s: StreamState, f: MarketFrame): StreamState {
   switch (f.type) {
     case "status":
-      return { ...s, status: { products: f.products, note: f.note ?? null } };
+      return { ...s, status: { products: f.products, note: f.note ?? null, session: f.session ?? null } };
     case "book":
       // the server sends best first; sort anyway so the ladder never depends on it
       return {

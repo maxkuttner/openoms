@@ -28,10 +28,13 @@ shows "No market data for this listing: set up a source", linking to Data feeds.
 adds `3m 30m 2h 8h 12h 3D 1W 1M`. The chart loads 500 bars and loads 500 more when you
 scroll to the left edge, keeping your place. The newest candle moves with the live feed.
 Toggle **MA(20)**, **EMA(20)** and **VWAP**: they are computed in your browser from the
-bars on screen, and VWAP starts afresh at 00:00 UTC each day. Hover a bar to see its
+bars on screen. VWAP starts afresh at each session open of the listing's venue (in the
+venue's own time zone, so CME's 17:00 Chicago open counts); a venue open 24/7, or one
+without a calendar, restarts it at 00:00 UTC. Hover a bar to see its
 **origin** (`venue`: the venue's own bar; `built`: built from trades) and the product that
 supplied it. Your open limit orders are drawn as dashed lines (`BUY 2 @ 100`) and your
-position's average entry as a solid line (`Entry 4`); the lines only display, you cannot
+position's average entry as a solid line (`Entry 4`; one line per portfolio when some are
+long and others short); the lines only display, you cannot
 drag them. "No bar history from this source" means the source offers no stored bars.
 
 **Order Book** shows up to 20 levels per side, grouped by tick-size multiples you pick.
