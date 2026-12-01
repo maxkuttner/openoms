@@ -125,6 +125,20 @@ impl BarSize {
         }
     }
 
+    /// Nominal length of one bar: exact for minute and hour sizes, 1/3/7 days
+    /// for 1D/3D/1W and 31 days for 1M (an upper bound, for sizing a range).
+    pub fn span(&self) -> Duration {
+        match self.seconds() {
+            Some(s) => Duration::seconds(s),
+            None => Duration::days(match self {
+                BarSize::D3 => 3,
+                BarSize::W1 => 7,
+                BarSize::Mo1 => 31,
+                _ => 1,
+            }),
+        }
+    }
+
     /// Length in seconds for the fixed-length (minute and hour) sizes.
     fn seconds(&self) -> Option<i64> {
         use BarSize::*;
@@ -229,7 +243,9 @@ pub fn day_bucket_start(size: BarSize, session: NaiveDate) -> NaiveDate {
     }
 }
 
-fn key(size: BarSize, t: DateTime<Utc>) -> DateTime<Utc> {
+/// Start of the `size` bucket holding `t`: [`bucket_start`] for minute and hour
+/// sizes, else midnight UTC of [`day_bucket_start`] of `t`'s date.
+pub fn bucket_key(size: BarSize, t: DateTime<Utc>) -> DateTime<Utc> {
     if size.seconds().is_some() {
         bucket_start(size, t)
     } else {
@@ -247,7 +263,7 @@ pub fn aggregate(size: BarSize, tier_bars: &[Bar]) -> Vec<Bar> {
     let mut out: Vec<Bar> = Vec::new();
     let mut cur: Option<DateTime<Utc>> = None;
     for b in tier_bars {
-        let k = key(size, b.open_time);
+        let k = bucket_key(size, b.open_time);
         match out.last_mut() {
             Some(a) if cur == Some(k) => {
                 a.high = a.high.max(b.high);
@@ -308,6 +324,14 @@ mod tests {
         assert_eq!(BarSize::W1.tier(), BarTier::D1);
         assert_eq!(BarTier::H1.as_str(), "1h");
         assert_eq!(BarOrigin::Built.as_str(), "built");
+    }
+
+    #[test]
+    fn span_is_nominal_bar_length() {
+        assert_eq!(BarSize::M15.span(), Duration::minutes(15));
+        assert_eq!(BarSize::H4.span(), Duration::hours(4));
+        assert_eq!(BarSize::W1.span(), Duration::days(7));
+        assert_eq!(BarSize::Mo1.span(), Duration::days(31));
     }
 
     #[test]

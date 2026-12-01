@@ -82,6 +82,7 @@ mod venue_calendar;
 mod valuation;
 mod closes;
 mod bar_store;
+mod bars;
 mod pricing;
 
 mod market_data;
@@ -133,6 +134,7 @@ mod first_run_tests;
         order_events::get_order_events_admin,
         instruments_api::list_instruments_for_trader,
         instruments_api::list_option_expiries,
+        bars::get_bars,
         instruments_api::get_option_chain,
         admin::create_trading_token,
         admin::list_trading_tokens,
@@ -217,6 +219,7 @@ mod first_run_tests;
         SubmitOrderRequest, CancelOrder, OrderSide, OrderType, TimeInForce, OrderAggregateState, handlers::OrderDetail, handlers::OrderTimes,
         crate::domain::orders::state::OrderStatus,
         crate::positions::Position, crate::positions::Marked,
+        bars::BarsResponse, bars::BarRow,
         crate::positions::PortfolioTotals, crate::positions::CurrencyTotals,
         handlers::VenueOption,
         Allocation, CreateAllocations, AllocationSplit, BlotterRow, crate::fees::FeeAmount,
@@ -261,6 +264,7 @@ mod first_run_tests;
     modifiers(&SecurityAddon, &MfaAddon),
     tags(
         (name = "orders", description = "Order submission and cancellation"),
+        (name = "market", description = "Market data: chart bars"),
         (name = "admin", description = "Admin management of principals, portfolios, accounts, broker connections, and keys"),
         (name = "auth", description = "OIDC login and the signed-in principal"),
     )
@@ -962,6 +966,7 @@ fn build_app(
         )
         .route("/watchlist/:instrument_id", delete(handlers::remove_watchlist_item))
         .route("/marks", get(handlers::get_marks))
+        .route("/market/bars", get(bars::get_bars))
         .route("/updates", get(live_updates::ws_updates))
         .route("/portfolios/:id/positions", get(handlers::get_portfolio_positions))
         .route("/portfolios/:id/totals", get(handlers::get_portfolio_totals))

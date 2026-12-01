@@ -104,14 +104,22 @@ pub async fn range(
 }
 
 /// Delete `1m` bars older than 30 days and `1h` older than a year; `1d` stays.
+/// Fetch records reaching into a pruned period go too, so it reads as a gap
+/// again rather than as fetched and empty.
 pub async fn prune(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
+    let (m1, h1) = (now - Duration::days(M1_RETENTION_DAYS), now - Duration::days(H1_RETENTION_DAYS));
     let r = sqlx::query(
         "DELETE FROM market_bar WHERE (tier = '1m' AND open_time < $1) OR (tier = '1h' AND open_time < $2)",
     )
-    .bind(now - Duration::days(M1_RETENTION_DAYS))
-    .bind(now - Duration::days(H1_RETENTION_DAYS))
+    .bind(m1)
+    .bind(h1)
     .execute(pool)
     .await?;
+    sqlx::query("DELETE FROM market_bar_fetch WHERE (tier = '1m' AND range_from < $1) OR (tier = '1h' AND range_from < $2)")
+        .bind(m1)
+        .bind(h1)
+        .execute(pool)
+        .await?;
     Ok(r.rows_affected())
 }
 
@@ -265,6 +273,24 @@ mod tests {
         let h1 = range(&pool, id, BarTier::H1, far.0, far.1).await.unwrap();
         assert_eq!(h1.iter().map(|x| x.open_time).collect::<Vec<_>>(), vec![now - Duration::days(364)]);
         assert_eq!(range(&pool, id, BarTier::D1, far.0, far.1).await.unwrap().len(), 1);
+        // fetch records reaching into the pruned period go with it
+        for (tier, days) in [("1m", 31), ("1m", 29), ("1d", 3000)] {
+            sqlx::query("INSERT INTO market_bar_fetch (instrument_id, tier, range_from, range_to, product) VALUES ($1, $2, $3, $4, 'V')")
+                .bind(id)
+                .bind(tier)
+                .bind(now - Duration::days(days))
+                .bind(now - Duration::days(days) + Duration::hours(1))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        prune(&pool, now).await.unwrap();
+        let left: Vec<(String,)> = sqlx::query_as("SELECT tier FROM market_bar_fetch WHERE instrument_id = $1 ORDER BY range_from")
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, vec![("1d".to_string(),), ("1m".to_string(),)]);
         sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
     }
 

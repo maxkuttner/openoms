@@ -1,0 +1,818 @@
+//! Bar history service: serves a listing's bars of any size from the stored
+//! tiers (`bar_store`), first filling missing tier buckets from the venue's
+//! ranked products. A bucket is missing when it has no stored bar and no
+//! recorded fetch covers it (`market_bar_fetch`), the venue calendar says it
+//! was open, and it has closed: the still-open bucket is never fetched (the
+//! live candle covers it).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use dataprovider::InstrumentRef;
+use gateway::md::bars::{aggregate, bucket_key, Bar, BarSize, BarSource, BarTier};
+use gateway::md::plans::Level;
+use gateway::md::products::products;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use tracing::warn;
+
+use crate::app_state::AppState;
+use crate::bar_store;
+use crate::handlers::ApiError;
+use crate::valuation::{session_close_instant, session_open_instant, trading_day};
+use crate::venue_calendar::VenueCalendar;
+
+/// Honest label when no product can serve history for the listing.
+pub const NO_HISTORY: &str = "No bar history from this source";
+
+/// A fetched range is recorded as covered only once its end is this far in
+/// the past, so bars a source publishes a little late are asked for again.
+const SETTLE_MINS: i64 = 5;
+
+const DEFAULT_LIMIT: usize = 500;
+const MAX_LIMIT: usize = 1000;
+
+#[derive(Debug)]
+pub struct BarsResult {
+    pub bars: Vec<Bar>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum BarsError {
+    UnknownInstrument,
+    Calendars(crate::pricing::PricingError),
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for BarsError {
+    fn from(e: sqlx::Error) -> Self {
+        BarsError::Db(e)
+    }
+}
+
+type FetchKey = (i64, BarTier, DateTime<Utc>, DateTime<Utc>);
+
+/// History fetches in progress, keyed by (instrument, tier, gap from, gap to):
+/// concurrent requests for one gap wait on one lock, and the later ones find
+/// the gap filled.
+#[derive(Clone, Default)]
+pub struct InFlight(Arc<std::sync::Mutex<HashMap<FetchKey, Arc<tokio::sync::Mutex<()>>>>>);
+
+impl InFlight {
+    fn lock_for(&self, key: FetchKey) -> Arc<tokio::sync::Mutex<()>> {
+        self.0.lock().unwrap().entry(key).or_default().clone()
+    }
+
+    /// Forget `key` once nobody else holds its lock.
+    fn release(&self, key: FetchKey, lock: Arc<tokio::sync::Mutex<()>>) {
+        let mut map = self.0.lock().unwrap();
+        // the map's handle and ours
+        if Arc::strong_count(&lock) <= 2 {
+            map.remove(&key);
+        }
+    }
+}
+
+fn tier_size(tier: BarTier) -> BarSize {
+    match tier {
+        BarTier::M1 => BarSize::M1,
+        BarTier::H1 => BarSize::H1,
+        BarTier::D1 => BarSize::D1,
+    }
+}
+
+/// When a venue trades, as far as gap detection is concerned.
+enum Hours<'a> {
+    /// No calendar, a 24/7 one, or one that cannot be read: every bucket counts.
+    Always,
+    /// Regular sessions `[open, close)` around the requested range, ascending.
+    Sessions(&'a VenueCalendar, Vec<(DateTime<Utc>, DateTime<Utc>)>),
+}
+
+impl<'a> Hours<'a> {
+    fn new(cal: Option<&'a VenueCalendar>, from: DateTime<Utc>, to: DateTime<Utc>) -> Hours<'a> {
+        let Some(cal) = cal.filter(|c| !c.is_24_7() && !c.closed) else { return Hours::Always };
+        let mut windows = Vec::new();
+        let mut d = from.with_timezone(&cal.tz).date_naive() - Duration::days(1);
+        let last = to.with_timezone(&cal.tz).date_naive() + Duration::days(1);
+        while d <= last {
+            if trading_day(cal, d) {
+                if let Some(open) = session_open_instant(cal, d) {
+                    windows.push((open, session_close_instant(Some(cal), d)));
+                }
+            }
+            d += Duration::days(1);
+        }
+        Hours::Sessions(cal, windows)
+    }
+
+    fn calendar(&self) -> Option<&VenueCalendar> {
+        match self {
+            Hours::Always => None,
+            Hours::Sessions(cal, _) => Some(cal),
+        }
+    }
+
+    /// Whether the venue traded at any time in the tier bucket starting at `start`.
+    fn open(&self, tier: BarTier, start: DateTime<Utc>) -> bool {
+        let Hours::Sessions(cal, windows) = self else { return true };
+        match tier {
+            BarTier::D1 => trading_day(cal, start.date_naive()),
+            _ => {
+                let end = start + tier_size(tier).span();
+                let i = windows.partition_point(|w| w.1 <= start);
+                windows.get(i).is_some_and(|w| w.0 < end)
+            }
+        }
+    }
+
+    /// When the tier bucket starting at `start` is over (a 1d bucket: its session's close).
+    fn bucket_end(&self, tier: BarTier, start: DateTime<Utc>) -> DateTime<Utc> {
+        match tier {
+            BarTier::D1 => session_close_instant(self.calendar(), start.date_naive()),
+            _ => start + tier_size(tier).span(),
+        }
+    }
+}
+
+/// The missing runs of tier buckets in `[from, to)` (tier-aligned): buckets with
+/// no stored bar, no covering fetch, that the venue was open for and that are
+/// over by `now`. Closed buckets between missing ones join one run, so a week
+/// of minutes is one request per source chunk, not one per session.
+fn gaps(
+    tier: BarTier,
+    hours: &Hours,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    have: &HashSet<DateTime<Utc>>,
+    covered: &[(DateTime<Utc>, DateTime<Utc>)],
+    now: DateTime<Utc>,
+) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let step = tier_size(tier).span();
+    let mut out = Vec::new();
+    let mut run: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
+    let mut t = from;
+    while t < to && hours.bucket_end(tier, t) <= now {
+        let filled = have.contains(&t) || covered.iter().any(|(a, b)| *a <= t && t < *b);
+        if filled {
+            out.extend(run.take());
+        } else if hours.open(tier, t) {
+            let start = run.map_or(t, |r| r.0);
+            run = Some((start, t + step));
+        }
+        t += step;
+    }
+    out.extend(run);
+    out
+}
+
+/// The products to ask for `tier` history of `venue`, best first: in the
+/// venue's order, enabled and of the venue's own market, declaring the tier,
+/// with a registered source, and not known to be unentitled (no data or
+/// another market's); an unknown entitlement is allowed.
+async fn usable_products(state: &AppState, venue: &str, tier: BarTier) -> Result<Vec<(String, Arc<dyn BarSource>)>, sqlx::Error> {
+    let policy = state.venue_policy().current();
+    let catalog = products();
+    let mut out = Vec::new();
+    let mut entitlements = None;
+    for (code, _) in policy.order(venue) {
+        if policy.rank(venue, &code).is_none() || !catalog.iter().any(|p| p.code == code && p.bars.contains(&tier)) {
+            continue;
+        }
+        let Some(source) = state.bar_sources().get(&code) else { continue };
+        if entitlements.is_none() {
+            entitlements = Some(crate::data_plans::entitlements(state.pool()).await?);
+        }
+        let level = entitlements.as_ref().and_then(|e| e.get(&(code.clone(), venue.to_string()))).map(|e| e.level);
+        if matches!(level, Some(Level::None | Level::OtherMarket)) {
+            continue;
+        }
+        out.push((code, source));
+    }
+    Ok(out)
+}
+
+async fn instrument(pool: &PgPool, id: i64) -> Result<Option<InstrumentRef>, sqlx::Error> {
+    let row = sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, Option<String>)>(
+        "SELECT id, symbol, instrument_class, asset_class, venue FROM instrument WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(id, symbol, instrument_class, asset_class, venue)| InstrumentRef { id, symbol, instrument_class, asset_class, venue }))
+}
+
+/// What is known about `[from, to)` of one tier: stored open times and fetched ranges.
+async fn known(
+    pool: &PgPool,
+    id: i64,
+    tier: BarTier,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<(Vec<Bar>, Vec<(DateTime<Utc>, DateTime<Utc>)>), sqlx::Error> {
+    let stored = bar_store::range(pool, id, tier, from, to).await?;
+    let covered = sqlx::query_as(
+        "SELECT range_from, range_to FROM market_bar_fetch \
+         WHERE instrument_id = $1 AND tier = $2 AND range_to > $3 AND range_from < $4",
+    )
+    .bind(id)
+    .bind(tier.as_str())
+    .bind(from)
+    .bind(to)
+    .fetch_all(pool)
+    .await?;
+    Ok((stored, covered))
+}
+
+/// Fill one gap: ask each product in turn, falling through on an error or an
+/// empty answer; store the first bars. The range is recorded as covered when a
+/// product answered and either it had bars or nobody failed (an error might
+/// have hidden bars), and only once the range has settled.
+async fn fill_gap(
+    state: &AppState,
+    inst: &InstrumentRef,
+    tier: BarTier,
+    hours: &Hours<'_>,
+    sources: &[(String, Arc<dyn BarSource>)],
+    (from, to): (DateTime<Utc>, DateTime<Utc>),
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let pool = state.pool();
+    let key = (inst.id, tier, from, to);
+    let lock = state.bar_fetches().lock_for(key);
+    let result = async {
+        let _one = lock.lock().await;
+        // Whoever held the lock before may have filled it.
+        let (stored, covered) = known(pool, inst.id, tier, from, to).await?;
+        let have: HashSet<_> = stored.iter().map(|b| b.open_time).collect();
+        if gaps(tier, hours, from, to, &have, &covered, now).is_empty() {
+            return Ok(());
+        }
+        let (mut answered, mut failed, mut got) = (None, false, false);
+        for (code, source) in sources {
+            match source.bars(inst, tier, from, to).await {
+                Err(e) => {
+                    warn!(product = %code, instrument_id = inst.id, tier = tier.as_str(), error = %e, "bar history fetch failed");
+                    failed = true;
+                }
+                Ok(bars) => {
+                    answered.get_or_insert(code.clone());
+                    let bars: Vec<Bar> = bars.into_iter().filter(|b| b.open_time >= from && b.open_time < to).collect();
+                    if bars.is_empty() {
+                        continue;
+                    }
+                    bar_store::upsert(pool, inst.id, tier, &bars).await?;
+                    answered = Some(code.clone());
+                    got = true;
+                    break;
+                }
+            }
+        }
+        let settled = hours.bucket_end(tier, to - tier_size(tier).span()) + Duration::minutes(SETTLE_MINS) <= now;
+        if let Some(product) = answered.filter(|_| settled && (got || !failed)) {
+            sqlx::query("INSERT INTO market_bar_fetch (instrument_id, tier, range_from, range_to, product) VALUES ($1, $2, $3, $4, $5)")
+                .bind(inst.id)
+                .bind(tier.as_str())
+                .bind(from)
+                .bind(to)
+                .bind(product)
+                .execute(pool)
+                .await?;
+        }
+        Ok(())
+    }
+    .await;
+    state.bar_fetches().release(key, lock);
+    result
+}
+
+/// Bars of `size` for `instrument_id` with open time in `[from, to)` (both cut
+/// to `size` buckets), ascending. Missing tier buckets are fetched first from
+/// the venue's ranked products; without any usable product the stored bars are
+/// returned with `note` = [`NO_HISTORY`].
+pub async fn bars(
+    state: &AppState,
+    instrument_id: i64,
+    size: BarSize,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<BarsResult, BarsError> {
+    let now = Utc::now();
+    let pool = state.pool();
+    let inst = instrument(pool, instrument_id).await?.ok_or(BarsError::UnknownInstrument)?;
+    let tier = size.tier();
+    let (from, to) = (bucket_key(size, from), bucket_key(size, to));
+    let sources = match inst.venue.as_deref() {
+        Some(venue) => usable_products(state, venue, tier).await?,
+        None => Vec::new(),
+    };
+    let note = sources.is_empty().then(|| NO_HISTORY.to_string());
+    let (mut stored, covered) = known(pool, inst.id, tier, from, to).await?;
+    if !sources.is_empty() {
+        let calendars = state.calendars().get(pool).await.map_err(BarsError::Calendars)?;
+        let hours = Hours::new(inst.venue.as_deref().and_then(|v| calendars.get(v)), from, to);
+        let have: HashSet<_> = stored.iter().map(|b| b.open_time).collect();
+        let missing = gaps(tier, &hours, from, to, &have, &covered, now);
+        for gap in &missing {
+            fill_gap(state, &inst, tier, &hours, &sources, *gap, now).await?;
+        }
+        if !missing.is_empty() {
+            stored = bar_store::range(pool, inst.id, tier, from, to).await?;
+        }
+    }
+    Ok(BarsResult { bars: aggregate(size, &stored), note })
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct BarsQuery {
+    pub instrument_id: i64,
+    /// One of 1m 3m 5m 15m 30m 1h 2h 4h 8h 12h 1D 3D 1W 1M.
+    pub size: String,
+    /// Unix seconds; bars end at or before it. Default now.
+    pub to: Option<i64>,
+    /// Number of bars, 1..=1000. Default 500.
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct BarRow {
+    /// Open time, Unix seconds (1D and longer: the session date at 00:00 UTC).
+    pub t: i64,
+    pub o: f64,
+    pub h: f64,
+    pub l: f64,
+    pub c: f64,
+    pub v: Option<f64>,
+    /// `venue` or `built`.
+    pub origin: String,
+    /// The data product that supplied the bar.
+    pub product: String,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct BarsResponse {
+    pub bars: Vec<BarRow>,
+    /// Why there is no history, e.g. "No bar history from this source".
+    pub note: Option<String>,
+}
+
+fn bad_request(message: impl Into<String>) -> ApiError {
+    ApiError { status: StatusCode::BAD_REQUEST, message: message.into() }
+}
+
+/// Chart bars for a listing
+///
+/// The newest `limit` bars of `size` that end before `to`, ascending. Missing
+/// history is fetched first from the venue's data products in Data feeds order.
+#[utoipa::path(
+    get, path = "/market/bars", tag = "market",
+    params(BarsQuery),
+    responses(
+        (status = 200, description = "Bars, oldest first", body = BarsResponse),
+        (status = 400, description = "Unknown size or limit out of range"),
+        (status = 404, description = "Unknown instrument"),
+        (status = 503, description = "Venue calendars unavailable"),
+    ),
+    security(("basic_auth" = []), ("bearer_token" = []))
+)]
+pub async fn get_bars(State(state): State<AppState>, Query(q): Query<BarsQuery>) -> Result<Json<BarsResponse>, ApiError> {
+    let size = BarSize::parse(&q.size).ok_or_else(|| bad_request(format!("unknown bar size {}", q.size)))?;
+    let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
+    if limit == 0 || limit > MAX_LIMIT {
+        return Err(bad_request(format!("limit must be 1..={MAX_LIMIT}")));
+    }
+    let to = match q.to {
+        Some(s) => Utc.timestamp_opt(s, 0).single().ok_or_else(|| bad_request("to out of range"))?,
+        None => Utc::now(),
+    };
+    let from = to - size.span() * limit as i32;
+    let got = bars(&state, q.instrument_id, size, from, to).await.map_err(|e| match e {
+        BarsError::UnknownInstrument => ApiError { status: StatusCode::NOT_FOUND, message: "unknown instrument".into() },
+        BarsError::Calendars(e) => crate::handlers::pricing_error(e),
+        BarsError::Db(e) => crate::handlers::internal("failed to load bars", e),
+    })?;
+    let skip = got.bars.len().saturating_sub(limit);
+    let bars = got
+        .bars
+        .into_iter()
+        .skip(skip)
+        .map(|b| BarRow {
+            t: b.open_time.timestamp(),
+            o: b.open,
+            h: b.high,
+            l: b.low,
+            c: b.close,
+            v: b.volume,
+            origin: b.origin.as_str().to_string(),
+            product: b.product,
+        })
+        .collect();
+    Ok(Json(BarsResponse { bars, note: got.note }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::venue_calendar::VenueCalendar;
+    use crate::venue_sources::VenuePolicy;
+    use async_trait::async_trait;
+    use chrono::{Duration, NaiveTime};
+    use dataprovider::InstrumentRef;
+    use gateway::md::bars::{BarOrigin, BarSource};
+    use sqlx::PgPool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    static DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn isolated_pool() -> PgPool {
+        let url = std::env::var("OMS_TEST_DATABASE_URL").expect("set OMS_TEST_DATABASE_URL to a disposable database");
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .expect("connect isolated test database")
+    }
+
+    async fn instrument(pool: &PgPool) -> i64 {
+        let symbol = format!("H{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        sqlx::query_scalar(
+            "INSERT INTO instrument (symbol, venue, name, asset_class, instrument_class, currency, status, price_precision, price_increment) \
+             VALUES ($1, 'XNYS', $1, 'EQUITY', 'SPOT', 'USD', 'ACTIVE', 2, 0.01) RETURNING id",
+        )
+        .bind(&symbol)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn drop_instrument(pool: &PgPool, id: i64) {
+        sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(pool).await.unwrap();
+    }
+
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Bars,
+        Empty,
+        Fail,
+    }
+
+    /// A bar source that counts its calls and answers every tier bucket in the
+    /// asked range (`Bars`), nothing (`Empty`) or an error (`Fail`).
+    struct Fake {
+        product: &'static str,
+        answer: Answer,
+        delay: std::time::Duration,
+        calls: AtomicUsize,
+        asked: Mutex<Vec<(BarTier, DateTime<Utc>, DateTime<Utc>)>>,
+    }
+
+    impl Fake {
+        fn new(product: &'static str, answer: Answer) -> Arc<Fake> {
+            Arc::new(Fake { product, answer, delay: std::time::Duration::ZERO, calls: AtomicUsize::new(0), asked: Mutex::default() })
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl BarSource for Fake {
+        fn product(&self) -> &'static str {
+            self.product
+        }
+        async fn bars(&self, _: &InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.asked.lock().unwrap().push((tier, from, to));
+            tokio::time::sleep(self.delay).await;
+            let step = match tier {
+                BarTier::M1 => Duration::minutes(1),
+                BarTier::H1 => Duration::hours(1),
+                BarTier::D1 => Duration::days(1),
+            };
+            match self.answer {
+                Answer::Fail => Err("down".into()),
+                Answer::Empty => Ok(vec![]),
+                Answer::Bars => {
+                    let mut out = vec![];
+                    let mut t = from;
+                    let mut i = 0.0;
+                    while t < to {
+                        out.push(Bar {
+                            open_time: t,
+                            open: 100.0 + i,
+                            high: 101.0 + i,
+                            low: 99.0 + i,
+                            close: 100.5 + i,
+                            volume: Some(1.0),
+                            origin: BarOrigin::Venue,
+                            product: self.product.into(),
+                        });
+                        t += step;
+                        i += 1.0;
+                    }
+                    Ok(out)
+                }
+            }
+        }
+    }
+
+    fn state(pool: &PgPool, policy: &[(&str, &str, i32, bool)], sources: &[Arc<Fake>], cals: HashMap<String, VenueCalendar>) -> AppState {
+        let state = crate::handlers::tests::test_app_state(pool.clone());
+        state.venue_policy().set(VenuePolicy::from_rows(policy));
+        for s in sources {
+            state.bar_sources().set(s.clone());
+        }
+        state.calendars().set_for_test(cals);
+        state
+    }
+
+    fn xnys() -> HashMap<String, VenueCalendar> {
+        HashMap::from([(
+            "XNYS".to_string(),
+            VenueCalendar {
+                tz: chrono_tz::America::New_York,
+                open: NaiveTime::from_hms_opt(9, 30, 0),
+                close: NaiveTime::from_hms_opt(16, 0, 0),
+                holidays: Default::default(),
+                closed: false,
+            },
+        )])
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    // Tuesday 2026-11-10, 15:00-16:00 UTC: inside the XNYS session.
+    fn hour() -> (DateTime<Utc>, DateTime<Utc>) {
+        (at("2026-11-10T15:00:00Z"), at("2026-11-10T16:00:00Z"))
+    }
+
+    const BOTH: &[(&str, &str, i32, bool)] = &[("XNYS", "IBKR_TWS", 0, true), ("XNYS", "DATABENTO", 1, true)];
+
+    #[test]
+    fn closed_buckets_join_one_run_and_stored_ones_split_it() {
+        let cals = xnys();
+        let (from, to) = (at("2026-11-09T00:00:00Z"), at("2026-11-12T00:00:00Z"));
+        let hours = Hours::new(cals.get("XNYS"), from, to);
+        let now = at("2026-12-01T00:00:00Z");
+        // three sessions Mon-Wed: one run from Monday's first open hour to Wednesday's last
+        let all = gaps(BarTier::H1, &hours, from, to, &HashSet::new(), &[], now);
+        assert_eq!(all, vec![(at("2026-11-09T14:00:00Z"), at("2026-11-11T21:00:00Z"))]);
+        // a stored Tuesday hour and a fetched Wednesday split it
+        let have = HashSet::from([at("2026-11-10T15:00:00Z")]);
+        let covered = [(at("2026-11-11T00:00:00Z"), at("2026-11-12T00:00:00Z"))];
+        let split = gaps(BarTier::H1, &hours, from, to, &have, &covered, now);
+        assert_eq!(split, vec![(at("2026-11-09T14:00:00Z"), at("2026-11-10T15:00:00Z")), (at("2026-11-10T16:00:00Z"), at("2026-11-10T21:00:00Z"))]);
+        // nothing past now: the open bucket and later are never gaps
+        let early = gaps(BarTier::H1, &hours, from, to, &HashSet::new(), &[], at("2026-11-09T16:30:00Z"));
+        assert_eq!(early, vec![(at("2026-11-09T14:00:00Z"), at("2026-11-09T16:00:00Z"))]);
+        // daily: weekend dates are not gaps
+        let days = gaps(BarTier::D1, &Hours::new(cals.get("XNYS"), at("2026-11-13T00:00:00Z"), at("2026-11-17T00:00:00Z")), at("2026-11-13T00:00:00Z"), at("2026-11-17T00:00:00Z"), &HashSet::new(), &[], now);
+        assert_eq!(days, vec![(at("2026-11-13T00:00:00Z"), at("2026-11-17T00:00:00Z"))]);
+        let fri_only = gaps(BarTier::D1, &Hours::new(cals.get("XNYS"), at("2026-11-13T00:00:00Z"), at("2026-11-16T00:00:00Z")), at("2026-11-13T00:00:00Z"), at("2026-11-16T00:00:00Z"), &HashSet::new(), &[], now);
+        assert_eq!(fri_only, vec![(at("2026-11-13T00:00:00Z"), at("2026-11-14T00:00:00Z"))]);
+    }
+
+    fn query(size: &str, to: Option<i64>, limit: Option<usize>, id: i64) -> Query<BarsQuery> {
+        Query(BarsQuery { instrument_id: id, size: size.into(), to, limit })
+    }
+
+    #[tokio::test]
+    async fn bad_size_and_limit_are_rejected() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/oms_test_never_connects").unwrap();
+        let st = crate::handlers::tests::test_app_state(pool);
+        for q in [query("2m", None, None, 1), query("1m", None, Some(0), 1), query("1m", None, Some(1001), 1)] {
+            let e = get_bars(State(st.clone()), q).await.unwrap_err();
+            assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn route_returns_newest_limit_bars_before_to() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let ib = Fake::new("IBKR_TWS", Answer::Bars);
+        let st = state(&pool, BOTH, &[ib.clone()], xnys());
+        // to mid-bucket: the 15:45 bar is still open at 15:50, so it is left out
+        let to = at("2026-11-10T15:50:00Z").timestamp();
+        let Json(got) = get_bars(State(st.clone()), query("15m", Some(to), Some(2), id)).await.unwrap();
+        let ts: Vec<i64> = got.bars.iter().map(|b| b.t).collect();
+        assert_eq!(ts, vec![at("2026-11-10T15:15:00Z").timestamp(), at("2026-11-10T15:30:00Z").timestamp()]);
+        assert_eq!((got.bars[0].origin.as_str(), got.bars[0].product.as_str(), got.note), ("venue", "IBKR_TWS", None));
+        let e = get_bars(State(st), query("1m", None, None, -1)).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::NOT_FOUND);
+        drop_instrument(&pool, id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn stored_range_is_not_refetched() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let ib = Fake::new("IBKR_TWS", Answer::Bars);
+        let st = state(&pool, BOTH, &[ib.clone()], xnys());
+        let (from, to) = hour();
+        let first = bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        assert_eq!(first.bars.len(), 60);
+        assert_eq!(first.note, None);
+        assert_eq!(ib.calls(), 1);
+        let again = bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        assert_eq!(again.bars, first.bars);
+        assert_eq!(ib.calls(), 1, "stored range is served from the store");
+        drop_instrument(&pool, id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn gap_falls_through_to_next_product() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let ib = Fake::new("IBKR_TWS", Answer::Fail);
+        let db = Fake::new("DATABENTO", Answer::Bars);
+        let st = state(&pool, BOTH, &[ib.clone(), db.clone()], xnys());
+        let (from, to) = hour();
+        let got = bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        assert_eq!((ib.calls(), db.calls()), (1, 1));
+        assert_eq!(got.bars.len(), 60);
+        let stored = crate::bar_store::range(&pool, id, BarTier::M1, from, to).await.unwrap();
+        assert_eq!(stored.len(), 60);
+        assert!(stored.iter().all(|b| b.product == "DATABENTO"));
+        drop_instrument(&pool, id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn disabled_or_other_market_product_is_skipped() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let conn = format!("BARS-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        // its own broker code: (broker_code, environment) is unique
+        sqlx::query("INSERT INTO broker_connection (code, broker_code, environment, status) VALUES ($1, $1, 'PAPER', 'ACTIVE')")
+            .bind(&conn)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO connection_entitlement (connection_code, product, venue, level, source, reason, checked_at) \
+             VALUES ($1, 'DATABENTO', 'XNYS', 'other_market', 'observed', 'test', now())",
+        )
+        .bind(&conn)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let ib = Fake::new("IBKR_TWS", Answer::Bars);
+        let db = Fake::new("DATABENTO", Answer::Bars);
+        let bn = Fake::new("BINANCE", Answer::Bars);
+        let policy = &[("XNYS", "IBKR_TWS", 0, false), ("XNYS", "DATABENTO", 1, true), ("XNYS", "BINANCE", 2, true)];
+        let st = state(&pool, policy, &[ib.clone(), db.clone(), bn.clone()], xnys());
+        let (from, to) = hour();
+        let got = bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        assert_eq!((ib.calls(), db.calls(), bn.calls()), (0, 0, 1), "disabled and other-market skipped; unknown allowed");
+        assert!(got.bars.iter().all(|b| b.product == "BINANCE") && got.bars.len() == 60);
+        sqlx::query("DELETE FROM broker_connection WHERE code = $1").bind(&conn).execute(&pool).await.unwrap();
+        drop_instrument(&pool, id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn no_product_with_history_returns_empty_with_reason() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        // ALPACA declares no history (and prices another market); IBKR has no source registered.
+        let st = state(&pool, &[("XNYS", "ALPACA", 0, true), ("XNYS", "IBKR_TWS", 1, true)], &[], xnys());
+        let (from, to) = hour();
+        let got = bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        assert!(got.bars.is_empty());
+        assert_eq!(got.note.as_deref(), Some(NO_HISTORY));
+        drop_instrument(&pool, id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn concurrent_requests_share_one_fetch() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let ib = Arc::new(Fake {
+            product: "IBKR_TWS",
+            answer: Answer::Bars,
+            delay: std::time::Duration::from_millis(300),
+            calls: AtomicUsize::new(0),
+            asked: Mutex::default(),
+        });
+        let st = state(&pool, BOTH, &[ib.clone()], xnys());
+        let (from, to) = hour();
+        let (a, b) = tokio::join!(bars(&st, id, BarSize::M1, from, to), bars(&st, id, BarSize::M1, from, to));
+        assert_eq!(ib.calls(), 1);
+        assert_eq!(a.unwrap().bars.len(), 60);
+        assert_eq!(b.unwrap().bars.len(), 60);
+        drop_instrument(&pool, id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn derived_sizes_aggregate_from_tier() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let ib = Fake::new("IBKR_TWS", Answer::Bars);
+        let st = state(&pool, BOTH, &[ib.clone()], xnys());
+        let (from, to) = hour();
+        let got = bars(&st, id, BarSize::M15, from, to).await.unwrap();
+        assert_eq!(ib.asked.lock().unwrap().as_slice(), &[(BarTier::M1, from, to)]);
+        assert_eq!(got.bars.len(), 4);
+        let b = &got.bars[1];
+        assert_eq!(b.open_time, at("2026-11-10T15:15:00Z"));
+        // minutes 15..29: open of 15, high of 29, low of 15, close of 29, volume 15
+        assert_eq!((b.open, b.high, b.low, b.close, b.volume), (115.0, 130.0, 114.0, 129.5, Some(15.0)));
+        drop_instrument(&pool, id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn closed_session_is_not_a_gap() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let ib = Fake::new("IBKR_TWS", Answer::Bars);
+        let st = state(&pool, BOTH, &[ib.clone()], xnys());
+        // Saturday and Sunday, 2026-11-14/15
+        for size in [BarSize::M1, BarSize::H1, BarSize::D1] {
+            let got = bars(&st, id, size, at("2026-11-14T00:00:00Z"), at("2026-11-16T00:00:00Z")).await.unwrap();
+            assert!(got.bars.is_empty());
+            assert_eq!(got.note, None);
+        }
+        // Tuesday after the close (21:00-23:00 UTC = 16:00-18:00 New York)
+        bars(&st, id, BarSize::M1, at("2026-11-10T21:00:00Z"), at("2026-11-10T23:00:00Z")).await.unwrap();
+        assert_eq!(ib.calls(), 0);
+        drop_instrument(&pool, id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn empty_fetch_is_not_repeated() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let ib = Fake::new("IBKR_TWS", Answer::Empty);
+        let st = state(&pool, BOTH, &[ib.clone()], xnys());
+        let (from, to) = hour();
+        let got = bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        assert!(got.bars.is_empty());
+        assert_eq!(got.note, None);
+        assert_eq!(ib.calls(), 1);
+        bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        assert_eq!(ib.calls(), 1, "an empty answer is recorded and not asked again");
+        drop_instrument(&pool, id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn failed_fetch_is_retried_and_open_bucket_never_fetched() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let ib = Fake::new("IBKR_TWS", Answer::Fail);
+        let st = state(&pool, BOTH, &[ib.clone()], xnys());
+        let (from, to) = hour();
+        bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        bars(&st, id, BarSize::M1, from, to).await.unwrap();
+        assert_eq!(ib.calls(), 2, "an error is not recorded as coverage");
+        // a 24/7 listing up to an hour from now: asked only up to the current minute
+        let open = Fake::new("IBKR_TWS", Answer::Bars);
+        let st = state(&pool, BOTH, &[open.clone()], HashMap::new());
+        let now = Utc::now();
+        bars(&st, id, BarSize::M1, now - Duration::minutes(10), now + Duration::hours(1)).await.unwrap();
+        let asked = open.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].2 <= gateway::md::bars::bucket_start(BarSize::M1, Utc::now()));
+        let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM market_bar_fetch WHERE instrument_id = $1 AND range_to > $2")
+            .bind(id)
+            .bind(now - Duration::minutes(5))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(recorded, 0, "a range ending within the settle window is not recorded");
+        drop_instrument(&pool, id).await;
+    }
+}

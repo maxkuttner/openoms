@@ -106,7 +106,7 @@ pub(crate) fn session_close_instant(cal: Option<&VenueCalendar>, date: NaiveDate
 
 /// Instant the given session opened. An overnight session (open > close)
 /// opens the evening before its date (CME's Monday opens Sunday 17:00).
-fn session_open_instant(cal: &VenueCalendar, date: NaiveDate) -> Option<DateTime<Utc>> {
+pub(crate) fn session_open_instant(cal: &VenueCalendar, date: NaiveDate) -> Option<DateTime<Utc>> {
     let (open, close) = (cal.open?, cal.close?);
     let day = if open > close { date - Duration::days(1) } else { date };
     cal.tz.from_local_datetime(&day.and_time(open)).earliest().map(|at| at.with_timezone(&Utc))

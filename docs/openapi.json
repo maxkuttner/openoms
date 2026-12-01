@@ -3530,6 +3530,87 @@
         ]
       }
     },
+    "/market/bars": {
+      "get": {
+        "tags": [
+          "market"
+        ],
+        "summary": "Chart bars for a listing",
+        "description": "The newest `limit` bars of `size` that end before `to`, ascending. Missing\nhistory is fetched first from the venue's data products in Data feeds order.",
+        "operationId": "get_bars",
+        "parameters": [
+          {
+            "name": "instrument_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "description": "One of 1m 3m 5m 15m 30m 1h 2h 4h 8h 12h 1D 3D 1W 1M.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Unix seconds; bars end at or before it. Default now.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "nullable": true
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Number of bars, 1..=1000. Default 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "nullable": true,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bars, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BarsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown size or limit out of range"
+          },
+          "404": {
+            "description": "Unknown instrument"
+          },
+          "503": {
+            "description": "Venue calendars unavailable"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/orders": {
       "get": {
         "tags": [
@@ -4456,6 +4537,73 @@
           },
           "sso_label": {
             "type": "string"
+          }
+        }
+      },
+      "BarRow": {
+        "type": "object",
+        "required": [
+          "t",
+          "o",
+          "h",
+          "l",
+          "c",
+          "origin",
+          "product"
+        ],
+        "properties": {
+          "c": {
+            "type": "number",
+            "format": "double"
+          },
+          "h": {
+            "type": "number",
+            "format": "double"
+          },
+          "l": {
+            "type": "number",
+            "format": "double"
+          },
+          "o": {
+            "type": "number",
+            "format": "double"
+          },
+          "origin": {
+            "type": "string",
+            "description": "`venue` or `built`."
+          },
+          "product": {
+            "type": "string",
+            "description": "The data product that supplied the bar."
+          },
+          "t": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Open time, Unix seconds (1D and longer: the session date at 00:00 UTC)."
+          },
+          "v": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          }
+        }
+      },
+      "BarsResponse": {
+        "type": "object",
+        "required": [
+          "bars"
+        ],
+        "properties": {
+          "bars": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BarRow"
+            }
+          },
+          "note": {
+            "type": "string",
+            "description": "Why there is no history, e.g. \"No bar history from this source\".",
+            "nullable": true
           }
         }
       },
@@ -7675,6 +7823,10 @@
     {
       "name": "orders",
       "description": "Order submission and cancellation"
+    },
+    {
+      "name": "market",
+      "description": "Market data: chart bars"
     },
     {
       "name": "admin",
