@@ -5,6 +5,25 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.25.0 (2026-12-01)
+
+### Feat
+
+- **web**: data plan in the connection drawer and the data feeds board
+- **market-data**: data feeds board shows entitlements
+- **market-data**: store and resolve connection data plans
+- **ibkr**: report per-venue market data entitlement from quote lines
+- **alpaca**: declare data plans and detect SIP access
+- **gateway**: data plan model, observations registry and connector hooks
+
+### Fix
+
+- **web**: drawer shows plan labels and evidence beside a manual plan
+- **market-data**: board covers and instrument check follow entitlements
+- **market-data**: data plan evidence survives races, blips and manual plans
+- **web**: show observed data plan evidence read-only in the drawer
+- **ibkr**: bind entitlement observations to the session's connection
+
 ## v0.24.2 (2026-12-01)
 
 ### Fix
