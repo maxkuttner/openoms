@@ -375,7 +375,6 @@ export function DataFeedsPage() {
             next takes over when it is down. Drag to reorder, × to remove, + Add source for the rest.
           </p>
         </div>
-        <Button size="sm" variant="secondary" onClick={showConnections}>+ Connect a feed</Button>
       </div>
 
       {changes.length > 0 && (
