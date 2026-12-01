@@ -1,0 +1,570 @@
+//! The live 1m bar of each watched listing, for the chart's current candle.
+//!
+//! Fed by the market data hub's tap (every watched listing's events and quote
+//! lasts; see [`LiveHub::tap`]). A listing whose source streams trades gets
+//! its bar from trades: volume is the summed size, and the minute is stored
+//! (tier 1m, origin built, product = the trades' source) once it closes, if
+//! it was watched for all of it. Without trades the bar follows the quote's
+//! last price: volume unknown, shown live, never stored.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Duration, Utc};
+use dataprovider::{MarketEvent, Trade};
+use gateway::md::bars::{bucket_start, Bar, BarOrigin, BarSize, BarTier};
+use gateway::md::live::{LiveHub, Tapped};
+use sqlx::PgPool;
+use tokio::sync::{broadcast, mpsc};
+use tracing::warn;
+
+/// A minute closes on the clock this long after it ends, so prints stamped
+/// just before the boundary that arrive a little late still count.
+const CLOSE_GRACE: Duration = Duration::seconds(2);
+/// How often open minutes are checked against the clock.
+const CLOSE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+/// Bar updates buffered per subscriber; a lagging one skips to newer bars.
+const UPDATES_CAPACITY: usize = 64;
+
+/// One listing's live minute.
+struct Minute {
+    bar: Bar,
+    /// Built from trades (else from lasts).
+    from_trades: bool,
+    /// Watched for the whole minute with nothing lost, from trades only.
+    whole: bool,
+    /// Closed (stored if due): later prints for it are ignored.
+    closed: bool,
+}
+
+/// One watched listing's state.
+struct Listing {
+    /// Since when nothing of it was missed (watching began, or the tap lagged).
+    since: DateTime<Utc>,
+    minute: Option<Minute>,
+    /// The minute of its latest print: while trades flow, lasts are ignored.
+    last_trade: Option<DateTime<Utc>>,
+}
+
+/// What one event did: the bar as it now is (when it changed) and a closed
+/// minute to store.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Step {
+    pub update: Option<Bar>,
+    pub store: Option<Bar>,
+}
+
+/// The pure bar building, by instrument id.
+#[derive(Default)]
+pub(crate) struct Builder {
+    listings: HashMap<i64, Listing>,
+}
+
+fn new_bar(t: DateTime<Utc>, price: f64, volume: Option<f64>, product: &str) -> Bar {
+    Bar { open_time: t, open: price, high: price, low: price, close: price, volume, origin: BarOrigin::Built, product: product.to_string() }
+}
+
+impl Listing {
+    /// Close the open minute; the bar to store when it was whole and from trades.
+    fn close(&mut self) -> Option<Bar> {
+        let m = self.minute.as_mut().filter(|m| !m.closed)?;
+        m.closed = true;
+        (m.from_trades && m.whole).then(|| m.bar.clone())
+    }
+
+    /// Ready the minute `t` falls in: `Err` when it is older than the one
+    /// open (or the one just closed), else what closing the previous one stores.
+    fn roll(&mut self, t: DateTime<Utc>) -> Result<Option<Bar>, ()> {
+        let Some(m) = &self.minute else { return Ok(None) };
+        if t < m.bar.open_time || (t == m.bar.open_time && m.closed) {
+            return Err(());
+        }
+        if t == m.bar.open_time {
+            return Ok(None);
+        }
+        let store = self.close();
+        self.minute = None;
+        Ok(store)
+    }
+}
+
+impl Builder {
+    fn listing(&mut self, id: i64, since: DateTime<Utc>) -> &mut Listing {
+        let l = self.listings.entry(id).or_insert(Listing { since, minute: None, last_trade: None });
+        // A newer run of watchers: whatever came before it may have been missed.
+        l.since = l.since.max(since);
+        l
+    }
+
+    /// A print of a listing watched since `since`.
+    pub fn trade(&mut self, t: &Trade, since: DateTime<Utc>) -> Step {
+        let minute = bucket_start(BarSize::M1, t.ts);
+        let l = self.listing(t.instrument_id, since);
+        let Ok(store) = l.roll(minute) else { return Step::default() };
+        let update = match &mut l.minute {
+            Some(m) if m.from_trades => {
+                if m.bar.product != t.source_code {
+                    // Another source's prints mid-minute: the first one keeps the minute.
+                    return Step { update: None, store };
+                }
+                m.bar.high = m.bar.high.max(t.price);
+                m.bar.low = m.bar.low.min(t.price);
+                m.bar.close = t.price;
+                m.bar.volume = Some(m.bar.volume.unwrap_or(0.0) + t.size);
+                m.bar.clone()
+            }
+            // Trades win: the minute started on lasts, so its first prints
+            // may be missing. Shown from here on, never stored.
+            Some(m) => {
+                *m = Minute { bar: new_bar(minute, t.price, Some(t.size), t.source_code), from_trades: true, whole: false, closed: false };
+                m.bar.clone()
+            }
+            None => {
+                let whole = l.since <= minute;
+                let m = l.minute.insert(Minute { bar: new_bar(minute, t.price, Some(t.size), t.source_code), from_trades: true, whole, closed: false });
+                m.bar.clone()
+            }
+        };
+        l.last_trade = Some(minute);
+        Step { update: Some(update), store }
+    }
+
+    /// A quote's last price: builds the bar only while the listing has no
+    /// trades flowing (none this minute or the one before).
+    pub fn last(&mut self, id: i64, price: f64, ts: DateTime<Utc>, product: &str, since: DateTime<Utc>) -> Step {
+        let minute = bucket_start(BarSize::M1, ts);
+        let l = self.listing(id, since);
+        if l.last_trade.is_some_and(|t| minute <= t + Duration::minutes(1)) {
+            return Step::default();
+        }
+        let Ok(store) = l.roll(minute) else { return Step::default() };
+        let update = match &mut l.minute {
+            Some(m) => {
+                if m.bar.product != product {
+                    return Step { update: None, store };
+                }
+                if m.bar.close == price && m.bar.high >= price && m.bar.low <= price {
+                    return Step { update: None, store };
+                }
+                m.bar.high = m.bar.high.max(price);
+                m.bar.low = m.bar.low.min(price);
+                m.bar.close = price;
+                m.bar.clone()
+            }
+            None => {
+                let m = l.minute.insert(Minute { bar: new_bar(minute, price, None, product), from_trades: false, whole: false, closed: false });
+                m.bar.clone()
+            }
+        };
+        Step { update: Some(update), store }
+    }
+
+    /// Close every minute that ended more than [`CLOSE_GRACE`] before `now`;
+    /// those to store.
+    pub fn close_due(&mut self, now: DateTime<Utc>) -> Vec<(i64, Bar)> {
+        let mut out = Vec::new();
+        for (id, l) in &mut self.listings {
+            let due = l.minute.as_ref().is_some_and(|m| !m.closed && m.bar.open_time + Duration::minutes(1) + CLOSE_GRACE <= now);
+            if due {
+                if let Some(bar) = l.close() {
+                    out.push((*id, bar));
+                }
+            }
+        }
+        out
+    }
+
+    /// Nobody watches `id` any more: its minute goes, stored only if it had
+    /// already ended.
+    pub fn forget(&mut self, id: i64, now: DateTime<Utc>) -> Option<Bar> {
+        let mut l = self.listings.remove(&id)?;
+        if l.minute.as_ref().is_some_and(|m| m.bar.open_time + Duration::minutes(1) <= now) {
+            l.close()
+        } else {
+            None
+        }
+    }
+
+    /// The tap dropped events (of any listing): open minutes are no longer
+    /// whole, and nothing before `now` counts as seen.
+    pub fn lagged(&mut self, now: DateTime<Utc>) {
+        for l in self.listings.values_mut() {
+            l.since = l.since.max(now);
+            if let Some(m) = &mut l.minute {
+                m.whole = false;
+            }
+        }
+    }
+
+    #[allow(dead_code)] // read by the market stream socket
+    pub fn current(&self, id: i64) -> Option<Bar> {
+        self.listings.get(&id)?.minute.as_ref().map(|m| m.bar.clone())
+    }
+
+    fn ids(&self) -> Vec<i64> {
+        self.listings.keys().copied().collect()
+    }
+}
+
+struct Shared {
+    builder: Mutex<Builder>,
+    updates: Mutex<HashMap<i64, broadcast::Sender<Bar>>>,
+    /// Closed minutes written (or refused) by the store.
+    stores: AtomicU64,
+}
+
+/// The live bar builder: [`LiveBars::spawn`] once, then ask for a listing's
+/// [`LiveBars::current`] bar or [`LiveBars::subscribe`] to its updates.
+#[derive(Clone)]
+pub struct LiveBars {
+    hub: LiveHub,
+    pool: Option<PgPool>,
+    shared: Arc<Shared>,
+}
+
+impl LiveBars {
+    /// On `hub`'s tap; closed trade-built minutes go to `pool` (none: not stored).
+    pub fn new(hub: LiveHub, pool: Option<PgPool>) -> Self {
+        let shared = Shared { builder: Mutex::default(), updates: Mutex::default(), stores: AtomicU64::new(0) };
+        Self { hub, pool, shared: Arc::new(shared) }
+    }
+
+    /// The listing's live 1m bar, if it has one (watched and priced).
+    #[allow(dead_code)] // read by the market stream socket
+    pub fn current(&self, instrument_id: i64) -> Option<Bar> {
+        self.shared.builder.lock().unwrap().current(instrument_id)
+    }
+
+    /// Every change to the listing's live bar from now on.
+    #[allow(dead_code)] // read by the market stream socket
+    pub fn subscribe(&self, instrument_id: i64) -> broadcast::Receiver<Bar> {
+        let mut updates = self.shared.updates.lock().unwrap();
+        updates.entry(instrument_id).or_insert_with(|| broadcast::channel(UPDATES_CAPACITY).0).subscribe()
+    }
+
+    /// Closed minutes the store has handled.
+    #[cfg(test)]
+    pub fn stores(&self) -> u64 {
+        self.shared.stores.load(Ordering::Relaxed)
+    }
+
+    /// Build bars from the hub's tap for the life of the process.
+    pub fn spawn(&self) {
+        let (store_tx, store_rx) = mpsc::unbounded_channel();
+        tokio::spawn(store(self.pool.clone(), store_rx, self.shared.clone()));
+        // Tapped here, not in the task: nothing sent after `spawn` returns is missed.
+        let (tap, watched) = (self.hub.tap(), self.hub.watched());
+        tokio::spawn(self.clone().run(tap, watched, store_tx));
+    }
+
+    fn publish(&self, id: i64, step: Step, store_tx: &mpsc::UnboundedSender<(i64, Bar)>) {
+        if let Some(bar) = step.store {
+            let _ = store_tx.send((id, bar));
+        }
+        if let Some(bar) = step.update {
+            if let Some(tx) = self.shared.updates.lock().unwrap().get(&id) {
+                let _ = tx.send(bar);
+            }
+        }
+    }
+
+    async fn run(self, mut tap: broadcast::Receiver<Tapped>, mut watched: tokio::sync::watch::Receiver<dataprovider::Watched>, store_tx: mpsc::UnboundedSender<(i64, Bar)>) {
+        let mut check = tokio::time::interval(CLOSE_CHECK);
+        loop {
+            tokio::select! {
+                r = tap.recv() => {
+                    let (id, event) = match r {
+                        Ok(Tapped::Event(MarketEvent::Trade(t))) => (t.instrument_id, Tapped::Event(MarketEvent::Trade(t))),
+                        Ok(last @ Tapped::Last { instrument_id, .. }) => (instrument_id, last),
+                        Ok(Tapped::Event(MarketEvent::Book(_))) => continue,
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            warn!(skipped = n, "live bars: fell behind the market data hub; open minutes not stored");
+                            self.shared.builder.lock().unwrap().lagged(Utc::now());
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    };
+                    // Unwatched meanwhile: nothing to build.
+                    let Some(since) = watched.borrow().get(&id).map(|w| w.since) else { continue };
+                    let step = {
+                        let mut b = self.shared.builder.lock().unwrap();
+                        match event {
+                            Tapped::Event(MarketEvent::Trade(t)) => b.trade(&t, since),
+                            Tapped::Last { instrument_id, price, ts, source_code } => b.last(instrument_id, price, ts, source_code, since),
+                            Tapped::Event(MarketEvent::Book(_)) => continue,
+                        }
+                    };
+                    self.publish(id, step, &store_tx);
+                }
+                r = watched.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    let now: Vec<i64> = watched.borrow_and_update().keys().copied().collect();
+                    let mut b = self.shared.builder.lock().unwrap();
+                    for id in b.ids().into_iter().filter(|id| !now.contains(id)) {
+                        if let Some(bar) = b.forget(id, Utc::now()) {
+                            let _ = store_tx.send((id, bar));
+                        }
+                        let mut updates = self.shared.updates.lock().unwrap();
+                        if updates.get(&id).is_some_and(|tx| tx.receiver_count() == 0) {
+                            updates.remove(&id);
+                        }
+                    }
+                }
+                _ = check.tick() => {
+                    let closed = self.shared.builder.lock().unwrap().close_due(Utc::now());
+                    for (id, bar) in closed {
+                        let _ = store_tx.send((id, bar));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Write closed minutes in order; a failure is logged and the minute dropped
+/// (the venue's history fills it later).
+async fn store(pool: Option<PgPool>, mut rx: mpsc::UnboundedReceiver<(i64, Bar)>, shared: Arc<Shared>) {
+    while let Some((id, bar)) = rx.recv().await {
+        if let Some(pool) = &pool {
+            if let Err(e) = crate::bar_store::upsert(pool, id, BarTier::M1, std::slice::from_ref(&bar)).await {
+                warn!(instrument = id, error = %e, "live bars: could not store a built minute");
+            }
+        }
+        shared.stores.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use chrono::TimeZone;
+    use dataprovider::{MarketEvent, Quote, Trade};
+    use gateway::md::bars::{bucket_start, BarOrigin, BarSize, BarTier};
+
+    use super::*;
+
+    fn at(h: u32, m: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 1, h, m, s).unwrap()
+    }
+
+    fn trade(id: i64, price: f64, size: f64, ts: DateTime<Utc>) -> Trade {
+        Trade { instrument_id: id, price, size, aggressor: None, ts, source_code: "IBKR_TWS" }
+    }
+
+    /// Two prints in 10:00 and one in 10:01: the 10:00 bar closes with its
+    /// OHLC and summed volume, built from the trades' product.
+    #[test]
+    fn trades_build_the_minute_and_close_it() {
+        let mut b = Builder::default();
+        let since = at(9, 0, 0);
+        assert_eq!(b.trade(&trade(1, 10.0, 2.0, at(10, 0, 5)), since).store, None);
+        b.trade(&trade(1, 12.0, 1.0, at(10, 0, 30)), since);
+        b.trade(&trade(1, 9.0, 4.0, at(10, 0, 40)), since);
+        let step = b.trade(&trade(1, 11.0, 3.0, at(10, 1, 2)), since);
+        let stored = step.store.expect("10:00 closes");
+        assert_eq!(
+            stored,
+            Bar { open_time: at(10, 0, 0), open: 10.0, high: 12.0, low: 9.0, close: 9.0, volume: Some(7.0), origin: BarOrigin::Built, product: "IBKR_TWS".into() }
+        );
+        let cur = step.update.expect("10:01 starts");
+        assert_eq!((cur.open_time, cur.open, cur.volume), (at(10, 1, 0), 11.0, Some(3.0)));
+        assert_eq!(b.current(1), Some(cur));
+    }
+
+    /// A minute that began before anyone watched misses its first prints:
+    /// shown, not stored.
+    #[test]
+    fn a_minute_watched_only_in_part_is_not_stored() {
+        let mut b = Builder::default();
+        let since = at(10, 0, 20);
+        b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), since);
+        assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 1, 0)), since).store, None);
+        assert!(b.trade(&trade(1, 10.0, 1.0, at(10, 2, 0)), since).store.is_some(), "10:01 was watched whole");
+    }
+
+    /// Lasts build a bar without volume that is never stored; a print in the
+    /// minute takes over (trades win) and lasts stop while trades flow.
+    #[test]
+    fn lasts_build_unstored_bars_until_trades_win() {
+        let mut b = Builder::default();
+        let since = at(9, 0, 0);
+        let up = b.last(1, 10.0, at(10, 0, 1), "IBKR_TWS", since).update.unwrap();
+        assert_eq!((up.open, up.volume, up.origin), (10.0, None, BarOrigin::Built));
+        b.last(1, 11.0, at(10, 0, 2), "IBKR_TWS", since);
+        assert_eq!(b.current(1).unwrap().high, 11.0);
+        // a later minute closes the last-built one: nothing to store
+        assert_eq!(b.last(1, 11.5, at(10, 1, 0), "IBKR_TWS", since).store, None);
+        // a print in 10:01 replaces the last-built bar
+        let up = b.trade(&trade(1, 12.0, 5.0, at(10, 1, 10)), since).update.unwrap();
+        assert_eq!((up.open, up.high, up.low, up.volume), (12.0, 12.0, 12.0, Some(5.0)));
+        // lasts no longer move it, nor start the next minute while trades flow
+        assert!(b.last(1, 20.0, at(10, 1, 20), "IBKR_TWS", since).update.is_none());
+        assert!(b.last(1, 20.0, at(10, 2, 1), "IBKR_TWS", since).update.is_none());
+        assert_eq!(b.current(1).unwrap().high, 12.0);
+        // 10:01 started on lasts: not whole from trades, not stored
+        assert_eq!(b.trade(&trade(1, 12.0, 1.0, at(10, 2, 5)), since).store, None);
+    }
+
+    #[test]
+    fn a_minute_closes_on_the_clock_after_a_grace() {
+        let mut b = Builder::default();
+        b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), at(9, 0, 0));
+        assert!(b.close_due(at(10, 1, 0)).is_empty(), "late prints get a grace");
+        let closed = b.close_due(at(10, 1, 5));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].0, 1);
+        assert!(b.close_due(at(10, 2, 0)).is_empty(), "closed once");
+        // a late print for the closed minute changes nothing
+        assert!(b.trade(&trade(1, 99.0, 1.0, at(10, 0, 59)), at(9, 0, 0)).update.is_none());
+    }
+
+    #[test]
+    fn a_lag_makes_the_open_minute_unstorable() {
+        let mut b = Builder::default();
+        b.trade(&trade(1, 10.0, 1.0, at(10, 0, 30)), at(9, 0, 0));
+        b.lagged(at(10, 0, 40));
+        assert_eq!(b.trade(&trade(1, 10.0, 1.0, at(10, 1, 0)), at(9, 0, 0)).store, None);
+    }
+
+    // ---- against the database ----
+
+    static DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn isolated_pool() -> PgPool {
+        let url = std::env::var("OMS_TEST_DATABASE_URL").expect("set OMS_TEST_DATABASE_URL to a disposable database");
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .expect("connect isolated test database")
+    }
+
+    async fn instrument(pool: &PgPool) -> i64 {
+        let symbol = format!("L{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        sqlx::query_scalar(
+            "INSERT INTO instrument (symbol, venue, name, asset_class, instrument_class, currency, status, price_precision, price_increment) \
+             VALUES ($1, 'XNAS', $1, 'EQUITY', 'SPOT', 'USD', 'ACTIVE', 2, 0.01) RETURNING id",
+        )
+        .bind(&symbol)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// The minute after now: watched whole once watching starts now.
+    fn next_minute() -> DateTime<Utc> {
+        bucket_start(BarSize::M1, Utc::now()) + chrono::Duration::minutes(1)
+    }
+
+    async fn stored(pool: &PgPool, id: i64, t: DateTime<Utc>) -> Vec<Bar> {
+        crate::bar_store::range(pool, id, BarTier::M1, t, t + chrono::Duration::minutes(1)).await.unwrap()
+    }
+
+    /// Wait until `bars` has stored `n` bars.
+    async fn until_stored(bars: &LiveBars, n: u64) {
+        for _ in 0..300 {
+            if bars.stores() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("only {} stores", bars.stores());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn trades_build_and_store_the_minute() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let hub = LiveHub::new();
+        let bars = LiveBars::new(hub.clone(), Some(pool.clone()));
+        bars.spawn();
+        let mut updates = bars.subscribe(id);
+        let _w = hub.watch(id);
+        let m = next_minute();
+        let sink = hub.sink();
+        let s = chrono::Duration::seconds;
+        sink.send(MarketEvent::Trade(trade(id, 10.0, 2.0, m + s(10))));
+        sink.send(MarketEvent::Trade(trade(id, 12.0, 3.0, m + s(20))));
+        sink.send(MarketEvent::Trade(trade(id, 11.0, 1.0, m + s(65))));
+        until_stored(&bars, 1).await;
+        let got = stored(&pool, id, m).await;
+        assert_eq!(
+            got,
+            vec![Bar { open_time: m, open: 10.0, high: 12.0, low: 10.0, close: 12.0, volume: Some(5.0), origin: BarOrigin::Built, product: "IBKR_TWS".into() }]
+        );
+        assert!(stored(&pool, id, m + chrono::Duration::minutes(1)).await.is_empty(), "the open minute is not stored");
+        let mut last = None;
+        while let Ok(b) = updates.try_recv() {
+            last = Some(b);
+        }
+        assert_eq!(last.map(|b| (b.open_time, b.open)), Some((m + chrono::Duration::minutes(1), 11.0)));
+        assert_eq!(bars.current(id).map(|b| b.volume), Some(Some(1.0)));
+        sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn last_only_bars_are_never_stored() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let hub = LiveHub::new();
+        let bars = LiveBars::new(hub.clone(), Some(pool.clone()));
+        bars.spawn();
+        let mut updates = bars.subscribe(id);
+        let _w = hub.watch(id);
+        let m = next_minute();
+        let q = |last: f64, ts| Quote { instrument_id: id, bid: 0.0, ask: 0.0, bid_size: 0, ask_size: 0, ts_recv: ts, source_code: "IBKR_TWS", last: Some(last), delayed: false };
+        let s = chrono::Duration::seconds;
+        hub.tee_quote(&q(10.0, m + s(1)));
+        hub.tee_quote(&q(10.5, m + s(30)));
+        hub.tee_quote(&q(10.2, m + s(61)));
+        let first = tokio::time::timeout(Duration::from_secs(1), updates.recv()).await.unwrap().unwrap();
+        assert_eq!((first.open_time, first.open, first.volume, first.origin), (m, 10.0, None, BarOrigin::Built));
+        for _ in 0..100 {
+            if bars.current(id).is_some_and(|b| b.open_time > m) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(bars.current(id).map(|b| (b.open_time, b.close)), Some((m + s(60), 10.2)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(bars.stores(), 0);
+        assert!(stored(&pool, id, m).await.is_empty());
+        sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn built_bar_does_not_replace_stored_venue_bar() {
+        let _g = DB.lock().await;
+        let pool = isolated_pool().await;
+        let id = instrument(&pool).await;
+        let m = next_minute();
+        let venue = Bar { open_time: m, open: 1.0, high: 2.0, low: 0.5, close: 1.5, volume: Some(100.0), origin: BarOrigin::Venue, product: "DATABENTO".into() };
+        crate::bar_store::upsert(&pool, id, BarTier::M1, std::slice::from_ref(&venue)).await.unwrap();
+        let hub = LiveHub::new();
+        let bars = LiveBars::new(hub.clone(), Some(pool.clone()));
+        bars.spawn();
+        let _w = hub.watch(id);
+        let sink = hub.sink();
+        let s = chrono::Duration::seconds;
+        sink.send(MarketEvent::Trade(trade(id, 10.0, 2.0, m + s(10))));
+        sink.send(MarketEvent::Trade(trade(id, 11.0, 1.0, m + s(65))));
+        until_stored(&bars, 1).await;
+        assert_eq!(stored(&pool, id, m).await, vec![venue]);
+        sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    }
+}

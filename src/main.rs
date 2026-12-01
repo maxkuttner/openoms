@@ -83,6 +83,7 @@ mod valuation;
 mod closes;
 mod bar_store;
 mod bars;
+mod live_bars;
 mod pricing;
 
 mod market_data;
@@ -1724,6 +1725,8 @@ async fn serve() {
     tokio::spawn(closes::run(state.pool().clone(), state.close_sources().clone(), state.venue_policy().clone()));
     // Stored bars: drop 1m past 30 days and 1h past a year.
     bar_store::run_prune(state.pool().clone());
+    // The live candle of every watched listing; trade-built minutes are stored.
+    state.live_bars().spawn();
     // Data plans: store what running feeds observe; detect each `auto` connection now and daily.
     tokio::spawn(data_plans::run(state.clone(), master.clone()));
 

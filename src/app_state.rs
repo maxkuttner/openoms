@@ -133,6 +133,9 @@ pub struct AppState {
     /// The market data gateway. Stored so a reload can restart a credentialed
     /// feed on the same gateway whose quotes the boot-time `mark_router` reads.
     market_data: Arc<MarketDataGateway>,
+    /// The live 1m bar of each watched listing, built from the gateway's hub
+    /// (spawned at boot, see `main`).
+    live_bars: crate::live_bars::LiveBars,
     /// The strategy registry as last loaded; admin writes reload it.
     strategies: crate::strategies::RegistrySnapshot,
     /// Strategies' FIX sessions (the acceptor, when configured).
@@ -150,6 +153,7 @@ impl AppState {
         market_data: Arc<MarketDataGateway>,
         session_config: crate::sessions::SessionConfig,
     ) -> Self {
+        let live_bars = crate::live_bars::LiveBars::new(market_data.live(), Some(pool.clone()));
         Self {
             pool,
             require_mfa: false,
@@ -169,6 +173,7 @@ impl AppState {
             streams: StreamRegistry::new(),
             event_bus,
             engine,
+            live_bars,
             market_data,
             strategies: crate::strategies::RegistrySnapshot::default(),
             fix_sessions: crate::strategies::session::FixSessions::default(),
@@ -236,6 +241,11 @@ impl AppState {
     /// The market data gateway, for starting feeds and telling it what is held.
     pub fn market_data(&self) -> &MarketDataGateway {
         &self.market_data
+    }
+
+    /// Live 1m bars of watched listings.
+    pub fn live_bars(&self) -> &crate::live_bars::LiveBars {
+        &self.live_bars
     }
 
     pub fn strategies(&self) -> &crate::strategies::RegistrySnapshot {

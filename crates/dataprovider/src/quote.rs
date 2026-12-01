@@ -82,15 +82,38 @@ pub enum MarketEvent {
     Book(BookSnapshot),
 }
 
+/// A listing someone is watching live (a chart or book open on it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watching {
+    /// When the current run of watchers began (the first of them opened).
+    pub since: DateTime<Utc>,
+    /// Orders listings by their newest watcher: higher = opened more recently.
+    pub latest: u64,
+}
+
+/// Every listing watched live, by instrument id.
+pub type Watched = std::collections::BTreeMap<i64, Watching>;
+
 /// A cheap, clonable, never-blocking sender of [`MarketEvent`]s. Feeds that only
 /// quote ignore it; the host decides where events go (a drop-on-full hub), so a
-/// slow consumer can never stall a feed.
+/// slow consumer can never stall a feed. The host may also say which listings
+/// anyone watches ([`LiveSink::watched`]), for a feed whose costly streams
+/// (e.g. IBKR tick-by-tick) should only run while someone looks.
 #[derive(Clone)]
-pub struct LiveSink(std::sync::Arc<dyn Fn(MarketEvent) + Send + Sync>);
+pub struct LiveSink {
+    send: std::sync::Arc<dyn Fn(MarketEvent) + Send + Sync>,
+    watched: Option<tokio::sync::watch::Receiver<Watched>>,
+}
 
 impl LiveSink {
     pub fn new(f: impl Fn(MarketEvent) + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(f))
+        Self { send: std::sync::Arc::new(f), watched: None }
+    }
+
+    /// The same sink, telling feeds which listings are watched.
+    pub fn with_watched(mut self, watched: tokio::sync::watch::Receiver<Watched>) -> Self {
+        self.watched = Some(watched);
+        self
     }
 
     /// A sink that discards everything.
@@ -99,7 +122,13 @@ impl LiveSink {
     }
 
     pub fn send(&self, event: MarketEvent) {
-        (self.0)(event)
+        (self.send)(event)
+    }
+
+    /// The watched listings, kept current by the host; `None` when the host
+    /// does not say (nobody is taken to be watching).
+    pub fn watched(&self) -> Option<tokio::sync::watch::Receiver<Watched>> {
+        self.watched.clone()
     }
 }
 

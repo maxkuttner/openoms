@@ -17,13 +17,16 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
-use dataprovider::{DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, LiveSink, Priority, ProviderError, Quote, SymbolChanges};
+use dataprovider::{
+    DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, InstrumentRef, LiveQuoteFeed, LiveSink, MarketEvent, Priority, ProviderError, Quote,
+    SymbolChanges, Trade, Watched,
+};
 use futures_util::stream::{AbortHandle, Abortable, BoxStream, SelectAll};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::client::{LineCancel, SecType, TickField, TickStream, TwsClient, TwsError, TwsEvent, TwsTick};
+use super::client::{LineCancel, SecType, TickField, TickStream, TwsClient, TwsError, TwsEvent, TwsTick, TwsTrade};
 use super::exchanges;
 use crate::md::bars::{aggregate, request_chunks, Bar, BarOrigin, BarSize, BarSource, BarTier};
 use crate::md::closes::{CloseKind, CloseSource};
@@ -41,6 +44,11 @@ pub const STREAM_CODE: &str = "ibkr-tws-quotes";
 /// At the cap, lines go by [`Priority`]: a better one takes the line of the
 /// worst open one, never the reverse.
 pub const IBKR_MAX_LINES: usize = 90;
+/// Simultaneous tick-by-tick trade streams the OMS takes (IBKR allows few:
+/// 3 at the base allowance). They go to listings someone watches live and
+/// wants at [`Priority::Viewed`] or better, by priority, then the most
+/// recently watched; the rest get no trades.
+pub const IBKR_MAX_TICK_BY_TICK: usize = 3;
 /// The stream-health reason while IB Gateway has lost IBKR (1100).
 pub const GATEWAY_LOST: &str = "IB Gateway lost its connection to IBKR";
 /// The stream-health reason while an IBKR market data farm is broken (2103).
@@ -376,9 +384,9 @@ type Lines = SelectAll<Abortable<BoxStream<'static, (i64, Option<TwsTick>)>>>;
 /// Where a line's ticks live while it is open; emptied to drop them at once.
 type Slot = Arc<Mutex<Option<TickStream>>>;
 
-/// `id`'s ticks out of `slot`, then `(id, None)` when IBKR ends the line. An
+/// `id`'s items out of `slot`, then `(id, None)` when IBKR ends the line. An
 /// emptied slot ends the stream without the marker.
-fn line_stream(id: i64, slot: Slot) -> BoxStream<'static, (i64, Option<TwsTick>)> {
+fn line_stream<T: Send + 'static>(id: i64, slot: Arc<Mutex<Option<BoxStream<'static, T>>>>) -> BoxStream<'static, (i64, Option<T>)> {
     futures_util::stream::poll_fn(move |cx| {
         let mut ticks = slot.lock().unwrap();
         let Some(stream) = ticks.as_mut() else { return std::task::Poll::Ready(None) };
@@ -457,9 +465,60 @@ impl LineSet {
         (worst > priority).then_some((id, worst))
     }
 
+    /// Each open line's listing and priority.
+    fn priorities(&self) -> Vec<(i64, Priority)> {
+        self.open.iter().map(|(id, l)| (*id, l.priority)).collect()
+    }
+
     fn known(&self, id: i64) -> bool {
         self.open.contains_key(&id) || self.refused.contains(&id)
     }
+}
+
+/// Where a trade stream's prints live while it is open.
+type TradeSlot = Arc<Mutex<Option<BoxStream<'static, TwsTrade>>>>;
+
+/// One quote session's tick-by-tick trade streams, at most
+/// [`IBKR_MAX_TICK_BY_TICK`]. Cancelled like quote lines: the awaited cancel
+/// goes out before any replacement is asked for.
+#[derive(Default)]
+struct TradeSet {
+    open: BTreeMap<i64, (TradeSlot, AbortHandle, LineCancel)>,
+    /// Streams IBKR refused or ended this session: not asked for again.
+    refused: BTreeSet<i64>,
+    streams: SelectAll<Abortable<BoxStream<'static, (i64, Option<TwsTrade>)>>>,
+}
+
+impl TradeSet {
+    async fn cancel(&mut self, id: i64) {
+        if let Some((slot, abort, cancel)) = self.open.remove(&id) {
+            cancel().await;
+            slot.lock().unwrap().take();
+            abort.abort();
+        }
+    }
+
+    /// IBKR ended `id`'s stream: drop it, never ask again this session.
+    fn ended(&mut self, id: i64) {
+        if let Some((slot, abort, _)) = self.open.remove(&id) {
+            slot.lock().unwrap().take();
+            abort.abort();
+        }
+        self.refused.insert(id);
+    }
+}
+
+/// Which listings get a trade stream: of those with an open line at
+/// [`Priority::Viewed`] or better that someone watches (and IBKR has not
+/// refused), the best priorities, then the most recently watched, up to
+/// [`IBKR_MAX_TICK_BY_TICK`].
+fn trade_picks(lines: impl Iterator<Item = (i64, Priority)>, watched: &Watched, refused: &BTreeSet<i64>) -> BTreeSet<i64> {
+    let mut candidates: Vec<(Priority, std::cmp::Reverse<u64>, i64)> = lines
+        .filter(|(id, p)| *p <= Priority::Viewed && !refused.contains(id))
+        .filter_map(|(id, p)| watched.get(&id).map(|w| (p, std::cmp::Reverse(w.latest), id)))
+        .collect();
+    candidates.sort_unstable();
+    candidates.into_iter().take(IBKR_MAX_TICK_BY_TICK).map(|(_, _, id)| id).collect()
 }
 
 /// IBKR live quotes for the held listings it has a contract for, on the
@@ -593,6 +652,37 @@ impl IbkrQuotes {
         Ok(())
     }
 
+    /// Bring the trade streams to [`trade_picks`]: cancel those no longer
+    /// picked (each awaited), then open the newly picked.
+    async fn retrade(&self, client: &dyn TwsClient, lines: Vec<(i64, Priority)>, watched: &Watched, t: &mut TradeSet) -> Result<(), ProviderError> {
+        let picks = trade_picks(lines.into_iter(), watched, &t.refused);
+        let gone: Vec<i64> = t.open.keys().filter(|id| !picks.contains(id)).copied().collect();
+        for id in gone {
+            t.cancel(id).await;
+        }
+        for id in picks {
+            if t.open.contains_key(&id) {
+                continue;
+            }
+            let Lookup::Known(l) = self.listings.get(id) else { continue };
+            match client.trade_stream(l.con_id, l.sec_type, &l.exchange).await {
+                Ok(line) => {
+                    let (abort, registration) = AbortHandle::new_pair();
+                    let slot: TradeSlot = Arc::new(Mutex::new(Some(line.trades)));
+                    t.streams.push(Abortable::new(line_stream(id, slot.clone()), registration));
+                    t.open.insert(id, (slot, abort, line.cancel));
+                    info!(instrument = id, "IBKR quotes: trade stream open");
+                }
+                Err(TwsError::NotConnected) => return Err(ProviderError::Request("IBKR gateway disconnected".into())),
+                Err(e) => {
+                    warn!(instrument = id, con_id = l.con_id, error = %e, "IBKR quotes: no trade stream for this listing");
+                    t.refused.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Apply mid-session changes: cancel the lines of listings nobody wants
     /// any more, then open new ones and retry the capped (priorities may have
     /// moved, or a line freed up).
@@ -647,7 +737,7 @@ impl LiveQuoteFeed for IbkrQuotes {
         out: &mpsc::Sender<Quote>,
         add_rx: &mut mpsc::Receiver<SymbolChanges>,
         health: &dyn FeedHealth,
-        _events: &LiveSink,
+        live: &LiveSink,
     ) -> Result<(), ProviderError> {
         let client = (self.client)().ok_or_else(|| ProviderError::Request("no IBKR gateway connected".into()))?;
         // The connection this session's lines are of, fixed with the client:
@@ -678,6 +768,12 @@ impl LiveQuoteFeed for IbkrQuotes {
         self.venues.lock().unwrap().retain(|id, _| held.contains(id));
         let mut s = LineSet::default();
         self.open(client.as_ref(), symbols.into_values().collect(), &mut s).await?;
+        // Who watches what, for the trade streams; a host that does not say
+        // watches nothing.
+        let mut watched_rx = live.watched();
+        let mut watched: Watched = watched_rx.as_mut().map(|w| w.borrow_and_update().clone()).unwrap_or_default();
+        let mut t = TradeSet::default();
+        self.retrade(client.as_ref(), s.priorities(), &watched, &mut t).await?;
         let farms_broken = || !self.farms.lock().unwrap().broken.is_empty();
         if farms_broken() {
             health.on_reconnecting(FARM_BROKEN);
@@ -698,9 +794,36 @@ impl LiveQuoteFeed for IbkrQuotes {
         loop {
             tokio::select! {
                 changes = add_rx.recv(), if adds_open => match changes {
-                    Some(changes) => self.change(client.as_ref(), changes, &mut s).await?,
+                    Some(changes) => {
+                        self.change(client.as_ref(), changes, &mut s).await?;
+                        self.retrade(client.as_ref(), s.priorities(), &watched, &mut t).await?;
+                    }
                     // Driver gone; nothing more will be added, but keep streaming.
                     None => adds_open = false,
+                },
+                r = async { watched_rx.as_mut().expect("guarded").changed().await }, if watched_rx.is_some() => match r {
+                    Ok(()) => {
+                        watched = watched_rx.as_mut().expect("guarded").borrow_and_update().clone();
+                        self.retrade(client.as_ref(), s.priorities(), &watched, &mut t).await?;
+                    }
+                    // The host is gone: keep the streams as they are.
+                    Err(_) => watched_rx = None,
+                },
+                Some((id, print)) = t.streams.next(), if !t.streams.is_empty() => match print {
+                    Some(TwsTrade::Print { price, size, time }) => {
+                        live.send(MarketEvent::Trade(Trade { instrument_id: id, price, size, aggressor: None, ts: time, source_code: SOURCE_CODE }));
+                    }
+                    // Cancelled meanwhile: nothing ended.
+                    None if !t.open.contains_key(&id) => {}
+                    ended => {
+                        let (code, message) = match ended {
+                            Some(TwsTrade::Ended { code, message }) => (code, message),
+                            _ => (None, "stream ended".to_string()),
+                        };
+                        warn!(instrument = id, ?code, %message, "IBKR quotes: IBKR ended this trade stream");
+                        t.ended(id);
+                        self.retrade(client.as_ref(), s.priorities(), &watched, &mut t).await?;
+                    }
                 },
                 Some((id, tick)) = s.streams.next(), if !s.streams.is_empty() => match tick {
                     // Not an open line (refused or cancelled meanwhile): nothing ended.
@@ -721,6 +844,7 @@ impl LiveQuoteFeed for IbkrQuotes {
                             if let Some(p) = priority {
                                 s.capped.insert(id, p);
                             }
+                            self.retrade(client.as_ref(), s.priorities(), &watched, &mut t).await?;
                             continue;
                         }
                         s.refused.insert(id);
@@ -733,6 +857,7 @@ impl LiveQuoteFeed for IbkrQuotes {
                         // Its slot is free: a capped listing may take it.
                         let capped = s.capped.clone();
                         self.open(client.as_ref(), capped, &mut s).await?;
+                        self.retrade(client.as_ref(), s.priorities(), &watched, &mut t).await?;
                     }
                     Some(TwsTick::Ended { code: None, message }) => {
                         return Err(ProviderError::Request(format!("IBKR ended the line of instrument {id} ({message}); resubscribing")));
@@ -1276,6 +1401,68 @@ mod tests {
             }
         });
         (handle, quotes, registry)
+    }
+
+    /// [`run_as`], also handing back the gateway's live hub (to watch listings).
+    fn run_live(feed: Arc<IbkrQuotes>, owner: &str, priority: Priority, wanted: Vec<InstrumentRef>) -> (crate::md::MdHandle, crate::md::live::LiveHub) {
+        let health = StreamHealthRegistry::new();
+        let (md, _quotes) = MarketDataGateway::new(health.clone());
+        let (handle, hub) = (md.handle(), md.live());
+        handle.subscribe(owner, priority, wanted);
+        let mut session = md.session(feed, health.handle("IBKR_TWS", "QUOTES", StreamKind::Feed));
+        tokio::spawn(async move {
+            let _keep = (md, _quotes);
+            loop {
+                let _ = session.run_once().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        (handle, hub)
+    }
+
+    /// Tick-by-tick trades go to at most three watched listings wanted at
+    /// Viewed or better: by priority, then the most recently watched. One
+    /// gives way when its last watcher leaves, its stream cancelled before
+    /// the next opens; trades reach the hub as IBKR_TWS prints.
+    #[tokio::test]
+    async fn ibkr_tick_by_tick_capped_at_three() {
+        assert_eq!(IBKR_MAX_TICK_BY_TICK, 3);
+        let (fake, feed, _) = rig((1..=7).map(|id| (id, stk(1000 + id))).collect());
+        let (md, hub) = run_live(feed, "view", Priority::Viewed, (1..=5).map(|id| inst(id, "S", "SPOT", "XNYS")).collect());
+        md.subscribe("watch", Priority::Watchlist, vec![inst(6, "S", "SPOT", "XNYS")]);
+        md.subscribe("held", Priority::Held, vec![inst(7, "S", "SPOT", "XNYS")]);
+        lines_open(&fake, 7).await;
+        let set = |ids: &[i64]| ids.iter().map(|id| 1000 + id).collect::<BTreeSet<i64>>();
+        // Nobody watches: no trade streams.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(fake.trading().is_empty());
+        // A watched watchlist row never gets one; of the viewed, the newest three.
+        let w6 = hub.watch(6);
+        let w: Vec<_> = (1..=5).map(|id| hub.watch(id)).collect();
+        until("the three newest viewed", || fake.trading() == set(&[3, 4, 5])).await;
+        // Held and watched comes first, whatever the order.
+        let w7 = hub.watch(7);
+        until("held takes one", || fake.trading() == set(&[4, 5, 7])).await;
+        drop(w7);
+        until("held unwatched gives it back", || fake.trading() == set(&[3, 4, 5])).await;
+        // The newest viewed leaves: its stream is cancelled before 2's opens.
+        let mut w = w;
+        let mut rx = hub.watch(4);
+        let w5 = w.pop().unwrap();
+        drop(w5);
+        until("2 replaces 5", || fake.trading() == set(&[2, 3, 4])).await;
+        let calls = fake.line_calls.lock().unwrap().clone();
+        let at = |call: (&'static str, i64)| calls.iter().rposition(|c| *c == call).unwrap_or_else(|| panic!("no {call:?} in {calls:?}"));
+        assert!(at(("cancel trades", 1005)) < at(("trades", 1002)), "cancel before open: {calls:?}");
+        // A print on 4 reaches its watchers.
+        let time = chrono::Utc::now();
+        assert!(fake.trade(1004, crate::connectors::ibkr_tws::client::TwsTrade::Print { price: 190.5, size: 100.0, time }));
+        let got = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.expect("a trade").unwrap();
+        assert_eq!(
+            got,
+            dataprovider::MarketEvent::Trade(dataprovider::Trade { instrument_id: 4, price: 190.5, size: 100.0, aggressor: None, ts: time, source_code: SOURCE_CODE })
+        );
+        drop((w, w6));
     }
 
     fn opened(fake: &FakeTws, con_id: i64) -> usize {

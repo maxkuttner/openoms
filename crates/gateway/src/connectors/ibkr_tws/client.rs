@@ -239,6 +239,31 @@ pub struct QuoteLine {
     pub cancel: LineCancel,
 }
 
+/// One print of a tick-by-tick trade stream (`reqTickByTickData` AllLast),
+/// or its end.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TwsTrade {
+    /// IBKR does not say which side aggressed.
+    Print { price: f64, size: f64, time: DateTime<Utc> },
+    /// IBKR ended the stream: `code` is the notice that refused or ended it
+    /// (10189 no tick-by-tick subscription, 10190 too many tick-by-tick
+    /// requests, …), `None` when the subscription failed otherwise. Nothing
+    /// follows it.
+    Ended { code: Option<i32>, message: String },
+}
+
+/// Notices that refuse or end one tick-by-tick stream: those of a quote line,
+/// plus no tick-by-tick data for the contract or its subscription (10189) and
+/// IBKR's own cap on tick-by-tick requests (10190).
+pub const TRADE_REFUSALS: &[i32] = &[200, 354, 10168, 10197, 10189, 10190];
+
+/// One open tick-by-tick trade stream.
+pub struct TradeLine {
+    pub trades: futures_util::stream::BoxStream<'static, TwsTrade>,
+    /// `cancelTickByTickData`, awaited like a [`LineCancel`].
+    pub cancel: LineCancel,
+}
+
 /// What a session close is for this security type. A future's daily TRADES bar
 /// at IBKR closes at the exchange settlement price (CME daily bars settle), so
 /// its close is a settlement: an assumption on IBKR's bar construction, not a
@@ -395,6 +420,12 @@ pub trait TwsClient: Send + Sync {
     /// for market data type 3 at connect). Takes one IBKR market-data line.
     async fn quote_stream(&self, _con_id: i64, _sec_type: SecType, _exchange: &str) -> Result<QuoteLine, TwsError> {
         Err(TwsError::Other("quote streams are not supported by this client".into()))
+    }
+    /// Stream one contract's trades as they print (`reqTickByTickData`
+    /// AllLast). IBKR allows few of these at once (see
+    /// `feed::IBKR_MAX_TICK_BY_TICK`).
+    async fn trade_stream(&self, _con_id: i64, _sec_type: SecType, _exchange: &str) -> Result<TradeLine, TwsError> {
+        Err(TwsError::Other("trade streams are not supported by this client".into()))
     }
     /// A round trip to IB Gateway (the server-time request): the session's
     /// heartbeat. The default only checks the socket.
@@ -1042,6 +1073,41 @@ impl TwsClient for IbapiClient {
         Ok(QuoteLine { ticks: Box::pin(ticks), cancel })
     }
 
+    async fn trade_stream(&self, con_id: i64, sec_type: SecType, exchange: &str) -> Result<TradeLine, TwsError> {
+        self.ensure_connected()?;
+        let contract = ib_contract(con_id, sec_type, exchange, "", "")?;
+        // 0 ticks: no history, the stream from now on.
+        let sub = self.client.tick_by_tick(&contract, 0).all_last().await?;
+        let handle = sub.clone();
+        let cancel: LineCancel = Box::new(move || Box::pin(async move { handle.cancel().await }));
+        let trades = sub
+            .scan(false, |ended, item| {
+                if *ended {
+                    return std::future::ready(None);
+                }
+                let out = match item {
+                    Ok(SubscriptionItem::Data(t)) => DateTime::from_timestamp(t.time.unix_timestamp(), t.time.nanosecond())
+                        .map(|time| TwsTrade::Print { price: t.price, size: t.size, time }),
+                    Ok(SubscriptionItem::Notice(n)) if TRADE_REFUSALS.contains(&n.code) => {
+                        *ended = true;
+                        Some(TwsTrade::Ended { code: Some(n.code), message: n.message })
+                    }
+                    Ok(SubscriptionItem::Notice(_)) => None,
+                    Err(ibapi::Error::Notice(n)) => {
+                        *ended = true;
+                        Some(TwsTrade::Ended { code: Some(n.code), message: n.message })
+                    }
+                    Err(e) => {
+                        *ended = true;
+                        Some(TwsTrade::Ended { code: None, message: e.to_string() })
+                    }
+                };
+                std::future::ready(Some(futures_util::stream::iter(out)))
+            })
+            .flatten();
+        Ok(TradeLine { trades: Box::pin(trades), cancel })
+    }
+
     async fn ping(&self) -> Result<(), TwsError> {
         self.ensure_connected()?;
         self.client.server_time().await?;
@@ -1104,8 +1170,11 @@ pub(crate) struct FakeTws {
     pub lines: Mutex<HashMap<i64, tokio::sync::mpsc::UnboundedSender<TwsTick>>>,
     /// conIds asked for a line, in order.
     pub subscribed: Mutex<Vec<i64>>,
-    /// Line requests and cancels, in order: `("open" | "cancel", conId)`.
+    /// Line requests and cancels, in order: `("open" | "cancel", conId)`;
+    /// trade streams as `("trades" | "cancel trades", conId)`.
     pub line_calls: Arc<Mutex<Vec<(&'static str, i64)>>>,
+    /// Open tick-by-tick trade streams by conId: send into one with [`FakeTws::trade`].
+    pub trade_lines: Mutex<HashMap<i64, tokio::sync::mpsc::UnboundedSender<TwsTrade>>>,
 }
 
 #[cfg(test)]
@@ -1134,12 +1203,31 @@ impl FakeTws {
             lines: Mutex::default(),
             subscribed: Mutex::default(),
             line_calls: Arc::default(),
+            trade_lines: Mutex::default(),
         }
     }
 
     /// Send `tick` on `con_id`'s open line; false when no line is open.
     pub fn tick(&self, con_id: i64, tick: TwsTick) -> bool {
         self.lines.lock().unwrap().get(&con_id).is_some_and(|tx| tx.send(tick).is_ok())
+    }
+
+    /// Send `trade` on `con_id`'s open trade stream; false when none is open.
+    pub fn trade(&self, con_id: i64, trade: TwsTrade) -> bool {
+        self.trade_lines.lock().unwrap().get(&con_id).is_some_and(|tx| tx.send(trade).is_ok())
+    }
+
+    /// conIds with a trade stream open now (opened and not cancelled).
+    pub fn trading(&self) -> std::collections::BTreeSet<i64> {
+        let mut open = std::collections::BTreeSet::new();
+        for (call, con_id) in self.line_calls.lock().unwrap().iter() {
+            match *call {
+                "trades" => open.insert(*con_id),
+                "cancel trades" => open.remove(con_id),
+                _ => continue,
+            };
+        }
+        open
     }
 
     pub fn add_contract(&self, c: TwsContract) {
@@ -1252,6 +1340,22 @@ impl TwsClient for FakeTws {
             cancel: Box::new(move || {
                 Box::pin(async move {
                     calls.lock().unwrap().push(("cancel", con_id));
+                })
+            }),
+        })
+    }
+
+    async fn trade_stream(&self, con_id: i64, _sec_type: SecType, _exchange: &str) -> Result<TradeLine, TwsError> {
+        self.up()?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.trade_lines.lock().unwrap().insert(con_id, tx);
+        self.line_calls.lock().unwrap().push(("trades", con_id));
+        let calls = self.line_calls.clone();
+        Ok(TradeLine {
+            trades: Box::pin(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|t| (t, rx)) })),
+            cancel: Box::new(move || {
+                Box::pin(async move {
+                    calls.lock().unwrap().push(("cancel trades", con_id));
                 })
             }),
         })
