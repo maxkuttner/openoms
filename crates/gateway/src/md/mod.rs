@@ -111,7 +111,18 @@ impl MdHandle {
         });
     }
 
-    fn watch(&self) -> watch::Receiver<Wanted> {
+    /// Every instrument anyone wants priced.
+    pub fn wanted_ids(&self) -> Vec<i64> {
+        self.0.wanted.borrow().keys().copied().collect()
+    }
+
+    /// Have every feed session re-judge what it covers with the wanted set
+    /// unchanged (what a feed knows of a listing changed, e.g. its IBKR conId).
+    pub(crate) fn recheck_coverage(&self) {
+        self.0.wanted.send_modify(|_| {});
+    }
+
+    pub(crate) fn watch(&self) -> watch::Receiver<Wanted> {
         self.0.wanted.subscribe()
     }
 }

@@ -50,9 +50,20 @@ impl FeedSession {
 /// The wanted instruments `feed` prices, as `feed_symbol -> (instrument_id, priority)`.
 ///
 /// The mapping is 1:n (one feed symbol may price instruments on several venues),
-/// so a `feed_symbol` collision keeps the last instrument id, in id order.
+/// so a `feed_symbol` collision keeps the best priority, and among equals the
+/// last instrument id, in id order.
 fn covered(feed: &dyn FeedSymbology, wanted: &Wanted) -> HashMap<String, (i64, Priority)> {
-    wanted.values().filter_map(|(i, p)| feed.feed_symbol_of(i).map(|s| (s, (i.id, *p)))).collect()
+    let mut out: HashMap<String, (i64, Priority)> = HashMap::new();
+    for (i, p) in wanted.values() {
+        let Some(sym) = feed.feed_symbol_of(i) else { continue };
+        match out.get(&sym) {
+            Some((_, best)) if best < p => {}
+            _ => {
+                out.insert(sym, (i.id, *p));
+            }
+        }
+    }
+    out
 }
 
 /// What changed between two [`covered`] sets: symbols new or with another
@@ -354,6 +365,19 @@ mod tests {
         md.handle().subscribe("orders", Priority::Orders, vec![held(2, "ABC", "X")]);
         assert_eq!(next(&mut rx).await, added(&[("abc", 2, Priority::Orders)]));
         assert_eq!(md.handle().priority(2), Some(Priority::Orders));
+    }
+
+    /// Two listings one feed symbol prices: the session gets the best priority.
+    #[test]
+    fn a_symbol_collision_takes_the_best_priority() {
+        let (seen, _rx) = mpsc::unbounded_channel();
+        let fake = Fake { seen, end: Arc::new(Notify::new()) };
+        let mut wanted = crate::md::Wanted::new();
+        wanted.insert(2, (held(2, "ABC", "X"), Priority::Held));
+        wanted.insert(3, (held(3, "abc", "X"), Priority::Watchlist));
+        assert_eq!(super::covered(&fake, &wanted), symbols(&[("abc", 2)]));
+        wanted.insert(3, (held(3, "abc", "X"), Priority::Held));
+        assert_eq!(super::covered(&fake, &wanted), symbols(&[("abc", 3)]), "equal priority: the last id");
     }
 
     /// The last owner letting go reaches a running session as a removal.

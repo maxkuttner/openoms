@@ -224,9 +224,20 @@ pub enum TwsTick {
 /// enabled, a competing live session.
 pub const LINE_REFUSALS: &[i32] = &[200, 354, 10168, 10197];
 
-/// One line's ticks. Ends when IBKR ends the line or the socket drops;
-/// dropping it cancels the line at IBKR.
+/// One line's ticks. Ends when IBKR ends the line or the socket drops.
 pub type TickStream = futures_util::stream::BoxStream<'static, TwsTick>;
+
+/// Cancels one line at IBKR (`cancelMktData`). Awaited: once it returns the
+/// cancel is written, so a request sent after it reaches IBKR after it
+/// (dropping an ibapi subscription also cancels, but from a spawned task, in
+/// no set order with what follows).
+pub type LineCancel = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send>;
+
+/// One open market-data line.
+pub struct QuoteLine {
+    pub ticks: TickStream,
+    pub cancel: LineCancel,
+}
 
 /// What a session close is for this security type. A future's daily TRADES bar
 /// at IBKR closes at the exchange settlement price (CME daily bars settle), so
@@ -382,7 +393,7 @@ pub trait TwsClient: Send + Sync {
     /// Stream one contract's bid, ask, last and sizes (`reqMktData`), live
     /// where the account is subscribed and delayed otherwise (the client asks
     /// for market data type 3 at connect). Takes one IBKR market-data line.
-    async fn quote_stream(&self, _con_id: i64, _sec_type: SecType, _exchange: &str) -> Result<TickStream, TwsError> {
+    async fn quote_stream(&self, _con_id: i64, _sec_type: SecType, _exchange: &str) -> Result<QuoteLine, TwsError> {
         Err(TwsError::Other("quote streams are not supported by this client".into()))
     }
     /// A round trip to IB Gateway (the server-time request): the session's
@@ -993,10 +1004,14 @@ impl TwsClient for IbapiClient {
             .collect())
     }
 
-    async fn quote_stream(&self, con_id: i64, sec_type: SecType, exchange: &str) -> Result<TickStream, TwsError> {
+    async fn quote_stream(&self, con_id: i64, sec_type: SecType, exchange: &str) -> Result<QuoteLine, TwsError> {
         self.ensure_connected()?;
         let contract = ib_contract(con_id, sec_type, exchange, "", "")?;
         let sub = self.client.market_data(&contract).subscribe().await?;
+        // A clone shares the request: cancelling it cancels the line, and the
+        // drop of the last clone then sends nothing more.
+        let handle = sub.clone();
+        let cancel: LineCancel = Box::new(move || Box::pin(async move { handle.cancel().await }));
         // Notices (e.g. 10167 "displaying delayed data") are not ticks, except
         // those refusing the line; any error ends the line with `Ended`, and
         // nothing is read after it.
@@ -1024,7 +1039,7 @@ impl TwsClient for IbapiClient {
                 std::future::ready(Some(futures_util::stream::iter(out)))
             })
             .flatten();
-        Ok(Box::pin(ticks))
+        Ok(QuoteLine { ticks: Box::pin(ticks), cancel })
     }
 
     async fn ping(&self) -> Result<(), TwsError> {
@@ -1089,6 +1104,8 @@ pub(crate) struct FakeTws {
     pub lines: Mutex<HashMap<i64, tokio::sync::mpsc::UnboundedSender<TwsTick>>>,
     /// conIds asked for a line, in order.
     pub subscribed: Mutex<Vec<i64>>,
+    /// Line requests and cancels, in order: `("open" | "cancel", conId)`.
+    pub line_calls: Arc<Mutex<Vec<(&'static str, i64)>>>,
 }
 
 #[cfg(test)]
@@ -1116,6 +1133,7 @@ impl FakeTws {
             history_requests: Default::default(),
             lines: Mutex::default(),
             subscribed: Mutex::default(),
+            line_calls: Arc::default(),
         }
     }
 
@@ -1222,12 +1240,21 @@ impl TwsClient for FakeTws {
         Ok(all.into_iter().filter(|b| b.time >= start && b.time < end).collect())
     }
 
-    async fn quote_stream(&self, con_id: i64, _sec_type: SecType, _exchange: &str) -> Result<TickStream, TwsError> {
+    async fn quote_stream(&self, con_id: i64, _sec_type: SecType, _exchange: &str) -> Result<QuoteLine, TwsError> {
         self.up()?;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.lines.lock().unwrap().insert(con_id, tx);
         self.subscribed.lock().unwrap().push(con_id);
-        Ok(Box::pin(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|t| (t, rx)) })))
+        self.line_calls.lock().unwrap().push(("open", con_id));
+        let calls = self.line_calls.clone();
+        Ok(QuoteLine {
+            ticks: Box::pin(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|t| (t, rx)) })),
+            cancel: Box::new(move || {
+                Box::pin(async move {
+                    calls.lock().unwrap().push(("cancel", con_id));
+                })
+            }),
+        })
     }
 
     async fn ping(&self) -> Result<(), TwsError> {

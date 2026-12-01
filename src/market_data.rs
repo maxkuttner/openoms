@@ -86,6 +86,16 @@ pub async fn ibkr_listings(pool: &PgPool, ids: &[i64]) -> Result<HashMap<i64, Ib
         .collect())
 }
 
+/// [`ibkr_listings`] as the gateway's listings reader.
+fn listings_reader(
+    pool: PgPool,
+) -> impl Fn(Vec<i64>) -> futures_util::future::BoxFuture<'static, Result<HashMap<i64, IbkrListing>, String>> + Clone + Send + Sync + 'static {
+    move |ids| {
+        let pool = pool.clone();
+        Box::pin(async move { ibkr_listings(&pool, &ids).await.map_err(|e| e.to_string()) })
+    }
+}
+
 /// What to tell the gateway, given what it was last told: (to subscribe, to unsubscribe).
 pub fn diff(sent: &BTreeSet<i64>, held: &[InstrumentRef]) -> (Vec<InstrumentRef>, Vec<i64>) {
     let now: BTreeSet<i64> = held.iter().map(|i| i.id).collect();
@@ -115,7 +125,8 @@ pub fn sync_owner(md: &MdHandle, owner: &str, priority: Priority, sent: &mut BTr
 
 /// Keep the gateway's subscriptions equal to the held set and the open
 /// orders' listings, for the life of the process. A failed read keeps the
-/// last set.
+/// last set. The IBKR listings follow everything wanted (see
+/// `ibkr_tws::feed::follow_listings`).
 ///
 /// An instrument that newly enters the held set also gets its previous session's
 /// close backfilled (in the background, so it never holds the subscription up).
@@ -126,6 +137,11 @@ pub async fn run(
     close_sources: CloseSources,
     policy: PolicyHandle,
 ) -> ! {
+    // Whoever wants a listing (held, orders, strategies, viewers), the IBKR
+    // feed needs its conId: follow the gateway's wanted set.
+    let listings = gateway::connectors::ibkr_tws::feed::listings();
+    let read = listings_reader(pool.clone());
+    tokio::spawn(gateway::connectors::ibkr_tws::feed::follow_listings(md.clone(), listings.clone(), read.clone()));
     let (mut held, mut orders) = (Vec::new(), Vec::new());
     let (mut sent_held, mut sent_orders) = (BTreeSet::new(), BTreeSet::new());
     loop {
@@ -144,13 +160,11 @@ pub async fn run(
             Ok(o) => orders = o,
             Err(e) => warn!(error = %e, "market data: could not read open orders, keeping the last set"),
         }
-        // Before subscribing: the IBKR feed covers a listing by its conId.
-        let ids: Vec<i64> = held.iter().chain(&orders).map(|i| i.id).collect::<BTreeSet<_>>().into_iter().collect();
-        match ibkr_listings(&pool, &ids).await {
-            Ok(l) => gateway::connectors::ibkr_tws::feed::listings().replace(l),
-            Err(e) => warn!(error = %e, "market data: could not read IBKR listings, keeping the last"),
-        }
         let new = sync_owner(&md, HELD, Priority::Held, &mut sent_held, &held);
+        sync_owner(&md, ORDERS, Priority::Orders, &mut sent_orders, &orders);
+        // The IBKR contracts of everything now wanted, before backfilling
+        // closes: the IBKR close source looks a listing up by its conId.
+        listings.refresh(&md, &read).await;
         if !new.is_empty() {
             tokio::spawn(crate::closes::backfill(
                 pool.clone(),
@@ -160,7 +174,6 @@ pub async fn run(
                 chrono::Utc::now(),
             ));
         }
-        sync_owner(&md, ORDERS, Priority::Orders, &mut sent_orders, &orders);
         tokio::select! {
             _ = next_recheck(&mut order_rx) => {}
             _ = sleep(Duration::from_secs(IDLE_RECHECK_SECS)) => {}
