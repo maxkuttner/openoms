@@ -48,7 +48,7 @@ pub struct Product {
 }
 
 /// US equity MICs Alpaca lists (its exchange labels mapped to MICs).
-const ALPACA_MICS: &[&str] = &["XNAS", "XNYS", "ARCX", "XASE", "BATS", "IEXG", "OTCM"];
+pub(crate) const ALPACA_MICS: &[&str] = &["XNAS", "XNYS", "ARCX", "XASE", "BATS", "IEXG", "OTCM"];
 
 fn binance(v: &str) -> bool {
     v == "BINANCE"

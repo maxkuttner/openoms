@@ -33,6 +33,17 @@ fn alpaca_exchange_to_mic(exchange: &str) -> Option<&'static str> {
     })
 }
 
+/// Read a SIP probe response. 200 = SIP allowed; only Alpaca's own
+/// subscription refusal (403) means the key is on the free IEX plan; anything
+/// else says nothing about the plan.
+pub(crate) fn classify_sip_probe(status: u16, body: &str) -> Result<&'static str, String> {
+    match status {
+        200 => Ok("algo_trader_plus"),
+        403 if body.to_lowercase().contains("subscription") => Ok("basic"),
+        _ => Err(format!("Alpaca SIP probe inconclusive (HTTP {status}): {}", body.chars().take(200).collect::<String>())),
+    }
+}
+
 #[derive(Serialize)]
 struct AlpacaOrderRequest {
     client_order_id: String,
@@ -123,6 +134,16 @@ impl AlpacaAdapter {
         } else {
             Err(BrokerError::BrokerRejected(resp.text().await.unwrap_or_default()))
         }
+    }
+
+    /// One SIP quote request against `data_base`; the raw status and body of a
+    /// real HTTP response. Only transport failures are `Err`.
+    pub(crate) async fn probe_sip(&self, data_base: &str) -> Result<(u16, String), String> {
+        let url = format!("{data_base}/v2/stocks/SPY/quotes/latest?feed=sip");
+        let resp = self.get_json(&url).send().await.map_err(|e| format!("Alpaca data API unreachable: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.map_err(|e| format!("Alpaca data API unreadable: {e}"))?;
+        Ok((status, body))
     }
 
     fn get_json(&self, url: &str) -> reqwest::RequestBuilder {

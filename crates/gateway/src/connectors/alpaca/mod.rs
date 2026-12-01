@@ -14,6 +14,8 @@ use crate::credentials::Shown::{Hidden, Tail};
 use crate::venue::{environments, field, Venue, DOCS};
 
 use super::{Connector, Manifest, QuoteScope};
+use crate::md::plans::{Detected, Level, Plan};
+use crate::md::products::ALPACA_MICS;
 
 pub struct Alpaca;
 
@@ -41,6 +43,34 @@ static MANIFEST: Manifest = Manifest {
     instrument_classes: &["SPOT","OPTION"],
     validate: super::no_validation,
 };
+
+const DATA_BASE: &str = "https://data.alpaca.markets";
+
+static PLANS: [Plan; 2] = [
+    Plan { id: "basic", label: "Basic (IEX)", grants: &[(ALPACA_MICS, Level::OtherMarket)] },
+    Plan { id: "algo_trader_plus", label: "Algo Trader Plus (SIP)", grants: &[(ALPACA_MICS, Level::Realtime)] },
+];
+
+/// Probe SIP access at `data_base` under the credential-test timeout. A
+/// transport error or timeout is `Err` before the classifier ever runs.
+async fn detect_at(data_base: &str, adapter: &adapter::AlpacaAdapter) -> Result<Detected, String> {
+    let (status, body) = tokio::time::timeout(crate::verify::TEST_TIMEOUT, adapter.probe_sip(data_base))
+        .await
+        .map_err(|_| "Alpaca data API timed out".to_string())??;
+    let id = adapter::classify_sip_probe(status, &body)?;
+    let plan = PLANS.iter().find(|p| p.id == id).ok_or_else(|| format!("unknown plan {id}"))?;
+    let grants = plan.grants.iter().flat_map(|(mics, l)| mics.iter().map(move |m| (m.to_string(), *l))).collect();
+    let reason = if id == "basic" {
+        let msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_string))
+            .unwrap_or(body);
+        format!("Alpaca refused SIP: {msg}")
+    } else {
+        "SIP quote allowed".to_string()
+    };
+    Ok(Detected { plan: Some(plan.id), grants, reason })
+}
 
 impl Connector for Alpaca {
     fn manifest(&self) -> &'static Manifest {
@@ -75,6 +105,18 @@ impl Connector for Alpaca {
         })
     }
 
+    fn data_plans(&self) -> &'static [Plan] {
+        &PLANS
+    }
+
+    /// Paper and live keys both read market data from `data.alpaca.markets`.
+    fn detect_plan<'a>(&'a self, env: &'a str, creds: &'a BrokerCredentials) -> Option<BoxFuture<'a, Result<Detected, String>>> {
+        Some(Box::pin(async move {
+            let c: adapter::AlpacaCredentials = typed(creds, MANIFEST.credential_kind)?;
+            detect_at(DATA_BASE, &adapter::AlpacaAdapter::new(c.key, c.secret, env)).await
+        }))
+    }
+
     fn universe_provider(&self, env: &str, creds: &BrokerCredentials) -> Result<Box<dyn crate::adapter::InstrumentProvider>, String> {
         let c: crate::connectors::alpaca::adapter::AlpacaCredentials = typed(creds, MANIFEST.credential_kind)?;
         Ok(Box::new(crate::connectors::alpaca::adapter::AlpacaAdapter::new(c.key, c.secret, env)))
@@ -94,5 +136,42 @@ fn venue() -> Venue {
             Some("https://app.alpaca.markets/brokerage/dashboard/overview"),
         ),
         fields: vec![field("key", "API key ID"), field("secret", "Secret key").secret()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adapter::classify_sip_probe;
+
+    #[test]
+    fn sip_ok_is_algo_trader_plus() {
+        assert_eq!(classify_sip_probe(200, "{}"), Ok("algo_trader_plus"));
+    }
+
+    #[test]
+    fn only_a_plan_refusal_means_basic() {
+        let body = r#"{"message":"subscription does not permit querying recent SIP data"}"#;
+        assert_eq!(classify_sip_probe(403, body), Ok("basic"));
+        assert!(classify_sip_probe(401, r#"{"message":"unauthorized"}"#).is_err());
+        assert!(classify_sip_probe(403, r#"{"message":"forbidden"}"#).is_err());
+        assert!(classify_sip_probe(500, "boom").is_err());
+    }
+
+    #[tokio::test]
+    async fn transport_error_is_err_not_basic() {
+        let a = adapter::AlpacaAdapter::new("k".into(), "s".into(), "PAPER");
+        // Nothing listens on port 1: connection refused, no network involved.
+        let e = detect_at("http://127.0.0.1:1", &a).await.unwrap_err();
+        assert!(e.contains("unreachable"), "{e}");
+    }
+
+    #[test]
+    fn alpaca_declares_two_plans() {
+        let plans = Alpaca.data_plans();
+        assert_eq!(plans.iter().map(|p| p.id).collect::<Vec<_>>(), ["basic", "algo_trader_plus"]);
+        let level = |p: &Plan| p.grants.iter().find(|(m, _)| m.contains(&"XNAS")).map(|(_, l)| *l);
+        assert_eq!(level(&plans[0]), Some(Level::OtherMarket));
+        assert_eq!(level(&plans[1]), Some(Level::Realtime));
     }
 }
