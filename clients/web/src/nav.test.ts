@@ -31,9 +31,9 @@ test("account pages are settings only; /access is the refused-sign-in landing, n
 });
 test("admin tabs group the twelve admin pages", () => {
   assert.deepEqual(ADMIN_TABS.map((t) => t.title), ["Organisation", "Trading", "Connectivity", "Reconciliation", "Security"]);
-  assert.equal(ADMIN_TABS.flatMap((t) => t.pages).length, 11);
+  assert.equal(ADMIN_TABS.flatMap((t) => t.pages).length, 12);
   assert.deepEqual(ADMIN_TABS[0].pages.map((p) => p.title), ["Users", "Groups"]);
-  assert.deepEqual(ADMIN_TABS[1].pages.map((p) => p.title), ["Portfolios", "Strategies", "Risk limits", "Instruments", "API"]);
+  assert.deepEqual(ADMIN_TABS[1].pages.map((p) => p.title), ["Portfolios", "Strategies", "Risk limits", "Instruments", "Currencies", "API"]);
   assert.deepEqual(ADMIN_TABS[3].pages.map((p) => p.path), ["/admin/breaks"]);
 });
 test("tab lookup", () => {
@@ -51,7 +51,7 @@ test("non-admin may not open admin routes", () => {
 });
 test("command menu hides admin pages from non-admins", () => {
   assert.ok(commandItems(false).every((p) => !p.path.startsWith("/admin")));
-  assert.equal(commandItems(true).filter((p) => p.path.startsWith("/admin")).length, 11);
+  assert.equal(commandItems(true).filter((p) => p.path.startsWith("/admin")).length, 12);
   assert.ok(commandItems(false).some((p) => p.path === "/settings"));
 });
 test("pageFor names the page a path belongs to", () => {

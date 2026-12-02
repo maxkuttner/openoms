@@ -957,6 +957,135 @@
         ]
       }
     },
+    "/admin/currencies": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List every currency, active or not",
+        "operationId": "list_currencies",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Currency"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Add a currency",
+        "description": "Then load the venue's instrument universe again to bring in pairs that were\nskipped as \"unknown currency\".",
+        "operationId": "create_currency",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewCurrency"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Currency"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "409": {
+            "description": "A currency with this code exists"
+          },
+          "422": {
+            "description": "Invalid field"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/currencies/{code}": {
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Edit a currency, or deactivate it",
+        "operationId": "update_currency",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Currency code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CurrencyUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Currency"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "No such currency"
+          },
+          "422": {
+            "description": "Invalid field"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/admin/feed-connections": {
       "get": {
         "tags": [
@@ -5372,6 +5501,39 @@
           "type": "string"
         }
       },
+      "Currency": {
+        "type": "object",
+        "description": "A currency instruments can be priced in: ISO 4217 or a crypto quote asset.",
+        "required": [
+          "code",
+          "name",
+          "is_active"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Upper-case code, e.g. `USD`, `USDT`, `XRP`."
+          },
+          "is_active": {
+            "type": "boolean",
+            "description": "Inactive currencies stay for instruments already using them."
+          },
+          "minor_units": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Decimal places prices and amounts are shown with.",
+            "nullable": true
+          },
+          "name": {
+            "type": "string"
+          },
+          "numeric_code": {
+            "type": "string",
+            "description": "ISO 4217 numeric code (3 digits); none for crypto assets.",
+            "nullable": true
+          }
+        }
+      },
       "CurrencyTotals": {
         "type": "object",
         "description": "Totals of one currency's positions. Mark-dependent sums cover priced\npositions only; `unpriced` counts the open positions left out.",
@@ -5435,6 +5597,31 @@
           "unrealized_pnl": {
             "type": "number",
             "format": "double"
+          }
+        }
+      },
+      "CurrencyUpdate": {
+        "type": "object",
+        "description": "Body of PUT /admin/currencies/{code}. The code itself cannot change.",
+        "required": [
+          "name",
+          "is_active"
+        ],
+        "properties": {
+          "is_active": {
+            "type": "boolean"
+          },
+          "minor_units": {
+            "type": "integer",
+            "format": "int32",
+            "nullable": true
+          },
+          "name": {
+            "type": "string"
+          },
+          "numeric_code": {
+            "type": "string",
+            "nullable": true
           }
         }
       },
@@ -6027,6 +6214,31 @@
         "properties": {
           "mfa_verified": {
             "type": "boolean"
+          }
+        }
+      },
+      "NewCurrency": {
+        "type": "object",
+        "description": "Body of POST /admin/currencies.",
+        "required": [
+          "code",
+          "name"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "minor_units": {
+            "type": "integer",
+            "format": "int32",
+            "nullable": true
+          },
+          "name": {
+            "type": "string"
+          },
+          "numeric_code": {
+            "type": "string",
+            "nullable": true
           }
         }
       },

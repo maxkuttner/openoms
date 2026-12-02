@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
+import { unknownCurrencies } from "../currencies";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { Spinner } from "./common";
@@ -76,6 +78,16 @@ function JobRow({ job }: { job: JobRecord }) {
       )}
       {summarize(job) && (
         <p className={cn("text-xs", job.status === "failed" ? "text-sell" : "text-muted-foreground")}>{summarize(job)}</p>
+      )}
+      {job.kind === "universe_load" && unknownCurrencies(job.result?.skipped_reasons).length > 0 && (
+        <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+          Add a currency, then load again:
+          {unknownCurrencies(job.result?.skipped_reasons).map((code) => (
+            <Link key={code} to={`/admin/currencies?add=${encodeURIComponent(code)}`} className="text-primary hover:underline">
+              {code}
+            </Link>
+          ))}
+        </p>
       )}
       {canRunAgain && (
         <Button size="xs" variant="secondary" className="self-start" onClick={runAgain}>Run again</Button>

@@ -71,6 +71,11 @@ Saving the credentials offers to load Binance's spot pairs as a background job; 
 **Instrument universe** column on **Broker connections** shows its state and has
 **Load** / **Reload**. From a terminal: `oms setup sync-broker --broker binance`.
 
+A pair is skipped when its quote currency isn't in the OMS (the job reports
+`unknown currency X`). The task list links each such code to **Admin Panel → Trading →
+Currencies**: add the currency there, then load again. Codes that aren't currencies
+(Binance's testnet lists a few) stay skipped.
+
 ## Fees
 
 Each trade's fee and fee currency are booked with the fill. See [Fees](/concepts/fees/).

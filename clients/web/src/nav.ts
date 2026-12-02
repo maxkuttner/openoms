@@ -41,6 +41,7 @@ export const ADMIN_TABS: AdminTab[] = [
       admin("strategies", "Strategies"),
       admin("risk-limits", "Risk limits"),
       admin("instruments", "Instruments"),
+      admin("currencies", "Currencies"),
       admin("api", "API"),
     ],
   },

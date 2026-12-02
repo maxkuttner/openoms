@@ -23,6 +23,7 @@ import { PortfoliosPage } from "./pages/admin/Portfolios";
 import { StrategiesPage } from "./pages/admin/Strategies";
 import { RiskLimitsPage } from "./pages/admin/RiskLimits";
 import { InstrumentsPage } from "./pages/admin/Instruments";
+import { CurrenciesPage } from "./pages/admin/Currencies";
 import { BrokerConnectionsPage } from "./pages/admin/BrokerConnections";
 import { DataFeedsPage } from "./pages/admin/DataFeeds";
 import { BreaksPage } from "./pages/admin/Breaks";
@@ -69,6 +70,7 @@ export function App() {
           <Route path="strategies" element={<StrategiesPage />} />
           <Route path="risk-limits" element={<RiskLimitsPage />} />
           <Route path="instruments" element={<InstrumentsPage />} />
+          <Route path="currencies" element={<CurrenciesPage />} />
           <Route path="broker-connections" element={<BrokerConnectionsPage />} />
           <Route path="data-feeds" element={<DataFeedsPage />} />
           <Route path="breaks" element={<BreaksPage />} />
