@@ -2,6 +2,12 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "node:path";
+import { readFileSync } from "node:fs";
+
+// The OMS version this bundle was built with (root Cargo.toml, bumped by each
+// release), so the top bar can tell when the server was upgraded under an open tab.
+const omsVersion =
+  /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(path.resolve(__dirname, "../../Cargo.toml"), "utf8"))?.[1] ?? "dev";
 
 // Dev: proxy the admin/order API to the running OMS so there is no CORS to deal with.
 // The OMS listens on :3001 (see src/main.rs). Override with OMS_URL if needed.
@@ -26,6 +32,7 @@ function rewriteOriginHeader(proxy: import("http-proxy").default) {
 
 export default defineConfig(({ command }) => ({
   plugins: [react(), tailwindcss()],
+  define: { __OMS_VERSION__: JSON.stringify(omsVersion) },
   resolve: { alias: { "@": path.resolve(__dirname, "src") } },
   // Assets live under /ui/; the app's shell is served at /app/ by
   // src/cockpit.rs, so the asset base cannot be the app's path.

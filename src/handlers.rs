@@ -91,12 +91,17 @@ pub async fn handler_404(uri: Uri) -> impl IntoResponse {
     )
 }
 
+/// The header `/health` carries the running OMS version in, so the cockpit can
+/// show it and notice when the server was upgraded under an open tab.
+pub const VERSION_HEADER: &str = "x-oms-version";
+
 #[utoipa::path(
     get, path = "/health",
-    responses((status = 200, description = "OK", body = String))
+    responses((status = 200, description = "OK", body = String,
+        headers(("x-oms-version" = String, description = "The running OMS version, e.g. 0.26.0"))))
 )]
-pub async fn health() -> &'static str {
-    "OK"
+pub async fn health() -> impl IntoResponse {
+    ([(VERSION_HEADER, env!("CARGO_PKG_VERSION"))], "OK")
 }
 
 
@@ -1604,6 +1609,14 @@ pub(crate) mod tests {
 
     fn content_type(r: &Response) -> Option<&str> {
         r.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn health_carries_the_running_version() {
+        let r = health().await.into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = r.headers().get(VERSION_HEADER).and_then(|v| v.to_str().ok());
+        assert_eq!(v, Some(env!("CARGO_PKG_VERSION")));
     }
 
     /// User text echoed into an error (e.g. a symbol) may start with '{';
