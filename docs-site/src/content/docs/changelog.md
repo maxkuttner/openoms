@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.29.0 (2026-12-02)
+
+### Feat
+
+- **web**: price source in the trade header
+
 ## v0.28.1 (2026-12-02)
 
 ### Fix
