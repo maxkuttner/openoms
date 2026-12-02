@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.28.0 (2026-12-02)
+
+### Feat
+
+- currencies admin page and missing Binance quote assets
+
 ## v0.27.1 (2026-12-02)
 
 ### Fix
