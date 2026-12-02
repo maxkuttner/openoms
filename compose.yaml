@@ -36,6 +36,9 @@ services:
 
   oms:
     image: ghcr.io/maxkuttner/openoms:${OMS_VERSION:-latest}
+    # Check the registry on every deploy: without it a cached `latest` is reused
+    # and a redeploy never picks up a newer release.
+    pull_policy: always
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_USERNAME: postgres
