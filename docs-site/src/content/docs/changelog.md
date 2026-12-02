@@ -5,6 +5,45 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.26.0 (2026-12-02)
+
+### Feat
+
+- **web**: Hyperliquid-style chart with stored history, indicators and order lines
+- **web**: live order book, trades tape and real header in Trade
+- per-listing market data stream
+- IBKR trade ticks and live bar builder
+- **md**: owner priority, line preemption and mid-session unsubscribe
+- **gateway**: live trades and book hub, Binance trade and depth streams
+- market bars service with gap fill across ranked products
+- **gateway**: IBKR and Databento bar history
+- **gateway**: bar sources and Binance klines history
+- market_bar store with tiered retention
+- **gateway**: bar sizes, buckets and aggregation
+
+### Fix
+
+- **web**: reload chart history on reconnect and at a new daily candle
+- **venue-sources**: forget bar coverage when a venue's sources change
+- **market**: live bars honour data plans; free unused bar channels
+- **market**: backfill watched listings' closes; test on the test database
+- **bars**: keep partial history, short pacing waits, resolve IBKR listings
+- **web**: venue-session VWAP, chart handle and history fixes
+- **web**: latch book tick per listing, reset on reconnect, enforce ordering
+- market stream skips unentitled products, rate-limits backfill
+- store built minutes only from signalled trade streams
+- rank live bar sources, store only whole streamed minutes
+- **md**: cancel IBKR lines before opening, listings follow wanted set
+- **gateway**: drain buffered quotes when a feed session ends
+- bar coverage stops at newest bar, shared fetch outcome
+- **gateway**: IBKR futures history uses all hours
+- **gateway**: UTC-aligned IBKR hourly bars, bar pacing cap, chunked Databento bars
+- dedupe duplicate bar keys in one upsert batch
+
+### Refactor
+
+- **web**: fold live feeds into data sources, drop reorder hint
+
 ## v0.25.0 (2026-12-01)
 
 ### Feat
