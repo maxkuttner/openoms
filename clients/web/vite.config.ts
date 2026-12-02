@@ -2,12 +2,18 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "node:path";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 // The OMS version this bundle was built with (root Cargo.toml, bumped by each
 // release), so the top bar can tell when the server was upgraded under an open tab.
-const omsVersion =
-  /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(path.resolve(__dirname, "../../Cargo.toml"), "utf8"))?.[1] ?? "dev";
+// "dev" when the build has no Cargo.toml next to it: the top bar then never
+// claims the tab is out of date.
+function readOmsVersion(): string {
+  const cargo = path.resolve(__dirname, "../../Cargo.toml");
+  if (!existsSync(cargo)) return "dev";
+  return /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(cargo, "utf8"))?.[1] ?? "dev";
+}
+const omsVersion = readOmsVersion();
 
 // Dev: proxy the admin/order API to the running OMS so there is no CORS to deal with.
 // The OMS listens on :3001 (see src/main.rs). Override with OMS_URL if needed.

@@ -6,9 +6,11 @@
 # at compile time (src/cockpit.rs), so it must exist before `cargo build`.
 
 FROM node:22-bookworm-slim AS cockpit
-WORKDIR /src/cockpit
+# Same layout as the repo: vite.config.ts reads the OMS version from ../../Cargo.toml.
+WORKDIR /src/clients/web
 COPY clients/web/package.json clients/web/package-lock.json ./
 RUN npm ci
+COPY Cargo.toml /src/Cargo.toml
 COPY clients/web/ ./
 RUN npm run build
 
@@ -18,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-COPY --from=cockpit /src/cockpit/dist ./clients/web/dist
+COPY --from=cockpit /src/clients/web/dist ./clients/web/dist
 RUN cargo build --release && strip target/release/oms
 
 FROM debian:bookworm-slim
