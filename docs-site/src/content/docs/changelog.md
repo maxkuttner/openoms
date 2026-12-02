@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.27.1 (2026-12-02)
+
+### Fix
+
+- **docker**: give the cockpit build stage the root Cargo.toml
+
 ## v0.27.0 (2026-12-02)
 
 ### Feat
