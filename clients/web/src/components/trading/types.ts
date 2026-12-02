@@ -12,6 +12,15 @@ export interface MarkRow {
   mid: number | null;
   prev_close: number | null;
   pct_change: number | null;
+  /** The mark and where it came from (see /marks). */
+  price: number | null;
+  step: "mid" | "last" | "close" | null;
+  at_close: boolean;
+  source: string | null;
+  delayed: boolean;
+  as_of: string | null;
+  close_date: string | null;
+  no_price_reason: string | null;
 }
 
 // Mirrors src/handlers.rs's VenueOption. `reason` is set only when

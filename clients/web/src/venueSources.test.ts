@@ -13,6 +13,7 @@ import {
   moveProduct,
   priceDetails,
   priceLabel,
+  markPriceFields,
   pricesNow,
   rowWarnings,
   saveBody,
@@ -382,4 +383,27 @@ test("a policy-enabled broker relay whose status is different_market stays in us
   const e = savedState(row);
   assert.deepEqual(inUse(e), ["ALPACA"]);
   assert.deepEqual(saveBody(withDisabled(row, e.disabled), e.order).disabled, ["IBKR_TWS"]);
+});
+
+test("priceLabel: a live price older than a minute turns amber", () => {
+  const old = priceLabel({ ...priced, mark_ts: "2026-11-26T14:58:00Z" }, now);
+  assert.equal(old.tone, "warn");
+  assert.equal(old.sub, "IBKR · 2 min");
+  const close = priceLabel({ ...priced, mark_step: "close", mark_close_date: "2026-11-25", mark_ts: "2026-11-25T21:00:00Z" }, now);
+  assert.equal(close.tone, "muted", "a close is old by nature, not stale");
+});
+
+test("markPriceFields: a /marks row reads like a position's price", () => {
+  const row = {
+    instrument_id: 7, bid: 112.37, ask: 112.39, mid: 112.38, prev_close: 110.76, pct_change: 1.47,
+    price: 112.38, step: "mid" as const, at_close: false, source: "IBKR_TWS", delayed: false,
+    as_of: "2026-11-26T15:00:10Z", close_date: null, no_price_reason: null,
+  };
+  const f = markPriceFields(row);
+  assert.deepEqual(f, {
+    mark: 112.38, mark_ts: "2026-11-26T15:00:10Z", mark_step: "mid", mark_source: "IBKR_TWS",
+    mark_delayed: false, mark_close_date: null, mark_at_close: false, no_price_reason: null,
+  });
+  assert.equal(priceLabel(f, now).sub, "IBKR · 2 s");
+  assert.equal(markPriceFields(null).mark, null, "no row yet: no price");
 });

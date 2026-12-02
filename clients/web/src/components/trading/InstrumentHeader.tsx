@@ -8,7 +8,10 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useDebounced } from "@/lib/useDebounced";
+import { Link } from "react-router-dom";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "../../api/client";
+import { markPriceFields, priceDetails, priceLabel } from "../../venueSources";
 import { headerQuote, type StreamState } from "../../marketStream";
 import type { MarkRow } from "./types";
 import type { SearchInstrument } from "./types";
@@ -22,6 +25,40 @@ function Stat({ label, children }: { label: string; children: React.ReactNode })
     <div className="flex flex-col gap-0.5">
       <span className="text-xs text-muted-foreground">{label}</span>
       <span className="num text-sm">{children}</span>
+    </div>
+  );
+}
+
+/** Where the header's price comes from: "IBKR · 2 s", "BINANCE · last · delayed · 5 s",
+ *  "close 2026-12-01", or "No price" and why. Same wording as the Positions price; the
+ *  age ticks every second and turns amber once the price is over a minute old. */
+function PriceSource({ mark }: { mark: MarkRow | null }) {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const p = markPriceFields(mark);
+  const l = priceLabel(p, now);
+  return (
+    <div className="ml-auto flex flex-col items-end gap-0.5">
+      <span className="text-xs text-muted-foreground">Price source</span>
+      {p.mark === null ? (
+        <span className="text-sm text-sell">
+          No price{mark?.no_price_reason ? `: ${mark.no_price_reason}` : ""} ·{" "}
+          <Link to="/admin/data-feeds" className="underline-offset-2 hover:underline">Data feeds</Link>
+        </span>
+      ) : (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button type="button" aria-label={`Price source: ${l.sub}`}
+              className={cn("num cursor-help rounded-sm text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50", l.tone === "warn" ? "text-warn" : "")}>
+              {l.sub}
+            </button>
+          </TooltipTrigger>
+          <TooltipContent>{priceDetails(p).map((line) => <div key={line}>{line}</div>)}</TooltipContent>
+        </Tooltip>
+      )}
     </div>
   );
 }
@@ -149,7 +186,8 @@ export function InstrumentHeader({
     queryFn: () => api.get<MarkRow[]>(`/marks?instrument_ids=${id}`),
     enabled: id !== null,
   });
-  const q = headerQuote(marks.data?.find((m) => m.instrument_id === id) ?? null, stream);
+  const mark = marks.data?.find((m) => m.instrument_id === id) ?? null;
+  const q = headerQuote(mark, stream);
 
   return (
     <header className="flex flex-wrap items-center gap-x-7 gap-y-3 rounded-md border bg-card px-4 py-3">
@@ -165,6 +203,7 @@ export function InstrumentHeader({
             )}
           </div>
           <Stat label="Bid / Ask">{q.bid === null ? "—" : fmt(q.bid)} / {q.ask === null ? "—" : fmt(q.ask)}</Stat>
+          {!marks.isLoading && <PriceSource mark={mark} />}
         </>
       )}
     </header>

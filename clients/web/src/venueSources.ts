@@ -252,8 +252,29 @@ export function priceLabel(p: PriceFields, now: Date): { text: string; sub: stri
   }
   if (p.mark_step === "last") parts.push("last");
   if (p.mark_delayed) parts.push("delayed");
-  if (p.mark_ts) parts.push(age(now.getTime() - new Date(p.mark_ts).getTime()));
-  return { text: String(p.mark), sub: parts.join(" · "), tone: p.mark_delayed ? "warn" : "muted" };
+  const ageMs = p.mark_ts ? now.getTime() - new Date(p.mark_ts).getTime() : 0;
+  if (p.mark_ts) parts.push(age(ageMs));
+  // A live price that hasn't moved for over a minute is worth a second look.
+  const stale = ageMs > STALE_MS;
+  return { text: String(p.mark), sub: parts.join(" · "), tone: p.mark_delayed || stale ? "warn" : "muted" };
+}
+
+/** A live (mid or last) price older than this shows its age in amber. */
+const STALE_MS = 60_000;
+
+/** A `/marks` row, as the price fields the Positions price uses, so the trade header
+ *  and Positions describe a price the same way. No row yet → no price. */
+export function markPriceFields(m: {
+  price: number | null; step: "mid" | "last" | "close" | null; at_close: boolean; source: string | null;
+  delayed: boolean; as_of: string | null; close_date: string | null; no_price_reason: string | null;
+} | null): PriceFields {
+  if (!m) {
+    return { mark: null, mark_ts: null, mark_step: null, mark_source: null, mark_delayed: false, mark_close_date: null, mark_at_close: false, no_price_reason: null };
+  }
+  return {
+    mark: m.price, mark_ts: m.as_of, mark_step: m.step, mark_source: m.source, mark_delayed: m.delayed,
+    mark_close_date: m.close_date, mark_at_close: m.at_close, no_price_reason: m.no_price_reason,
+  };
 }
 
 /** The price's hover: where it came from and how it was made, one line each. */
