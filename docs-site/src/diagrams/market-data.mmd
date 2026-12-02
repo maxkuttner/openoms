@@ -1,0 +1,46 @@
+flowchart LR
+  subgraph SRC["Sources"]
+    direction TB
+    VF["Exchange feeds<br/>Binance · Bybit · OKX · Coinbase"]:::feed
+    BR["Broker relay<br/>IBKR"]:::feed
+    VD["Vendors<br/>Databento"]:::feed
+  end
+  subgraph GW["Market data gateway"]
+    direction TB
+    OWN["Owners and priorities<br/>held · orders · viewed · watchlist"]:::feed
+    SES["Feed sessions<br/>subscribe · unsubscribe · line limits"]:::feed
+  end
+  subgraph CORE["Inside the OMS"]
+    direction TB
+    MR["Mark router<br/>marks · mark ladder"]:::core
+    HUB["Live hub<br/>book · trades"]:::core
+    LB["Live bar builder"]:::core
+    HIST["History service<br/>bar store 1m · 1h · 1D"]:::core
+    CL["Official closes"]:::core
+  end
+  subgraph UI["Cockpit"]
+    direction TB
+    POS["Positions · Portfolios<br/>/marks · live updates"]:::exec
+    TRD["Trade: chart · book · tape<br/>/market/bars · /market/stream"]:::exec
+  end
+  POL{{"Data feeds order + data plans<br/>which source may serve each venue"}}:::core
+
+  VF --> SES
+  BR --> SES
+  VD --> SES
+  OWN --> SES
+  SES --> MR
+  SES --> HUB
+  HUB --> LB
+  VF -. "history" .-> HIST
+  BR -. "history" .-> HIST
+  VD -. "history, closes" .-> HIST
+  LB --> HIST
+  MR --> POS
+  CL --> POS
+  HUB --> TRD
+  LB --> TRD
+  HIST --> TRD
+  POL -.-> MR
+  POL -.-> HIST
+  POL -.-> HUB

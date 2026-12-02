@@ -1,7 +1,41 @@
 ---
 title: Market data, marks and closes
-description: How the OMS picks a price for each listing, what the mark ladder shows, and how Day P&L uses official closes.
+description: How market data flows through the OMS, how it picks a price for each listing, what the mark ladder shows, and how Day P&L uses official closes.
 ---
+
+import Mermaid from "../../../components/Mermaid.astro";
+import flow from "../../../diagrams/market-data.mmd?raw";
+
+## How market data flows
+
+Market data passes through four layers, from the provider to your screen.
+
+<Mermaid name="market-data" code={flow} caption="Sources feed the gateway; the OMS turns their data into marks, live book and trades, and stored bars; the cockpit reads them. The Data feeds order and data plans decide which source may serve each venue." />
+
+1. **Sources.** Exchange feeds (Binance, Bybit, OKX, Coinbase) relay their own
+   market. A broker relays the exchanges you trade there (IBKR). A vendor sells data per
+   venue (Databento). Each source says what it offers: live quotes, trades, book depth
+   (how many levels) and bar history.
+2. **Market data gateway.** It decides what to subscribe and with which source. Listings
+   are wanted by **owners**: what you hold, what has open orders, what is open in Trade,
+   and your watchlist. When a source limits lines (IBKR allows about 90), the owners take
+   them in that priority order, so a viewed listing never takes the line of one you hold.
+   A listing nobody needs any more is unsubscribed.
+3. **Inside the OMS.** The live data goes three ways:
+   - the **mark router** turns quotes into marks for valuing positions (see the
+     [mark ladder](#the-mark-ladder));
+   - the **live hub** passes the order book and the trade tape to Trade;
+   - the **live bar builder** builds the current candle from trades.
+
+   Bar history is fetched from the sources on demand, stored, and reused (see
+   [Bars, the book and trades](#bars-the-book-and-trades)). Official closes are fetched
+   once per session (see [Official closes](#official-closes)).
+4. **Cockpit.** Positions and Portfolios read marks and closes. Trade reads stored bars
+   and a live stream per listing for the chart, the book and the tape.
+
+Over all of it sit the [Data feeds board](#the-data-feeds-board) and
+[data plans](#data-plans). Together they decide which source may serve each venue, and in
+which order. The same rules apply to marks, history, the book and the tape.
 
 ## One venue, one price
 
