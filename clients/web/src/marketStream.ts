@@ -8,11 +8,16 @@ export type ProductStatus = { code: string; label: string; rank: number; bars: s
 /** The venue's session in its own time zone (IANA, `HH:MM`); close before open crosses midnight. */
 export type Session = { tz: string; open: string; close: string };
 export type TradeItem = { p: number; s: number; side: string | null; t: number };
+/** One watched contract's latest prices (an options chain row); a side without a price is null. */
+export type QuoteItem = { id: number; bid: number | null; ask: number | null; last: number | null; delayed: boolean };
+export type ChainQuote = Omit<QuoteItem, "id">;
 export type MarketFrame =
   | { type: "status"; products: ProductStatus[]; note: string | null; session?: Session | null }
   | { type: "book"; bids: [number, number][]; asks: [number, number][]; top_only: boolean; delayed: boolean; ts: number }
   | { type: "trades"; items: TradeItem[] }
   | { type: "bar"; t: number; o: number; h: number; l: number; c: number; v: number | null; origin: string; product: string }
+  /** Only the watched ids whose prices changed, at most once a second. */
+  | { type: "quotes"; items: QuoteItem[] }
   | { type: "heartbeat" }
   /** Client-made: the socket (re)opened, so what was held may be stale. */
   | { type: "reconnect" };
@@ -24,12 +29,22 @@ export type StreamState = {
   /** At most 50, newest first. */
   trades: TradeItem[];
   bar: Candle | null;
+  /** Latest prices of the watched contracts, by instrument id. */
+  quotes: Record<number, ChainQuote>;
   /** Socket opens so far (the first included): a later one means frames were missed. */
   opens: number;
 };
 
 export const MAX_TRADES = 50;
-export const emptyStream = (): StreamState => ({ status: null, book: null, trades: [], bar: null, opens: 0 });
+export const emptyStream = (): StreamState => ({ status: null, book: null, trades: [], bar: null, quotes: {}, opens: 0 });
+
+/** Most contracts one socket may watch; the server ignores the rest. */
+export const MAX_WATCH = 50;
+
+/** The client message choosing which contracts get `quotes` frames; replaces the previous set. */
+export function watchMessage(ids: number[]): string {
+  return JSON.stringify({ type: "watch", instrument_ids: ids.slice(0, MAX_WATCH) });
+}
 
 export function parseFrame(raw: string): MarketFrame | null {
   try {
@@ -57,9 +72,16 @@ export function reduceFrame(s: StreamState, f: MarketFrame): StreamState {
     case "trades":
       // a frame is oldest first; stable sort keeps later arrivals first among equal times
       return { ...s, trades: [...[...f.items].reverse(), ...s.trades].sort((a, b) => b.t - a.t).slice(0, MAX_TRADES) };
+    case "quotes": {
+      // only changed ids arrive, so merge over what is held
+      const quotes = { ...s.quotes };
+      for (const { id, ...q } of f.items) quotes[id] = q;
+      return { ...s, quotes };
+    }
     case "reconnect":
-      // the server sends a fresh book on open and may replay trades: drop both
-      return { ...s, trades: [], book: null, opens: s.opens + 1 };
+      // the server sends a fresh book on open and may replay trades: drop both;
+      // quotes come again once the watch is re-sent
+      return { ...s, trades: [], book: null, quotes: {}, opens: s.opens + 1 };
     case "bar":
       return { ...s, bar: { time: f.t, open: f.o, high: f.h, low: f.l, close: f.c, volume: f.v ?? 0, origin: f.origin, product: f.product } };
     default:
@@ -72,10 +94,18 @@ export function marketStreamUrl(loc: { protocol: string; host: string }, apiBase
   return `${scheme}//${loc.host}${apiBase}/market/stream?instrument_id=${instrumentId}`;
 }
 
+export type MarketSocket = {
+  /** Choose the contracts to get quotes for (re-sent after a reconnect); `[]` stops them. */
+  watch: (ids: number[]) => void;
+  close: () => void;
+};
+
 /** Opens the stream for one listing and reconnects with backoff; a socket silent past the
- *  watchdog (the server heartbeats every 15 s) is closed and reopened. Returns the closer. */
-export function openMarketStream(instrumentId: number, onFrame: (f: MarketFrame) => void, apiBase = ""): () => void {
+ *  watchdog (the server heartbeats every 15 s) is closed and reopened. */
+export function openMarketStream(instrumentId: number, onFrame: (f: MarketFrame) => void, apiBase = ""): MarketSocket {
   let socket: WebSocket | null = null;
+  // the last watch asked for: a new socket knows nothing of it, so it is sent on every open
+  let watched: number[] | null = null;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
   let attempt = 0;
@@ -87,7 +117,12 @@ export function openMarketStream(instrumentId: number, onFrame: (f: MarketFrame)
   const connect = () => {
     const s = new WebSocket(marketStreamUrl(window.location, apiBase, instrumentId));
     socket = s;
-    s.onopen = () => { attempt = 0; arm(s); onFrame({ type: "reconnect" }); };
+    s.onopen = () => {
+      attempt = 0;
+      arm(s);
+      onFrame({ type: "reconnect" });
+      if (watched) s.send(watchMessage(watched));
+    };
     s.onmessage = (e) => {
       arm(s);
       const f = typeof e.data === "string" ? parseFrame(e.data) : null;
@@ -99,11 +134,17 @@ export function openMarketStream(instrumentId: number, onFrame: (f: MarketFrame)
     };
   };
   connect();
-  return () => {
-    stopped = true;
-    clearTimeout(retry);
-    clearTimeout(watchdog);
-    socket?.close();
+  return {
+    watch: (ids) => {
+      watched = ids;
+      if (socket?.readyState === WebSocket.OPEN) socket.send(watchMessage(ids));
+    },
+    close: () => {
+      stopped = true;
+      clearTimeout(retry);
+      clearTimeout(watchdog);
+      socket?.close();
+    },
   };
 }
 

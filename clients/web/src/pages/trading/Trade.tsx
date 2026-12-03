@@ -3,13 +3,16 @@ import { useDefaultLayout } from "react-resizable-panels";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { useQueryClient } from "@tanstack/react-query";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Button } from "@/components/ui/button";
 import type { Me } from "../../access";
 import { TradeBlotter } from "../../components/trading/TradeBlotter";
 import { OrderTicket } from "../../components/trading/OrderTicket";
 import { StrategyTicket } from "../../components/trading/StrategyTicket";
 import { InstrumentSearchModal } from "../../components/trading/InstrumentSearchModal";
 import { AlertBanner } from "../../components/trading/AlertBanner";
-import { InstrumentHeader } from "../../components/trading/InstrumentHeader";
+import { InstrumentHeader, useInstrumentQuote } from "../../components/trading/InstrumentHeader";
+import { OptionsTab, useDerivatives, type ContractPick } from "../../components/market/OptionsTab";
+import { tabsFor, type MarketTab } from "../../derivatives";
 import { OrderBook } from "../../components/market/OrderBook";
 import { PriceChart } from "../../components/market/PriceChart";
 import { Notice } from "../../components/common";
@@ -60,6 +63,31 @@ export function TradePage({ me }: { me: Me }) {
   const instrumentId = selectedInstrument ? Number(selectedInstrument.id) : null;
   const stream = useMarketStream(instrumentId);
   const bookView = useBookView(instrumentId, stream.book);
+  const quote = useInstrumentQuote(instrumentId, stream);
+
+  // A contract clicked in the Options tab: it goes on the ticket while the header,
+  // chart and book stay on the underlying; "← back to <underlying>" clears it.
+  const [ticketPick, setTicketPick] = useState<ContractPick | null>(null);
+
+  // The tabs next to the chart follow what the picked instrument has: Options when an
+  // options market lists for it, Futures for a futures root or contract (Task 9).
+  const derivatives = useDerivatives(instrumentId);
+  const entries = derivatives.data ?? [];
+  // FuturesTab (Task 9) hooks in here: until then its tab stays hidden.
+  const tabs: MarketTab[] = tabsFor(entries).filter((t) => t !== "futures");
+  const [chosenTab, setChosenTab] = useState<MarketTab>("chart");
+  const marketTab = tabs.includes(chosenTab) ? chosenTab : "chart";
+
+  function pickUnderlying(i: { id: string; symbol: string; venue: string; name: string }) {
+    setPendingLegs(null);
+    setTicketPick(null);
+    setSelectedInstrument(i);
+  }
+
+  function backToUnderlying() {
+    setPendingLegs(null);
+    setTicketPick(null);
+  }
 
   function onOrdersSubmitted(latestOrderId: string) {
     setFollowOrderId(latestOrderId);
@@ -72,25 +100,42 @@ export function TradePage({ me }: { me: Me }) {
       <InstrumentSearchModal
         opened={searchOpen}
         onClose={() => setSearchOpen(false)}
-        onPickSingle={(instrument) => {
-          setPendingLegs(null);
-          setSelectedInstrument(instrument);
-        }}
+        onPickSingle={pickUnderlying}
         onPickLegs={(legs) => setPendingLegs(legs)}
       />
       <div className="flex flex-col gap-3">
         <AlertBanner me={me} />
         <InstrumentHeader
-          stream={stream}
+          quote={quote}
           instrument={selectedInstrument}
-          onPick={(i) => { setPendingLegs(null); setSelectedInstrument(i); }}
+          onPick={pickUnderlying}
           onOpenSearch={() => setSearchOpen(true)}
         />
         <TradeLayout
           chart={
             <>
             {selectedInstrument ? (
-              <PriceChart instrumentId={Number(selectedInstrument.id)} stream={stream} portfolioIds={me.portfolios.filter((p) => p.can_view).map((p) => p.portfolio_id)} />
+              <Tabs value={marketTab} onValueChange={(v) => setChosenTab(v as MarketTab)} className="flex h-full flex-col gap-2">
+                {tabs.length > 1 && (
+                  <TabsList>
+                    <TabsTrigger value="chart">Chart</TabsTrigger>
+                    {tabs.includes("options") && <TabsTrigger value="options">Options</TabsTrigger>}
+                  </TabsList>
+                )}
+                <TabsContent value="chart" className="min-h-0 flex-1">
+                  <PriceChart instrumentId={Number(selectedInstrument.id)} stream={stream} portfolioIds={me.portfolios.filter((p) => p.can_view).map((p) => p.portfolio_id)} />
+                </TabsContent>
+                <TabsContent value="options" className="min-h-0 flex-1">
+                  <OptionsTab
+                    underlying={{ id: Number(selectedInstrument.id), symbol: selectedInstrument.symbol }}
+                    entries={entries}
+                    underlyingPrice={quote.quote.last}
+                    stream={stream}
+                    onPickContract={(pick) => { setPendingLegs(null); setTicketPick(pick); }}
+                    onPickLegs={(legs) => { setTicketPick(null); setPendingLegs(legs); }}
+                  />
+                </TabsContent>
+              </Tabs>
             ) : (
               <Notice tone="info">Pick an instrument to see its chart and order book.</Notice>
             )}
@@ -107,7 +152,12 @@ export function TradePage({ me }: { me: Me }) {
             </div>
           ) : null}
           ticket={
-        <div>
+        <div className="flex flex-col gap-2">
+          {selectedInstrument && (ticketPick || pendingLegs) && (
+            <Button variant="ghost" size="sm" className="self-start" onClick={backToUnderlying}>
+              ← back to {selectedInstrument.symbol}
+            </Button>
+          )}
           {pendingLegs ? (
             // Keyed by the combo's own legs so a new "Use this combo" pick
             // mounts a fresh ticket (fresh order ids, fresh per-leg status)
@@ -127,7 +177,7 @@ export function TradePage({ me }: { me: Me }) {
           ) : (
             <OrderTicket
               portfolios={me.portfolios}
-              selectedWatchlistInstrument={selectedInstrument}
+              selectedWatchlistInstrument={ticketPick ?? selectedInstrument}
               onSubmitted={onOrdersSubmitted}
             />
           )}

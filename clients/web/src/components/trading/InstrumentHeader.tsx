@@ -12,7 +12,7 @@ import { Link } from "react-router-dom";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "../../api/client";
 import { markPriceFields, priceDetails, priceLabel } from "../../venueSources";
-import { headerQuote, type StreamState } from "../../marketStream";
+import { headerQuote, type HeaderQuote, type StreamState } from "../../marketStream";
 import type { MarkRow } from "./types";
 import type { SearchInstrument } from "./types";
 
@@ -171,24 +171,30 @@ function InstrumentPicker({
   );
 }
 
+export type InstrumentQuote = { mark: MarkRow | null; loading: boolean; quote: HeaderQuote };
+
+/** The picked instrument's quote as the header shows it (stream over /marks). Trade reads it too,
+ *  so the Options tab finds the money at the same price the header shows. */
+export function useInstrumentQuote(instrumentId: number | null, stream: StreamState): InstrumentQuote {
+  const marks = useQuery<MarkRow[]>({
+    queryKey: ["/marks", instrumentId === null ? [] : [String(instrumentId)]],
+    queryFn: () => api.get<MarkRow[]>(`/marks?instrument_ids=${instrumentId}`),
+    enabled: instrumentId !== null,
+  });
+  const mark = marks.data?.find((m) => m.instrument_id === instrumentId) ?? null;
+  return { mark, loading: marks.isLoading, quote: headerQuote(mark, stream) };
+}
+
 /** The trade screen's header strip: the instrument search and the instrument's quote. */
 export function InstrumentHeader({
-  stream, instrument, onPick, onOpenSearch,
+  quote, instrument, onPick, onOpenSearch,
 }: {
-  stream: StreamState;
+  quote: InstrumentQuote;
   instrument: PickedInstrument | null;
   onPick: (i: PickedInstrument) => void;
   onOpenSearch: () => void;
 }) {
-  const id = instrument ? Number(instrument.id) : null;
-  const marks = useQuery<MarkRow[]>({
-    queryKey: ["/marks", id === null ? [] : [String(id)]],
-    queryFn: () => api.get<MarkRow[]>(`/marks?instrument_ids=${id}`),
-    enabled: id !== null,
-  });
-  const mark = marks.data?.find((m) => m.instrument_id === id) ?? null;
-  const q = headerQuote(mark, stream);
-
+  const q = quote.quote;
   return (
     <header className="flex flex-wrap items-center gap-x-7 gap-y-3 rounded-md border bg-card px-4 py-3">
       <InstrumentPicker instrument={instrument} onPick={onPick} onOpenSearch={onOpenSearch} />
@@ -203,7 +209,7 @@ export function InstrumentHeader({
             )}
           </div>
           <Stat label="Bid / Ask">{q.bid === null ? "—" : fmt(q.bid)} / {q.ask === null ? "—" : fmt(q.ask)}</Stat>
-          {!marks.isLoading && <PriceSource mark={mark} />}
+          {!quote.loading && <PriceSource mark={quote.mark} />}
         </>
       )}
     </header>

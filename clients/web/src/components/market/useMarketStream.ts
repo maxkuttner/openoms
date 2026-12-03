@@ -1,7 +1,7 @@
-import { useEffect, useReducer } from "react";
+import { useCallback, useEffect, useReducer, useState } from "react";
 import { API_BASE, api } from "../../api/client";
 import type { Candle } from "../../marketData";
-import { emptyStream, openMarketStream, reduceFrame, type MarketFrame, type StreamState } from "../../marketStream";
+import { emptyStream, openMarketStream, reduceFrame, type MarketFrame, type MarketSocket, type StreamState } from "../../marketStream";
 
 type Tagged = { id: number | null; state: StreamState };
 type Action = { id: number; frame: MarketFrame } | { id: number | null; reset: true };
@@ -9,16 +9,26 @@ type Action = { id: number; frame: MarketFrame } | { id: number | null; reset: t
 const reduce = (t: Tagged, a: Action): Tagged =>
   "reset" in a ? { id: a.id, state: emptyStream() } : a.id !== t.id ? t : { id: t.id, state: reduceFrame(t.state, a.frame) };
 
-/** Live status, book, trades (<= 50, newest first) and live 1m bar for one listing. */
-export function useMarketStream(instrumentId: number | null): StreamState {
+/** The stream's state plus `watch`, which picks the contracts (an options chain's visible rows) to get quotes for. */
+export type LiveStream = StreamState & { watch: (ids: number[]) => void };
+
+/** Live status, book, trades (<= 50, newest first), live 1m bar and watched quotes for one listing. */
+export function useMarketStream(instrumentId: number | null): LiveStream {
   const [tagged, dispatch] = useReducer(reduce, { id: null, state: emptyStream() });
+  const [socket, setSocket] = useState<MarketSocket | null>(null);
   useEffect(() => {
     dispatch({ id: instrumentId, reset: true });
+    setSocket(null);
     if (instrumentId === null) return;
-    return openMarketStream(instrumentId, (frame) => dispatch({ id: instrumentId, frame }), API_BASE);
+    const s = openMarketStream(instrumentId, (frame) => dispatch({ id: instrumentId, frame }), API_BASE);
+    setSocket(s);
+    return () => s.close();
   }, [instrumentId]);
+  // a new function per socket, so a watcher's effect re-sends its ids to a new listing's socket
+  const watch = useCallback((ids: number[]) => socket?.watch(ids), [socket]);
   // never show the previous listing's data for a render
-  return tagged.id === instrumentId ? tagged.state : emptyStream();
+  const state = tagged.id === instrumentId ? tagged.state : emptyStream();
+  return { ...state, watch };
 }
 
 type BarRow = { t: number; o: number; h: number; l: number; c: number; v?: number | null; origin?: string; product?: string };

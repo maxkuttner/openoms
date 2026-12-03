@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { emptyStream, headerQuote, marketStreamUrl, parseFrame, reduceFrame } from "./marketStream.ts";
+import { emptyStream, headerQuote, marketStreamUrl, parseFrame, reduceFrame, watchMessage, MAX_WATCH } from "./marketStream.ts";
 
 const trade = (i: number) => ({ p: 100 + i, s: 1, side: "buy", t: 1000 + i });
 
@@ -73,4 +73,21 @@ test("status_session_surfaces", () => {
   const session = { tz: "America/Chicago", open: "17:00", close: "16:00" };
   assert.deepEqual(reduceFrame(emptyStream(), { type: "status", products: [], note: null, session }).status?.session, session);
   assert.equal(reduceFrame(emptyStream(), { type: "status", products: [], note: null, session: null }).status?.session, null);
+});
+
+test("quotes frames merge per id; a reconnect drops them", () => {
+  const item = (id: number, bid: number | null) => ({ id, bid, ask: 2, last: null, delayed: false });
+  let s = reduceFrame(emptyStream(), parseFrame(JSON.stringify({ type: "quotes", items: [item(1, 1), item(2, 1)] }))!);
+  s = reduceFrame(s, { type: "quotes", items: [item(2, 1.5)] });
+  assert.deepEqual(s.quotes[1], { bid: 1, ask: 2, last: null, delayed: false });
+  assert.equal(s.quotes[2].bid, 1.5, "only changed ids arrive; the rest are kept");
+  assert.deepEqual(reduceFrame(s, { type: "reconnect" }).quotes, {});
+});
+
+test("watch message carries at most the server's limit of ids", () => {
+  assert.equal(watchMessage([3, 4]), '{"type":"watch","instrument_ids":[3,4]}');
+  assert.equal(watchMessage([]), '{"type":"watch","instrument_ids":[]}');
+  const many = Array.from({ length: 60 }, (_, i) => i);
+  assert.equal(JSON.parse(watchMessage(many)).instrument_ids.length, MAX_WATCH);
+  assert.equal(MAX_WATCH, 50);
 });

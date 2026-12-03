@@ -75,7 +75,8 @@ export function OrderTicket({
   // InstrumentSelect dropdown, clearing/reset, etc.) — this just adopts an
   // externally-picked value on change, it does not make the fields fully
   // controlled.
-  selectedWatchlistInstrument?: { id: string; symbol: string; venue: string; name: string; side?: Side } | null;
+  // `price` is set by a bid/ask click in the Options tab: the order starts as a limit at that price.
+  selectedWatchlistInstrument?: { id: string; symbol: string; venue: string; name: string; side?: Side; price?: number } | null;
 }) {
   // 403 from the server should be unreachable because of this filter — see the
   // 403 branch below, which treats it as a bug report rather than a routine
@@ -122,6 +123,12 @@ export function OrderTicket({
       // silently flip that intent. A Watchlist click never carries a side,
       // so it keeps the ticket's existing default.
       if (selectedWatchlistInstrument.side) setSide(selectedWatchlistInstrument.side);
+      // A clicked bid/ask starts a limit at that price. Any other pick starts at market with
+      // no limit: a price typed or clicked for the previous instrument (an option's premium,
+      // say, after "← back to" its underlying) must never carry over to this one.
+      const price = selectedWatchlistInstrument.price;
+      setOrderType(price !== undefined ? "limit" : "market");
+      setLimitPrice(price ?? "");
     }
   }, [selectedWatchlistInstrument]);
 
