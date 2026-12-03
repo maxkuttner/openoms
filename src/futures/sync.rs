@@ -173,16 +173,13 @@ mod tests {
             isin: None,
             sec_type: SecType::Fut,
             local_symbol: local.into(),
-            multiplier: if root == "ES" { 50.0 } else { 5.0 },
+            multiplier: 50.0,
             last_trade: Some(day),
             last_trade_at: Some(day.and_hms_opt(14, 30, 0).unwrap().and_utc()),
             strike: None,
             right: None,
         }
     }
-
-    /// The tests save the same rows; concurrent upserts would deadlock.
-    static DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     async fn isolated_pool() -> PgPool {
         let url = std::env::var("OMS_TEST_DATABASE_URL").expect("set OMS_TEST_DATABASE_URL to a disposable database");
@@ -199,85 +196,156 @@ mod tests {
             .expect("connect isolated test database")
     }
 
-    async fn counts(pool: &PgPool) -> (i64, i64, i64) {
-        let n = |sql: &'static str| async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await.unwrap() };
-        (
-            n("SELECT count(*) FROM instrument WHERE instrument_class = 'FUTURE'").await,
-            n("SELECT count(*) FROM broker_instrument WHERE broker_code = 'IBKR_TWS' AND native_id IN ('990005001','990005002','990005003')").await,
-            n("SELECT count(*) FROM instrument_derivative").await,
-        )
+    /// Two active roots of the test's own on XCME (`<A>` and `<B>`), and a
+    /// conId base no other test uses. Tests run concurrently against one
+    /// database, so nothing here touches a seeded root or a fixed symbol.
+    struct Roots {
+        a: String,
+        b: String,
+        con: i64,
+    }
+
+    impl Roots {
+        async fn create(pool: &PgPool) -> Roots {
+            let tag = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
+            let roots = Roots {
+                a: format!("Y{}", &tag[..5]),
+                b: format!("Y{}", &tag[5..10]),
+                con: 990_000_000_000 + (uuid::Uuid::new_v4().as_u128() % 1_000_000_000) as i64 * 10,
+            };
+            for code in [&roots.a, &roots.b] {
+                sqlx::query(
+                    "INSERT INTO future_root (code, venue, name, asset_class, currency, broker_symbol, broker_exchange, \
+                                              contract_months, roll_offset_days, roll_warn_days) \
+                     VALUES ($1, 'XCME', 'Test root', 'INDEX', 'USD', $1, 'CME', 'HMUZ', 8, 3)",
+                )
+                .bind(code)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            roots
+        }
+
+        /// (futures, IBKR mappings, derivative rows) of the test's roots only.
+        async fn counts(&self, pool: &PgPool) -> (i64, i64, i64) {
+            let n = |sql: &'static str| async move {
+                sqlx::query_scalar::<_, i64>(sql).bind(&self.a).bind(&self.b).fetch_one(pool).await.unwrap()
+            };
+            (
+                n("SELECT count(*) FROM instrument i JOIN instrument_derivative d ON d.instrument_id = i.id \
+                   WHERE i.instrument_class = 'FUTURE' AND d.underlying_symbol IN ($1, $2)").await,
+                n("SELECT count(*) FROM broker_instrument b JOIN instrument_derivative d ON d.instrument_id = b.instrument_id \
+                   WHERE b.broker_code = 'IBKR_TWS' AND d.underlying_symbol IN ($1, $2)").await,
+                n("SELECT count(*) FROM instrument_derivative WHERE underlying_symbol IN ($1, $2)").await,
+            )
+        }
+
+        async fn native_id(&self, pool: &PgPool, symbol: &str) -> String {
+            sqlx::query_scalar(
+                "SELECT b.native_id FROM broker_instrument b JOIN instrument i ON i.id = b.instrument_id \
+                 WHERE b.broker_code = 'IBKR_TWS' AND i.symbol = $1 AND i.venue = 'XCME'",
+            )
+            .bind(symbol)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        }
+
+        /// Skipped entries about the test's roots (other tests' roots may be skipped too).
+        fn skipped<'a>(&self, report: &'a SyncReport) -> Vec<&'a String> {
+            report.skipped.iter().filter(|s| s.starts_with(&self.a) || s.starts_with(&self.b)).collect()
+        }
+
+        async fn drop(self, pool: &PgPool) {
+            sqlx::query("DELETE FROM instrument WHERE id IN (SELECT instrument_id FROM instrument_derivative WHERE underlying_symbol IN ($1, $2))")
+                .bind(&self.a).bind(&self.b).execute(pool).await.unwrap();
+            sqlx::query("DELETE FROM future_root WHERE code IN ($1, $2)").bind(&self.a).bind(&self.b).execute(pool).await.unwrap();
+        }
     }
 
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn sync_upserts_every_listed_contract_of_each_root() {
-        let _g = DB.lock().await;
         let pool = isolated_pool().await;
-        let esz6 = fut(990_005_001, "ES", "ESZ6", 2036, 12, 18);
-        let at = esz6.last_trade_at;
+        let r = Roots::create(&pool).await;
+        let (az6, ah7, bz6) = (format!("{}Z6", r.a), format!("{}H7", r.a), format!("{}Z6", r.b));
+        let first = fut(r.con + 1, &r.a, &az6, 2036, 12, 18);
+        let at = first.last_trade_at;
         let fake = Listed(vec![
-            esz6,
-            fut(990_005_002, "ES", "ESH7", 2037, 3, 19),
-            fut(990_005_003, "MES", "MESZ6", 2036, 12, 18),
+            first,
+            fut(r.con + 2, &r.a, &ah7, 2037, 3, 19),
+            fut(r.con + 3, &r.b, &bz6, 2036, 12, 18),
             // already expired: dropped, not saved
-            fut(990_005_004, "ES", "ESH0", 2020, 3, 20),
+            fut(r.con + 4, &r.a, &format!("{}H0", r.a), 2020, 3, 20),
         ]);
         let report = sync_roots(&state(&pool, fake)).await.unwrap();
-        assert_eq!((report.roots, report.contracts), (3, 3), "{report:?}");
-        assert!(report.skipped.is_empty());
+        // Every active root is asked; only the test's two answer (3 live contracts).
+        assert!(report.roots >= 2, "{report:?}");
+        assert_eq!(report.contracts, 3, "{report:?}");
+        assert!(r.skipped(&report).is_empty(), "{report:?}");
 
         let (class, size, under, expires): (String, Option<f64>, String, Option<DateTime<Utc>>) = sqlx::query_as(
             "SELECT i.instrument_class, i.contract_size::float8, d.underlying_symbol, d.expires_at \
              FROM instrument i JOIN instrument_derivative d ON d.instrument_id = i.id \
-             WHERE i.symbol = 'ESZ6' AND i.venue = 'XCME'",
+             WHERE i.symbol = $1 AND i.venue = 'XCME'",
         )
+        .bind(&az6)
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!((class.as_str(), size, under.as_str(), expires), ("FUTURE", Some(50.0), "ES", at));
-        let native: String = sqlx::query_scalar(
-            "SELECT b.native_id FROM broker_instrument b JOIN instrument i ON i.id = b.instrument_id \
-             WHERE b.broker_code = 'IBKR_TWS' AND i.symbol = 'ESZ6'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(native, "990005001");
-        let expired: i64 = sqlx::query_scalar("SELECT count(*) FROM instrument WHERE symbol = 'ESH0'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(expired, 0);
+        assert_eq!((class.as_str(), size, under.as_str(), expires), ("FUTURE", Some(50.0), r.a.as_str(), at));
+        assert_eq!(r.native_id(&pool, &az6).await, (r.con + 1).to_string());
+        assert_eq!(r.counts(&pool).await, (3, 3, 3), "the expired contract is not saved");
+        r.drop(&pool).await;
     }
 
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn sync_is_idempotent() {
-        let _g = DB.lock().await;
         let pool = isolated_pool().await;
+        let r = Roots::create(&pool).await;
         let fake = Listed(vec![
-            fut(990_005_001, "ES", "ESZ6", 2036, 12, 18),
-            fut(990_005_002, "ES", "ESH7", 2037, 3, 19),
-            fut(990_005_003, "MES", "MESZ6", 2036, 12, 18),
+            fut(r.con + 1, &r.a, &format!("{}Z6", r.a), 2036, 12, 18),
+            fut(r.con + 2, &r.a, &format!("{}H7", r.a), 2037, 3, 19),
+            fut(r.con + 3, &r.b, &format!("{}Z6", r.b), 2036, 12, 18),
         ]);
         let state = state(&pool, fake);
         sync_roots(&state).await.unwrap();
-        let before = counts(&pool).await;
+        assert_eq!(r.counts(&pool).await, (3, 3, 3));
         let again = sync_roots(&state).await.unwrap();
         assert_eq!(again.contracts, 3);
-        assert_eq!(counts(&pool).await, before);
+        assert_eq!(r.counts(&pool).await, (3, 3, 3));
+        r.drop(&pool).await;
+    }
+
+    /// IBKR may re-issue a contract under a new conId; the next sync takes it,
+    /// so the feed and routing do not keep using a dead id.
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn sync_takes_a_new_con_id_for_a_mapped_contract() {
+        let pool = isolated_pool().await;
+        let r = Roots::create(&pool).await;
+        let symbol = format!("{}Z6", r.a);
+        sync_roots(&state(&pool, Listed(vec![fut(r.con + 1, &r.a, &symbol, 2036, 12, 18)]))).await.unwrap();
+        assert_eq!(r.native_id(&pool, &symbol).await, (r.con + 1).to_string());
+        sync_roots(&state(&pool, Listed(vec![fut(r.con + 9, &r.a, &symbol, 2036, 12, 18)]))).await.unwrap();
+        assert_eq!(r.native_id(&pool, &symbol).await, (r.con + 9).to_string());
+        assert_eq!(r.counts(&pool).await, (1, 1, 1), "still one contract, one mapping");
+        r.drop(&pool).await;
     }
 
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn an_unmappable_contract_is_skipped_and_the_rest_save() {
-        let _g = DB.lock().await;
         let pool = isolated_pool().await;
-        let mut bad = fut(990_005_002, "ES", "", 2037, 3, 19);
+        let r = Roots::create(&pool).await;
+        let mut bad = fut(r.con + 2, &r.a, "", 2037, 3, 19);
         bad.local_symbol.clear();
-        let fake = Listed(vec![fut(990_005_001, "ES", "ESZ6", 2036, 12, 18), bad]);
+        let fake = Listed(vec![fut(r.con + 1, &r.a, &format!("{}Z6", r.a), 2036, 12, 18), bad]);
         let report = sync_roots(&state(&pool, fake)).await.unwrap();
         assert_eq!(report.contracts, 1);
-        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(r.skipped(&report).len(), 1, "{report:?}");
+        r.drop(&pool).await;
     }
 }

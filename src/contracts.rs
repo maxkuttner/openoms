@@ -222,7 +222,9 @@ async fn upsert_derivative(tx: &mut sqlx::PgConnection, id: i64, underlying_id: 
 
 /// Remember the broker's own handle for the contract, when the source gave one,
 /// so the broker's feed and routing find it. An existing mapping for this
-/// broker wins (routing may have stored a fuller one).
+/// broker is kept (routing may have stored a fuller one), except its native
+/// id: when the broker now reports a different id for the same contract, the
+/// stored one is stale (a re-issued conId) and is replaced.
 async fn map_for_broker(
     tx: &mut sqlx::PgConnection,
     id: i64,
@@ -251,6 +253,21 @@ async fn map_for_broker(
     .rows_affected();
     if added == 0 {
         tracing::debug!(broker_code, broker_symbol, canonical, "broker mapping already present; kept");
+        if let Some(native_id) = &c.provider_id {
+            let refreshed = sqlx::query(
+                "UPDATE broker_instrument SET native_id = $3 \
+                 WHERE instrument_id = $1 AND broker_code = $2 AND native_id IS DISTINCT FROM $3",
+            )
+            .bind(id)
+            .bind(broker_code)
+            .bind(native_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if refreshed > 0 {
+                tracing::info!(broker_code, canonical, native_id, "broker reports a new id for the contract; updated");
+            }
+        }
     }
     Ok(())
 }
@@ -535,7 +552,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
-    async fn an_existing_broker_mapping_is_kept() {
+    async fn an_existing_broker_mapping_is_kept_but_takes_a_new_native_id() {
         let pool = test_pool().await;
         let root = unique_root();
         let under = spot(&pool, &root, "XNAS").await;
@@ -553,7 +570,8 @@ mod tests {
             .await
             .unwrap();
         let occ = format!("{root}261218C00100000");
-        assert_eq!(mappings(&pool, id).await, vec![("TSTA".into(), occ, Some("111".into()))]);
+        // One row still, its symbol kept; the broker's newer id replaces the stale one.
+        assert_eq!(mappings(&pool, id).await, vec![("TSTA".into(), occ, Some("222".into()))]);
         cleanup(&pool, under).await;
     }
 

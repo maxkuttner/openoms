@@ -773,41 +773,29 @@ mod tests {
         use gateway::connectors::ibkr_tws::resolve::RootSpec;
         let pool = isolated_pool().await;
         let at = chrono::DateTime::parse_from_rfc3339("2026-12-18T14:30:00Z").unwrap().with_timezone(&chrono::Utc);
-        let mut c = TwsContract {
-            con_id: 990_000_041,
-            symbol: "ES".into(),
-            exchange: "CME".into(),
-            primary_exchange: String::new(),
-            currency: "USD".into(),
-            min_tick: 0.25,
-            lot_size: None,
-            name: "E-mini S&P 500".into(),
-            isin: None,
-            sec_type: SecType::Fut,
-            local_symbol: "ESZ6".into(),
-            multiplier: 50.0,
-            last_trade: chrono::NaiveDate::from_ymd_opt(2026, 12, 18),
-            last_trade_at: Some(at),
-            strike: None,
-            right: None,
-        };
-        let root = RootSpec { code: "ES".into(), asset_class: "INDEX".into() };
+        let (code, con) = test_root();
+        let symbol = format!("{code}Z6");
+        let mut c = future(&code, con, &symbol, Some(at));
+        assert_eq!(c.sec_type, SecType::Fut);
+        let root = RootSpec { code: code.clone(), asset_class: "INDEX".into() };
         save_instruments(&pool, vec![to_broker_instrument(&c, Some(&root)).unwrap()]).await.unwrap();
-        let read = |pool: PgPool| async move {
+        let read = |pool: PgPool, symbol: String| async move {
             sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
                 "SELECT d.expires_at FROM instrument_derivative d JOIN instrument i ON i.id = d.instrument_id \
-                 WHERE i.symbol = 'ESZ6' AND i.venue = 'XCME'",
+                 WHERE i.symbol = $1 AND i.venue = 'XCME'",
             )
+            .bind(symbol)
             .fetch_one(&pool)
             .await
             .unwrap()
         };
-        assert_eq!(read(pool.clone()).await, Some(at));
+        assert_eq!(read(pool.clone(), symbol.clone()).await, Some(at));
 
         // IBKR sometimes sends no time: the stored instant stays.
         c.last_trade_at = None;
         save_instruments(&pool, vec![to_broker_instrument(&c, Some(&root)).unwrap()]).await.unwrap();
-        assert_eq!(read(pool.clone()).await, Some(at));
+        assert_eq!(read(pool.clone(), symbol).await, Some(at));
+        drop_root(&pool, &code).await;
     }
 
     #[tokio::test]
@@ -816,22 +804,42 @@ mod tests {
         use gateway::connectors::ibkr_tws::resolve::RootSpec;
         let _serial = REFRESH_TESTS.lock().await;
         let pool = isolated_pool().await;
-        let fut = es_future(990_000_061, "ESM7", None);
-        let root = RootSpec { code: "ES".into(), asset_class: "INDEX".into() };
+        let (code, con) = test_root();
+        let fut = future(&code, con, &format!("{code}M7"), None);
+        let root = RootSpec { code: code.clone(), asset_class: "INDEX".into() };
         save_instruments(&pool, vec![to_broker_instrument(&fut, Some(&root)).unwrap()]).await.unwrap();
         // IBKR "knows" nothing: a stock would turn untradeable; the future is not even asked about.
-        let client = Scripted { refused: [990_000_061].into(), ..Default::default() };
+        let client = Scripted { refused: [con].into(), ..Default::default() };
         refresh_ibkr_instruments(&pool, &client).await;
-        assert!(tradeable(&pool, 990_000_061).await);
+        assert!(tradeable(&pool, con).await);
         let client = Scripted::default();
         refresh_ibkr_instruments(&pool, &client).await;
-        assert!(tradeable(&pool, 990_000_061).await, "a future is never marked by the stock refresh");
+        assert!(tradeable(&pool, con).await, "a future is never marked by the stock refresh");
+        drop_root(&pool, &code).await;
     }
 
-    fn es_future(con_id: i64, local: &str, last_trade_at: Option<chrono::DateTime<chrono::Utc>>) -> TwsContract {
+    /// A futures root code and conId base of the test's own: the ignored tests
+    /// share one database and run concurrently, so no fixed symbol (ESZ6) or
+    /// conId may be saved by two of them.
+    fn test_root() -> (String, i64) {
+        let tag = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
+        (format!("X{}", &tag[..5]), 991_000_000_000 + (uuid::Uuid::new_v4().as_u128() % 1_000_000_000) as i64 * 10)
+    }
+
+    /// Delete the root's contracts (and any SPOT rows sharing its code).
+    async fn drop_root(pool: &PgPool, code: &str) {
+        sqlx::query("DELETE FROM instrument WHERE id IN (SELECT instrument_id FROM instrument_derivative WHERE underlying_symbol = $1) OR symbol = $1")
+            .bind(code)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// A CME future of `root` (an E-mini-like contract).
+    fn future(root: &str, con_id: i64, local: &str, last_trade_at: Option<chrono::DateTime<chrono::Utc>>) -> TwsContract {
         TwsContract {
             con_id,
-            symbol: "ES".into(),
+            symbol: root.into(),
             exchange: "CME".into(),
             primary_exchange: String::new(),
             currency: "USD".into(),
@@ -854,24 +862,27 @@ mod tests {
     async fn a_future_never_links_to_a_stock_sharing_its_root_symbol() {
         use gateway::connectors::ibkr_tws::resolve::RootSpec;
         let pool = isolated_pool().await;
-        // Two SPOT rows called ES (Eversource-like), on different venues.
-        let (mut a, mut b) = (contract(990_000_051, "IBIS"), contract(990_000_052, "NASDAQ"));
-        a.symbol = "ES".into();
-        b.symbol = "ES".into();
+        let (code, con) = test_root();
+        // Two SPOT rows named like the root (ES and Eversource), on different venues.
+        let (mut a, mut b) = (contract(con + 1, "IBIS"), contract(con + 2, "NASDAQ"));
+        a.symbol = code.clone();
+        b.symbol = code.clone();
         save_instruments(&pool, vec![to_broker_instrument(&a, None).unwrap(), to_broker_instrument(&b, None).unwrap()])
             .await
             .unwrap();
-        let root = RootSpec { code: "ES".into(), asset_class: "INDEX".into() };
-        let f = es_future(990_000_053, "ESZ6", None);
+        let root = RootSpec { code: code.clone(), asset_class: "INDEX".into() };
+        let f = future(&code, con + 3, &format!("{code}Z6"), None);
         save_instruments(&pool, vec![to_broker_instrument(&f, Some(&root)).unwrap()]).await.unwrap();
         let (underlying_id, symbol): (Option<i64>, Option<String>) = sqlx::query_as(
             "SELECT d.underlying_id, d.underlying_symbol FROM instrument_derivative d \
-             JOIN instrument i ON i.id = d.instrument_id WHERE i.symbol = 'ESZ6' AND i.venue = 'XCME'",
+             JOIN instrument i ON i.id = d.instrument_id WHERE i.symbol = $1 AND i.venue = 'XCME'",
         )
+        .bind(format!("{code}Z6"))
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!((underlying_id, symbol.as_deref()), (None, Some("ES")));
+        assert_eq!((underlying_id, symbol.as_deref()), (None, Some(code.as_str())));
+        drop_root(&pool, &code).await;
     }
 
     #[tokio::test]
@@ -880,12 +891,13 @@ mod tests {
         use gateway::connectors::ibkr_tws::resolve::RootSpec;
         let pool = isolated_pool().await;
         let at = chrono::DateTime::parse_from_rfc3339("2026-12-18T14:30:00Z").unwrap().with_timezone(&chrono::Utc);
-        let root = RootSpec { code: "ES".into(), asset_class: "INDEX".into() };
-        let set = to_broker_instrument(&es_future(990_000_061, "ESH7", Some(at)), Some(&root)).unwrap();
-        let unset = to_broker_instrument(&es_future(990_000_062, "ESM7", None), Some(&root)).unwrap();
+        let (code, con) = test_root();
+        let root = RootSpec { code: code.clone(), asset_class: "INDEX".into() };
+        let set = to_broker_instrument(&future(&code, con + 1, &format!("{code}H7"), Some(at)), Some(&root)).unwrap();
+        let unset = to_broker_instrument(&future(&code, con + 2, &format!("{code}M7"), None), Some(&root)).unwrap();
         save_instruments(&pool, vec![set, unset]).await.unwrap();
         crate::expiry::recompute_expires_at(&pool).await.unwrap();
-        let read = |sym: &'static str| {
+        let read = |sym: String| {
             let pool = pool.clone();
             async move {
                 sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
@@ -898,10 +910,11 @@ mod tests {
                 .unwrap()
             }
         };
-        assert_eq!(read("ESH7").await, Some(at), "broker instant untouched");
+        assert_eq!(read(format!("{code}H7")).await, Some(at), "broker instant untouched");
         // 2026-12-18 16:00 America/Chicago (CST, UTC-6)
         let cal = chrono::DateTime::parse_from_rfc3339("2026-12-18T22:00:00Z").unwrap().with_timezone(&chrono::Utc);
-        assert_eq!(read("ESM7").await, Some(cal), "NULL filled from the calendar");
+        assert_eq!(read(format!("{code}M7")).await, Some(cal), "NULL filled from the calendar");
+        drop_root(&pool, &code).await;
     }
 
     #[tokio::test]
