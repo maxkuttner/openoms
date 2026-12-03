@@ -1,8 +1,10 @@
 //! The order engine: the one place that books what venues report.
 //!
-//! Connectors only report venue events on a [`GatewayMsg`] channel.
+//! Connectors are the broker streams and FIX sessions.
+//! They only report venue events on a [`GatewayMsg`] channel.
 //! The engine applies them one at a time, so order state has one writer.
-//! A connector has no database pool and no bus. The booking rules stay in one place.
+//! A connector has no database pool and no bus.
+//! The booking rules stay in one place, so a new connector cannot get them subtly wrong.
 
 use sqlx::PgPool;
 use tokio::sync::mpsc;

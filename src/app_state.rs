@@ -20,7 +20,8 @@ use gateway::stream_health::StreamHealthRegistry;
 ///
 /// `abort()` is acceptable for feeds. `stream_supervisor` treats a dropped stream as a disconnect and reconnects.
 /// Losing an in-flight quote to an abort equals losing it to a network error.
-/// This reasoning does not apply to broker sessions, so FIX is out of scope.
+/// The system already tolerates this by design.
+/// This reasoning does not apply to broker sessions. FIX sessions are not covered here.
 #[derive(Clone, Default)]
 pub struct StreamRegistry {
     handles: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,

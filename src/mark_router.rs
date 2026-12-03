@@ -8,13 +8,15 @@
 //!
 //! Ranking is per venue (the listing's own venue, from `venue_source` rows).
 //! A quote becomes a mark only if its product relays that venue.
-//! A product with no rank for the venue is dropped. It is not listed, disabled, or for a different market.
+//! The router drops a quote whose product has no rank for the venue.
+//! The product is not listed, is disabled, or serves a different market.
 //! The router never falls back to the price of another venue.
 //!
 //! Staleness triggers failover, not a disconnect signal.
 //! A socket can stay up and subscribed but stop delivering. A feed that stops ticking is useless.
 //!
-//! This is not A/B line arbitration, which reconciles sequence numbers between two lines of the same feed.
+//! This is not A/B line arbitration.
+//! That reconciles sequence numbers between two lines of the same feed, at microsecond scale.
 //! Here the router picks between different vendors, at the scale of seconds.
 //! Binance and Bybit quote the same pair but are different markets.
 
@@ -423,6 +425,7 @@ fn incumbent_still_live(health: &StreamHealthRegistry, instrument_id: i64, sourc
 /// A zero bid is a real price, not a missing side.
 /// A deep out-of-the-money option quoted 0.00 x 0.05 is worth about 0.025.
 /// Rejecting it would report "no data" for a contract the market quotes.
+/// A user could not tell that from a missing feed.
 /// The missing-side sentinel is the vendor's undefined price. Feeds filter it out before they emit.
 ///
 /// Unusable: no offer, a negative price, or a crossed book (bid > ask).

@@ -704,7 +704,7 @@ pub(crate) async fn book_reject(state: &AppState, order_id: Uuid, reason: String
 }
 
 /// What a cancel did: it asked the broker, which confirms on the execution stream,
-/// or it cancelled an order that never reached a broker.
+/// or it canceled an order that never reached a broker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelOutcome {
     Requested,
@@ -831,7 +831,7 @@ pub(crate) async fn route_stored(
     // It does not trust the in-memory state from before the broker call.
     let result = persist_routed(state.pool(), state.event_bus(), order_id, broker_code, &broker_resp.external_order_id, &actor_for(auth)).await?;
     if let RouteResult::Terminal(status) = &result {
-        // The order was cancelled locally during the broker call, by a Kill or a strategy session end.
+        // The order was canceled locally during the broker call, by a Kill or a strategy session end.
         // The venue holds an order that the OMS no longer tracks. Cancel it there too.
         if *status == OrderStatus::Canceled {
             warn!(order_id = %order_id, "order was cancelled while routing; cancelling it at the broker");
@@ -1277,7 +1277,7 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
         }
     };
 
-    // A leg of a roll is cancelled with its roll.
+    // A leg of a roll is canceled with its roll.
     // The venue holds one order for the roll, not one per leg.
     if row.get::<Option<Uuid>, _>("parent_order_id").is_some() {
         return Err(ApiError {
@@ -1350,7 +1350,7 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
     }
 
     // No external_order_id: the order never reached a broker. Cancel it locally, with no race.
-    // Cancel any leg orders of which it is the parent in the same transaction.
+    // Cancel the leg orders under this parent order in the same transaction.
     let actor = actor_for(auth);
     let store = OrderEventStore::new(pool.clone());
     let mut published = vec![(order_id, cancel_locally(&store, &mut tx, state_from_row(&row)?, reason.clone(), &actor).await?)];

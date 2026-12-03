@@ -76,7 +76,7 @@ impl PositionMath {
 
     /// Applies a venue fee (charge > 0, rebate < 0).
     /// Quote fee: it changes realized P&L.
-    /// Base fee: the held quantity drops by the amount. Cost and realized P&L stay unchanged.
+    /// Base fee: the held quantity always drops by the amount. Cost and realized P&L stay unchanged.
     /// The quantity may leave a residual or cross zero.
     /// Other fee: no position effect.
     pub fn apply_fee(self, amount: f64, effect: FeeEffect) -> PositionMath {
@@ -362,8 +362,10 @@ async fn upsert(
 
 /// Canonical replay order of position inputs. This is the only definition.
 /// The per-position rebuild and the full rebuild both use it.
-/// A fill's time is its trade time (`occurred_at`, else booking time). A fee takes the time of its fill.
-/// Equal times break on execution id (bytewise), then a fee after its own fill, then append order.
+/// A fill's time is its trade time (`occurred_at`, else booking time).
+/// A fee takes the time of its fill.
+/// Equal times break on execution id (bytewise).
+/// Then a fee sorts after its own fill. Then append order decides.
 const CANONICAL_ORDER: &str = "trade_at, execution_id COLLATE \"C\", is_fee, global_position";
 
 /// Trade time of the fill `exec` (an execution id expression) on order `order`.
@@ -381,11 +383,12 @@ fn fill_time_sql(order: &str, exec: &str) -> String {
 /// Inputs are fills, fees and allocation transfers, for one portfolio ($1, NULL = all)
 /// and one instrument ($2, NULL = all).
 /// A transfer sits at its own time and touches both sides.
-/// A reported fill (and its Quote or Base fees) joins through its own pinned portfolio (an admin rebook),
-/// else through the portfolio of its strategy, at its trade time.
+/// A reported fill (and its Quote or Base fees) joins at its trade time.
+/// It uses its own pinned portfolio (an admin rebook), else the portfolio of its strategy.
 /// Reported fills and transfers carry no global_position.
 /// A missing global_position sorts NULLS LAST. This key only breaks ties that the earlier keys leave.
-/// The execution id of a reported row is `venue|account_ref|exec_id`, which ingest passes to [`persist_fill`].
+/// The execution id of a reported row is `venue|account_ref|exec_id`.
+/// Ingest passes it to [`persist_fill`].
 /// So one exec id reused on two venues still sorts one way.
 fn replay_sql() -> String {
     let fee_fill_time = fill_time_sql("e.order_id", "e.payload_json->'payload'->>'execution_id'");
@@ -785,7 +788,8 @@ pub async fn persist_transfer(
 
 /// Recovery and backfill. Rebuilds every position by replaying fills, fees and
 /// allocation transfers in canonical (trade-time) order.
-/// The late-fill rebuild uses the same order and inputs. Repeated runs give the same result.
+/// The late-fill rebuild uses the same order and inputs.
+/// Repeated runs give the same result, because positions are derived data.
 pub async fn rebuild_positions(pool: &PgPool) -> Result<usize, sqlx::Error> {
     rebuild_positions_scoped(pool, None).await
 }
@@ -802,7 +806,8 @@ pub async fn rebuild_if_empty(pool: &PgPool) -> Result<Option<usize>, sqlx::Erro
     rebuild_positions(pool).await.map(Some)
 }
 
-/// Every (instrument_id, portfolio_id) with booked inputs: fills, fees, allocation transfers, reported fills.
+/// Every (instrument_id, portfolio_id) with booked inputs.
+/// Inputs are fills, fees, allocation transfers and reported fills.
 /// `$1` limits it to one portfolio (NULL: all).
 const INPUT_KEYS: &str = "SELECT os.instrument_id, os.portfolio_id FROM order_state os \
        WHERE ($1::uuid IS NULL OR os.portfolio_id = $1) \
@@ -815,7 +820,8 @@ const INPUT_KEYS: &str = "SELECT os.instrument_id, os.portfolio_id FROM order_st
 
 /// Boot repair. Rebuilds every position that has booked inputs but no row.
 /// For example, migration 0034 (public) merged two instruments and dropped their positions.
-/// Returns the number of positions rebuilt. Repeated runs give the same result.
+/// Returns the number of positions rebuilt.
+/// Repeated runs give the same result, because positions are derived data.
 /// It costs one query when there is nothing to do.
 pub async fn rebuild_missing(pool: &PgPool) -> Result<usize, sqlx::Error> {
     let missing: Vec<(String, Uuid)> = sqlx::query_as(&format!(
@@ -840,7 +846,8 @@ pub async fn rebuild_missing(pool: &PgPool) -> Result<usize, sqlx::Error> {
 ///
 /// It is safe against concurrent booking.
 /// It takes the per-position advisory lock of the incremental path for every position it rewrites.
-/// These are the existing rows plus every key with inputs. The locks follow one (instrument, portfolio) order.
+/// These are the existing rows plus every key with inputs.
+/// The locks follow one (instrument, portfolio) order.
 /// It then reads the inputs inside the transaction.
 /// A position that first appears after the key list was taken is neither locked nor touched.
 /// Its own writer maintains it.
