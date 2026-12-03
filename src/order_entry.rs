@@ -112,7 +112,7 @@ pub(crate) async fn granted_account(
         .collect();
     // A listed contract has no row until a broker first routes it, so a broker
     // that can route its market counts as listing it too.
-    let contract = listed_contract_market(pool, instrument_id).await?;
+    let contract = load_contract_ref(pool, instrument_id).await?;
     let rows: Vec<(Uuid, bool, String)> = sqlx::query_as(
         "SELECT a.id, EXISTS (SELECT 1 FROM broker_instrument bi \
                               WHERE bi.instrument_id = $3 AND bi.broker_code = bc.broker_code), \
@@ -126,30 +126,45 @@ pub(crate) async fn granted_account(
     .fetch_all(pool)
     .await
     .map_err(|e| crate::handlers::internal("failed to load granted accounts", e))?;
-    let rows: Vec<(Uuid, bool)> = rows
+    // (account, broker already routes the contract, broker could route it)
+    let rows: Vec<(Uuid, bool, bool)> = rows
         .into_iter()
         .map(|(account, has_row, broker)| {
-            let can_route = contract.as_ref().is_some_and(|(venue, kind)| routes.get(&broker).is_some_and(|r| r.trades(venue, *kind)));
-            (account, has_row || can_route)
+            let can_route = contract.as_ref().is_some_and(|c| routes.get(&broker).is_some_and(|r| r.trades(&c.market_venue, c.kind)));
+            (account, has_row, can_route)
         })
         .collect();
-    if let Some(id) = explicit {
-        return rows.iter().any(|(a, _)| *a == id).then_some(id).ok_or_else(|| unprocessable("venue not granted to this portfolio"));
+    // A broker that already routes the contract wins over one that merely could
+    // (a roll must stay with the venue that holds the position).
+    let mut offered: Vec<Uuid> = rows.iter().filter(|r| r.1).map(|r| r.0).collect();
+    if offered.is_empty() {
+        offered = rows.iter().filter(|r| r.2).map(|r| r.0).collect();
     }
-    match rows.iter().filter(|(_, lists)| *lists).map(|(a, _)| *a).collect::<Vec<_>>()[..] {
+    if let Some(id) = explicit {
+        return rows.iter().any(|(a, _, _)| *a == id).then_some(id).ok_or_else(|| unprocessable("venue not granted to this portfolio"));
+    }
+    match offered[..] {
         [] => Err(unprocessable("venue not granted to this portfolio")),
         [one] => Ok(one),
         _ => Err(unprocessable("choose a venue")),
     }
 }
 
+/// How long a broker gets to resolve its own id for a contract.
+const ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Make sure the broker has a `broker_instrument` row for a listed contract,
 /// asking its contract routing for the broker's own id when it has none yet.
 /// Instruments that are not listed contracts are left to the usual mapping check.
 pub(crate) async fn ensure_route(state: &AppState, instrument_id: i64, broker_code: &str) -> Result<(), ApiError> {
+    ensure_route_within(state, instrument_id, broker_code, ROUTE_TIMEOUT).await
+}
+
+async fn ensure_route_within(state: &AppState, instrument_id: i64, broker_code: &str, timeout: std::time::Duration) -> Result<(), ApiError> {
     let pool = state.pool();
     let internal = |e: sqlx::Error| crate::handlers::internal("failed to resolve contract route", e);
 
+    // 1. Already routed: nothing to do.
     let has_row: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM broker_instrument WHERE instrument_id = $1 AND broker_code = $2)")
         .bind(instrument_id)
         .bind(broker_code)
@@ -160,57 +175,34 @@ pub(crate) async fn ensure_route(state: &AppState, instrument_id: i64, broker_co
         return Ok(());
     }
 
-    // The contract as the instrument and its derivative row describe it.
-    // No derivative row: not a listed contract, nothing to resolve.
-    let found: Option<(String, String, String, Option<String>, Option<String>, Option<f64>, chrono::NaiveDate, f64)> = sqlx::query_as(
-        "SELECT i.venue, i.instrument_class, i.symbol, \
-                COALESCE(d.underlying_symbol, u.symbol), d.option_kind, d.strike_price::float8, \
-                d.expiry_date, i.contract_size::float8 \
-         FROM instrument i \
-         JOIN instrument_derivative d ON d.instrument_id = i.id \
-         LEFT JOIN instrument u ON u.id = d.underlying_id \
-         WHERE i.id = $1 AND d.expiry_date IS NOT NULL",
-    )
-    .bind(instrument_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(internal)?;
-    let Some((market_venue, class, canonical_symbol, underlying_symbol, option_kind, strike, expiry, multiplier)) = found else {
+    // 2. Not a listed contract: the usual mapping check will decide.
+    let Some(contract) = load_contract_ref(pool, instrument_id).await? else {
         return Ok(());
     };
-    let kind = match class.as_str() {
-        "OPTION" => ContractKindTag::Options,
-        "FUTURE" => ContractKindTag::Futures,
-        _ => return Ok(()),
-    };
 
-    let routing = state.contract_routes().get(broker_code).filter(|r| r.trades(&market_venue, kind));
+    // 3. The broker must be able to trade this contract's market.
+    let routing = state.contract_routes().get(broker_code).filter(|r| r.trades(&contract.market_venue, contract.kind));
     let Some(routing) = routing else {
-        let markets = crate::derivative_markets::load(pool).await.map_err(internal)?;
-        let wanted = match kind {
-            ContractKindTag::Options => crate::derivative_markets::MarketKind::Options,
-            ContractKindTag::Futures => crate::derivative_markets::MarketKind::Futures,
-        };
-        let label = markets.iter().find(|m| m.venue == market_venue && m.kind == wanted).map_or(market_venue, |m| m.label.clone());
+        let label = market_label(pool, &contract).await?;
         return Err(ApiError {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message: format!("{broker_code} cannot trade {label}"),
         });
     };
 
-    let contract = ContractRef {
-        market_venue,
-        kind,
-        canonical_symbol,
-        underlying_symbol: underlying_symbol.unwrap_or_default(),
-        expiry,
-        right: option_kind.map(|k| if k == "PUT" { OptionKind::Put } else { OptionKind::Call }),
-        strike,
-        multiplier,
+    // 4. Ask the broker for its own id. It is a remote call, so it gets a deadline.
+    let could_not_resolve = |why: String| ApiError {
+        status: StatusCode::BAD_GATEWAY,
+        message: format!("{broker_code} could not resolve {}: {why}", contract.canonical_symbol),
     };
-    let route = routing.route(&contract).await.map_err(|message| ApiError { status: StatusCode::UNPROCESSABLE_ENTITY, message })?;
-    // Two orders may resolve the same contract at once; the first row wins.
-    sqlx::query(
+    let route = match tokio::time::timeout(timeout, routing.route(&contract)).await {
+        Ok(Ok(route)) => route,
+        Ok(Err(why)) => return Err(could_not_resolve(why)),
+        Err(_) => return Err(could_not_resolve("timed out".to_string())),
+    };
+
+    // 5. Remember it. Two orders may resolve the same contract at once; the first row wins.
+    let inserted = sqlx::query(
         "INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, broker_exchange, native_id, is_tradeable) \
          VALUES ($1, $2, $3, $4, $5, true) ON CONFLICT (instrument_id, broker_code) DO NOTHING",
     )
@@ -220,23 +212,59 @@ pub(crate) async fn ensure_route(state: &AppState, instrument_id: i64, broker_co
     .bind(&route.broker_exchange)
     .bind(&route.native_id)
     .execute(pool)
-    .await
-    .map_err(internal)?;
-    Ok(())
+    .await;
+    match inserted {
+        Ok(_) => Ok(()),
+        // The broker's symbol is already mapped to a different instrument.
+        Err(e) if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("23505") => Err(ApiError {
+            status: StatusCode::CONFLICT,
+            message: format!("{broker_code} already maps {} to another instrument", route.broker_symbol),
+        }),
+        Err(e) => Err(internal(e)),
+    }
 }
 
-/// The market venue and kind of an option or future contract; `None` for any
-/// other instrument.
-async fn listed_contract_market(pool: &sqlx::PgPool, instrument_id: i64) -> Result<Option<(String, ContractKindTag)>, ApiError> {
-    let found: Option<(String, String)> = sqlx::query_as(
-        "SELECT venue, instrument_class FROM instrument WHERE id = $1 AND instrument_class IN ('OPTION', 'FUTURE') \
-           AND EXISTS (SELECT 1 FROM instrument_derivative WHERE instrument_id = $1)",
+/// The instrument as a listed contract: `None` for anything that is not an
+/// option or future with a derivative row.
+async fn load_contract_ref(pool: &sqlx::PgPool, instrument_id: i64) -> Result<Option<ContractRef>, ApiError> {
+    let refuse = |message: &str| ApiError { status: StatusCode::UNPROCESSABLE_ENTITY, message: message.to_string() };
+    let row: Option<(String, String, String, Option<String>, Option<String>, Option<f64>, chrono::NaiveDate, f64)> = sqlx::query_as(
+        "SELECT i.venue, i.instrument_class, i.symbol, \
+                COALESCE(d.underlying_symbol, u.symbol), d.option_kind, d.strike_price::float8, \
+                d.expiry_date, i.contract_size::float8 \
+         FROM instrument i \
+         JOIN instrument_derivative d ON d.instrument_id = i.id \
+         LEFT JOIN instrument u ON u.id = d.underlying_id \
+         WHERE i.id = $1 AND i.instrument_class IN ('OPTION', 'FUTURE') AND d.expiry_date IS NOT NULL",
     )
     .bind(instrument_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| crate::handlers::internal("failed to load contract market", e))?;
-    Ok(found.map(|(venue, class)| (venue, if class == "OPTION" { ContractKindTag::Options } else { ContractKindTag::Futures })))
+    .map_err(|e| crate::handlers::internal("failed to load contract", e))?;
+    let Some((market_venue, class, canonical_symbol, underlying, option_kind, strike, expiry, multiplier)) = row else {
+        return Ok(None);
+    };
+    let underlying_symbol = underlying.ok_or_else(|| refuse("contract has no underlying"))?;
+    let (kind, right) = match (class.as_str(), option_kind.as_deref()) {
+        ("OPTION", Some("CALL")) => (ContractKindTag::Options, Some(OptionKind::Call)),
+        ("OPTION", Some("PUT")) => (ContractKindTag::Options, Some(OptionKind::Put)),
+        ("OPTION", _) => return Err(refuse("option is neither a call nor a put")),
+        _ => (ContractKindTag::Futures, None),
+    };
+    Ok(Some(ContractRef { market_venue, kind, canonical_symbol, underlying_symbol, expiry, right, strike, multiplier }))
+}
+
+/// What to call the contract's market in an error: its listing label, else its venue code.
+async fn market_label(pool: &sqlx::PgPool, contract: &ContractRef) -> Result<String, ApiError> {
+    let wanted = match contract.kind {
+        ContractKindTag::Options => crate::derivative_markets::MarketKind::Options,
+        ContractKindTag::Futures => crate::derivative_markets::MarketKind::Futures,
+    };
+    let markets = crate::derivative_markets::load(pool)
+        .await
+        .map_err(|e| crate::handlers::internal("failed to load derivative markets", e))?;
+    let found = markets.iter().find(|m| m.venue == contract.market_venue && m.kind == wanted);
+    Ok(found.map_or_else(|| contract.market_venue.clone(), |m| m.label.clone()))
 }
 
 /// Insert an order's state row (status and quantities as `s` has them).
@@ -926,6 +954,25 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
         });
     }
 
+    let principal_id = auth.principal_id;
+    info!(principal_id = %principal_id, "resolved principal");
+
+    // orders.create on the target portfolio: the role allows it, the access
+    // row has can_trade, and the person holds the `orders` grant.
+    let decision = crate::authz::check(&pool, principal_id, crate::authz::Permission::OrdersCreate, portfolio_id)
+        .await
+        .map_err(|err| crate::handlers::internal("failed to check grant", err))?;
+
+    info!(?decision, portfolio_id = %portfolio_id, account_id = %account_id, "checked trade grant");
+
+    decision.map_err(|denied| denied.into_api("unauthorized"))?;
+    // An option needs the `options` grant too. The catalog has no combo
+    // instrument class, so OPTION is the only class this covers.
+    if instrument_class == "OPTION" {
+        crate::authz::require_grant(&pool, auth, crate::access_grants::GrantKey::Options).await?;
+    }
+
+    // Only an authorised order may make us ask a broker about a contract.
     // A listed contract may not have this broker's row yet: resolve it now.
     ensure_route(state, instrument_id_bigint, &broker_code).await?;
 
@@ -1013,24 +1060,6 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
             status: StatusCode::CONFLICT,
             message: "order already exists".to_string(),
         });
-    }
-
-    let principal_id = auth.principal_id;
-    info!(principal_id = %principal_id, "resolved principal");
-
-    // orders.create on the target portfolio: the role allows it, the access
-    // row has can_trade, and the person holds the `orders` grant.
-    let decision = crate::authz::check(&pool, principal_id, crate::authz::Permission::OrdersCreate, portfolio_id)
-        .await
-        .map_err(|err| crate::handlers::internal("failed to check grant", err))?;
-
-    info!(?decision, portfolio_id = %portfolio_id, account_id = %account_id, "checked trade grant");
-
-    decision.map_err(|denied| denied.into_api("unauthorized"))?;
-    // An option needs the `options` grant too. The catalog has no combo
-    // instrument class, so OPTION is the only class this covers.
-    if instrument_class == "OPTION" {
-        crate::authz::require_grant(&pool, auth, crate::access_grants::GrantKey::Options).await?;
     }
 
     // Pre-trade risk check. Runs inside TX1 so the FOR UPDATE lock on the
@@ -1627,6 +1656,14 @@ pub(crate) mod tests {
     struct FakeRouting {
         code: &'static str,
         calls: std::sync::atomic::AtomicUsize,
+        behaviour: Behaviour,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Behaviour {
+        Resolves,
+        Fails,
+        Hangs,
     }
 
     #[async_trait::async_trait]
@@ -1639,6 +1676,11 @@ pub(crate) mod tests {
         }
         async fn route(&self, c: &gateway::routing::ContractRef) -> Result<gateway::routing::BrokerRoute, String> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.behaviour {
+                Behaviour::Resolves => {}
+                Behaviour::Fails => return Err("no such contract".to_string()),
+                Behaviour::Hangs => std::future::pending::<()>().await,
+            }
             assert_eq!(c.underlying_symbol, "AAPL");
             assert_eq!(c.right, Some(dataprovider::OptionKind::Call));
             assert_eq!(c.strike, Some(150.0));
@@ -1666,7 +1708,15 @@ pub(crate) mod tests {
     }
 
     fn fake_routing(code: &'static str) -> Arc<FakeRouting> {
-        Arc::new(FakeRouting { code, calls: std::sync::atomic::AtomicUsize::new(0) })
+        fake_routing_that(code, Behaviour::Resolves)
+    }
+
+    fn fake_routing_that(code: &'static str, behaviour: Behaviour) -> Arc<FakeRouting> {
+        Arc::new(FakeRouting { code, calls: std::sync::atomic::AtomicUsize::new(0), behaviour })
+    }
+
+    async fn route_rows(pool: &sqlx::PgPool, instrument: i64) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM broker_instrument WHERE instrument_id = $1").bind(instrument).fetch_one(pool).await.unwrap()
     }
 
     #[tokio::test]
@@ -1767,6 +1817,86 @@ pub(crate) mod tests {
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM broker_instrument WHERE instrument_id = $1 AND broker_code = 'GTA'")
             .bind(inst).fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn an_unauthorised_order_does_not_resolve_a_route() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let pf = crate::groups_api::tests::portfolio(&pool).await;
+        let (stranger, code) = crate::handlers::tests::seed_principal(&pool, "gs").await;
+        let me = AuthContext::machine(stranger, code);
+        let inst = listed_option(&pool).await;
+        let a = g_connection(&pool, "GTA").await;
+        let routing = fake_routing("GTA");
+        state.contract_routes().set(routing.clone());
+        grant_venues(&pool, pf, &[&a]).await;
+        g_defaults(&pool, &[crate::access_grants::GrantKey::Orders, crate::access_grants::GrantKey::Options]).await;
+        let mut req = g_request(pf, inst);
+        req.time_in_force = TimeInForce::Day;
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN, "{}", e.message);
+        assert_eq!(route_rows(&pool, inst).await, 0);
+        assert_eq!(routing.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_symbol_mapped_to_another_instrument_is_a_conflict() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let inst = listed_option(&pool).await;
+        let other = g_instrument(&pool, "OTHER").await;
+        let symbol: String = sqlx::query_scalar("SELECT 'B-' || symbol FROM instrument WHERE id = $1").bind(inst).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, broker_exchange, is_tradeable) VALUES ($1, 'GTA', $2, 'SMART', true)")
+            .bind(other).bind(&symbol).execute(&pool).await.unwrap();
+        state.contract_routes().set(fake_routing("GTA"));
+        let e = ensure_route(&state, inst, "GTA").await.unwrap_err();
+        assert_eq!((e.status, e.message), (StatusCode::CONFLICT, format!("GTA already maps {symbol} to another instrument")));
+        assert_eq!(route_rows(&pool, inst).await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_failing_or_slow_broker_is_a_bad_gateway() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let inst = listed_option(&pool).await;
+        let symbol: String = sqlx::query_scalar("SELECT symbol FROM instrument WHERE id = $1").bind(inst).fetch_one(&pool).await.unwrap();
+        state.contract_routes().set(fake_routing_that("GTA", Behaviour::Fails));
+        let e = ensure_route(&state, inst, "GTA").await.unwrap_err();
+        assert_eq!((e.status, e.message), (StatusCode::BAD_GATEWAY, format!("GTA could not resolve {symbol}: no such contract")));
+        state.contract_routes().set(fake_routing_that("GTB", Behaviour::Hangs));
+        let e = ensure_route_within(&state, inst, "GTB", std::time::Duration::from_millis(50)).await.unwrap_err();
+        assert_eq!((e.status, e.message), (StatusCode::BAD_GATEWAY, format!("GTB could not resolve {symbol}: timed out")));
+        assert_eq!(route_rows(&pool, inst).await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn the_broker_that_already_routes_a_contract_is_preferred() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let pf = crate::groups_api::tests::portfolio(&pool).await;
+        let inst = listed_option(&pool).await;
+        let (a, b) = (g_connection(&pool, "GTA").await, g_connection(&pool, "GTB").await);
+        state.contract_routes().set(fake_routing("GTA"));
+        state.contract_routes().set(fake_routing("GTB"));
+        grant_venues(&pool, pf, &[&a, &b]).await;
+        let grants = vec![
+            crate::grants::Grant::Venue { connection: a.clone(), account_ref: None },
+            crate::grants::Grant::Venue { connection: b.clone(), account_ref: None },
+        ];
+        // Two brokers could route it and neither has: the user must choose.
+        let e = granted_account(&pool, state.contract_routes(), pf, inst, None, &grants).await.unwrap_err();
+        assert_eq!(e.message, "choose a venue");
+        // GTB already holds a row: it is the venue.
+        g_list(&pool, inst, "GTB").await;
+        let chosen = granted_account(&pool, state.contract_routes(), pf, inst, None, &grants).await.unwrap();
+        let broker: String = sqlx::query_scalar("SELECT bc.broker_code FROM account a JOIN broker_connection bc ON bc.code = a.broker_connection_code WHERE a.id = $1")
+            .bind(chosen).fetch_one(&pool).await.unwrap();
+        assert_eq!(broker, "GTB");
     }
 
     /// Venue grants for IBKR-family connections, which carry an account ref.
