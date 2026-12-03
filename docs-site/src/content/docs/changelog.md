@@ -5,6 +5,44 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.30.0 (2026-12-03)
+
+### Feat
+
+- **web**: futures tab, root search, search dialog retired
+- contract sources on the data feeds board
+- **web**: options tab in Trade
+- first contract sources and routes
+- chain quotes over the market stream
+- derivatives API with on-demand contract loads
+- contract store with one identity per market
+- contract routing capability for any broker
+- **gateway**: contract source capability and OCC symbology
+- derivatives markets as reference data
+
+### Fix
+
+- **web**: stuck listing loads, unpriced strategy nets, shared tab parts
+- chain query params in the spec, delayed flips on the chain socket
+- **db**: check each oms table before the option re-key touches it
+- refresh stale conIds; futures tests own their roots
+- a contract source says which markets it lists
+- offer every granted venue that can route a contract
+- **web**: options tab load errors, live-only ticket prices
+- **web**: options tab loads on open, marks off the money, ticket restores
+- derivatives GET starts no loads
+- enable contract listers on their markets, one IBKR mapping
+- key futures listings by root, keep good listings, cap loads, split option roots
+- keep option roots apart and rebuild merged positions
+- route after authz, map conflicts and broker failures, prefer routed venue
+- offer brokers that can route a never-routed contract
+- derive options-on-futures markets per futures venue
+
+### Refactor
+
+- drop the old option chain endpoints
+- catalog loads no longer seed option chains
+
 ## v0.29.0 (2026-12-02)
 
 ### Feat
