@@ -37,6 +37,7 @@ use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::data_plans::Evidence;
 use crate::event_bus::AuthChanged;
+use crate::marks::MarkStore;
 use crate::live_updates::{socket_credential, upgrade_allowed, AUTH_REVOKED_REASON, HEARTBEAT_SECS};
 use crate::venue_sources::VenuePolicy;
 
@@ -53,6 +54,12 @@ const BOOK_LEVELS: usize = 20;
 /// Trades kept per batch: the tape shows the last 50, older ones in a burst are dropped.
 const MAX_TRADES: usize = 50;
 /// Events taken at once after a wake-up, at most.
+/// How often a socket sends changed chain quotes.
+const QUOTES_EVERY: Duration = Duration::from_secs(1);
+
+/// Most instruments one socket can watch for chain quotes.
+const MAX_WATCH: usize = 50;
+
 const BURST: usize = 256;
 /// A better-ranked source silent this long lets the next one through.
 const STALE: Duration = Duration::from_secs(5);
@@ -119,9 +126,31 @@ pub enum Frame {
     Trades { items: Vec<TradeItem> },
     /// The live 1m candle; `t` is its open time in Unix seconds (as `/market/bars`).
     Bar { t: i64, o: f64, h: f64, l: f64, c: f64, v: Option<f64>, origin: &'static str, product: String },
+    /// Chain quotes: only the watched ids whose bid, ask or last changed; at
+    /// most once a second ([`ChainQuotes`]).
+    Quotes { items: Vec<QuoteItem> },
     Heartbeat,
     /// Never sent as a text frame: the socket closes with [`AUTH_REVOKED_REASON`].
     AuthRevoked,
+}
+
+/// One watched instrument's latest prices. A side the source has no price for
+/// (a last-only mark) is null. `delayed` is the mark's own delayed flag.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QuoteItem {
+    pub id: i64,
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub last: Option<f64>,
+    pub delayed: bool,
+}
+
+/// What a client may send.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientMessage {
+    /// Replace the set of instruments whose quotes this socket wants.
+    Watch { instrument_ids: Vec<i64> },
 }
 
 /// The venue's ranked, enabled products in Data feeds order, with their
@@ -434,6 +463,63 @@ where
     }
 }
 
+/// A socket's chain quotes: the instruments it asked to `watch` (an options
+/// chain's visible rows), held as owner `chain:<socket-id>` at
+/// [`Priority::Viewed`] and priced from the mark store.
+pub struct ChainQuotes {
+    owners: Owners,
+    marks: MarkStore,
+    owner: String,
+    /// Held once the first `watch` arrives; dropping it (socket close) starts
+    /// the usual [`VIEW_GRACE`].
+    held: Option<Held>,
+    ids: Vec<i64>,
+    /// What was last sent per id, so only changes go out.
+    sent: HashMap<i64, Prices>,
+}
+
+type Prices = (Option<f64>, Option<f64>, Option<f64>);
+
+impl ChainQuotes {
+    pub fn new(owners: Owners, marks: MarkStore) -> Self {
+        Self { owners, marks, owner: format!("chain:{}", Uuid::new_v4()), held: None, ids: Vec::new(), sent: HashMap::new() }
+    }
+
+    /// Watch exactly `ids`. Only the first [`MAX_WATCH`] count, the rest are
+    /// ignored without an error. `load` turns ids into instruments (unknown
+    /// ids drop out). Ids no longer watched are unsubscribed at once; the
+    /// grace period only applies when the socket closes.
+    pub async fn watch<L, Fut>(&mut self, mut ids: Vec<i64>, load: L)
+    where
+        L: FnOnce(Vec<i64>) -> Fut,
+        Fut: Future<Output = Vec<InstrumentRef>>,
+    {
+        ids.truncate(MAX_WATCH);
+        let instruments = load(ids).await;
+        self.ids = instruments.iter().map(|i| i.id).collect();
+        self.sent.retain(|id, _| self.ids.contains(id));
+        match &self.held {
+            Some(_) => self.owners.set(&self.owner, Priority::Viewed, instruments),
+            None => self.held = Some(self.owners.acquire(&self.owner, Priority::Viewed, instruments)),
+        }
+    }
+
+    /// The frame for ids whose prices changed since the last one, if any.
+    pub fn changed(&mut self) -> Option<Frame> {
+        let mut items = Vec::new();
+        for id in &self.ids {
+            let Some(m) = self.marks.get_any(*id) else { continue };
+            let positive = |p: f64| (p > 0.0).then_some(p);
+            let prices = (positive(m.bid), positive(m.ask), m.last);
+            if self.sent.get(id) != Some(&prices) {
+                self.sent.insert(*id, prices);
+                items.push(QuoteItem { id: *id, bid: prices.0, ask: prices.1, last: prices.2, delayed: m.delayed });
+            }
+        }
+        (!items.is_empty()).then_some(Frame::Quotes { items })
+    }
+}
+
 /// Shared market data owners: one per listing viewed (`view:<id>`) and one
 /// per principal with an open socket (`watch:<principal>`), each held while
 /// any socket holds it and let go `grace` after the last one closes.
@@ -571,6 +657,20 @@ async fn watchlist(pool: &sqlx::PgPool, principal_id: Uuid) -> Result<Vec<Instru
         .collect())
 }
 
+async fn instruments(pool: &sqlx::PgPool, ids: Vec<i64>) -> Vec<InstrumentRef> {
+    let rows = sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, Option<String>)>(
+        "SELECT id, symbol, instrument_class, asset_class, venue FROM instrument WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "market stream: could not load the watched instruments");
+        Vec::new()
+    });
+    rows.into_iter().map(|(id, symbol, instrument_class, asset_class, venue)| InstrumentRef { id, symbol, instrument_class, asset_class, venue }).collect()
+}
+
 /// Live market data for a listing
 ///
 /// WebSocket. Upgrade with `GET /market/stream?instrument_id=`; the same
@@ -590,7 +690,16 @@ async fn watchlist(pool: &sqlx::PgPool, principal_id: Uuid) -> Result<Vec<Instru
 ///   `side` the aggressor (`buy`/`sell`/null), `t` Unix ms.
 /// - `bar`: `{"type":"bar","t","o","h","l","c","v","origin","product"}`, the
 ///   live 1m candle on change, at most once a second; `t` Unix seconds.
+/// - `quotes`: `{"type":"quotes","items":[{id,bid,ask,last,delayed}]}`, only
+///   the watched instruments whose prices changed, at most once a second; a
+///   side without a price is null; `delayed` is the mark's own flag.
 /// - `heartbeat`: every 15 s.
+///
+/// The client may send `{"type":"watch","instrument_ids":[…]}` to choose the
+/// instruments (an options chain's visible rows) it wants `quotes` for. Each
+/// `watch` replaces the previous set; only the first 50 ids count, the rest
+/// are ignored. They are kept priced while watched and for 30 s after the
+/// socket closes.
 ///
 /// The credential is re-checked every 15 s; once revoked the socket closes
 /// with reason `{"type":"auth_revoked"}`. The listing stays subscribed 30 s
@@ -673,6 +782,8 @@ pub async fn ws_market_stream(
         bar: state.live_bars().current(inst.id),
         auth: state.event_bus().subscribe_auth(),
     };
+    let chain = ChainQuotes::new(owners.clone(), state.marks().clone());
+    let chain_pool = pool.clone();
     let principal_id = auth.principal_id;
     let recheck = move || {
         let (pool, credential, owners, watch_owner, backfill) = (pool.clone(), credential.clone(), owners.clone(), watch_owner.clone(), backfill.clone());
@@ -689,21 +800,40 @@ pub async fn ws_market_stream(
         }
     };
     ws.on_upgrade(move |socket| async move {
-        serve_socket(socket, status, sources, feeds, principal_id, recheck).await;
+        serve_socket(socket, status, sources, feeds, principal_id, recheck, chain, chain_pool).await;
         drop((view, watch));
     })
 }
 
-async fn serve_socket<R, Fut>(socket: WebSocket, status: Frame, sources: Sources, feeds: Feeds, principal_id: Uuid, recheck: R)
-where
+#[allow(clippy::too_many_arguments)]
+async fn serve_socket<R, Fut>(
+    socket: WebSocket,
+    status: Frame,
+    sources: Sources,
+    feeds: Feeds,
+    principal_id: Uuid,
+    recheck: R,
+    mut chain: ChainQuotes,
+    pool: sqlx::PgPool,
+) where
     R: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = bool> + Send + 'static,
 {
     let (tx, mut frames) = mpsc::channel(16);
     let pumping = tokio::spawn(pump(status, sources, feeds, principal_id, tx, recheck));
     let (mut sink, mut incoming) = socket.split();
+    let mut quotes_tick = tokio::time::interval(QUOTES_EVERY);
+    quotes_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = quotes_tick.tick() => {
+                if let Some(f) = chain.changed() {
+                    let text = serde_json::to_string(&f).expect("a frame always serializes");
+                    if sink.send(Message::Text(text)).await.is_err() {
+                        break;
+                    }
+                }
+            }
             f = frames.recv() => {
                 let Some(f) = f else { break };
                 if f == Frame::AuthRevoked {
@@ -721,6 +851,12 @@ where
             }
             m = incoming.next() => match m {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(Message::Text(text))) => {
+                    // anything we do not understand is ignored
+                    if let Ok(ClientMessage::Watch { instrument_ids }) = serde_json::from_str(&text) {
+                        chain.watch(instrument_ids, |ids| instruments(&pool, ids)).await;
+                    }
+                }
                 Some(Ok(_)) => {}
             },
         }
@@ -1102,6 +1238,69 @@ mod tests {
         assert!(md.wanted_ids().is_empty(), "no socket, no watchlist lines");
         owners.set(&p, Priority::Watchlist, vec![inst(3)]);
         assert!(md.wanted_ids().is_empty(), "a late refresh never resurrects a released owner");
+    }
+
+    fn chain() -> (ChainQuotes, MdHandle, MarkStore) {
+        let md = md();
+        let marks = MarkStore::new();
+        (ChainQuotes::new(Owners::new(md.clone(), VIEW_GRACE), marks.clone()), md, marks)
+    }
+
+    async fn load(ids: Vec<i64>) -> Vec<InstrumentRef> {
+        ids.into_iter().map(inst).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_subscribes_as_viewed() {
+        let (mut chain, md, _) = chain();
+        chain.watch(vec![1, 2], load).await;
+        assert_eq!(md.priority(1), Some(Priority::Viewed));
+        assert_eq!(md.priority(2), Some(Priority::Viewed));
+        drop(chain);
+        tokio::time::sleep(VIEW_GRACE / 2).await;
+        assert_eq!(md.priority(1), Some(Priority::Viewed), "kept through the grace period");
+        tokio::time::sleep(VIEW_GRACE).await;
+        assert!(md.wanted_ids().is_empty(), "released after the grace");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changing_watch_set_releases_old_ids() {
+        let (mut chain, md, _) = chain();
+        chain.watch(vec![1, 2], load).await;
+        chain.watch(vec![2, 3], load).await;
+        assert_eq!(md.wanted_ids(), [2, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_caps_at_fifty() {
+        let (mut chain, md, _) = chain();
+        chain.watch((1..=60).collect(), load).await;
+        assert_eq!(md.wanted_ids(), (1..=50).collect::<Vec<i64>>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quotes_frame_throttled_and_only_changed() {
+        let (mut chain, _, marks) = chain();
+        chain.watch(vec![1, 2], load).await;
+        assert_eq!(chain.changed(), None, "no marks yet");
+        marks.set(1, 1.0, 1.5, Some(1.2), "T", true);
+        marks.set(2, 0.0, 0.0, Some(9.0), "T", false);
+        let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
+        assert_eq!(
+            items,
+            vec![
+                QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: true },
+                QuoteItem { id: 2, bid: None, ask: None, last: Some(9.0), delayed: false },
+            ]
+        );
+        assert_eq!(chain.changed(), None, "nothing changed, nothing sent");
+        marks.set(2, 8.0, 9.0, Some(9.0), "T", false);
+        let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [2], "only the changed id");
+        assert_eq!(
+            serde_json::to_value(Frame::Quotes { items }).unwrap(),
+            serde_json::json!({"type":"quotes","items":[{"id":2,"bid":8.0,"ask":9.0,"last":9.0,"delayed":false}]})
+        );
     }
 
     /// A pool on the disposable test database (never the `.env` one).
