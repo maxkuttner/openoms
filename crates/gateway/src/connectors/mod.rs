@@ -74,7 +74,7 @@ pub struct Manifest {
     pub price_band_exempt: bool,
     /// A USD notional default does not refuse an order quoted in another currency.
     /// The OMS drops the default. Only a limit in the instrument's own currency applies.
-    /// Every other venue refuses such an order.
+    /// This applies on this venue only. Every other venue refuses such an order.
     pub per_currency_notional: bool,
     /// One credential reaches several venue accounts (IBKR).
     /// So every venue event names its account.
@@ -112,7 +112,8 @@ impl<T: LiveQuoteFeed + FeedSymbology> QuoteSource for T {}
 
 /// A venue's public quote feed.
 /// It needs no credential and runs for the life of the process.
-/// It prices the held instruments that it covers. The OMS drives it, because the database knows what is held.
+/// It prices the held instruments that it covers.
+/// The OMS drives it, because the database knows what is held.
 pub struct PublicFeed {
     pub symbology: &'static dyn FeedSymbology,
     /// The supervisor's name in the stream registry, for example "OKX/SPOT".
@@ -134,7 +135,8 @@ pub struct ConnectionFeed {
     pub closes: fn() -> Arc<dyn crate::md::closes::CloseSource>,
     pub bars: fn() -> Arc<dyn crate::md::bars::BarSource>,
     /// Runs when the feed stops, because no connection is left.
-    /// It clears the per-listing state that the feed reported, so no stale state remains.
+    /// It clears the per-listing state that the feed reported.
+    /// Stale state would name a listing that has no price.
     pub stopped: fn(),
 }
 
@@ -160,8 +162,7 @@ pub trait Connector: Send + Sync {
         self.manifest().session_bound
     }
 
-    /// Checks a credential against the venue before the OMS saves it.
-    /// The check must be cheap and have no side effects.
+    /// Checks a credential against the venue before the OMS saves it, when the check is cheap and has no side effects.
     fn verify<'a>(&'a self, env: &'a str, creds: &'a BrokerCredentials) -> BoxFuture<'a, TestOutcome>;
 
     /// Builds the loader of this broker's instrument universe from its stored credential.

@@ -25,6 +25,7 @@ pub enum GatewayMsg {
     /// A venue event, with the code of the connection that reported it.
     /// `instruments` lets ingest resolve a symbol that the OMS does not know yet.
     /// `reply`, if set, receives the outcome after the engine applies the event.
+    /// A pull waits on it.
     Venue {
         connection: String,
         event: VenueEvent,

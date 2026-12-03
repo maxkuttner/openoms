@@ -3,7 +3,8 @@
 //! Auth: every private REST call carries these headers:
 //! `X-BAPI-API-KEY`, `X-BAPI-TIMESTAMP` (ms), `X-BAPI-RECV-WINDOW` and `X-BAPI-SIGN`.
 //! The signature is an HMAC-SHA256 in lowercase hex, keyed by the API secret.
-//! It covers `timestamp + api_key + recv_window`, then the exact query string (GET) or JSON body (POST).
+//! It covers `timestamp + api_key + recv_window`.
+//! The exact query string (GET) or JSON body (POST) follows it.
 //! The private WebSocket signs `GET/realtime{expires}` with the same key (see `stream.rs`).
 //!
 //! Every v5 response is an envelope `{"retCode":0,"retMsg":"OK","result":{..}}`.
@@ -430,7 +431,7 @@ pub(crate) const WINDOW_MS: i64 = 7 * 86_400_000;
 const MAX_HISTORY_DAYS: i64 = 730;
 /// Where a pull that ended on its last window resumes: a margin before its newest row.
 /// A late-indexed execution with a slightly earlier time is then still seen.
-/// Re-reads are exec-id duplicates, which ingest drops.
+/// Re-reads are exec-id duplicates.
 pub(crate) const LATE_MARGIN_MS: i64 = 1_800_000;
 const EXECUTIONS_LIMIT: usize = 100;
 /// The most empty windows that one call skips. It equals two years of windows.

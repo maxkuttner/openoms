@@ -61,11 +61,13 @@ pub struct BrokerOrderResponse {
 /// It holds the canonical Symbol@Venue instrument record
 /// (`public.instrument` / `instrument_derivative`)
 /// and the broker's routing handle (`public.broker_instrument`).
-/// Broker sync creates both rows from it in one pass, so the broker is the source of the instrument.
+/// Broker sync creates both rows from it in one pass.
+/// So the broker is the source of the instrument.
 /// [`InstrumentProvider::list_instruments`] returns these.
 ///
 /// `definition.native_id` holds the broker's permanent id when the broker has one.
-/// For example, equities on Alpaca use the asset UUID. Options have none and route by symbol.
+/// For example, equities on Alpaca use the asset UUID.
+/// Options have none and route by symbol.
 pub struct BrokerInstrument {
     /// The canonical instrument definition (master catalog fields).
     pub definition: InstrumentDef,
@@ -197,9 +199,10 @@ pub trait BrokerAdapter: Send + Sync {
 }
 
 /// Combines two connectors: `writer` sends orders, `reader` serves recon reads.
-/// Binance-FIX uses it. Orders go over FIX, and open-order and order-status reads go over REST.
-/// Binance Spot FIX has no message for those reads.
-/// Each inner connector keeps one job. The split is wiring, not a branch inside either.
+/// Binance-FIX uses it. Orders go over FIX.
+/// Open-order and order-status reads go over REST, because Binance Spot FIX has no message for them.
+/// Each inner connector keeps one job.
+/// The split is wiring, not a branch inside either.
 pub struct SplitAdapter {
     pub writer: Arc<dyn BrokerAdapter>,
     pub reader: Arc<dyn BrokerAdapter>,

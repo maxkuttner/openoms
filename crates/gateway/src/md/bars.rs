@@ -262,7 +262,8 @@ pub fn request_chunks(tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> 
 /// The start of the UTC bucket that holds `t`, for minute and hour sizes.
 /// Buckets align to the Unix epoch, so every size divides the UTC day.
 /// Day-based sizes (D1, D3, W1, Mo1) follow session dates, not UTC time.
-/// For those sizes this returns midnight of the UTC day. Callers use [`day_bucket_start`] instead.
+/// For those sizes this returns midnight of the UTC day.
+/// Callers should use [`day_bucket_start`] for those sizes.
 pub fn bucket_start(size: BarSize, t: DateTime<Utc>) -> DateTime<Utc> {
     let secs = size.seconds().unwrap_or(86_400);
     let ts = t.timestamp().div_euclid(secs) * secs;
