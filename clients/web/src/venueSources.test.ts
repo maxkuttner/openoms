@@ -37,6 +37,7 @@ const product = (over: Partial<VenueProduct>): VenueProduct => ({
   enabled: true,
   available: true,
   note: null,
+  contracts: [],
   ...over,
 });
 
@@ -47,6 +48,7 @@ const venue = (over: Partial<VenueSources>): VenueSources => ({
   listings_held: 2,
   exclusive: false,
   products: [],
+  contract_markets: [],
   ...over,
 });
 
@@ -406,4 +408,25 @@ test("markPriceFields: a /marks row reads like a position's price", () => {
   });
   assert.equal(priceLabel(f, now).sub, "IBKR · 2 s");
   assert.equal(markPriceFields(null).mark, null, "no row yet: no price");
+});
+
+// --- contract sources ----------------------------------------------------
+
+test("rowWarnings: a derivatives market with no enabled contract source says so", () => {
+  const opra = venue({
+    venue: "OPRA", label: "OPRA", listings: 0, listings_held: 0,
+    contract_markets: [{ kind: "options", label: "US listed options" }],
+    products: [product({ code: "IBKR_TWS", covers: 0, contracts: ["options"], enabled: false })],
+  });
+  assert.deepEqual(texts(opra), ["No contract source for US listed options: set up a source"]);
+  const on = { ...opra, products: [product({ code: "IBKR_TWS", covers: 0, contracts: ["options"] })] };
+  assert.deepEqual(texts(on), [], "an enabled contract source; no listings yet is no price warning either");
+});
+
+test("rowWarnings: a source of another kind does not count", () => {
+  const cmeBoth = venue({
+    contract_markets: [{ kind: "futures", label: "CME futures" }, { kind: "options", label: "CME options" }],
+    products: [product({ code: "IBKR_TWS", contracts: ["futures"] })],
+  });
+  assert.deepEqual(texts(cmeBoth), ["No contract source for CME options: set up a source"]);
 });

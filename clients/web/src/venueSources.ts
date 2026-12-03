@@ -207,11 +207,17 @@ export function pricesNow(row: VenueSources, order: string[], p: VenueProduct): 
 
 export type WarningTone = "muted" | "warn" | "sell";
 
-/** The note under a venue's name: only when no source can price it. */
+/** The notes under a venue's name: when no source can price its listings, and for each
+ *  derivatives market on it that no enabled product lists contracts for. */
 export function rowWarnings(row: VenueSources): { text: string; tone: WarningTone }[] {
   const out: { text: string; tone: WarningTone }[] = [];
   const n = row.products.filter(usable).length;
-  if (n === 0) out.push({ text: "● no price: set up a source", tone: "sell" });
+  // a derivatives market with no contracts loaded yet has nothing to price
+  if (n === 0 && row.listings > 0) out.push({ text: "● no price: set up a source", tone: "sell" });
+  for (const market of row.contract_markets) {
+    const listed = row.products.some((p) => p.enabled && p.contracts.includes(market.kind));
+    if (!listed) out.push({ text: `No contract source for ${market.label}: set up a source`, tone: "warn" });
+  }
   return out;
 }
 

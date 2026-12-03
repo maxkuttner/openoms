@@ -12,6 +12,7 @@ import {
 } from "@dnd-kit/core";
 import { rectSortingStrategy, SortableContext, sortableKeyboardCoordinates, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -118,7 +119,12 @@ function Chip({ row, p, rank, active, selected, onPick, onRemove }: {
         {rank}
       </span>
       <button type="button" onClick={onPick} className="flex flex-col items-start text-left" aria-pressed={selected}>
-        <span className="text-sm font-medium">{p.label}</span>
+        <span className="flex items-center gap-1.5 text-sm font-medium">
+          {p.label}
+          {p.contracts.length > 0 && (
+            <Badge variant="secondary" title={`Lists ${p.contracts.join(" and ")} contracts for this market`}>Contracts</Badge>
+          )}
+        </span>
         <span className={cn("flex items-center gap-1.5 text-xs text-muted-foreground", stopped && "font-semibold text-sell")}>
           <span className={cn("size-2 rounded-full", DOT[p.status])} aria-hidden="true" />
           {STATUS_TEXT[p.status]} · {coverText(row, p)}

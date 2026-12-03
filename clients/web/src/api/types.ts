@@ -315,6 +315,8 @@ export interface VenueProduct {
   note: string | null;
   /** What the connections are entitled to for it (null = nothing known). */
   plan: { label: string; source: "detected" | "observed" | "manual"; checked_at: string } | null;
+  /** The contract kinds it lists for this venue's derivatives markets (empty: none). */
+  contracts: ("options" | "futures")[];
 }
 
 /** One venue's row on the Data feeds board. */
@@ -326,6 +328,8 @@ export interface VenueSources {
   /** Every covering product is the venue's own feed. */
   exclusive: boolean;
   products: VenueProduct[];
+  /** The derivatives markets on this venue (empty for a plain venue). */
+  contract_markets: { kind: "options" | "futures"; label: string }[];
 }
 
 /** PUT /admin/venue-sources/{venue}: every product of the row exactly once. */

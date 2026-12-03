@@ -5435,6 +5435,23 @@
           }
         }
       },
+      "ContractMarket": {
+        "type": "object",
+        "description": "A derivatives market on a venue, as the board names it.",
+        "required": [
+          "kind",
+          "label"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`options` or `futures`."
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
       "ContractRef": {
         "type": "object",
         "description": "A listed contract, by id and symbol.",
@@ -8333,7 +8350,8 @@
           "status",
           "covers",
           "enabled",
-          "available"
+          "available",
+          "contracts"
         ],
         "properties": {
           "available": {
@@ -8342,6 +8360,13 @@
           },
           "code": {
             "type": "string"
+          },
+          "contracts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The contract kinds (`options`, `futures`) it lists for this venue's\nderivatives markets; empty when it lists none here."
           },
           "covers": {
             "type": "integer",
@@ -8395,9 +8420,17 @@
           "listings",
           "listings_held",
           "exclusive",
-          "products"
+          "products",
+          "contract_markets"
         ],
         "properties": {
+          "contract_markets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContractMarket"
+            },
+            "description": "The derivatives markets on this venue (empty for a plain venue). The\nfirst enabled product listing a market's kind is its contract source."
+          },
           "exclusive": {
             "type": "boolean",
             "description": "Only the venue's own feed can price it (crypto venues)."

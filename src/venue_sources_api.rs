@@ -7,7 +7,7 @@
 //! registry is `gateway::md::products`. Statuses come from stream health, the
 //! product's kind, the marks and the IBKR line book; see [`status_of`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::{
     extract::{Path, Query, State},
@@ -17,6 +17,7 @@ use axum::{
 };
 use dataprovider::InstrumentRef;
 use gateway::connectors::ibkr_tws::feed::{unsubscribed_reason, LINE_LIMIT_REASON, SOURCE_CODE as IBKR_TWS};
+use gateway::md::contracts::ContractKindTag;
 use gateway::md::plans::Level;
 use gateway::md::products::{products, Product, ProductKind};
 use gateway::stream_health::{StreamHealth, StreamKind, StreamState};
@@ -25,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::admin::{map_db_error, AdminError};
 use crate::app_state::AppState;
 use crate::data_plans::Evidence;
+use crate::derivative_markets::{DerivativeMarket, MarketKind};
 use crate::marks::Mark;
 use crate::valuation::Valuation;
 use crate::venue_sources::VenuePolicy;
@@ -116,6 +118,17 @@ pub struct VenueSources {
     pub exclusive: bool,
     /// The products covering the venue, in policy order.
     pub products: Vec<VenueProduct>,
+    /// The derivatives markets on this venue (empty for a plain venue). The
+    /// first enabled product listing a market's kind is its contract source.
+    pub contract_markets: Vec<ContractMarket>,
+}
+
+/// A derivatives market on a venue, as the board names it.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ContractMarket {
+    /// `options` or `futures`.
+    pub kind: String,
+    pub label: String,
 }
 
 /// One product (chip) on a venue's row.
@@ -140,6 +153,9 @@ pub struct VenueProduct {
     pub plan: Option<PlanInfo>,
     /// Why the status is what it is, or what to do about it.
     pub note: Option<String>,
+    /// The contract kinds (`options`, `futures`) it lists for this venue's
+    /// derivatives markets; empty when it lists none here.
+    pub contracts: Vec<String>,
 }
 
 /// What a product is entitled to on a venue, and where that is known from.
@@ -498,6 +514,33 @@ fn venue_products(policy: &VenuePolicy, venue: &str) -> Vec<(Product, bool, bool
     out
 }
 
+fn kind_name(kind: MarketKind) -> &'static str {
+    match kind {
+        MarketKind::Options => "options",
+        MarketKind::Futures => "futures",
+    }
+}
+
+/// The kinds `p` declares that the venue's `markets` list, in market order:
+/// a product's contract list only matters where a market lists that kind.
+fn listed_contracts(p: &Product, markets: &[&DerivativeMarket]) -> Vec<String> {
+    markets
+        .iter()
+        .filter(|m| {
+            let tag = match m.kind {
+                MarketKind::Options => ContractKindTag::Options,
+                MarketKind::Futures => ContractKindTag::Futures,
+            };
+            p.contracts.contains(&tag)
+        })
+        .map(|m| kind_name(m.kind).to_string())
+        .collect()
+}
+
+fn contract_markets(markets: &[&DerivativeMarket]) -> Vec<ContractMarket> {
+    markets.iter().map(|m| ContractMarket { kind: kind_name(m.kind).into(), label: m.label.clone() }).collect()
+}
+
 /// The latest mark from `code` among `listings`: was it delayed data?
 fn latest_delayed<'a>(marks: &HashMap<i64, Mark>, code: &str, listings: impl Iterator<Item = &'a Listing>) -> bool {
     listings
@@ -529,15 +572,18 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
     let health = state.stream_health().snapshot();
     let marks = state.marks().get_all_any();
     let entitlements = crate::data_plans::entitlements(pool).await.map_err(map_db_error)?;
+    let markets = crate::derivative_markets::load(pool).await.map_err(map_db_error)?;
 
-    let mut venues: Vec<&str> = groups.iter().map(|g| g.venue.as_str()).collect();
-    venues.dedup();
+    // Venues with listings, and every derivatives market even before its
+    // contracts load: that is when its missing contract source shows.
+    let venues: BTreeSet<&str> = groups.iter().map(|g| g.venue.as_str()).chain(markets.iter().map(|m| m.venue.as_str())).collect();
     let rows = venues
         .into_iter()
         .map(|venue| {
             let groups: Vec<&Group> = groups.iter().filter(|g| g.venue == venue).collect();
             let held_here: Vec<&Listing> = held.iter().filter(|l| l.venue == venue).collect();
             let listed = venue_products(&policy, venue);
+            let markets_here: Vec<&DerivativeMarket> = markets.iter().filter(|m| m.venue == venue).collect();
             let mut next_rank = 0;
             let products = listed
                 .iter()
@@ -595,6 +641,7 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                         available: p.quotes || p.closes,
                         plan: evidence.map(|e| plan_info(p.code, e)),
                         note,
+                        contracts: listed_contracts(p, &markets_here),
                     }
                 })
                 .collect();
@@ -606,6 +653,7 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                 listings_held: groups.iter().map(|g| g.held).sum::<i64>().max(0) as u32,
                 exclusive: !covering.is_empty() && covering.iter().all(|(p, _, _)| p.kind == ProductKind::OwnFeed),
                 products,
+                contract_markets: contract_markets(&markets_here),
             }
         })
         .collect();
@@ -1062,6 +1110,56 @@ mod tests {
         assert!(product(row(&rows, "XNYS"), "ALPACA").plan.is_none(), "no evidence for XNYS");
     }
 
+    fn market(venue: &str, kind: MarketKind, label: &str) -> DerivativeMarket {
+        DerivativeMarket {
+            venue: venue.into(),
+            kind,
+            label: label.into(),
+            underlying_asset_classes: vec![],
+            underlying_venues: None,
+            own_roots: false,
+            identity_scheme: crate::derivative_markets::IdentityScheme::Exchange,
+        }
+    }
+
+    /// A product's Contracts badge names only the kinds the venue's own
+    /// derivatives markets list: IBKR lists options and futures, but on an
+    /// options-only market it is an options source, and on a plain venue none.
+    #[test]
+    fn a_product_lists_contracts_only_for_the_venues_markets() {
+        let registry = products();
+        let ibkr = registry.iter().find(|p| p.code == IBKR_TWS).unwrap();
+        let opra = market("OPRA", MarketKind::Options, "US listed options");
+        let cme = market("XCME", MarketKind::Futures, "CME futures");
+        assert_eq!(listed_contracts(ibkr, &[&opra]), ["options"]);
+        assert_eq!(listed_contracts(ibkr, &[&cme, &opra]), ["futures", "options"]);
+        assert!(listed_contracts(ibkr, &[]).is_empty());
+        let binance = registry.iter().find(|p| p.code == "BINANCE").unwrap();
+        assert!(listed_contracts(binance, &[&opra]).is_empty(), "declares no contracts");
+        let shown = contract_markets(&[&cme]);
+        assert_eq!((shown[0].kind.as_str(), shown[0].label.as_str()), ("futures", "CME futures"));
+    }
+
+    /// A derivatives market is on the board before any of its contracts are
+    /// loaded (that is when its contract source matters most), with its
+    /// markets and the products that list contracts for it.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_derivatives_market_without_listings_is_on_the_board() {
+        let pool = migrated_db().await;
+        fixture(&pool).await;
+        let st = state(pool.clone());
+        st.venue_policy().reload(&pool).await.unwrap();
+        let Json(rows) = list_venue_sources(State(st.clone())).await.unwrap();
+        let opra = row(&rows, "OPRA");
+        assert_eq!(opra.listings, 0);
+        let markets: Vec<(&str, &str)> = opra.contract_markets.iter().map(|m| (m.kind.as_str(), m.label.as_str())).collect();
+        assert_eq!(markets, [("options", "US listed options")]);
+        assert_eq!(product(opra, IBKR_TWS).contracts, ["options"]);
+        assert!(row(&rows, "XNAS").contract_markets.is_empty());
+        assert!(product(row(&rows, "XNAS"), IBKR_TWS).contracts.is_empty(), "XNAS lists no contracts");
+    }
+
     #[test]
     fn status_different_market() {
         // Beats everything, even a live stream.
@@ -1239,7 +1337,7 @@ mod tests {
 
         let Json(rows) = list_venue_sources(State(st.clone())).await.unwrap();
         let venues: Vec<&str> = rows.iter().map(|r| r.venue.as_str()).collect();
-        assert_eq!(venues, ["BINANCE", "XNAS", "XNYS"]);
+        assert_eq!(venues, ["BINANCE", "OPRA", "XCME", "XNAS", "XNYS"], "OPRA, XCME: derivatives markets, listed before any contracts load");
 
         let xnas = row(&rows, "XNAS");
         assert_eq!((xnas.label.as_str(), xnas.listings, xnas.listings_held, xnas.exclusive), ("Nasdaq", 3, 1, false));

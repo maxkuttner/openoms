@@ -253,7 +253,7 @@ mod first_run_tests;
         admin::CreateTradingToken, admin::TradingTokenCreated, admin::TradingTokenRow,
         admin::RiskLimit, admin::CreateRiskLimit, admin::UpdateRiskLimit,
         admin::InstrumentSummary, admin::FeedConnectionSummary,
-        venue_sources_api::VenueSources, venue_sources_api::VenueProduct, venue_sources_api::PlanInfo, venue_sources_api::SourceStatus, venue_sources_api::SourceKind,
+        venue_sources_api::VenueSources, venue_sources_api::VenueProduct, venue_sources_api::ContractMarket, venue_sources_api::PlanInfo, venue_sources_api::SourceStatus, venue_sources_api::SourceKind,
         venue_sources_api::SaveVenueSources, venue_sources_api::SourceCheck, venue_sources_api::CheckedListing,
         venue_sources_api::CheckedProduct, venue_sources_api::SkippedProduct, venue_sources_api::CheckPricing,
         data_plans_api::DataPlanView, data_plans_api::PlanRef, data_plans_api::PlanEvidence, data_plans_api::ResolvedEntitlement, data_plans_api::SetDataPlan, admin::TestedPlan,
