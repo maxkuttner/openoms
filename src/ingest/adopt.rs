@@ -99,7 +99,7 @@ struct OneInstrument(std::sync::Mutex<Option<BrokerInstrument>>);
 
 #[async_trait::async_trait]
 impl InstrumentProvider for OneInstrument {
-    async fn list_instruments(&self, _: &[String]) -> Result<Vec<BrokerInstrument>, gateway::adapter::BrokerError> {
+    async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, gateway::adapter::BrokerError> {
         Ok(self.0.lock().unwrap().take().into_iter().collect())
     }
 }
@@ -132,11 +132,10 @@ pub async fn ensure_instrument(
         return Ok(Some(id));
     }
     let Some(provider) = provider else { return Ok(None) };
-    let listed = provider.list_instruments(&[]).await.map_err(|e| IngestError::Other(e.to_string()))?;
+    let listed = provider.list_instruments().await.map_err(|e| IngestError::Other(e.to_string()))?;
     let Some(found) = listed.into_iter().find(|i| i.broker_symbol == symbol) else { return Ok(None) };
     let Some(b) = crate::setup::brokers::Broker::by_code(broker) else { return Ok(None) };
-    let opts = crate::setup::brokers::LoadOptions { allow_skips: true, underlyings: Vec::new() };
-    crate::setup::brokers::load_universe(pool, b, &OneInstrument(std::sync::Mutex::new(Some(found))), &opts, &Quiet)
+    crate::setup::brokers::load_universe(pool, b, &OneInstrument(std::sync::Mutex::new(Some(found))), &Quiet)
         .await
         .map_err(|e| IngestError::Other(e.to_string()))?;
     info!(broker, symbol, "ingest: added an instrument the catalog did not have");

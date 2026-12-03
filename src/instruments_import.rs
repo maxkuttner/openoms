@@ -22,7 +22,7 @@ use gateway::connectors::ibkr_tws::{connection_code, live_client};
 
 use crate::admin::AdminError;
 use crate::app_state::AppState;
-use crate::setup::brokers::{load_universe, Broker, LoadOptions, LoadProgress, UniverseLoadReport};
+use crate::setup::brokers::{load_universe, Broker, LoadProgress, UniverseLoadReport};
 
 const NOT_CONNECTED: &str = "IBKR gateway is not connected";
 /// How many search hits are expanded into full contract details.
@@ -261,7 +261,7 @@ struct Chosen(Mutex<Vec<BrokerInstrument>>);
 
 #[async_trait::async_trait]
 impl InstrumentProvider for Chosen {
-    async fn list_instruments(&self, _: &[String]) -> Result<Vec<BrokerInstrument>, BrokerError> {
+    async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError> {
         Ok(std::mem::take(&mut *self.0.lock().unwrap()))
     }
 }
@@ -285,8 +285,7 @@ pub async fn save_instruments(
     instruments: Vec<BrokerInstrument>,
 ) -> Result<UniverseLoadReport, Box<dyn std::error::Error>> {
     let broker = Broker::of("IBKR_TWS").ok_or("IBKR_TWS is not a universe broker")?;
-    let opts = LoadOptions { allow_skips: true, underlyings: Vec::new() };
-    load_universe(pool, broker, &Chosen(Mutex::new(instruments)), &opts, &Quiet).await
+    load_universe(pool, broker, &Chosen(Mutex::new(instruments)), &Quiet).await
 }
 
 // ── Nightly refresh ──────────────────────────────────────────────────────────

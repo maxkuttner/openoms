@@ -311,15 +311,10 @@ impl AlpacaAdapter {
 
 #[async_trait::async_trait]
 impl InstrumentProvider for AlpacaAdapter {
-    async fn list_instruments(
-        &self,
-        option_underlyings: &[String],
-    ) -> Result<Vec<BrokerInstrument>, BrokerError> {
-        let mut out = self.list_equity_instruments().await?;
-        if !option_underlyings.is_empty() {
-            out.extend(self.list_option_contracts(option_underlyings).await?);
-        }
-        Ok(out)
+    /// US equities only: options are listed per underlying, on demand, by the
+    /// contract source.
+    async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError> {
+        self.list_equity_instruments().await
     }
 }
 

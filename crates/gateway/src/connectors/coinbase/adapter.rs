@@ -612,8 +612,8 @@ fn urlencoding_minimal(s: &str) -> String {
 
 #[async_trait::async_trait]
 impl InstrumentProvider for CoinbaseAdapter {
-    /// Spot only: `option_underlyings` is ignored.
-    async fn list_instruments(&self, _option_underlyings: &[String]) -> Result<Vec<BrokerInstrument>, BrokerError> {
+    /// Spot pairs only.
+    async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError> {
         self.list_spot_products().await
     }
 }

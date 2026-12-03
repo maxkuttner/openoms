@@ -341,12 +341,8 @@ fn exec_stats(order: &serde_json::Value) -> (f64, f64) {
 
 #[async_trait::async_trait]
 impl InstrumentProvider for BinanceAdapter {
-    /// Binance has no separate option catalog on the spot venue; `option_underlyings`
-    /// is ignored — it always returns the spot pairs.
-    async fn list_instruments(
-        &self,
-        _option_underlyings: &[String],
-    ) -> Result<Vec<BrokerInstrument>, BrokerError> {
+    /// The spot pairs.
+    async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError> {
         self.list_spot_instruments().await
     }
 }

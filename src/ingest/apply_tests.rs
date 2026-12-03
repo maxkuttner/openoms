@@ -263,7 +263,7 @@ struct EmptyListing;
 
 #[async_trait::async_trait]
 impl InstrumentProvider for EmptyListing {
-    async fn list_instruments(&self, _: &[String]) -> Result<Vec<BrokerInstrument>, BrokerError> {
+    async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError> {
         Ok(Vec::<BrokerInstrument>::new())
     }
 }

@@ -139,10 +139,6 @@ pub struct Args {
     /// Which broker's catalog to sync (also the instrument source).
     #[arg(long, value_enum, ignore_case = true, default_value_t = Broker::default_sync())]
     pub broker: Broker,
-    /// Comma-separated option underlyings to seed the option chain for (Alpaca only).
-    /// Empty seeds equities/spot only — the full option tape is not seeded wholesale.
-    #[arg(long, default_value = "")]
-    pub underlyings: String,
     /// Fetch + match + print counts, but write nothing.
     #[arg(long)]
     pub dry_run: bool,
@@ -165,16 +161,9 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let pool = PgPool::connect(&super::database_url()?).await?;
     let provider = provider_for(&pool, args.broker).await?;
 
-    let underlyings: Vec<String> = args
-        .underlyings
-        .split(',')
-        .map(|s| s.trim().to_uppercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-
     if args.dry_run {
         info!("fetching {} catalog …", args.broker.code());
-        let catalog = provider.list_instruments(&underlyings).await?;
+        let catalog = provider.list_instruments().await?;
         info!("fetched {} tradeable instrument(s) from {}", catalog.len(), args.broker.code());
         for bi in catalog.iter().take(20) {
             info!(
@@ -186,13 +175,14 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let opts = LoadOptions { allow_skips: args.allow_skips, underlyings };
-    let report = load_universe(&pool, args.broker, provider.as_ref(), &opts, &TracingProgress).await?;
+    // The load always completes and reports what it skipped; the CLI fails a
+    // skipping load unless --allow-skips is set.
+    let report = load_universe(&pool, args.broker, provider.as_ref(), &TracingProgress).await?;
 
     // Loud by default. `upsert_catalog` already named the offending venues and
     // currencies; make them consequential so a half-seeded catalog cannot pass for
     // a finished one in a script or CI step.
-    if report.skipped > 0 && !opts.allow_skips {
+    if report.skipped > 0 && !args.allow_skips {
         return Err(format!(
             "{} instrument(s) skipped on a missing venue/currency — see the warnings above. \
              Seed the missing rows, or pass --allow-skips to accept a partial catalog.",
@@ -269,16 +259,6 @@ pub async fn provider_for(
         .map_err(|e| format!("{code}: {e}").into())
 }
 
-/// How a universe load is run. `allow_skips` is honoured by the caller (the CLI
-/// fails a skipping load unless it is set); the load itself always completes and
-/// reports what it skipped.
-pub struct LoadOptions {
-    pub allow_skips: bool,
-    /// Option chains to seed alongside the base instruments. Empty for cockpit
-    /// and boot loads.
-    pub underlyings: Vec<String>,
-}
-
 /// What a universe load did, as stored on its job and shown in the cockpit.
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct UniverseLoadReport {
@@ -320,11 +300,10 @@ pub async fn load_universe(
     pool: &PgPool,
     broker: Broker,
     provider: &dyn InstrumentProvider,
-    opts: &LoadOptions,
     p: &(dyn LoadProgress + Sync),
 ) -> Result<UniverseLoadReport, Box<dyn std::error::Error>> {
     p.log("info", &format!("fetching {} catalog …", broker.code()));
-    let catalog = provider.list_instruments(&opts.underlyings).await?;
+    let catalog = provider.list_instruments().await?;
     let fetched = catalog.len();
     p.log("info", &format!("fetched {fetched} tradeable instrument(s) from {}", broker.code()));
     p.progress(0, fetched as i64);
@@ -575,10 +554,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl InstrumentProvider for FakeProvider {
-        async fn list_instruments(
-            &self,
-            _option_underlyings: &[String],
-        ) -> Result<Vec<BrokerInstrument>, gateway::adapter::BrokerError> {
+        async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, gateway::adapter::BrokerError> {
             Ok(self.0.iter().map(|(sym, venue)| fake(sym, venue)).collect())
         }
     }
@@ -654,9 +630,6 @@ mod tests {
         sqlx::query("DELETE FROM instrument WHERE symbol LIKE $1").bind(&like).execute(pool).await.unwrap();
     }
 
-    fn opts() -> LoadOptions {
-        LoadOptions { allow_skips: true, underlyings: Vec::new() }
-    }
 
     #[tokio::test]
     #[ignore = "needs a live Postgres; run with --ignored"]
@@ -666,7 +639,7 @@ mod tests {
         let provider = FakeProvider((0..3).map(|i| (format!("{prefix}{i}"), "XNAS".to_string())).collect());
         let rec = Recorder::default();
 
-        let report = load_universe(&pool, Broker::by_code("ALPACA").unwrap(), &provider, &opts(), &rec).await.unwrap();
+        let report = load_universe(&pool, Broker::by_code("ALPACA").unwrap(), &provider, &rec).await.unwrap();
         remove(&pool, &prefix).await;
 
         assert_eq!((report.fetched, report.mapped), (3, 3));
@@ -684,7 +657,7 @@ mod tests {
         ]);
         let rec = Recorder::default();
 
-        let report = load_universe(&pool, Broker::by_code("ALPACA").unwrap(), &provider, &opts(), &rec).await.unwrap();
+        let report = load_universe(&pool, Broker::by_code("ALPACA").unwrap(), &provider, &rec).await.unwrap();
         remove(&pool, &prefix).await;
 
         assert_eq!(report.skipped, 1);

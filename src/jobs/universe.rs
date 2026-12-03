@@ -13,18 +13,11 @@ use super::{create, CreateError, JobHandle, JobKind};
 #[cfg(test)]
 use super::{get, JobStatus};
 use gateway::adapter::InstrumentProvider;
-use crate::setup::brokers::{self, Broker, LoadOptions, LoadProgress};
+use crate::setup::brokers::{self, Broker, LoadProgress};
 
 /// Upper bound on one load, so a broker call that never returns cannot leave
 /// its job "running" — which would also refuse every retry for the connection.
 pub const LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
-/// Cockpit and boot loads: base instruments only, and a load that skips some
-/// instruments still completes — it reports them, and the connection shows
-/// "partial" with the reason.
-fn default_options() -> LoadOptions {
-    LoadOptions { allow_skips: true, underlyings: Vec::new() }
-}
 
 /// Record a universe load for `broker`'s connection and start it in the
 /// background. Returns the job id at once; a second load while one is active is
@@ -34,7 +27,7 @@ fn default_options() -> LoadOptions {
 /// the boot-time sync always has: the sync path threads non-`Send` boxed errors
 /// across its awaits, which `tokio::spawn` on the server runtime would reject.
 pub async fn spawn_universe_load(pool: PgPool, broker: Broker, started_by: &str) -> Result<Uuid, CreateError> {
-    spawn_load(pool, broker, started_by, JobKind::UniverseLoad, default_options()).await
+    spawn_load(pool, broker, started_by, JobKind::UniverseLoad).await
 }
 
 async fn spawn_load(
@@ -42,7 +35,6 @@ async fn spawn_load(
     broker: Broker,
     started_by: &str,
     kind: JobKind,
-    opts: LoadOptions,
 ) -> Result<Uuid, CreateError> {
     let params = serde_json::json!({ "broker": broker.code() });
     let id = create(&pool, kind, Some(&broker.connection_code()), started_by, params).await?;
@@ -61,7 +53,7 @@ async fn spawn_load(
         };
         rt.block_on(async move {
             match brokers::provider_for(&pool, broker).await {
-                Ok(provider) => run_job(&handle, provider.as_ref(), broker, &opts, LOAD_TIMEOUT).await,
+                Ok(provider) => run_job(&handle, provider.as_ref(), broker, LOAD_TIMEOUT).await,
                 Err(e) => record(&handle, Err(e.to_string())).await,
             }
         });
@@ -80,7 +72,6 @@ pub async fn run_job(
     handle: &JobHandle,
     provider: &dyn InstrumentProvider,
     broker: Broker,
-    opts: &LoadOptions,
     timeout: std::time::Duration,
 ) {
     use futures_util::FutureExt;
@@ -107,7 +98,7 @@ pub async fn run_job(
     });
 
     let progress = ChannelProgress(tx);
-    let load = tokio::time::timeout(timeout, brokers::load_universe(handle.pool(), broker, provider, opts, &progress));
+    let load = tokio::time::timeout(timeout, brokers::load_universe(handle.pool(), broker, provider, &progress));
     let outcome = match std::panic::AssertUnwindSafe(load).catch_unwind().await {
         Ok(Ok(Ok(report))) => {
             info!("universe load {}: {} fetched, {} mapped", handle.id, report.fetched, report.mapped);
@@ -174,14 +165,14 @@ impl LoadProgress for ChannelProgress {
 mod tests {
     use super::*;
     use gateway::adapter::{BrokerError, BrokerInstrument, InstrumentProvider};
-    use crate::setup::brokers::{Broker, LoadOptions};
+    use crate::setup::brokers::Broker;
     use dataprovider::InstrumentDef;
 
     struct FakeProvider(Result<Vec<(String, String)>, String>);
 
     #[async_trait::async_trait]
     impl InstrumentProvider for FakeProvider {
-        async fn list_instruments(&self, _u: &[String]) -> Result<Vec<BrokerInstrument>, BrokerError> {
+        async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError> {
             match &self.0 {
                 Ok(list) => Ok(list.iter().map(|(s, v)| fake(s, v)).collect()),
                 Err(e) => Err(BrokerError::BrokerRejected(e.clone())),
@@ -194,7 +185,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl InstrumentProvider for PanickingProvider {
-        async fn list_instruments(&self, _u: &[String]) -> Result<Vec<BrokerInstrument>, BrokerError> {
+        async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError> {
             panic!("unexpected catalog reply");
         }
     }
@@ -204,7 +195,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl InstrumentProvider for HangingProvider {
-        async fn list_instruments(&self, _u: &[String]) -> Result<Vec<BrokerInstrument>, BrokerError> {
+        async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError> {
             std::future::pending().await
         }
     }
@@ -254,10 +245,6 @@ mod tests {
             .expect("connect")
     }
 
-    fn opts() -> LoadOptions {
-        LoadOptions { allow_skips: true, underlyings: Vec::new() }
-    }
-
     async fn new_job(pool: &sqlx::PgPool, subject: &str) -> JobHandle {
         let id = create(pool, JobKind::UniverseLoad, Some(subject), "test", serde_json::json!({})).await.unwrap();
         JobHandle::new(pool.clone(), id)
@@ -289,7 +276,7 @@ mod tests {
         ]));
         let h = new_job(&pool, &subject).await;
 
-        run_job(&h, &provider, Broker::by_code("ALPACA").unwrap(), &opts(), LONG).await;
+        run_job(&h, &provider, Broker::by_code("ALPACA").unwrap(), LONG).await;
 
         let (job, log) = get(&pool, h.id).await.unwrap().unwrap();
         cleanup(&pool, &subject, &prefix).await;
@@ -309,7 +296,7 @@ mod tests {
         let provider = FakeProvider(Err("401 unauthorized".to_string()));
         let h = new_job(&pool, &subject).await;
 
-        run_job(&h, &provider, Broker::by_code("ALPACA").unwrap(), &opts(), LONG).await;
+        run_job(&h, &provider, Broker::by_code("ALPACA").unwrap(), LONG).await;
 
         let (job, _) = get(&pool, h.id).await.unwrap().unwrap();
         cleanup(&pool, &subject, &prefix).await;
@@ -327,7 +314,7 @@ mod tests {
         let subject = format!("test-{}", uuid::Uuid::new_v4().simple());
         let h = new_job(&pool, &subject).await;
 
-        run_job(&h, &PanickingProvider, Broker::by_code("ALPACA").unwrap(), &opts(), LONG).await;
+        run_job(&h, &PanickingProvider, Broker::by_code("ALPACA").unwrap(), LONG).await;
 
         let (job, _) = get(&pool, h.id).await.unwrap().unwrap();
         cleanup(&pool, &subject, "ZZNOTHING").await;
@@ -343,7 +330,7 @@ mod tests {
         let subject = format!("test-{}", uuid::Uuid::new_v4().simple());
         let h = new_job(&pool, &subject).await;
 
-        run_job(&h, &HangingProvider, Broker::by_code("ALPACA").unwrap(), &opts(), std::time::Duration::from_millis(300)).await;
+        run_job(&h, &HangingProvider, Broker::by_code("ALPACA").unwrap(), std::time::Duration::from_millis(300)).await;
 
         let (job, _) = get(&pool, h.id).await.unwrap().unwrap();
         cleanup(&pool, &subject, "ZZNOTHING").await;

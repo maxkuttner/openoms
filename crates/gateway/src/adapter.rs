@@ -87,12 +87,9 @@ pub struct BrokerInstrument {
 #[async_trait::async_trait]
 pub trait InstrumentProvider: Send + Sync {
     /// The broker's tradeable catalog as canonical instrument records + routing
-    /// handles. `option_underlyings` scopes the (very large) option chain; empty =
-    /// list equities / spot pairs only.
-    async fn list_instruments(
-        &self,
-        option_underlyings: &[String],
-    ) -> Result<Vec<BrokerInstrument>, BrokerError>;
+    /// handles: equities or spot pairs. Option chains are listed per underlying,
+    /// on demand, by contract sources (`md::contracts`).
+    async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError>;
 }
 
 #[derive(Debug)]
