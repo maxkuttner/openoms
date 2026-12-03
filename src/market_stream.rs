@@ -53,13 +53,13 @@ const BAR_EVERY: Duration = Duration::from_secs(1);
 const BOOK_LEVELS: usize = 20;
 /// Trades kept per batch: the tape shows the last 50, older ones in a burst are dropped.
 const MAX_TRADES: usize = 50;
-/// Events taken at once after a wake-up, at most.
 /// How often a socket sends changed chain quotes.
 const QUOTES_EVERY: Duration = Duration::from_secs(1);
 
 /// Most instruments one socket can watch for chain quotes.
 const MAX_WATCH: usize = 50;
 
+/// Events taken at once after a wake-up, at most.
 const BURST: usize = 256;
 /// A better-ranked source silent this long lets the next one through.
 const STALE: Duration = Duration::from_secs(5);
@@ -475,10 +475,12 @@ pub struct ChainQuotes {
     held: Option<Held>,
     ids: Vec<i64>,
     /// What was last sent per id, so only changes go out.
-    sent: HashMap<i64, Prices>,
+    sent: HashMap<i64, Sent>,
 }
 
-type Prices = (Option<f64>, Option<f64>, Option<f64>);
+/// What a socket last sent for one contract: bid, ask, last, and whether
+/// delayed (a flip of the Delayed badge alone is a change worth sending).
+type Sent = (Option<f64>, Option<f64>, Option<f64>, bool);
 
 impl ChainQuotes {
     pub fn new(owners: Owners, marks: MarkStore) -> Self {
@@ -510,10 +512,10 @@ impl ChainQuotes {
         for id in &self.ids {
             let Some(m) = self.marks.get_any(*id) else { continue };
             let positive = |p: f64| (p > 0.0).then_some(p);
-            let prices = (positive(m.bid), positive(m.ask), m.last);
-            if self.sent.get(id) != Some(&prices) {
-                self.sent.insert(*id, prices);
-                items.push(QuoteItem { id: *id, bid: prices.0, ask: prices.1, last: prices.2, delayed: m.delayed });
+            let now = (positive(m.bid), positive(m.ask), m.last, m.delayed);
+            if self.sent.get(id) != Some(&now) {
+                self.sent.insert(*id, now);
+                items.push(QuoteItem { id: *id, bid: now.0, ask: now.1, last: now.2, delayed: now.3 });
             }
         }
         (!items.is_empty()).then_some(Frame::Quotes { items })
@@ -1301,6 +1303,18 @@ mod tests {
             serde_json::to_value(Frame::Quotes { items }).unwrap(),
             serde_json::json!({"type":"quotes","items":[{"id":2,"bid":8.0,"ask":9.0,"last":9.0,"delayed":false}]})
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_flip_alone_is_sent() {
+        let (mut chain, _, marks) = chain();
+        chain.watch(vec![1], load).await;
+        marks.set(1, 1.0, 1.5, Some(1.2), "T", true);
+        assert!(chain.changed().is_some());
+        // Same prices, now live: the Delayed badge must go.
+        marks.set(1, 1.0, 1.5, Some(1.2), "T", false);
+        let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
+        assert_eq!(items, vec![QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: false }]);
     }
 
     /// A pool on the disposable test database (never the `.env` one).

@@ -195,6 +195,7 @@ pub struct FutureContractRow {
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ChainParams {
     /// The options market's venue, e.g. `OPRA`.
     pub venue: String,
@@ -205,6 +206,7 @@ pub struct ChainParams {
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct FuturesParams {
     /// The futures market's venue, e.g. `XCME`.
     pub venue: String,

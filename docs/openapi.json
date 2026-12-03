@@ -3694,7 +3694,7 @@
           },
           {
             "name": "venue",
-            "in": "path",
+            "in": "query",
             "description": "The futures market's venue, e.g. `XCME`.",
             "required": true,
             "schema": {
@@ -3750,7 +3750,7 @@
           },
           {
             "name": "venue",
-            "in": "path",
+            "in": "query",
             "description": "The options market's venue, e.g. `OPRA`.",
             "required": true,
             "schema": {
@@ -3759,7 +3759,7 @@
           },
           {
             "name": "expiry",
-            "in": "path",
+            "in": "query",
             "required": true,
             "schema": {
               "type": "string",
@@ -3768,9 +3768,9 @@
           },
           {
             "name": "root",
-            "in": "path",
+            "in": "query",
             "description": "Option root (e.g. `SPXW`). Default: the root named like the underlying\nif it lists this expiry, else the first root listing it.",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string",
               "nullable": true

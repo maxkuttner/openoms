@@ -2033,6 +2033,23 @@ mod tests {
         assert_eq!(resolve_bind_addr(None, None), DEFAULT_BIND_ADDR);
     }
 
+    /// Query-struct parameters are documented as query parameters: a client
+    /// generated from the spec must not put `?root=` in the path.
+    #[test]
+    fn derivatives_query_params_are_query_params() {
+        let spec: serde_json::Value = serde_json::from_str(&super::openapi_json()).unwrap();
+        for (path, name, required) in [
+            ("/instruments/{id}/options", "venue", true),
+            ("/instruments/{id}/options", "expiry", true),
+            ("/instruments/{id}/options", "root", false),
+            ("/instruments/{id}/futures", "venue", true),
+        ] {
+            let params = spec["paths"][path]["get"]["parameters"].as_array().unwrap();
+            let p = params.iter().find(|p| p["name"] == name).unwrap_or_else(|| panic!("{path} {name}"));
+            assert_eq!((p["in"].as_str(), p["required"].as_bool()), (Some("query"), Some(required)), "{path} {name}");
+        }
+    }
+
     #[test]
     fn the_committed_openapi_spec_is_current() {
         // The docs site renders docs/openapi.json rather than calling a running
