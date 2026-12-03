@@ -3667,6 +3667,239 @@
         ]
       }
     },
+    "/instruments/{id}/derivatives": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "List the options and futures markets of an instrument",
+        "operationId": "get_derivatives",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Instrument id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One entry per market listing contracts on the instrument; a listing never loaded starts loading",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DerivativesEntry"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown instrument"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/instruments/{id}/derivatives/{venue}/{kind}/load": {
+      "post": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Reload a market's contracts on an instrument",
+        "operationId": "load_derivatives",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Instrument id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "venue",
+            "in": "path",
+            "description": "The market's venue code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "`options` or `futures`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Loading; a load already running for the listing is returned. Poll GET /instruments/{id}/derivatives",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoadStarted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown kind"
+          },
+          "404": {
+            "description": "Unknown instrument, or no such market lists on it"
+          },
+          "422": {
+            "description": "No contract source for the market"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/instruments/{id}/futures": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "List the futures a market lists on an instrument's root",
+        "operationId": "get_futures",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "A futures contract (its root is used)",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "venue",
+            "in": "path",
+            "description": "The futures market's venue, e.g. `XCME`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Perpetuals first, then by expiry; empty when the instrument has no futures root",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FutureContractRow"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown instrument"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/instruments/{id}/options": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Get the option chain a market lists on an instrument, for one expiry",
+        "operationId": "get_options",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Underlying instrument id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "venue",
+            "in": "path",
+            "description": "The options market's venue, e.g. `OPRA`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "expiry",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Strike-sorted chain rows; a side never listed is null",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ChainRow"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/market/bars": {
       "get": {
         "tags": [
@@ -5657,6 +5890,58 @@
           }
         }
       },
+      "DerivativesEntry": {
+        "type": "object",
+        "description": "One market that lists options or futures on the instrument.",
+        "required": [
+          "kind",
+          "venue",
+          "market_label",
+          "status",
+          "expiries",
+          "quotes_available"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "nullable": true
+          },
+          "expiries": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "date"
+            },
+            "description": "Expiry dates of the stored contracts, ascending."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`options` or `futures`."
+          },
+          "market_label": {
+            "type": "string"
+          },
+          "quotes_available": {
+            "type": "boolean",
+            "description": "Whether any enabled, entitled product quotes the market."
+          },
+          "relay": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Relay"
+              }
+            ],
+            "nullable": true
+          },
+          "status": {
+            "$ref": "#/components/schemas/ListingStatus"
+          },
+          "venue": {
+            "type": "string",
+            "description": "The market's venue code, e.g. `OPRA`."
+          }
+        }
+      },
       "ExpirySweepResult": {
         "type": "object",
         "required": [
@@ -5755,6 +6040,32 @@
           "roll_date": {
             "type": "string",
             "format": "date"
+          },
+          "symbol": {
+            "type": "string"
+          }
+        }
+      },
+      "FutureContractRow": {
+        "type": "object",
+        "required": [
+          "instrument_id",
+          "symbol",
+          "perpetual"
+        ],
+        "properties": {
+          "expiry": {
+            "type": "string",
+            "format": "date",
+            "description": "None for a perpetual.",
+            "nullable": true
+          },
+          "instrument_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "perpetual": {
+            "type": "boolean"
           },
           "symbol": {
             "type": "string"
@@ -6060,6 +6371,28 @@
           "failed",
           "interrupted"
         ]
+      },
+      "ListingStatus": {
+        "type": "string",
+        "enum": [
+          "ready",
+          "loading",
+          "not_listed",
+          "no_source",
+          "failed"
+        ]
+      },
+      "LoadStarted": {
+        "type": "object",
+        "required": [
+          "job_id"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
       },
       "LoginBody": {
         "type": "object",
@@ -6828,6 +7161,22 @@
             "type": "string",
             "description": "The stored value, when it is safe to echo and safe to submit back\nunchanged. `None` for both secrets and masked identifiers — in either\ncase the cockpit must leave the input blank, so that an untouched\nfield submits empty and the merge rule keeps what is stored.",
             "nullable": true
+          }
+        }
+      },
+      "Relay": {
+        "type": "object",
+        "description": "The product contracts come from, as the board names it.",
+        "required": [
+          "product",
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "product": {
+            "type": "string"
           }
         }
       },

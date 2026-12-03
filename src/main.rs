@@ -81,8 +81,8 @@ mod currencies_api;
 mod marks;
 mod venue_calendar;
 mod derivative_markets;
-#[allow(dead_code)] // the chain loader (next task) calls it
 mod contracts;
+mod derivatives_api;
 mod valuation;
 mod closes;
 mod bar_store;
@@ -143,6 +143,10 @@ mod first_run_tests;
         bars::get_bars,
         market_stream::ws_market_stream,
         instruments_api::get_option_chain,
+        derivatives_api::get_derivatives,
+        derivatives_api::load_derivatives,
+        derivatives_api::get_options,
+        derivatives_api::get_futures,
         admin::create_trading_token,
         admin::list_trading_tokens,
         admin::revoke_trading_token,
@@ -255,6 +259,8 @@ mod first_run_tests;
         data_plans_api::DataPlanView, data_plans_api::PlanRef, data_plans_api::PlanEvidence, data_plans_api::ResolvedEntitlement, data_plans_api::SetDataPlan, admin::TestedPlan,
         currencies_api::Currency, currencies_api::NewCurrency, currencies_api::CurrencyUpdate,
         instruments_api::ChainLeg, instruments_api::ChainRow,
+        derivatives_api::DerivativesEntry, derivatives_api::ListingStatus, derivatives_api::Relay,
+        derivatives_api::LoadStarted, derivatives_api::FutureContractRow,
         admin::ExpirySweepResult,
         users_api::SetupStatus,
         auth_api::MeResponse,
@@ -995,6 +1001,10 @@ fn build_app(
         .route("/instruments", get(instruments_api::list_instruments_for_trader))
         .route("/instruments/options/expiries", get(instruments_api::list_option_expiries))
         .route("/instruments/options/chain", get(instruments_api::get_option_chain))
+        .route("/instruments/:id/derivatives", get(derivatives_api::get_derivatives))
+        .route("/instruments/:id/derivatives/:venue/:kind/load", post(derivatives_api::load_derivatives))
+        .route("/instruments/:id/options", get(derivatives_api::get_options))
+        .route("/instruments/:id/futures", get(derivatives_api::get_futures))
         .route("/futures/roots", get(futures::api::list_roots))
         .route("/futures/roll-targets", get(futures::api::list_roll_targets))
         .route("/alerts", get(alerts::list_alerts))
@@ -1644,6 +1654,8 @@ async fn serve() {
     // return as a disconnect to back off from — wrong shape for a periodic job.
     tokio::spawn(expiry::run(state.pool().clone()));
     tokio::spawn(jobs::eod_sweep::run(state.pool().clone()));
+    // Reload the contract lists of viewed or held underlyings daily at 02:00 UTC.
+    tokio::spawn(derivatives_api::run_daily_refresh(state.clone()));
 
     // Re-resolve imported IBKR instruments daily at 06:00 UTC while a TWS session is live.
     tokio::spawn(instruments_import::run_nightly(state.pool().clone()));

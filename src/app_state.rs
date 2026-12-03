@@ -118,6 +118,10 @@ pub struct AppState {
     close_sources: gateway::md::closes::CloseSources,
     /// Sources of bar history, by product; connectors register theirs here.
     bar_sources: gateway::md::bars::BarSources,
+    /// Sources of contract lists (options chains, futures expiries), by product.
+    contract_sources: gateway::md::contracts::ContractSources,
+    /// Contract list loads running now (see `derivatives_api`).
+    derivative_loads: crate::derivatives_api::Loads,
     /// How brokers trade contracts other providers listed, by broker code.
     contract_routes: gateway::routing::ContractRoutes,
     /// Bar history fetches in progress, so concurrent chart requests share one.
@@ -175,6 +179,8 @@ impl AppState {
             calendars: crate::pricing::CalendarCache::default(),
             close_sources: gateway::md::closes::CloseSources::new(),
             bar_sources: gateway::md::bars::BarSources::new(),
+            contract_sources: gateway::md::contracts::ContractSources::new(),
+            derivative_loads: crate::derivatives_api::Loads::default(),
             contract_routes: gateway::routing::ContractRoutes::new(),
             bar_fetches: crate::bars::InFlight::default(),
             streams: StreamRegistry::new(),
@@ -230,6 +236,8 @@ impl AppState {
     pub fn calendars(&self) -> &crate::pricing::CalendarCache { &self.calendars }
     pub fn close_sources(&self) -> &gateway::md::closes::CloseSources { &self.close_sources }
     pub fn bar_sources(&self) -> &gateway::md::bars::BarSources { &self.bar_sources }
+    pub fn contract_sources(&self) -> &gateway::md::contracts::ContractSources { &self.contract_sources }
+    pub fn derivative_loads(&self) -> &crate::derivatives_api::Loads { &self.derivative_loads }
     pub fn contract_routes(&self) -> &gateway::routing::ContractRoutes { &self.contract_routes }
     pub fn bar_fetches(&self) -> &crate::bars::InFlight { &self.bar_fetches }
 
