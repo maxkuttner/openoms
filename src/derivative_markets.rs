@@ -60,12 +60,18 @@ impl MarketRow {
         let kind = match self.kind.as_str() {
             "options" => MarketKind::Options,
             "futures" => MarketKind::Futures,
-            _ => return None,
+            other => {
+                tracing::warn!(venue = %self.venue, kind = %other, "derivative_market row has unknown kind; skipped");
+                return None;
+            }
         };
         let identity_scheme = match self.identity_scheme.as_str() {
             "occ" => IdentityScheme::Occ,
             "exchange" => IdentityScheme::Exchange,
-            _ => return None,
+            other => {
+                tracing::warn!(venue = %self.venue, scheme = %other, "derivative_market row has unknown identity scheme; skipped");
+                return None;
+            }
         };
         Some(DerivativeMarket {
             venue: self.venue,
@@ -79,8 +85,9 @@ impl MarketRow {
     }
 }
 
-/// The explicit `derivative_market` rows, plus one futures market for every
-/// venue that has futures roots but no explicit futures row. The futures
+/// The explicit `derivative_market` rows, plus a futures market and an options
+/// market (options on futures) for every venue that has futures roots but no
+/// explicit row of that kind. The futures
 /// markets are derived because `future_root` is filled by seed scripts after
 /// the migrations run, so a migration cannot seed them.
 pub async fn load(pool: &PgPool) -> sqlx::Result<Vec<DerivativeMarket>> {
@@ -101,12 +108,19 @@ pub async fn load(pool: &PgPool) -> sqlx::Result<Vec<DerivativeMarket>> {
     .fetch_all(pool)
     .await?;
     for (venue, name) in root_venues {
-        let has_futures_row = markets.iter().any(|m| m.venue == venue && m.kind == MarketKind::Futures);
-        if !has_futures_row {
+        // Futures on the venue's roots, and options on those futures.
+        for kind in [MarketKind::Futures, MarketKind::Options] {
+            if markets.iter().any(|m| m.venue == venue && m.kind == kind) {
+                continue;
+            }
+            let label = match kind {
+                MarketKind::Futures => name.clone(),
+                MarketKind::Options => format!("{name} options"),
+            };
             markets.push(DerivativeMarket {
-                venue,
-                kind: MarketKind::Futures,
-                label: name,
+                venue: venue.clone(),
+                kind,
+                label,
                 underlying_asset_classes: vec![],
                 underlying_venues: None,
                 own_roots: true,
@@ -124,6 +138,10 @@ pub fn markets_for<'a>(markets: &'a [DerivativeMarket], inst: &UnderlyingInfo) -
 
 fn matches(market: &DerivativeMarket, inst: &UnderlyingInfo) -> bool {
     match market.kind {
+        // Options on futures: the venue's own options market, for its roots and contracts.
+        MarketKind::Options if market.own_roots => {
+            inst.future_root.is_some() && inst.venue == market.venue
+        }
         MarketKind::Options => {
             // An option has no options of its own.
             inst.instrument_class != "OPTION"
@@ -203,6 +221,16 @@ mod tests {
     }
 
     #[test]
+    fn a_futures_root_matches_its_venues_options_market_too() {
+        // Options on futures: the venue's own options market, derived like its futures market.
+        let mut xcme_options = xcme_futures();
+        xcme_options.kind = MarketKind::Options;
+        let markets = [opra(), xcme_futures(), xcme_options];
+        let found = markets_for(&markets, &info("INDEX", "FUTURE", "XCME", Some("ES")));
+        assert_eq!(venues_of(found), vec!["XCME/Futures", "XCME/Options"]);
+    }
+
+    #[test]
     fn an_index_spot_matches_options_not_futures() {
         let markets = [opra(), xcme_futures()];
         let found = markets_for(&markets, &info("INDEX", "SPOT", "XNYS", None));
@@ -244,6 +272,10 @@ mod tests {
         assert!(derived.own_roots);
         assert_eq!(derived.identity_scheme, IdentityScheme::Exchange);
         assert!(derived.underlying_asset_classes.is_empty());
+        let options = markets.iter().find(|m| m.venue == code && m.kind == MarketKind::Options).unwrap();
+        assert_eq!(options.label, "Test Futures Exchange options");
+        assert!(options.own_roots);
+        assert_eq!(options.identity_scheme, IdentityScheme::Exchange);
 
         sqlx::query("DELETE FROM public.future_root WHERE code = $1").bind(&code).execute(&pool).await.unwrap();
         sqlx::query("DELETE FROM public.venue WHERE code = $1").bind(&code).execute(&pool).await.unwrap();
