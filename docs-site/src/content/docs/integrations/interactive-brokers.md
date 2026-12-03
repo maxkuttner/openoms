@@ -189,7 +189,7 @@ Limits:
 - The [FIX session](#fix-session-experimental) refuses futures.
 - When IBKR gives no last-trade time, the expiry instant is approximated from the
   venue's calendar.
-- Options route through IBKR, but there is no option chain browsing yet.
+- Option chains are in the Trade page's [Options tab](/trade/order-entry/#options-and-futures-tabs).
 - Perpetual futures are not supported yet.
 
 ### Currencies, P&L and limits

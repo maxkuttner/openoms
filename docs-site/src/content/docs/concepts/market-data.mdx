@@ -52,6 +52,25 @@ their own feed only.
 Alpaca's free IEX feed is a different market from the exchange you trade on. The OMS
 never uses it for a mark; the board shows it as **different market**.
 
+## Derivatives markets and contract sources
+
+Options and futures are listed by a **derivatives market**, such as US listed options or
+a futures exchange. The market is the source of both its contracts and their prices. A
+data product only relays them, so the Trade page names the market first and the relay
+second: "US listed options — via IBKR (TWS) · Delayed". Another market's prices or
+contract list are never used for a contract.
+
+A product that can list a market's contracts is a **contract source** for it, shown with a
+**Contracts** badge on the [Data feeds board](#the-data-feeds-board). The market's order
+on the board decides: its contract source is the first enabled product there that lists
+the kind (options or futures); if loading from it fails, the next one is tried. Reorder or
+disable products as you would for prices.
+
+Contracts are loaded on demand, when you open an instrument's Options or Futures tab, and
+refreshed daily for what you view or hold. Expired contracts are removed after expiry. Only
+the contracts on screen get live quotes: for options, the visible expiry's ten strikes
+either side of the money.
+
 ## Bars, the book and trades
 
 What a source offers differs, and the Trade page says so rather than filling gaps:
@@ -189,6 +208,11 @@ one status:
   be added; new ones are marked), **Listed only** (no feed for it in this OMS version yet,
   such as most Databento datasets) and **Different market** (never used for prices). Only
   Ready sources can be added.
+
+Derivatives markets have a row even before any of their contracts are loaded. A product
+that lists contracts for the row's market carries a **Contracts** badge; when no enabled
+product does, the row says "No contract source for &lt;market&gt;: set up a source". See
+[Derivatives markets and contract sources](#derivatives-markets-and-contract-sources).
 
 A change shows a preview of what it does to your listings, and takes effect when you press
 **Save**. **Check an

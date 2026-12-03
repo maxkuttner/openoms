@@ -7,6 +7,8 @@ Open **Trade → Order entry**.
 
 1. Pick the instrument with the search field (press `/`). The ticket takes it from
    there; there is no second instrument field. Star it to add it to your watchlist.
+   Typing a futures root (`ES`, or part of its name) also offers the root: picking it
+   picks its front-month contract.
 2. In the ticket, choose the **portfolio** and **venue** (only the venues the portfolio is granted; with
    one, it is preselected), **Buy** or **Sell**, the
    **quantity**, **Market** or **Limit** (with a limit price) and the time in force
@@ -41,6 +43,44 @@ drag them. "No bar history from this source" means the source offers no stored b
 A source with only the best bid and ask says "top of book only". **Trades** lists the last
 50 fills, newest first, and is not stored; a source without a trade stream says "No trades
 from this source". Data from a delayed product is labelled "Delayed".
+
+## Options and Futures tabs
+
+Next to **Chart**, the Trade page shows an **Options** tab when a derivatives market lists
+options on the picked instrument (a stock, an ETF, an index, a future), and a **Futures**
+tab when the pick is a futures contract. Opening a tab loads that market's contracts the
+first time; until then nothing is asked of any source. When several markets list them,
+buttons at the top switch between markets.
+
+Each tab names where its data comes from, market first and the relay second:
+"US listed options — via IBKR (TWS) · Delayed", or "&lt;market&gt; — direct" when the market
+relays itself. A tab can also say:
+
+- "No options available for &lt;symbol&gt;": the market lists none.
+- "No contract source for &lt;market&gt;: set up a source": no product on the
+  [Data feeds board](/concepts/market-data/#derivatives-markets-and-contract-sources) lists the market's contracts.
+- "No quotes for &lt;market&gt;: set up a source": contracts are listed, but nothing quotes them.
+- "Could not load contracts from &lt;market&gt;", with **Retry**.
+
+**Options.** Pick an expiry (and, where a symbol has several, such as SPX and SPXW, the
+option root). The chain shows calls and puts side by side around the strike, the
+at-the-money strike marked **ATM** and the in-the-money side shaded. The ten strikes either
+side of the money get live quotes; the others show their last mark, greyed.
+
+- **Single:** click an ask to buy or a bid to sell. The contract goes on the ticket; a live
+  price starts a limit order at that price, a greyed one sets no price.
+- **Strategy:** each click adds a leg (ask buys, bid sells; click again to remove it). The
+  footer shows the legs and the net debit or credit; **Open strategy ticket** sends the
+  legs to the strategy ticket.
+
+**Futures.** One row per contract of the root on that market: contract, expiry, bid, ask,
+last and **basis**, the contract's price (its last, else its mark) minus the front
+month's. The front month is the dated contract that expires next; expired contracts are
+not shown. Click an ask to buy or a bid to sell (a live price sets the limit), or the
+contract to put it on the ticket as it is.
+
+While a contract is on the ticket, the header, chart and book stay on your pick.
+**← back to &lt;symbol&gt;** puts the ticket back as it was before the first contract.
 
 Working orders, fills and positions show below the chart. Cancel an order from the
 blotter. Drag the handles to resize the chart and side column.
