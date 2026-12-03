@@ -1,5 +1,5 @@
-//! Listed contracts (options and futures): what a market lists for an
-//! underlying, and the sources that can say so.
+//! Listed contracts (options and futures) for an underlying.
+//! A `ContractSource` lists them. `ContractSources` is the registry of sources.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -9,7 +9,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use dataprovider::{InstrumentRef, OptionKind};
 use serde::{Deserialize, Serialize};
 
-/// The kinds of contract a source can list.
+/// The kinds of contract that a source can list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContractKindTag {
@@ -17,62 +17,61 @@ pub enum ContractKindTag {
     Futures,
 }
 
-/// One contract as a source lists it. Options carry `right` and `strike`;
-/// futures carry neither.
+/// One contract as a source lists it.
+/// Options have `right` and `strike`. Futures have neither.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListedContract {
     pub kind: ContractKindTag,
     pub underlying_symbol: String,
-    /// The option's own root when it differs from the underlying's symbol
-    /// (SPXW weeklies on SPX, adjusted AAPL1, minis). `None`: the underlying's
-    /// symbol is the root. Futures leave it `None`.
+    /// The option's own root, when it differs from the underlying's symbol.
+    /// Examples: SPXW weeklies on SPX, adjusted AAPL1, minis.
+    /// `None` means the underlying's symbol is the root. Futures use `None`.
     pub option_root: Option<String>,
     pub expiry: NaiveDate,
     pub right: Option<OptionKind>,
     pub strike: Option<f64>,
     pub multiplier: f64,
-    /// The exchange's own symbol, when it has one apart from the OCC symbol.
+    /// The exchange's symbol, if it has one besides the OCC symbol.
     pub exchange_symbol: Option<String>,
-    /// The source's own id for the contract, kept only for routing.
+    /// The source's id for the contract. Routing uses it and nothing else.
     pub provider_id: Option<String>,
-    /// The source's own symbol for the contract, when it differs from the
-    /// canonical one (IBKR's padded `SPXW  261218C05000000`), kept only for
-    /// routing.
+    /// The source's symbol for the contract, when it differs from the canonical one.
+    /// Example: IBKR's padded `SPXW  261218C05000000`. Routing uses it and nothing else.
     pub provider_symbol: Option<String>,
-    /// Where the source routes the contract (its own exchange code), kept only
-    /// for routing and quoting through it. `None`: its default.
+    /// The exchange code where the source routes the contract.
+    /// Routing and quoting through the source use it. `None` means the source default.
     pub provider_exchange: Option<String>,
-    /// The contract's minimum price step, when the source states it (futures;
-    /// options tick in cents).
+    /// The minimum price step, if the source states it.
+    /// Futures state it. Options tick in cents.
     pub tick_size: Option<f64>,
-    /// The last trading instant, when the source states it; otherwise the
-    /// expiry sweep derives it from the venue calendar.
+    /// The last trading instant, if the source states it.
+    /// If not, the expiry sweep derives it from the venue calendar.
     pub expires_at: Option<DateTime<Utc>>,
 }
 
-/// A product's list of contracts.
+/// A product's source of listed contracts.
 #[async_trait]
 pub trait ContractSource: Send + Sync {
-    /// The code of the product this source belongs to.
+    /// The code of the product that owns this source.
     fn product(&self) -> &'static str;
 
-    /// The kinds of contract it can list.
+    /// The kinds of contract that it can list.
     fn kinds(&self) -> &'static [ContractKindTag];
 
-    /// Whether it can list `kind` on `market_venue` at all. A source that
-    /// lists a kind on some markets only (IBKR: options on the US options
-    /// market alone) says no for the others, so they read "no source"
-    /// instead of failing on every load.
+    /// Whether the source can list `kind` on `market_venue` at all.
+    /// A source that lists a kind on some markets only returns false for the others.
+    /// Example: IBKR lists options on the US options market only.
+    /// Callers then see "no source" and do not fail on every load.
     fn lists(&self, market_venue: &str, kind: ContractKindTag) -> bool;
 
-    /// The contracts `market_venue` lists of `kind` on `underlying`.
-    /// `Ok(vec![])` means the market lists none. For futures, `underlying`
-    /// names the futures root: its `symbol` is the root code (a root is not
-    /// an instrument, so its `id` is 0).
+    /// The contracts of `kind` that `market_venue` lists on `underlying`.
+    /// `Ok(vec![])` means the market lists none.
+    /// For futures, `underlying` names the futures root. Its `symbol` is the root code.
+    /// A root is not an instrument, so its `id` is 0.
     async fn list(&self, market_venue: &str, kind: ContractKindTag, underlying: &InstrumentRef) -> Result<Vec<ListedContract>, String>;
 }
 
-/// The contract sources currently live, by product code. Cheap to clone.
+/// The active contract sources, by product code. Cloning is cheap.
 #[derive(Clone, Default)]
 pub struct ContractSources(Arc<RwLock<HashMap<&'static str, Arc<dyn ContractSource>>>>);
 
@@ -81,12 +80,12 @@ impl ContractSources {
         Self::default()
     }
 
-    /// Register (or replace) the source for its product.
+    /// Registers the source for its product. It replaces an existing one.
     pub fn set(&self, source: Arc<dyn ContractSource>) {
         self.0.write().unwrap().insert(source.product(), source);
     }
 
-    /// Drop the source for `product`.
+    /// Removes the source for `product`.
     pub fn remove(&self, product: &str) {
         self.0.write().unwrap().remove(product);
     }

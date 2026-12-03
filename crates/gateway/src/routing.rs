@@ -1,6 +1,5 @@
-//! Contract routing: how a broker trades a contract that another provider
-//! listed. The broker's own id for the contract is looked up lazily, when the
-//! first order for it arrives.
+//! Contract routing: how a broker trades a contract that another connector listed.
+//! The broker's own id for the contract is looked up when the first order for it arrives.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -11,7 +10,7 @@ use dataprovider::OptionKind;
 
 use crate::md::contracts::ContractKindTag;
 
-/// A contract as the broker needs to see it to find its own id for it.
+/// A contract, with the fields the broker needs to find its own id for it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContractRef {
     pub market_venue: String,
@@ -26,7 +25,7 @@ pub struct ContractRef {
     pub multiplier: f64,
 }
 
-/// What the order path needs to send an order for a contract to the broker.
+/// What the order path needs to send an order for a contract.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrokerRoute {
     pub broker_symbol: String,
@@ -34,20 +33,20 @@ pub struct BrokerRoute {
     pub native_id: Option<String>,
 }
 
-/// A broker's ability to trade contracts listed elsewhere.
+/// A broker's ability to trade contracts that another connector lists.
 #[async_trait]
 pub trait ContractRouting: Send + Sync {
-    /// The code of the broker this routing belongs to.
+    /// The code of the broker that owns this routing.
     fn broker_code(&self) -> &'static str;
 
-    /// Whether the broker trades `kind` contracts on this market.
+    /// Whether the broker trades `kind` contracts on this market venue.
     fn trades(&self, market_venue: &str, kind: ContractKindTag) -> bool;
 
-    /// The broker's own handle for the contract.
+    /// Finds the broker's handle for the contract.
     async fn route(&self, contract: &ContractRef) -> Result<BrokerRoute, String>;
 }
 
-/// The contract routings currently live, by broker code. Cheap to clone.
+/// The active contract routings, by broker code. Cloning is cheap.
 #[derive(Clone, Default)]
 pub struct ContractRoutes(Arc<RwLock<HashMap<&'static str, Arc<dyn ContractRouting>>>>);
 
@@ -56,12 +55,12 @@ impl ContractRoutes {
         Self::default()
     }
 
-    /// Register (or replace) the routing for its broker.
+    /// Registers the routing for its broker. It replaces an existing one.
     pub fn set(&self, routing: Arc<dyn ContractRouting>) {
         self.0.write().unwrap().insert(routing.broker_code(), routing);
     }
 
-    /// Drop the routing for `broker_code`.
+    /// Removes the routing for `broker_code`.
     pub fn remove(&self, broker_code: &str) {
         self.0.write().unwrap().remove(broker_code);
     }

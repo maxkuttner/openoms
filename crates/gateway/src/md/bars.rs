@@ -1,5 +1,5 @@
-//! Chart bars: the sizes, the stored tiers they derive from, and the pure
-//! bucketing and aggregation that builds a larger bar from a smaller tier.
+//! Chart bars: the bar sizes, the stored tiers, and `BarSource`.
+//! Pure functions bucket and aggregate a stored tier into larger bars.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use dataprovider::InstrumentRef;
 
-/// Every bar size the chart offers; nothing below one minute.
+/// Every bar size that the chart offers. The smallest is one minute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BarSize {
     M1,
@@ -27,7 +27,7 @@ pub enum BarSize {
     Mo1,
 }
 
-/// The tiers that are stored; every other size derives from one of them.
+/// The stored tiers. Every other size derives from one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BarTier {
     M1,
@@ -35,7 +35,7 @@ pub enum BarTier {
     D1,
 }
 
-/// Whether a bar came from the venue or was built from trades.
+/// Whether the venue supplied a bar or the OMS built it from trades.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarOrigin {
     Venue,
@@ -54,21 +54,22 @@ pub struct Bar {
     pub product: String,
 }
 
-/// A history fetch that stopped short (a failed request, or a pacing wait too
-/// long to hold the caller): the bars it did get and the range they are
-/// complete for, so the caller can keep them and ask again for the rest.
+/// A history fetch that stopped early.
+/// A request failed, or a pacing wait was too long to hold the caller.
+/// It holds the bars it got and the range they fully cover.
+/// The caller keeps them and asks again for the rest.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FetchError {
     pub message: String,
     /// Bars fetched before the stop, inside the requested range.
     pub partial: Vec<Bar>,
-    /// `[a, b)` of the requested range fully answered by `partial` (no other
-    /// bars exist there); `None` when nothing was answered.
+    /// The part `[a, b)` of the requested range that `partial` fully answers.
+    /// No other bars exist there. `None` means nothing was answered.
     pub covered: Option<(DateTime<Utc>, DateTime<Utc>)>,
 }
 
 impl FetchError {
-    /// A stop after answering `covered` with `partial`.
+    /// Creates a stop after `partial` answered `covered`.
     pub fn partial(message: impl Into<String>, partial: Vec<Bar>, covered: Option<(DateTime<Utc>, DateTime<Utc>)>) -> Self {
         Self { message: message.into(), partial, covered }
     }
@@ -92,19 +93,20 @@ impl std::fmt::Display for FetchError {
     }
 }
 
-/// One data product's way of fetching bar history.
+/// How one data product fetches bar history.
 #[async_trait]
 pub trait BarSource: Send + Sync {
-    /// The product code (see `products::products()`) this source serves.
+    /// The code of the product that this source serves (see `products::products()`).
     fn product(&self) -> &'static str;
-    /// Venue bars of `tier` with open time in `[from, to)`, oldest first, origin
-    /// `Venue`, product = `self.product()`. For `D1` the open time is the session
-    /// date at 00:00 UTC. `Err` = the fetch failed or stopped short (keeping
-    /// what it got, see [`FetchError`]); empty = no data in the range.
+    /// Returns venue bars of `tier` with open time in `[from, to)`, oldest first.
+    /// Each bar has origin `Venue` and product `self.product()`.
+    /// For `D1`, the open time is the session date at 00:00 UTC.
+    /// `Err` means the fetch failed or stopped early; [`FetchError`] keeps what it got.
+    /// An empty list means the range has no data.
     async fn bars(&self, inst: &InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, FetchError>;
 }
 
-/// The bar sources currently live, by product code. Cheap to clone.
+/// The active bar sources, by product code. Cloning is cheap.
 #[derive(Clone, Default)]
 pub struct BarSources(Arc<RwLock<HashMap<&'static str, Arc<dyn BarSource>>>>);
 
@@ -113,12 +115,12 @@ impl BarSources {
         Self::default()
     }
 
-    /// Register (or replace) the source for its product.
+    /// Registers the source for its product. It replaces an existing one.
     pub fn set(&self, source: Arc<dyn BarSource>) {
         self.0.write().unwrap().insert(source.product(), source);
     }
 
-    /// Drop the source for `product`.
+    /// Removes the source for `product`.
     pub fn remove(&self, product: &str) {
         self.0.write().unwrap().remove(product);
     }
@@ -154,7 +156,7 @@ impl BarSize {
         SIZES.iter().find(|(b, _)| b == self).map(|(_, n)| *n).unwrap()
     }
 
-    /// The stored tier this size is built from.
+    /// The stored tier that this size is built from.
     pub fn tier(&self) -> BarTier {
         use BarSize::*;
         match self {
@@ -164,8 +166,9 @@ impl BarSize {
         }
     }
 
-    /// Nominal length of one bar: exact for minute and hour sizes, 1/3/7 days
-    /// for 1D/3D/1W and 31 days for 1M (an upper bound, for sizing a range).
+    /// The nominal length of one bar. It is exact for minute and hour sizes.
+    /// It is 1, 3 and 7 days for 1D, 3D and 1W, and 31 days for 1M.
+    /// Use it as an upper bound to size a range.
     pub fn span(&self) -> Duration {
         match self.seconds() {
             Some(s) => Duration::seconds(s),
@@ -178,7 +181,7 @@ impl BarSize {
         }
     }
 
-    /// Length in seconds for the fixed-length (minute and hour) sizes.
+    /// The length in seconds, for the fixed-length (minute and hour) sizes.
     fn seconds(&self) -> Option<i64> {
         use BarSize::*;
         Some(match self {
@@ -233,8 +236,8 @@ impl BarOrigin {
     }
 }
 
-/// The longest span one history request may cover for `tier` (1m: 1 day,
-/// 1h: 1 month, 1D: 1 year), as IBKR and Databento both allow.
+/// The longest span that one history request may cover for `tier`.
+/// It is 1 day for 1m, 1 month for 1h and 1 year for 1D. IBKR and Databento both allow it.
 pub fn max_request_span(tier: BarTier) -> Duration {
     match tier {
         BarTier::M1 => Duration::days(1),
@@ -243,7 +246,7 @@ pub fn max_request_span(tier: BarTier) -> Duration {
     }
 }
 
-/// `[from, to)` cut into consecutive request windows of at most [`max_request_span`].
+/// Cuts `[from, to)` into consecutive request windows of at most [`max_request_span`].
 pub fn request_chunks(tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
     let span = max_request_span(tier);
     let mut out = Vec::new();
@@ -256,19 +259,20 @@ pub fn request_chunks(tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> 
     out
 }
 
-/// Start of the UTC bucket holding `t` for the minute and hour sizes, aligned
-/// to the Unix epoch (so every size divides the UTC day). Day-based sizes
-/// (D1/D3/W1/Mo1) follow session dates, not UTC time: for those this falls
-/// back to the UTC day's midnight; callers should use [`day_bucket_start`].
+/// The start of the UTC bucket that holds `t`, for minute and hour sizes.
+/// Buckets align to the Unix epoch, so every size divides the UTC day.
+/// Day-based sizes (D1, D3, W1, Mo1) follow session dates, not UTC time.
+/// For those sizes this returns midnight of the UTC day. Callers use [`day_bucket_start`] instead.
 pub fn bucket_start(size: BarSize, t: DateTime<Utc>) -> DateTime<Utc> {
     let secs = size.seconds().unwrap_or(86_400);
     let ts = t.timestamp().div_euclid(secs) * secs;
     Utc.timestamp_opt(ts, 0).single().expect("in range")
 }
 
-/// Start (a session date) of the D1/D3/W1/Mo1 bucket holding `session`.
-/// D1 is the date itself; D3 counts Unix-epoch days / 3; W1 starts Monday; Mo1
-/// on the 1st. Minute and hour sizes return the date unchanged.
+/// The start (a session date) of the D1, D3, W1 or Mo1 bucket that holds `session`.
+/// D1 is the date itself. D3 counts Unix-epoch days in groups of 3.
+/// W1 starts on Monday. Mo1 starts on the 1st.
+/// Minute and hour sizes return the date unchanged.
 pub fn day_bucket_start(size: BarSize, session: NaiveDate) -> NaiveDate {
     let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
     match size {
@@ -282,8 +286,9 @@ pub fn day_bucket_start(size: BarSize, session: NaiveDate) -> NaiveDate {
     }
 }
 
-/// Start of the `size` bucket holding `t`: [`bucket_start`] for minute and hour
-/// sizes, else midnight UTC of [`day_bucket_start`] of `t`'s date.
+/// The start of the `size` bucket that holds `t`.
+/// Minute and hour sizes use [`bucket_start`].
+/// Other sizes use midnight UTC of [`day_bucket_start`] for `t`'s date.
 pub fn bucket_key(size: BarSize, t: DateTime<Utc>) -> DateTime<Utc> {
     if size.seconds().is_some() {
         bucket_start(size, t)
@@ -293,11 +298,13 @@ pub fn bucket_key(size: BarSize, t: DateTime<Utc>) -> DateTime<Utc> {
     }
 }
 
-/// Build `size` bars from `tier_bars` (sorted by open time, of `size.tier()`).
-/// Open = first open, high/low = extremes, close = last close, volume = sum
-/// (`None` if any input lacks it), origin `Built` if any input is built,
-/// product = the last input's. Day-based buckets use each bar's date as its
-/// session date.
+/// Builds `size` bars from `tier_bars`. They must be of `size.tier()`, sorted by open time.
+/// - open: the first open. High and low: the extremes. Close: the last close.
+/// - volume: the sum, or `None` if any input has none.
+/// - origin: `Built` if any input is built.
+/// - product: the last input's product.
+///
+/// Day-based buckets use each bar's date as its session date.
 pub fn aggregate(size: BarSize, tier_bars: &[Bar]) -> Vec<Bar> {
     let mut out: Vec<Bar> = Vec::new();
     let mut cur: Option<DateTime<Utc>> = None;

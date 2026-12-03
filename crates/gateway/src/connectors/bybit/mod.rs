@@ -45,8 +45,8 @@ impl Connector for Bybit {
         let c: crate::connectors::bybit::adapter::BybitCredentials = typed(creds, MANIFEST.credential_kind)?;
         let adapter = Arc::new(crate::connectors::bybit::adapter::BybitAdapter::new(c.api_key, c.api_secret, env));
         let stream_adapter = adapter.clone();
-        // Venue events only: the reconciler books every fill (exactly once,
-        // through ingest) and pulls what the stream missed.
+        // The stream sends venue events only.
+        // The reconciler books every fill exactly once, through ingest, and pulls what the stream missed.
         Ok(Connected {
             source: Some(adapter.clone()),
             venue_stream: Some(Arc::new(move |health, tx| {

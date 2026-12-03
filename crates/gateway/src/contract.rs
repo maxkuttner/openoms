@@ -1,9 +1,8 @@
-//! The contract between the core and the connectors.
+//! The message contract between the core and the connectors.
 //!
-//! Connectors (the broker streams and FIX sessions) only *report* what a venue
-//! did, as venue events that reach the engine as [`GatewayMsg::Venue`]. The
-//! OMS's order engine is the one place that books them. Everything here is plain data, so the line
-//! could become a network link later.
+//! Connectors only report what a venue did, as venue events in [`GatewayMsg::Venue`].
+//! The order engine is the only place that books them.
+//! All types here are plain data, so this line could become a network link.
 
 use std::sync::Arc;
 
@@ -14,18 +13,18 @@ use uuid::Uuid;
 use crate::adapter::InstrumentProvider;
 use crate::venue_event::VenueEvent;
 
-/// Connectors wait (rather than drop) once this many messages are queued: a
-/// stalled engine slows the streams down, it never loses a fill.
+/// Queue size toward the engine. When it is full, connectors wait and never drop a message.
+/// A stalled engine slows the streams down. It does not lose a fill.
 pub const ENGINE_CHANNEL_CAPACITY: usize = 4096;
 
-/// Everything a connector sends the engine.
+/// A message from a connector to the engine.
 pub enum GatewayMsg {
-    /// The venue refused one of our orders at submission, synchronously (no
-    /// venue event will report it): reject it.
+    /// The venue refused our order at submission, in the same call.
+    /// No venue event reports it, so the engine rejects the order.
     Reject { order_id: Uuid, reason: String, actor: &'static str },
-    /// What a venue connection reported, by connection code. `instruments`
-    /// lets ingest resolve a symbol the OMS does not know yet; `reply`, when
-    /// set, gets the outcome once the event is applied (pulls wait on it).
+    /// A venue event, with the code of the connection that reported it.
+    /// `instruments` lets ingest resolve a symbol that the OMS does not know yet.
+    /// `reply`, if set, receives the outcome after the engine applies the event.
     Venue {
         connection: String,
         event: VenueEvent,
@@ -34,21 +33,21 @@ pub enum GatewayMsg {
     },
 }
 
-/// What ingesting one venue event came to, as far as the sender cares.
+/// The result of ingesting one venue event, as the sender sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct IngestOutcome {
-    /// The venue reports more executed than the OMS has booked: pull the fills.
+    /// The venue reports more executed quantity than the OMS booked. Pull the fills.
     pub fill_gap: bool,
-    /// Already booked; nothing was written.
+    /// The event is already booked. Nothing was written.
     pub duplicate: bool,
-    /// Not booked: recorded as a break for a person to resolve.
+    /// The event is not booked. The engine records a break for a person to resolve.
     pub broken: bool,
 }
 
-/// Where the engine answers a `GatewayMsg::Venue`; `Err` is the ingest error, as text.
+/// Where the engine answers a `GatewayMsg::Venue`. `Err` is the ingest error as text.
 pub type VenueReply = oneshot::Sender<Result<IngestOutcome, String>>;
 
-/// How a connector reaches the engine.
+/// A connector's handle to the engine.
 #[derive(Clone)]
 pub struct EngineHandle(mpsc::Sender<GatewayMsg>);
 
@@ -58,14 +57,14 @@ impl EngineHandle {
         (Self(tx), rx)
     }
 
-    /// Reject a stored order the venue refused at submission.
+    /// Rejects a stored order that the venue refused at submission.
     pub async fn reject(&self, order_id: Uuid, reason: String, actor: &'static str) {
         if self.0.send(GatewayMsg::Reject { order_id, reason, actor }).await.is_err() {
             error!(order_id = %order_id, "order engine is gone; reject not booked");
         }
     }
 
-    /// Fire and forget: nobody hears how it went.
+    /// Sends the event and does not wait for the outcome.
     pub async fn venue(&self, connection: &str, event: VenueEvent) {
         self.venue_send(connection, event, None, None).await;
     }
@@ -83,7 +82,7 @@ impl EngineHandle {
         }
     }
 
-    /// Apply one event and wait until it is booked (or failed).
+    /// Sends the event and waits until the engine books it or fails.
     pub async fn venue_ack(
         &self,
         connection: &str,
@@ -96,29 +95,29 @@ impl EngineHandle {
     }
 }
 
-/// One order the broker currently reports as open, normalized across transports.
+/// An order that the broker reports as open, in one form for all transports.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrokerOpenOrder {
-    /// Our order UUID (the client order id we sent).
+    /// Our order UUID (the client order id that we sent).
     pub client_order_id: String,
-    /// The venue's own id for the order.
+    /// The venue's id for the order.
     pub venue_order_id: String,
     pub symbol: String,
     pub executed_qty: f64,
 }
 
-/// How the broker says a no-longer-open order finished (from `order_status`).
+/// How the broker says an order that is no longer open ended. `order_status` returns it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BrokerOrderOutcome {
     Filled,
     Canceled,
     Rejected,
-    /// Still open at the broker (shouldn't happen on the ResolveTerminal path).
+    /// Still open at the broker. This should not happen on the ResolveTerminal path.
     Working,
 }
 
-/// One order's current state at the broker, resolved on demand for an OMS order that
-/// dropped out of the open-order snapshot.
+/// The current state of one order at the broker.
+/// Recon fetches it on demand for an OMS order that left the open-order snapshot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrokerOrderState {
     pub outcome: BrokerOrderOutcome,

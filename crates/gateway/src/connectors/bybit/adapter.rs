@@ -1,18 +1,19 @@
-//! Bybit spot broker adapter (v5 API, testnet by default).
+//! The Bybit spot connector: `BybitAdapter` (v5 API, testnet by default) and `BybitCloses`.
 //!
-//! Auth: every private REST call carries `X-BAPI-API-KEY`, `X-BAPI-TIMESTAMP`
-//! (ms), `X-BAPI-RECV-WINDOW` and `X-BAPI-SIGN`, an HMAC-SHA256 (lowercase hex,
-//! keyed by the API secret) over `timestamp + api_key + recv_window` followed by
-//! the exact query string (GET) or JSON body (POST). The private WebSocket signs
-//! `GET/realtime{expires}` with the same key (`bybit_stream.rs`).
+//! Auth: every private REST call carries these headers:
+//! `X-BAPI-API-KEY`, `X-BAPI-TIMESTAMP` (ms), `X-BAPI-RECV-WINDOW` and `X-BAPI-SIGN`.
+//! The signature is an HMAC-SHA256 in lowercase hex, keyed by the API secret.
+//! It covers `timestamp + api_key + recv_window`, then the exact query string (GET) or JSON body (POST).
+//! The private WebSocket signs `GET/realtime{expires}` with the same key (see `stream.rs`).
 //!
-//! Every v5 response is an envelope `{"retCode":0,"retMsg":"OK","result":{..}}`,
-//! and a failure usually still comes back as HTTP 200 with a non-zero `retCode`,
-//! so [`envelope`] is the one place a response is judged.
+//! Every v5 response is an envelope `{"retCode":0,"retMsg":"OK","result":{..}}`.
+//! A failure usually still returns HTTP 200 with a non-zero `retCode`.
+//! So [`envelope`] is the one place that judges a response.
 //!
-//! Symbol mapping: Bybit pairs are their own instruments, venue `BYBIT` (not the
-//! `BINANCE` rows — separate markets, see `mark_router.rs`). The pair (e.g.
-//! `BTCUSDT`) is the routing symbol; the base coin (e.g. `BTC`) is the native id.
+//! Symbol mapping: Bybit pairs are their own instruments, on venue `BYBIT`.
+//! They are not the `BINANCE` rows, because the markets are separate (see `mark_router.rs`).
+//! The pair (for example `BTCUSDT`) is the routing symbol.
+//! The base coin (for example `BTC`) is the native id.
 
 use dataprovider::{InstrumentDef};
 use hmac::{Hmac, Mac};
@@ -27,11 +28,11 @@ use crate::venue_event::{Cursor, ExecutionSource, PullHints, PullPage, VenueFill
 use crate::adapter::{BrokerAdapter, BrokerError, BrokerInstrument, BrokerOrderRequest, BrokerOrderResponse, InstrumentProvider};
 use crate::contract::{BrokerOpenOrder, BrokerOrderOutcome, BrokerOrderState};
 
-/// Bybit's default; how long after `X-BAPI-TIMESTAMP` the request stays valid.
+/// Bybit's default. The request stays valid for this many milliseconds after `X-BAPI-TIMESTAMP`.
 const RECV_WINDOW: &str = "5000";
 
-/// A Bybit v5 HMAC key pair (System-generated API key).
-/// Stored as `{"kind":"Bybit", …}` (see [`crate::credentials::BrokerCredentials`]).
+/// A Bybit v5 HMAC key pair (a system-generated API key).
+/// The OMS stores it as `{"kind":"Bybit", …}` (see [`crate::credentials::BrokerCredentials`]).
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct BybitCredentials {
     pub api_key: String,
@@ -73,7 +74,7 @@ impl BybitAdapter {
         self.private_ws_url
     }
 
-    /// HMAC-SHA256 of `payload` under the API secret, lowercase hex.
+    /// Returns the HMAC-SHA256 of `payload`, keyed by the API secret, in lowercase hex.
     pub fn sign(&self, payload: &str) -> String {
         let mut mac = Hmac::<Sha256>::new_from_slice(self.api_secret.as_bytes()).expect("HMAC takes any key length");
         mac.update(payload.as_bytes());
@@ -92,7 +93,7 @@ impl BybitAdapter {
             .header("X-BAPI-SIGN", self.rest_signature(ts, payload))
     }
 
-    /// GET `path?query`, signed for private endpoints; returns the envelope's `result`.
+    /// Sends GET `path?query`, signed when `signed` is true. Returns the envelope's `result`.
     async fn get(&self, path: &str, query: &str, signed: bool) -> Result<serde_json::Value, BrokerError> {
         let url = if query.is_empty() { format!("{}{path}", self.base_url) } else { format!("{}{path}?{query}", self.base_url) };
         let mut req = self.client.get(&url);
@@ -102,7 +103,7 @@ impl BybitAdapter {
         read(req.send().await).await
     }
 
-    /// Signed POST of a JSON body; returns the envelope's `result`.
+    /// Sends a signed POST with a JSON body. Returns the envelope's `result`.
     async fn post(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, BrokerError> {
         let body = body.to_string();
         let req = self
@@ -112,20 +113,20 @@ impl BybitAdapter {
         read(self.signed_headers(req, &body).body(body).send().await).await
     }
 
-    /// GET /v5/market/instruments-info?category=spot — public. Spot is not paged.
+    /// Sends GET /v5/market/instruments-info?category=spot. The endpoint is public and not paged.
     pub async fn list_spot_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError> {
         let result = self.get("/v5/market/instruments-info", "category=spot", false).await?;
         Ok(parse_spot_instruments(&result))
     }
 
-    /// GET /v5/user/query-api — the cheapest authenticated read, used by the
-    /// credentials Test button; works for unified and classic accounts alike.
+    /// Sends GET /v5/user/query-api. It is the cheapest authenticated read.
+    /// The credentials Test button uses it. It works for unified and classic accounts.
     pub async fn api_key_info(&self) -> Result<serde_json::Value, BrokerError> {
         self.get("/v5/user/query-api", "", true).await
     }
 }
 
-/// Turn a sent request into the envelope's `result`, whatever the HTTP status.
+/// Converts a sent request into the envelope's `result`, for any HTTP status.
 async fn read(resp: Result<reqwest::Response, reqwest::Error>) -> Result<serde_json::Value, BrokerError> {
     let resp = resp.map_err(|e| BrokerError::Network(e.to_string()))?;
     let status = resp.status().as_u16();
@@ -136,8 +137,8 @@ async fn read(resp: Result<reqwest::Response, reqwest::Error>) -> Result<serde_j
     parse_body(status, &text)
 }
 
-/// A response body: the envelope when it is JSON; a non-JSON body (a proxy's
-/// 502 page) says nothing about the request, so it is `Network`.
+/// Parses a response body. A JSON body is the envelope.
+/// A non-JSON body (a proxy's 502 page) does not show what happened to the request, so it is `Network`.
 pub(crate) fn parse_body(status: u16, text: &str) -> Result<serde_json::Value, BrokerError> {
     match serde_json::from_str::<serde_json::Value>(text) {
         Ok(body) => envelope(body),
@@ -145,8 +146,9 @@ pub(crate) fn parse_body(status: u16, text: &str) -> Result<serde_json::Value, B
     }
 }
 
-/// An accepted create's order id. Accepted without one, the venue may hold the
-/// order: that is unknown, not a rejection.
+/// Reads the order id of an accepted create.
+/// If Bybit accepts the order but returns no id, the venue may hold the order.
+/// That outcome is unknown, so it is `Network`, not a rejection.
 pub(crate) fn created(result: &serde_json::Value) -> Result<BrokerOrderResponse, BrokerError> {
     match result["orderId"].as_str() {
         Some(id) if !id.is_empty() => Ok(BrokerOrderResponse { external_order_id: id.to_string() }),
@@ -154,11 +156,11 @@ pub(crate) fn created(result: &serde_json::Value) -> Result<BrokerOrderResponse,
     }
 }
 
-/// The envelope's `result` when `retCode` is 0, else a rejection carrying `retMsg`.
+/// Returns the envelope's `result` when `retCode` is 0. Otherwise returns a rejection with `retMsg`.
 pub(crate) fn envelope(body: serde_json::Value) -> Result<serde_json::Value, BrokerError> {
     match body["retCode"].as_i64() {
         Some(0) => Ok(body["result"].clone()),
-        // Server timeout / server error: the request's outcome is unknown.
+        // Server timeout or server error. The outcome of the request is unknown.
         Some(code @ (10000 | 10016)) => Err(BrokerError::Network(format!(
             "{} (retCode {code})",
             body["retMsg"].as_str().unwrap_or("no message")
@@ -171,18 +173,18 @@ pub(crate) fn envelope(body: serde_json::Value) -> Result<serde_json::Value, Bro
     }
 }
 
-/// A decimal string field as f64.
+/// Reads a decimal string field as f64.
 fn num(v: &serde_json::Value) -> Option<f64> {
     v.as_str().and_then(|s| s.parse().ok())
 }
 
-/// Digits after the point of a step like "0.01" (2) or "1" (0).
+/// Counts the digits after the point of a step: "0.01" gives 2, "1" gives 0.
 fn decimals(step: &str) -> i32 {
     step.split_once('.').map_or(0, |(_, frac)| frac.trim_end_matches('0').len() as i32)
 }
 
-/// The spot catalog from an instruments-info `result`. Every pair is listed;
-/// only `Trading` ones are tradeable.
+/// Builds the spot catalog from an instruments-info `result`.
+/// It lists every pair. Only pairs with status `Trading` are tradeable.
 pub(crate) fn parse_spot_instruments(result: &serde_json::Value) -> Vec<BrokerInstrument> {
     let list = result["list"].as_array().cloned().unwrap_or_default();
     list.iter()
@@ -222,15 +224,15 @@ pub(crate) fn parse_spot_instruments(result: &serde_json::Value) -> Vec<BrokerIn
         .collect()
 }
 
-/// A quantity or price as Bybit wants it: plain decimal, no float noise
-/// (`0.1 + 0.2` is "0.3"), no trailing zeros. Bybit rejects excess precision.
+/// Formats a quantity or price for Bybit: a plain decimal with no float noise and no trailing zeros.
+/// For example, `0.1 + 0.2` gives "0.3". Bybit rejects excess precision.
 pub(crate) fn decimal(x: f64) -> String {
     let s = format!("{x:.10}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s.is_empty() || s == "-" { "0".to_string() } else { s.to_string() }
 }
 
-/// The POST /v5/order/create body for an OMS order.
+/// Builds the POST /v5/order/create body for an OMS order.
 pub(crate) fn order_body(req: &BrokerOrderRequest) -> Result<serde_json::Value, BrokerError> {
     let side = if req.side.eq_ignore_ascii_case("sell") { "Sell" } else { "Buy" };
     let mut body = serde_json::json!({
@@ -238,11 +240,11 @@ pub(crate) fn order_body(req: &BrokerOrderRequest) -> Result<serde_json::Value, 
         "symbol": req.symbol,
         "side": side,
         "qty": decimal(req.quantity),
-        // Our order UUID (36 chars, Bybit's limit), echoed on every update.
+        // Our order UUID. It has 36 characters, which is Bybit's limit. Bybit echoes it on every update.
         "orderLinkId": req.order_id,
     });
     match req.order_type.as_str() {
-        // A spot market Buy's qty is in the quote coin unless told otherwise;
+        // On a spot market Buy, Bybit reads qty as quote coin unless told otherwise.
         // OMS quantities are always in the base coin.
         "market" => {
             body["orderType"] = "Market".into();
@@ -252,7 +254,7 @@ pub(crate) fn order_body(req: &BrokerOrderRequest) -> Result<serde_json::Value, 
             let price = req
                 .limit_price
                 .ok_or_else(|| BrokerError::BrokerRejected("limit order missing limit_price".into()))?;
-            // Day is meaningless on a 24/7 venue — treat as GTC.
+            // Day has no meaning on a 24/7 venue, so treat it as GTC.
             let tif = match req.time_in_force.to_uppercase().as_str() {
                 "IOC" => "IOC",
                 "FOK" => "FOK",
@@ -267,8 +269,9 @@ pub(crate) fn order_body(req: &BrokerOrderRequest) -> Result<serde_json::Value, 
     Ok(body)
 }
 
-/// Bybit's `orderStatus` as a reconcile outcome. `PartiallyFilledCanceled`
-/// keeps its fills; `Deactivated` is an untriggered order the venue cancelled.
+/// Maps Bybit's `orderStatus` to a recon outcome.
+/// `PartiallyFilledCanceled` keeps its fills.
+/// `Deactivated` is an untriggered order that the venue cancelled.
 pub(crate) fn order_outcome(status: &str) -> BrokerOrderOutcome {
     match status {
         "Filled" => BrokerOrderOutcome::Filled,
@@ -278,8 +281,8 @@ pub(crate) fn order_outcome(status: &str) -> BrokerOrderOutcome {
     }
 }
 
-/// Order query: by Bybit's id when known, else by our client order id
-/// (`orderLinkId`).
+/// Builds the order query. It uses Bybit's order id when known.
+/// Otherwise it uses our client order id (`orderLinkId`).
 pub(crate) fn order_lookup_query(client_order_id: &str, external_order_id: &str) -> String {
     if external_order_id.is_empty() {
         format!("category=spot&orderLinkId={client_order_id}")
@@ -310,19 +313,20 @@ pub(crate) fn parse_order_state(order: &serde_json::Value) -> BrokerOrderState {
     }
 }
 
-/// Quote coins Bybit spot lists; the base is what precedes the quote in the
-/// symbol (a pushed execution has no instrument lookup).
+/// The quote coins that Bybit spot lists.
+/// The base coin is the part of the symbol before the quote.
+/// A pushed execution has no instrument lookup, so the code splits the symbol.
 const QUOTES: &[&str] = &["USDT", "USDC", "USDE", "FDUSD", "DAI", "EUR", "BRL", "TRY", "BTC", "ETH", "MNT"];
 
 fn base_quote(symbol: &str) -> Option<(&str, &str)> {
     QUOTES.iter().filter_map(|q| symbol.strip_suffix(q).filter(|b| !b.is_empty()).map(|b| (b, *q))).next()
 }
 
-/// The fee of one execution row, the same from the stream and from
-/// `/v5/execution/list`. `execFee` is positive when charged and negative for a
-/// maker rebate, the OMS sign. Its currency is `feeCurrency` when the row has
-/// it; otherwise Bybit spot's rule, a buy pays in the base coin and a sell in
-/// the quote coin. A zero fee is none.
+/// The fee of one execution row. The stream and `/v5/execution/list` use the same rows.
+/// `execFee` is positive when charged and negative for a maker rebate. This is the OMS sign.
+/// The currency is `feeCurrency` when the row has it.
+/// Otherwise Bybit spot's rule applies: a buy pays in the base coin, a sell in the quote coin.
+/// A zero fee returns `None`.
 pub(crate) fn fee_of(d: &serde_json::Value, exec_id: &str) -> Option<(f64, String)> {
     let amount: f64 = d["execFee"].as_str()?.parse().ok()?;
     if amount == 0.0 {
@@ -349,9 +353,9 @@ fn time_ms(v: &serde_json::Value) -> Option<DateTime<Utc>> {
     v.as_str().and_then(|s| s.parse::<i64>().ok()).and_then(|ms| Utc.timestamp_millis_opt(ms).single())
 }
 
-/// One execution row (private `execution` push or `/v5/execution/list`) as a
-/// fill. `Err` names what is missing; rows that are not trades (`execType`
-/// other than `Trade`) are `Ok(None)`.
+/// Converts one execution row (private `execution` push or `/v5/execution/list`) to a fill.
+/// `Err` names the missing field.
+/// A row that is not a trade (`execType` is not `Trade`) gives `Ok(None)`.
 pub(crate) fn fill_from_row(d: &serde_json::Value, account_ref: &str) -> Result<Option<VenueFill>, &'static str> {
     if d["execType"].as_str() != Some("Trade") {
         return Ok(None);
@@ -379,8 +383,8 @@ pub(crate) fn fill_from_row(d: &serde_json::Value, account_ref: &str) -> Result<
     }))
 }
 
-/// `orderStatus` as the venue's view of an order; `None` for a status the OMS
-/// does not know (the caller warns).
+/// Maps `orderStatus` to the venue's view of an order.
+/// Returns `None` for a status that the OMS does not know. The caller warns.
 pub(crate) fn venue_status(d: &serde_json::Value) -> Option<VenueOrderStatus> {
     Some(match d["orderStatus"].as_str()? {
         "New" | "PartiallyFilled" | "Untriggered" => VenueOrderStatus::Working,
@@ -393,8 +397,7 @@ pub(crate) fn venue_status(d: &serde_json::Value) -> Option<VenueOrderStatus> {
     })
 }
 
-/// One order row (private `order` push or `/v5/order/realtime`) as the venue's
-/// view of the order.
+/// Converts one order row (private `order` push or `/v5/order/realtime`) to the venue's view of the order.
 pub(crate) fn order_update_from_row(d: &serde_json::Value, account_ref: &str) -> Option<VenueOrderUpdate> {
     let order_type = d["orderType"].as_str().unwrap_or("").to_string();
     Some(VenueOrderUpdate {
@@ -413,28 +416,30 @@ pub(crate) fn order_update_from_row(d: &serde_json::Value, account_ref: &str) ->
     })
 }
 
-/// `/v5/order/realtime` rows as the venue's view of each open order.
+/// Converts `/v5/order/realtime` rows to the venue's view of each open order.
 pub(crate) fn parse_open_order_snapshot(result: &serde_json::Value, account_ref: &str) -> Vec<VenueOrderUpdate> {
     result["list"].as_array().into_iter().flatten().filter_map(|o| order_update_from_row(o, account_ref)).collect()
 }
 
-/// `/v5/execution/list` serves one window of at most 7 days per query, so the
-/// pull walks windows; the cursor is the window's start plus the venue's own
-/// page token (which only holds under the same window): `"{start_ms}:{token}"`.
+/// The length of one execution window.
+/// `/v5/execution/list` serves one window of at most 7 days per query, so the pull walks windows.
+/// The cursor holds the window start and Bybit's page token.
+/// The token is valid only under the same window.
 pub(crate) const WINDOW_MS: i64 = 7 * 86_400_000;
 /// Bybit serves two years of executions.
 const MAX_HISTORY_DAYS: i64 = 730;
-/// Where a pull that ended on its last window resumes: a margin before its
-/// newest row, so a late-indexed execution stamped a little earlier is still
-/// seen (re-reads are exec-id duplicates).
+/// Where a pull that ended on its last window resumes: a margin before its newest row.
+/// A late-indexed execution with a slightly earlier time is then still seen.
+/// Re-reads are exec-id duplicates, which ingest drops.
 pub(crate) const LATE_MARGIN_MS: i64 = 1_800_000;
 const EXECUTIONS_LIMIT: usize = 100;
-/// Most empty windows one call skips (two years of them).
+/// The most empty windows that one call skips. It equals two years of windows.
 const MAX_EMPTY_HOPS: usize = 110;
 
-/// `"{start_ms}:{newest_ms}:{token}"`: the window's start, the newest row time
-/// seen in it so far (rows come newest first, so its first page has it), and
-/// the venue's page token (only valid under the same window).
+/// Parses a cursor of the form `"{start_ms}:{newest_ms}:{token}"`.
+/// - `start_ms`: the window start.
+/// - `newest_ms`: the newest row time seen in the window so far. Rows come newest first, so the first page has it.
+/// - `token`: Bybit's page token. It is valid only under the same window.
 pub(crate) fn parse_cursor(from: Option<&Cursor>) -> Option<(i64, i64, String)> {
     let mut parts = from?.0.splitn(3, ':');
     let start = parts.next()?.parse().ok()?;
@@ -446,21 +451,22 @@ fn format_cursor(start_ms: i64, newest_ms: i64, token: &str) -> Cursor {
     Cursor(format!("{start_ms}:{newest_ms}:{token}"))
 }
 
-/// Start of a scan with no cursor: `since`, but never before the venue's history.
+/// The start of a scan with no cursor. It is `since`, but never earlier than the venue's history.
 pub(crate) fn first_window_start(since: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
     since.max(now - chrono::Duration::days(MAX_HISTORY_DAYS)).timestamp_millis()
 }
 
 pub(crate) struct ExecutionsPage {
     pub page: PullPage,
-    /// Rows the venue returned, before any filtering.
+    /// The rows that the venue returned, before any filtering.
     pub raw_rows: usize,
 }
 
-/// One `/v5/execution/list` result as a pull page for the window starting at
-/// `start_ms`. Rows before `since` are dropped on every page; a row missing a
-/// field is warned about and skipped. `more` and the cursor come from the raw
-/// page: the venue's token while it has one, then the next window until `now`.
+/// Converts one `/v5/execution/list` result to a pull page for the window that starts at `start_ms`.
+/// Every page drops rows before `since`.
+/// A row with a missing field is skipped with a warning.
+/// `more` and the cursor come from the raw page.
+/// Bybit's token continues the window while it has one. Then the next window follows, until `now`.
 pub(crate) fn executions_page(result: &serde_json::Value, account_ref: &str, since: DateTime<Utc>, start_ms: i64, carried_newest_ms: i64, now_ms: i64) -> ExecutionsPage {
     let rows = result["list"].as_array().cloned().unwrap_or_default();
     let mut fills = Vec::new();
@@ -473,14 +479,14 @@ pub(crate) fn executions_page(result: &serde_json::Value, account_ref: &str, sin
     }
     let token = result["nextPageCursor"].as_str().unwrap_or("");
     let last_window = start_ms + WINDOW_MS >= now_ms;
-    // `carried_newest_ms` is the newest row time of the window's earlier pages (0 on the first).
+    // `carried_newest_ms` is the newest row time of the window's earlier pages. It is 0 on the first page.
     let newest = rows.iter().filter_map(|d| time_ms(&d["execTime"])).map(|t| t.timestamp_millis()).fold(carried_newest_ms, i64::max);
     let (next, more) = if !token.is_empty() {
         (format_cursor(start_ms, newest, token), true)
     } else if !last_window {
         (format_cursor(start_ms + WINDOW_MS, 0, ""), true)
     } else if newest > 0 {
-        // Resume a margin before the window's newest row (from its first page), never before its start.
+        // Resume a margin before the window's newest row (from its first page). Never resume before the window start.
         let from = (newest - LATE_MARGIN_MS).max(start_ms);
         (format_cursor(from, from, ""), false)
     } else {
@@ -509,8 +515,8 @@ impl ExecutionSource for BybitAdapter {
             }
             let result = self.get("/v5/execution/list", &query, true).await?;
             let page = executions_page(&result, account_ref, since, start_ms, newest_ms, now.timestamp_millis());
-            // An empty window in the middle of history: try the next one rather than
-            // hand the reconciler an empty page with more to come.
+            // An empty window in the middle of history.
+            // Try the next window. Do not give the reconciler an empty page that has more to come.
             if page.raw_rows == 0 && page.page.more {
                 if let Some((next_start, _, _)) = parse_cursor(Some(&page.page.next)) {
                     start_ms = next_start;
@@ -521,11 +527,11 @@ impl ExecutionSource for BybitAdapter {
             }
             return Ok(page.page);
         }
-        // Two years of empty windows walked: nothing to report, and nothing to resume.
+        // The loop walked two years of empty windows. There is nothing to report and nothing to resume.
         Ok(PullPage { fills: Vec::new(), next: Cursor(String::new()), more: false })
     }
 
-    /// `GET /v5/order/realtime`: every open spot order, following the page cursor.
+    /// Sends `GET /v5/order/realtime` and follows the page cursor. Returns every open spot order.
     async fn open_order_snapshot(&self, account_ref: &str) -> Result<Vec<VenueOrderUpdate>, BrokerError> {
         let mut out = Vec::new();
         let mut cursor = String::new();
@@ -567,7 +573,7 @@ impl BrokerAdapter for BybitAdapter {
         self.post("/v5/order/cancel", &body).await.map(|_| ())
     }
 
-    /// GET /v5/order/realtime — every open spot order, following the page cursor.
+    /// Sends GET /v5/order/realtime and follows the page cursor. Returns every open spot order.
     async fn open_orders(&self) -> Result<Vec<BrokerOpenOrder>, BrokerError> {
         let mut out = Vec::new();
         let mut cursor = String::new();
@@ -585,7 +591,7 @@ impl BrokerAdapter for BybitAdapter {
         }
     }
 
-    /// One order by Bybit id: realtime first (open and recently closed), then history.
+    /// Finds one order by Bybit id. It checks realtime first (open and recently closed), then history.
     async fn order_status(
         &self,
         client_order_id: &str,
@@ -611,16 +617,16 @@ impl InstrumentProvider for BybitAdapter {
     }
 }
 
-/// Bybit's public REST host for daily candles (production: closes are market data).
+/// Bybit's public REST host for daily candles. It is the production host, because closes are market data.
 const CLOSES_URL: &str = "https://api.bybit.com";
 
-/// The spot daily kline that opens at `session` 00:00 UTC.
+/// The URL of the spot daily kline that opens at 00:00 UTC on `session`.
 pub(crate) fn daily_close_url(symbol: &str, session: chrono::NaiveDate) -> String {
     let start = crate::md::closes::utc_day_ms(session);
     format!("{CLOSES_URL}/v5/market/kline?category=spot&symbol={symbol}&interval=D&start={start}&end={start}&limit=1")
 }
 
-/// The close of `session`'s daily kline (rows are `[start, open, high, low, close, …]`).
+/// Reads the close of the daily kline for `session`. Rows are `[start, open, high, low, close, …]`.
 pub(crate) fn parse_daily_close(body: &serde_json::Value, session: chrono::NaiveDate) -> Result<Option<f64>, String> {
     if body["retCode"].as_i64() != Some(0) {
         return Err(format!("kline: {}", body["retMsg"].as_str().unwrap_or("unexpected answer")));
@@ -633,7 +639,7 @@ pub(crate) fn parse_daily_close(body: &serde_json::Value, session: chrono::Naive
         .and_then(|r| r.get(4).and_then(crate::md::closes::json_f64)))
 }
 
-/// Bybit's official daily close: the 00:00 UTC spot daily kline (public, no key).
+/// Bybit's official daily close: the 00:00 UTC spot daily kline. It is public and needs no key.
 pub struct BybitCloses {
     http: reqwest::Client,
 }
@@ -657,7 +663,7 @@ impl crate::md::closes::CloseSource for BybitCloses {
     }
 
     async fn close(&self, inst: &dataprovider::InstrumentRef, session: chrono::NaiveDate) -> Result<Option<(f64, crate::md::closes::CloseKind)>, String> {
-        // Own venue only: the same pair on another exchange is that exchange's close.
+        // Own venue only. The same pair on another exchange has that exchange's close.
         if inst.venue.as_deref() != Some(self.product()) {
             return Ok(None);
         }

@@ -1,5 +1,5 @@
-//! The adapter every connector's order side implements, and the registry the
-//! core routes orders through.
+//! Order side of a connector: the `BrokerAdapter` trait and its registry.
+//! The core routes every order through the registry.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -7,42 +7,42 @@ use std::sync::Arc;
 use dataprovider::InstrumentDef;
 
 
-/// Broker-agnostic order request passed to any adapter.
+/// An order request that does not depend on the broker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrokerOrderRequest {
-    /// Our internal order UUID — sent as client_order_id so brokers echo it back on updates.
+    /// Our order UUID. We send it as the client order id, so the broker echoes it on updates.
     pub order_id: String,
-    /// Broker-specific symbol resolved from broker_instrument (e.g. "AAPL" for Alpaca).
+    /// The broker's symbol, from `broker_instrument` (for example "AAPL" on Alpaca).
     pub symbol: String,
-    /// Broker-native instrument id from broker_instrument (Alpaca asset UUID, IBKR conId).
-    /// Preferred over `symbol` for routing when present — immutable across ticker renames.
+    /// The broker's own instrument id, from `broker_instrument` (Alpaca asset UUID, IBKR conId).
+    /// Routing prefers it over `symbol`, because it survives ticker renames.
     pub native_id: Option<String>,
     pub quantity: f64,
     pub side: String,       // "buy" | "sell"
     pub order_type: String, // "market" | "limit"
     pub time_in_force: String,
     pub limit_price: Option<f64>,
-    /// The broker's own account identifier (account.external_account_ref).
+    /// The broker's account id (`account.external_account_ref`).
     pub external_account_ref: String,
-    /// The legs of a multi-leg (combo) order; empty for a single-instrument
-    /// order. Only IBKR TWS routes legs (as one BAG order); every other
-    /// connector refuses a request that has any ([`refuse_legs`]).
+    /// The legs of a multi-leg (combo) order. Empty for a single-instrument order.
+    /// Only IBKR TWS routes legs, as one BAG order.
+    /// Every other connector refuses legs ([`refuse_legs`]).
     pub legs: Vec<BrokerLeg>,
 }
 
-/// One leg of a multi-leg order: the leg's broker-native id, its direction and
-/// its ratio to the order's quantity.
+/// One leg of a multi-leg order: the broker's id for the leg, its direction,
+/// and its ratio to the order quantity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrokerLeg {
-    /// The leg instrument's `broker_instrument.native_id` (an IBKR conId).
+    /// The leg's `broker_instrument.native_id` (an IBKR conId).
     pub native_id: String,
-    /// "buy" | "sell": the leg's own direction.
+    /// "buy" | "sell". The direction of this leg.
     pub side: String,
     pub ratio: u32,
 }
 
-/// For a connector that sends single-instrument orders only: refuses a
-/// request carrying legs, so a combo never goes out as one leg's order.
+/// Refuses a request that has legs.
+/// A single-instrument connector calls it, so a combo never goes out as one leg's order.
 pub fn refuse_legs(req: &BrokerOrderRequest, connector: &str) -> Result<(), BrokerError> {
     if req.legs.is_empty() {
         Ok(())
@@ -51,27 +51,28 @@ pub fn refuse_legs(req: &BrokerOrderRequest, connector: &str) -> Result<(), Brok
     }
 }
 
-/// Successful response from a broker after order submission.
+/// The broker's answer to an accepted order.
 pub struct BrokerOrderResponse {
-    /// The broker's identifier for the placed order — stored in the OrderRouted event.
+    /// The broker's id for the order. We store it in the `OrderRouted` event.
     pub external_order_id: String,
 }
 
-/// One entry of a broker's tradeable catalog: the canonical Symbol@Venue
-/// instrument record (→ `public.instrument` / `instrument_derivative`) plus the
-/// broker's own routing handle (→ `public.broker_instrument`). Returned by an
-/// adapter's [`InstrumentProvider`] impl; broker sync creates both rows from it in
-/// one pass, so the broker is the authoritative source of the instrument.
+/// One entry in a broker's tradeable catalog.
+/// It holds the canonical Symbol@Venue instrument record
+/// (`public.instrument` / `instrument_derivative`)
+/// and the broker's routing handle (`public.broker_instrument`).
+/// Broker sync creates both rows from it in one pass, so the broker is the source of the instrument.
+/// [`InstrumentProvider::list_instruments`] returns these.
 ///
-/// `definition.native_id` carries the broker's immutable id when it exposes one
-/// (Alpaca asset UUID for equities; None for options, which route by symbol).
+/// `definition.native_id` holds the broker's permanent id when the broker has one.
+/// For example, equities on Alpaca use the asset UUID. Options have none and route by symbol.
 pub struct BrokerInstrument {
-    /// Canonical instrument definition — master catalog fields.
+    /// The canonical instrument definition (master catalog fields).
     pub definition: InstrumentDef,
-    /// The broker's order-entry handle. Usually equals `definition.symbol`; kept
-    /// separate for brokers whose routing symbol differs from the canonical symbol.
+    /// The symbol the broker uses for order entry. Usually equals `definition.symbol`.
+    /// It is separate because some brokers route by a different symbol.
     pub broker_symbol: String,
-    /// The broker's own exchange label for the routing handle, when it exposes one.
+    /// The broker's exchange label for the routing handle, if it has one.
     pub broker_exchange: Option<String>,
     pub is_tradeable: bool,
     pub min_quantity: Option<f64>,
@@ -80,15 +81,13 @@ pub struct BrokerInstrument {
     pub max_notional: Option<f64>,
 }
 
-/// A broker/exchange adapter that can enumerate its own tradeable catalog. Broker
-/// sync (`oms setup sync-broker`) drives this to seed the master instrument catalog
-/// broker-first. Adapters without a catalog endpoint (e.g. the IBKR stub) simply
-/// don't implement it.
+/// A connector that can list its own tradeable catalog.
+/// `oms setup sync-broker` uses it to seed the master instrument catalog from the broker.
+/// A connector with no catalog endpoint (for example the IBKR stub) does not implement it.
 #[async_trait::async_trait]
 pub trait InstrumentProvider: Send + Sync {
-    /// The broker's tradeable catalog as canonical instrument records + routing
-    /// handles: equities or spot pairs. Option chains are listed per underlying,
-    /// on demand, by contract sources (`md::contracts`).
+    /// The broker's tradeable catalog: equities or spot pairs, with routing handles.
+    /// It does not list option chains. Contract sources (`md::contracts`) list those on demand.
     async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError>;
 }
 
@@ -101,8 +100,9 @@ pub enum BrokerError {
     NoSuchOrder(String),
 }
 
-/// A failed HTTP answer. A 5xx or 429 says nothing about whether the venue took
-/// the request (it may have executed it), so it is `Network`, not a rejection.
+/// Classifies a failed HTTP answer.
+/// A 5xx or 429 does not show whether the venue took the request, because it may have run it.
+/// So it is `Network`, not a rejection.
 pub fn http_failure(status: u16, body: String) -> BrokerError {
     if status >= 500 || status == 429 {
         BrokerError::Network(format!("HTTP {status}: {body}"))
@@ -124,20 +124,21 @@ impl std::fmt::Display for BrokerError {
 
 impl std::error::Error for BrokerError {}
 
-/// Which wire protocol a broker connection should use. Chosen explicitly per
-/// `(broker, environment)` via `{BROKER}_{ENV}_TRANSPORT=fix|rest`, rather than
-/// inferred from which credentials happen to be present.
+/// The wire protocol of a broker connection.
+/// The setting `{BROKER}_{ENV}_TRANSPORT=fix|rest` chooses it per `(broker, environment)`.
+/// The code never guesses it from the credentials.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Transport {
-    /// REST order entry + WebSocket fill stream (Alpaca, Binance-WS).
+    /// REST order entry and a WebSocket fill stream (Alpaca, Binance-WS).
     Rest,
-    /// A single FIX session for order entry and execution reports.
+    /// One FIX session for order entry and execution reports.
     Fix,
 }
 
 impl Transport {
-    /// Read `{prefix}_TRANSPORT` (e.g. `BINANCE_PAPER_TRANSPORT`), falling back to
-    /// `default` when unset. `rest`/`ws`/`websocket` → Rest, `fix` → Fix.
+    /// Reads `{prefix}_TRANSPORT` (for example `BINANCE_PAPER_TRANSPORT`).
+    /// Returns `default` when the variable is unset or unknown.
+    /// `rest`, `ws` and `websocket` give Rest. `fix` gives Fix.
     pub fn from_env(prefix: &str, default: Transport) -> Transport {
         match std::env::var(format!("{prefix}_TRANSPORT"))
             .ok()
@@ -151,27 +152,26 @@ impl Transport {
     }
 }
 
-/// Implemented by every broker adapter. Uses async-trait for dyn-compatibility.
+/// The order interface that every connector implements.
 #[async_trait::async_trait]
 pub trait BrokerAdapter: Send + Sync {
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError>;
-    /// `symbol` is the broker-native symbol for the order — required by venues
-    /// (e.g. Binance) that scope cancels by symbol; ignored by those that don't
-    /// (e.g. Alpaca).
+    /// `symbol` is the broker's symbol for the order.
+    /// Venues that scope cancels by symbol (Binance) need it. Others (Alpaca) ignore it.
     async fn cancel_order(&self, external_order_id: &str, symbol: &str) -> Result<(), BrokerError>;
-    /// The broker's currently-open orders. Adapters that don't support it
-    /// return `NotConfigured` (the default).
+    /// The orders that are open at the broker now.
+    /// The default returns `NotConfigured`, for connectors that cannot list them.
     async fn open_orders(&self) -> Result<Vec<crate::contract::BrokerOpenOrder>, BrokerError> {
         Err(BrokerError::NotConfigured(
             "open-order snapshot not supported by this adapter".to_string(),
         ))
     }
 
-    /// One order's current state at the broker. Used to resolve an OMS order that
-    /// dropped out of the open-order snapshot. `client_order_id` is our order UUID
-    /// (FIX correlates the status reply on `ClOrdID`); `external_order_id` is the
-    /// broker's id (REST venues look up by it); `symbol` is required by venues that
-    /// scope order lookups by symbol (e.g. Binance).
+    /// The current state of one order at the broker.
+    /// Recon uses it for an OMS order that left the open-order snapshot.
+    /// - `client_order_id`: our order UUID. FIX matches the reply on `ClOrdID`.
+    /// - `external_order_id`: the broker's id. REST venues look the order up by it.
+    /// - `symbol`: needed by venues that scope order lookups by symbol (Binance).
     async fn order_status(
         &self,
         _client_order_id: &str,
@@ -183,24 +183,23 @@ pub trait BrokerAdapter: Send + Sync {
         ))
     }
 
-    /// The contracts this broker can list (options chains, futures months),
-    /// over this connection. `None` (the default): it lists none.
+    /// The contracts this broker can list (option chains, futures months) on this connection.
+    /// The default is `None`: the broker lists none.
     fn contract_source(&self) -> Option<Arc<dyn crate::md::contracts::ContractSource>> {
         None
     }
 
-    /// How this broker trades contracts listed elsewhere, over this
-    /// connection. `None` (the default): it routes none.
+    /// How this broker trades contracts that another connector lists, on this connection.
+    /// The default is `None`: the broker routes none.
     fn contract_routing(&self) -> Option<Arc<dyn crate::routing::ContractRouting>> {
         None
     }
 }
 
-/// Composes two adapters: order routing (`writer`) over one transport, reconciliation
-/// reads (`reader`) over another. Binance-FIX uses this — orders go over FIX while the
-/// open-order / order-status reads go over REST, because Binance Spot FIX exposes no
-/// such message. Keeps each underlying adapter single-purpose; the split is a wiring
-/// decision, not a branch inside either one.
+/// Combines two connectors: `writer` sends orders, `reader` serves recon reads.
+/// Binance-FIX uses it. Orders go over FIX, and open-order and order-status reads go over REST.
+/// Binance Spot FIX has no message for those reads.
+/// Each inner connector keeps one job. The split is wiring, not a branch inside either.
 pub struct SplitAdapter {
     pub writer: Arc<dyn BrokerAdapter>,
     pub reader: Arc<dyn BrokerAdapter>,
@@ -227,8 +226,8 @@ impl BrokerAdapter for SplitAdapter {
     }
 }
 
-/// Registry keyed by (broker_code, environment) — e.g. ("ALPACA", "PAPER").
-/// Built once at startup and shared read-only via Arc.
+/// Connectors by (broker_code, environment), for example ("ALPACA", "PAPER").
+/// Startup builds it once. Code shares it read-only through `Arc`.
 pub struct BrokerRegistry {
     adapters: HashMap<(String, String), Arc<dyn BrokerAdapter>>,
 }
@@ -238,10 +237,9 @@ impl BrokerRegistry {
         Self { adapters: HashMap::new() }
     }
 
-    /// Every registered (broker_code, environment, adapter) triple. Used by
-    /// tasks that want to try something on all of them and skip the ones
-    /// that don't support it, as opposed to `get`,
-    /// which needs to already know which one it wants.
+    /// Every registered (broker_code, environment, connector) entry.
+    /// Use it to try an action on all connectors and skip those that lack support.
+    /// `get` needs the key up front.
     pub fn iter(&self) -> impl Iterator<Item = (&(String, String), &Arc<dyn BrokerAdapter>)> {
         self.adapters.iter()
     }

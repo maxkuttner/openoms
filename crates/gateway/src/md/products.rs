@@ -1,8 +1,8 @@
-//! The registry of data products: what each provider relays, for which venues.
+//! The registry of data products: what each one relays, and for which venues.
 //!
-//! No database here; the per-venue order and enabled flags live in `venue_source`
-//! (see the binary's `venue_sources` module). A product's `code` is the
-//! `Quote.source_code` its feed emits, so a quote can be traced to its product.
+//! This module uses no database. The per-venue order and enabled flags live in `venue_source`
+//! (see the binary's `venue_sources` module).
+//! A product's `code` equals the `Quote.source_code` its feed emits, so a quote traces to its product.
 
 use crate::connectors::ibkr_tws::exchanges;
 use crate::md::bars::BarTier;
@@ -10,18 +10,18 @@ use crate::md::contracts::ContractKindTag;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProductKind {
-    /// A venue's own feed: the primary source for that venue.
+    /// The venue's own feed. It is the primary source for that venue.
     OwnFeed,
-    /// A broker relaying the venue's data.
+    /// A broker that relays the venue's data.
     BrokerRelay,
     /// A data vendor.
     Vendor,
-    /// Prices a different market than the venue (e.g. Alpaca's free IEX feed):
-    /// shown on the board, never used for a mark or a close.
+    /// Prices a different market than the venue (for example Alpaca's free IEX feed).
+    /// The board shows it. A mark or a close never uses it.
     DifferentMarket,
 }
 
-/// Which venues a product covers.
+/// The venues that a product covers.
 #[derive(Clone, Copy)]
 pub enum Covers {
     By(fn(&str) -> bool),
@@ -47,19 +47,19 @@ pub struct Product {
     pub quotes: bool,
     pub closes: bool,
     pub kind: ProductKind,
-    /// Stored bar tiers this product can serve history for (empty = no history).
+    /// The stored bar tiers that this product serves history for. Empty means no history.
     pub bars: &'static [BarTier],
-    /// Whether it streams individual trades (the tape).
+    /// Whether the product streams individual trades (the tape).
     pub trades: bool,
-    /// Order book levels per side it offers: 1 = top of book, 0 = none.
+    /// Order book levels per side. 1 is top of book. 0 is none.
     pub depth: u8,
-    /// Contract lists it can serve (options chains, futures expiries); empty = none.
+    /// The contract lists the product can serve (option chains, futures expiries). Empty means none.
     pub contracts: &'static [ContractKindTag],
 }
 
 const ALL_TIERS: &[BarTier] = &[BarTier::M1, BarTier::H1, BarTier::D1];
 
-/// US equity MICs Alpaca lists (its exchange labels mapped to MICs).
+/// The US equity MICs that Alpaca lists. They map from Alpaca's exchange labels.
 pub(crate) const ALPACA_MICS: &[&str] = &["XNAS", "XNYS", "ARCX", "XASE", "BATS", "IEXG", "OTCM"];
 
 fn binance(v: &str) -> bool {
@@ -80,7 +80,7 @@ fn ibkr(v: &str) -> bool {
 fn opra(v: &str) -> bool {
     v == "OPRA"
 }
-/// Alpaca's US equities, and the US options market it lists contracts on.
+/// Alpaca's US equities, and the US options market where it lists contracts.
 fn alpaca_us(v: &str) -> bool {
     ALPACA_MICS.contains(&v) || v == exchanges::US_OPTIONS
 }
@@ -89,9 +89,10 @@ fn own(code: &'static str, provider: &'static str, label: &'static str, covers: 
     Product { code, provider, label, covers: Covers::By(covers), quotes: true, closes: true, kind: ProductKind::OwnFeed, bars: &[], trades: false, depth: 1, contracts: &[] }
 }
 
-/// Alpaca for a given market-data feed. Only visibility on the board: no Alpaca
-/// quote or close source is built. `sip` is the consolidated tape (a relay of the
-/// venue's data); anything else (free `iex`) prices IEX only.
+/// The Alpaca product for a market-data feed. It only shows on the board.
+/// No Alpaca quote or close source exists.
+/// `sip` is the consolidated tape, a relay of the venue's data.
+/// Any other feed (free `iex`) prices IEX only.
 pub fn alpaca(feed: &str) -> Product {
     let kind = if feed.eq_ignore_ascii_case("sip") { ProductKind::BrokerRelay } else { ProductKind::DifferentMarket };
     Product { code: "ALPACA", provider: "Alpaca", label: "Alpaca", covers: Covers::By(alpaca_us), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0, contracts: &[ContractKindTag::Options] }
@@ -104,10 +105,10 @@ pub fn products() -> Vec<Product> {
         own("OKX", "OKX", "OKX", okx),
         own("COINBASE", "Coinbase", "Coinbase", coinbase),
         Product { code: "IBKR_TWS", provider: "Interactive Brokers", label: "IBKR (TWS)", covers: Covers::By(ibkr), quotes: true, closes: true, kind: ProductKind::BrokerRelay, bars: ALL_TIERS, trades: true, depth: 1, contracts: &[ContractKindTag::Options, ContractKindTag::Futures] },
-        // Databento OPRA keeps its original code: venue_source rows and the
-        // OPRA feed's `source_code` already use it.
+        // Databento OPRA keeps its original code.
+        // The `venue_source` rows and the OPRA feed's `source_code` already use it.
         Product { code: "DATABENTO", provider: "Databento", label: "Databento OPRA.PILLAR", covers: Covers::By(opra), quotes: true, closes: true, kind: ProductKind::Vendor, bars: ALL_TIERS, trades: true, depth: 1, contracts: &[] },
-        // No Alpaca data-feed setting exists in the credentials; free IEX is the default.
+        // The credentials have no Alpaca data-feed setting, so the free IEX feed is the default.
         alpaca("iex"),
     ]
     .into_iter()
@@ -115,19 +116,19 @@ pub fn products() -> Vec<Product> {
     .collect()
 }
 
-/// A Databento dataset other than OPRA: listed on the board for the venues it
-/// covers, no feed or close source built for it yet.
+/// A Databento dataset other than OPRA.
+/// The board lists it for the venues it covers. No feed or close source exists for it yet.
 pub struct Dataset {
-    /// Product code, `DATABENTO_` + the dataset with `.` as `_`.
+    /// The product code: `DATABENTO_` plus the dataset id, with `.` changed to `_`.
     pub code: &'static str,
-    /// Databento's dataset id, e.g. `GLBX.MDP3`.
+    /// Databento's dataset id, for example `GLBX.MDP3`.
     pub dataset: &'static str,
-    /// Board label: "Databento " + the dataset id.
+    /// The board label: "Databento " plus the dataset id.
     pub label: &'static str,
-    /// The venue rows (MICs) it covers.
+    /// The venue rows (MICs) that the dataset covers.
     pub mics: &'static [&'static str],
-    /// A single exchange's own book for US equities: not the consolidated
-    /// market a US listing is priced from (see the spec's US rule).
+    /// The dataset is one exchange's own book for US equities.
+    /// It is not the consolidated market that prices a US listing (see the spec's US rule).
     pub single_us_exchange: bool,
 }
 
@@ -142,14 +143,14 @@ macro_rules! us1 {
     };
 }
 
-/// US equity listing venues the consolidated EQUS datasets cover.
+/// The US equity listing venues that the consolidated EQUS datasets cover.
 const US_EQUITY_MICS: &[&str] = &["XNAS", "XNYS", "ARCX", "XASE", "BATS", "IEXG"];
 
-/// Databento's venue datasets (docs: databento.com/docs/venues-and-datasets),
-/// OPRA aside. Reference data (security master, corporate actions) and the
-/// DBIX indices have no venue row and are left out.
+/// Databento's venue datasets, except OPRA (docs: databento.com/docs/venues-and-datasets).
+/// The list omits reference data (security master, corporate actions) and the DBIX indices.
+/// They have no venue row.
 pub const DATABENTO_DATASETS: &[Dataset] = &[
-    // futures and options venues: the venue's own data
+    // Futures and options venues: the venue's own data.
     ds!("DATABENTO_GLBX_MDP3", "GLBX.MDP3", &["XCME", "XCBT", "XNYM", "XCEC"]),
     ds!("DATABENTO_XEUR_EOBI", "XEUR.EOBI", &["XEUR"]),
     ds!("DATABENTO_XEEE_EOBI", "XEEE.EOBI", &["XEEE"]),
@@ -158,10 +159,10 @@ pub const DATABENTO_DATASETS: &[Dataset] = &[
     ds!("DATABENTO_IFUS_IMPACT", "IFUS.IMPACT", &["IFUS"]),
     ds!("DATABENTO_NDEX_IMPACT", "NDEX.IMPACT", &["NDEX"]),
     ds!("DATABENTO_XCBF_PITCH", "XCBF.PITCH", &["XCBF"]),
-    // US equities, consolidated across exchanges
+    // US equities, consolidated across exchanges.
     ds!("DATABENTO_EQUS_MINI", "EQUS.MINI", US_EQUITY_MICS),
     ds!("DATABENTO_EQUS_SUMMARY", "EQUS.SUMMARY", US_EQUITY_MICS),
-    // US equities, one exchange's book each
+    // US equities, one exchange's book each.
     us1!("DATABENTO_XNAS_ITCH", "XNAS.ITCH", &["XNAS"]),
     us1!("DATABENTO_XNAS_BASIC", "XNAS.BASIC", &["XNAS"]),
     us1!("DATABENTO_XPSX_ITCH", "XPSX.ITCH", &["XPSX"]),
@@ -181,7 +182,7 @@ pub const DATABENTO_DATASETS: &[Dataset] = &[
     us1!("DATABENTO_OCEA_MEMOIR", "OCEA.MEMOIR", &["OCEA"]),
 ];
 
-/// The product of a Databento dataset: listed only, no feed built yet.
+/// The product for a Databento dataset. It is only listed. No feed exists yet.
 fn databento(d: &'static Dataset) -> Product {
     let kind = if d.single_us_exchange { ProductKind::DifferentMarket } else { ProductKind::Vendor };
     Product { code: d.code, provider: "Databento", label: d.label, covers: Covers::Mics(d.mics), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0, contracts: &[] }
@@ -196,7 +197,7 @@ mod tests {
         products().into_iter().find(|p| p.code == code).unwrap()
     }
 
-    /// Only the connectors with a contract source declare contracts.
+    /// Only connectors with a contract source declare contracts.
     #[test]
     fn contract_lists_come_from_ibkr_and_alpaca() {
         let listing: Vec<_> = products().into_iter().filter(|p| !p.contracts.is_empty()).map(|p| p.code).collect();
@@ -221,7 +222,7 @@ mod tests {
         assert_eq!(p.kind, ProductKind::BrokerRelay);
     }
 
-    /// Every product with a close source built for it says so; Alpaca has none.
+    /// Every product with a close source sets `closes`. Alpaca has none.
     #[test]
     fn products_with_close_sources_offer_closes() {
         for code in ["BINANCE", "BYBIT", "OKX", "COINBASE", "IBKR_TWS", "DATABENTO"] {
@@ -246,7 +247,7 @@ mod tests {
         assert!(!glbx.covers.venue("XEUR"));
         assert_eq!((glbx.kind, glbx.label, glbx.quotes, glbx.closes), (ProductKind::Vendor, "Databento GLBX.MDP3", false, false));
         assert!(get("DATABENTO_XEUR_EOBI").covers.venue("XEUR"));
-        // consolidated US equities price a US listing; one exchange's book does not
+        // Consolidated US equities price a US listing. One exchange's book does not.
         assert_eq!(get("DATABENTO_EQUS_MINI").kind, ProductKind::Vendor);
         assert!(get("DATABENTO_EQUS_MINI").covers.venue("XNAS"));
         assert_eq!(get("DATABENTO_XNAS_ITCH").kind, ProductKind::DifferentMarket);

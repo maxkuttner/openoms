@@ -1,17 +1,20 @@
-//! Bybit spot private stream (v5 WebSocket): real-time order and execution
-//! push as venue events.
+//! The Bybit spot private stream (v5 WebSocket).
+//! It pushes real-time order and execution updates as venue events.
 //!
-//! Connect `wss://stream[-testnet].bybit.com/v5/private`, authenticate with
-//! `{"op":"auth","args":[api_key, expires, sign("GET/realtime{expires}")]}`, then
-//! subscribe to `order.spot` and `execution.spot`. Fills come **only** from
-//! `execution.spot` `Trade` entries (one per fill, partials included), keyed by
-//! Bybit's `execId`, the same id `/v5/execution/list` carries; `order.spot`
-//! supplies the order's state. Whoever placed an order, its fills and state are
-//! emitted; the reconciler pulls what the stream missed after a reconnect.
+//! The stream connects to `wss://stream[-testnet].bybit.com/v5/private`.
+//! It authenticates with `{"op":"auth","args":[api_key, expires, sign("GET/realtime{expires}")]}`.
+//! Then it subscribes to `order.spot` and `execution.spot`.
 //!
-//! The two topics are not ordered against each other, so a terminal `order.spot`
-//! update can overtake the fills it closes; ingest resolves that by the order's
-//! cumulative quantity.
+//! Fills come only from `execution.spot` `Trade` entries.
+//! Each entry is one fill, partial fills included.
+//! It is keyed by Bybit's `execId`, the same id that `/v5/execution/list` returns.
+//! `order.spot` supplies the order's state.
+//! The stream emits fills and state for every order, whoever placed it.
+//! After a reconnect, the reconciler pulls what the stream missed.
+//!
+//! The two topics have no order between them.
+//! A terminal `order.spot` update can arrive before the fills it closes.
+//! Ingest resolves this with the order's cumulative quantity.
 
 use std::sync::Arc;
 
@@ -26,11 +29,11 @@ use crate::stream_health::StreamHandle;
 use crate::stream_supervisor::{supervise, Session, StreamResult};
 use crate::venue_event::VenueEvent as VEvent;
 
-/// Bybit drops a private connection that sends nothing for 30s and asks for a
-/// ping every 20s.
+/// Bybit drops a private connection that is silent for 30s.
+/// It asks for a ping every 20s.
 const HEARTBEAT_SECS: u64 = 20;
 
-/// How long the auth signature stays valid.
+/// How long the auth signature stays valid, in milliseconds.
 const AUTH_EXPIRY_MS: i64 = 10_000;
 
 struct BybitSession {
@@ -55,7 +58,7 @@ pub async fn run(environment: &'static str, adapter: Arc<BybitAdapter>, health: 
     supervise(name, health, session).await
 }
 
-/// The `auth` request for a connection, valid until `expires_ms`.
+/// The `auth` request for a connection. It is valid until `expires_ms`.
 pub(crate) fn auth_message(adapter: &BybitAdapter, expires_ms: i64) -> serde_json::Value {
     serde_json::json!({
         "op": "auth",
@@ -67,9 +70,10 @@ fn topic_is(msg: &serde_json::Value, name: &str) -> bool {
     msg["topic"].as_str().is_some_and(|t| t == name || t.strip_prefix(name).is_some_and(|rest| rest.starts_with('.')))
 }
 
-/// What one pushed message means: every `Trade` entry of `execution` is a fill
-/// (its fee rides along), every `order` entry is the order's state. One API key
-/// is one account, which ingest resolves by the connection alone.
+/// Converts one pushed message to venue events.
+/// Each `Trade` entry of `execution` is a fill, and its fee comes with it.
+/// Each `order` entry is the order's state.
+/// One API key is one account, so ingest resolves the account from the connection alone.
 pub(crate) fn venue_events(msg: &serde_json::Value) -> Vec<VEvent> {
     let data = msg["data"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut out = Vec::new();
@@ -147,7 +151,7 @@ async fn connect_and_run(
             continue;
         }
 
-        // Otherwise an op response: {"op":"auth"|"subscribe"|"pong", "success":bool, "ret_msg":..}
+        // No topic means an op response: {"op":"auth"|"subscribe"|"pong", "success":bool, "ret_msg":..}
         match v["op"].as_str() {
             Some("auth") => {
                 if v["success"].as_bool() == Some(true) {
@@ -162,7 +166,7 @@ async fn connect_and_run(
                 if v["success"].as_bool() == Some(true) {
                     info!("Bybit private WS subscribed to order.spot and execution.spot");
                     health.set_live();
-                    // The reconciler pulls fills and the open-order snapshot for the outage.
+                    // The reconciler pulls the fills and the open-order snapshot for the outage.
                     if tx.send(VEvent::Connected).await.is_err() {
                         return Ok(());
                     }
@@ -209,7 +213,7 @@ mod tests {
         assert_eq!((f.exec_id.as_str(), f.venue_order_id.as_str(), f.symbol.as_str(), f.buy), ("2100000000007764263", "1820000000000000002", "BTCUSDT", true));
         assert_eq!((f.qty, f.price, f.account_ref.as_str()), (0.001, 65000.0, ""));
         assert_eq!(f.client_order_id.as_deref(), Some(ORDER_ID));
-        // No feeCurrency on the push: a buy pays in the base coin.
+        // The push has no feeCurrency. A buy pays the fee in the base coin.
         assert_eq!(f.fee, Some((0.000001, "BTC".to_string())));
         assert!(f.executed_at.is_some());
     }
@@ -244,7 +248,7 @@ mod tests {
 
     #[test]
     fn order_updates_never_produce_fills() {
-        // Fills come only from execution.spot; a Filled order is a state, not a fill.
+        // Fills come only from execution.spot. A Filled order is a state, not a fill.
         let o = orders(&sample("ws_order_filled"));
         assert!(!o.is_empty());
         assert!(o.iter().any(|o| o.status == VenueOrderStatus::Filled));

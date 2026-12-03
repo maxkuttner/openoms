@@ -1,10 +1,8 @@
-//! The market data gateway: everything that brings prices in. The order side
-//! of the gateway ([`crate::adapter`]) carries none.
+//! The market data gateway. It brings all prices in. The order side ([`crate::adapter`]) carries none.
 //!
-//! The core says what it wants priced, and how much it matters
-//! ([`MdHandle::subscribe`] / [`MdHandle::unsubscribe`]);
-//! the gateway decides which feed covers what, runs the sessions and emits every
-//! [`Quote`] on the one channel [`MarketDataGateway::new`] hands back.
+//! The core says what it wants priced and at what priority ([`MdHandle::subscribe`]).
+//! The gateway picks the feed for each instrument and runs the sessions.
+//! It sends every [`Quote`] on the one channel that [`MarketDataGateway::new`] returns.
 
 pub mod bars;
 pub mod closes;
@@ -28,26 +26,25 @@ use crate::connectors::QuoteSource;
 use crate::stream_health::{StreamHandle, StreamHealthRegistry, StreamKind};
 use session::FeedSession;
 
-/// What is wanted, by instrument id, at the best priority any owner wants it.
+/// The wanted instruments by id. Each has the best priority of any owner that wants it.
 pub(crate) type Wanted = BTreeMap<i64, (InstrumentRef, Priority)>;
 
-/// How many quotes may wait for the mark router before feeds block.
+/// Quotes that can wait for the mark router. When the queue is full, feeds block.
 const QUOTE_CHANNEL_CAPACITY: usize = 1024;
 
-/// The core's handle on the market data gateway: what it wants priced.
+/// The core's handle on the market data gateway. It says what the core wants priced.
 ///
-/// Each subscription belongs to an owner (the held set, a strategy, open
-/// orders, …) at a [`Priority`]. An instrument stays subscribed while any
-/// owner wants it, at the best priority among them, so one owner letting go
-/// never drops another's.
+/// Each subscription has an owner (the held set, a strategy, open orders) and a [`Priority`].
+/// An instrument stays subscribed while any owner wants it, at the best priority of those owners.
+/// So when one owner lets go, it never drops another owner's subscription.
 #[derive(Clone)]
 pub struct MdHandle(Arc<Interests>);
 
-/// instrument id → (what to subscribe, who wants it at what priority).
+/// Instrument id to (what to subscribe, each owner's priority).
 type Owners = BTreeMap<i64, (InstrumentRef, BTreeMap<String, Priority>)>;
 
 struct Interests {
-    /// The union the feed sessions watch.
+    /// The union of all owners' wants. Feed sessions watch it.
     wanted: watch::Sender<Wanted>,
     owners: Mutex<Owners>,
 }
@@ -58,8 +55,8 @@ impl MdHandle {
         Self(Arc::new(Interests { wanted, owners: Mutex::new(BTreeMap::new()) }))
     }
 
-    /// `owner` wants these instruments priced at `priority` (insert, or
-    /// replace by id).
+    /// Says that `owner` wants these instruments priced at `priority`.
+    /// It inserts new instruments and replaces existing ones by id.
     pub fn subscribe(&self, owner: &str, priority: Priority, instruments: Vec<InstrumentRef>) {
         self.update(|owners| {
             for i in instruments {
@@ -70,8 +67,8 @@ impl MdHandle {
         });
     }
 
-    /// `owner` no longer wants these. One nobody wants any more is dropped by
-    /// running sessions too (the feed cancels its line or unsubscribes).
+    /// Says that `owner` no longer wants these instruments.
+    /// Running sessions drop an instrument that no owner wants: the feed cancels its line or unsubscribes.
     pub fn unsubscribe(&self, owner: &str, instrument_ids: &[i64]) {
         self.update(|owners| {
             for id in instrument_ids {
@@ -82,7 +79,7 @@ impl MdHandle {
         });
     }
 
-    /// Drop everything `owner` wanted.
+    /// Drops everything that `owner` wanted.
     pub fn unsubscribe_owner(&self, owner: &str) {
         self.update(|owners| {
             for (_, who) in owners.values_mut() {
@@ -91,7 +88,7 @@ impl MdHandle {
         });
     }
 
-    /// The best priority `instrument_id` is wanted at, if anyone wants it.
+    /// The best priority for `instrument_id`, or `None` if no owner wants it.
     pub fn priority(&self, instrument_id: i64) -> Option<Priority> {
         self.0.wanted.borrow().get(&instrument_id).map(|(_, p)| *p)
     }
@@ -113,13 +110,13 @@ impl MdHandle {
         });
     }
 
-    /// Every instrument anyone wants priced.
+    /// Every instrument that any owner wants priced.
     pub fn wanted_ids(&self) -> Vec<i64> {
         self.0.wanted.borrow().keys().copied().collect()
     }
 
-    /// Have every feed session re-judge what it covers with the wanted set
-    /// unchanged (what a feed knows of a listing changed, e.g. its IBKR conId).
+    /// Makes every feed session re-check what it covers, though the wanted set is unchanged.
+    /// Use it when a feed learns something new about a listing, such as its IBKR conId.
     pub(crate) fn recheck_coverage(&self) {
         self.0.wanted.send_modify(|_| {});
     }
@@ -137,13 +134,13 @@ pub struct MarketDataGateway {
 }
 
 impl MarketDataGateway {
-    /// The gateway and the one receiver of every quote it emits (the mark router's input).
+    /// Creates the gateway and the one receiver of every quote. The mark router reads it.
     pub fn new(health: StreamHealthRegistry) -> (Self, mpsc::Receiver<Quote>) {
         let (quote_tx, quote_rx) = mpsc::channel(QUOTE_CHANNEL_CAPACITY);
         (Self { quote_tx, held: MdHandle::new(), live: live::LiveHub::new(), health }, quote_rx)
     }
 
-    /// Live trades and books, fanned out per listing.
+    /// Live trades and books, sent to subscribers per listing.
     pub fn live(&self) -> live::LiveHub {
         self.live.clone()
     }
@@ -152,9 +149,8 @@ impl MarketDataGateway {
         self.held.clone()
     }
 
-    /// Spawn every connector's public feed, supervised under its label, for the
-    /// life of the process. Not registered anywhere: no credential can change
-    /// under a public feed, so nothing ever restarts one.
+    /// Starts every connector's public feed, supervised under its label, for the life of the process.
+    /// Nothing registers or restarts these feeds, because a public feed has no credential that can change.
     pub fn start_public_feeds(&self) {
         for connector in crate::connectors::all() {
             if let Some(feed) = connector.public_feed() {
@@ -164,11 +160,11 @@ impl MarketDataGateway {
         }
     }
 
-    /// Run one feed under `supervise(label, …)`; the caller keeps the handle to
-    /// stop it (a credentialed feed whose key can change).
+    /// Runs one feed under `supervise(label, …)`.
+    /// The caller keeps the handle to stop it. A feed with a credential needs this, because the key can change.
     pub fn start_vendor_feed(&self, source: Arc<dyn QuoteSource>, label: &'static str, health: StreamHandle) -> JoinHandle<()> {
         let session = self.session(source, health.clone());
-        // `supervise` never returns; the block gives the task a `()` output.
+        // `supervise` never returns. The block gives the task a `()` output.
         tokio::spawn(async move {
             crate::stream_supervisor::supervise(label, health, session).await;
         })
