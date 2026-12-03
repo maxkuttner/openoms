@@ -3673,7 +3673,7 @@
         ],
         "responses": {
           "200": {
-            "description": "One entry per market listing contracts on the instrument; a listing never loaded starts loading",
+            "description": "One entry per market listing contracts on the instrument; a listing never loaded reads not_loaded (POST .../load starts it)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3704,7 +3704,7 @@
         "tags": [
           "orders"
         ],
-        "summary": "Reload a market's contracts on an instrument",
+        "summary": "Load (or reload) a market's contracts on an instrument",
         "operationId": "load_derivatives",
         "parameters": [
           {
@@ -3738,7 +3738,7 @@
         ],
         "responses": {
           "202": {
-            "description": "Loading; a load already running for the listing is returned. Poll GET /instruments/{id}/derivatives",
+            "description": "Loading (first load or reload); a load already running for the listing is returned. Poll GET /instruments/{id}/derivatives",
             "content": {
               "application/json": {
                 "schema": {
@@ -6383,6 +6383,7 @@
         "type": "string",
         "enum": [
           "ready",
+          "not_loaded",
           "loading",
           "not_listed",
           "no_source",

@@ -6,9 +6,11 @@
 //!
 //! Contracts load on demand: a load job asks the market's contract sources in
 //! the venue's Data feeds order (first answer wins, a failure falls through to
-//! the next) and stores the result in `derivative_listing`. A GET that finds
-//! no listing and no running job starts the load itself, so the client only
-//! polls; `POST .../load` is for an explicit reload. Running jobs are kept in
+//! the next) and stores the result in `derivative_listing`. The GET has no
+//! side effects (a header pick asks it to decide which tabs to show, and must
+//! not probe a source): a listing never loaded reads `not_loaded`, and the tab,
+//! once opened, starts the load with `POST .../load` and polls the GET while it
+//! reads `loading`. The same POST reloads a failed listing. Running jobs are kept in
 //! memory only: they are short, and a restart simply loads again on the next
 //! tab open. At most [`MAX_CONCURRENT_LOADS`] run at once.
 //!
@@ -135,6 +137,8 @@ impl Loads {
 pub enum ListingStatus {
     /// Contracts are stored; `expiries` lists them.
     Ready,
+    /// Never loaded and no job running; `POST .../load` starts one.
+    NotLoaded,
     /// A load job is running; poll again.
     Loading,
     /// The market lists no contracts on this instrument.
@@ -661,11 +665,11 @@ async fn load(state: &AppState, underlying: &InstrumentRef, market: &DerivativeM
 // ---------------------------------------------------------------------------
 
 /// One entry per market listing contracts on instrument `id`, `None` if there
-/// is no such instrument. Starts a load for a listing never loaded (see the
-/// module docs) and marks the instrument's listings viewed.
+/// is no such instrument. Starts nothing: a listing never loaded reads
+/// `not_loaded` (see the module docs). Marks the instrument's listings viewed.
 pub async fn derivatives_of(state: &AppState, id: i64) -> sqlx::Result<Option<Vec<DerivativesEntry>>> {
     let pool = state.pool();
-    let Some((inst, info)) = underlying(pool, id).await? else {
+    let Some((_, info)) = underlying(pool, id).await? else {
         return Ok(None);
     };
     sqlx::query("UPDATE derivative_listing SET viewed_at = now() WHERE underlying_id = $1 OR future_root = $2")
@@ -686,8 +690,7 @@ pub async fn derivatives_of(state: &AppState, id: i64) -> sqlx::Result<Option<Ve
         } else if sources.is_empty() {
             (ListingStatus::NoSource, None)
         } else {
-            start_load(state, key.clone(), inst.clone(), market.clone());
-            (ListingStatus::Loading, None)
+            (ListingStatus::NotLoaded, None)
         };
         out.push(DerivativesEntry {
             kind: kind_name(key.kind).to_string(),
@@ -713,7 +716,7 @@ pub async fn derivatives_of(state: &AppState, id: i64) -> sqlx::Result<Option<Ve
     get, path = "/instruments/{id}/derivatives", tag = "orders",
     params(("id" = i64, Path, description = "Instrument id")),
     responses(
-        (status = 200, description = "One entry per market listing contracts on the instrument; a listing never loaded starts loading", body = [DerivativesEntry]),
+        (status = 200, description = "One entry per market listing contracts on the instrument; a listing never loaded reads not_loaded (POST .../load starts it)", body = [DerivativesEntry]),
         (status = 404, description = "Unknown instrument"),
     ),
     security(("basic_auth" = []), ("bearer_token" = []))
@@ -722,7 +725,7 @@ pub async fn get_derivatives(State(state): State<AppState>, Path(id): Path<i64>)
     derivatives_of(&state, id).await.map_err(internal)?.map(Json).ok_or_else(not_found)
 }
 
-/// Reload a market's contracts on an instrument
+/// Load (or reload) a market's contracts on an instrument
 #[utoipa::path(
     post, path = "/instruments/{id}/derivatives/{venue}/{kind}/load", tag = "orders",
     params(
@@ -731,7 +734,7 @@ pub async fn get_derivatives(State(state): State<AppState>, Path(id): Path<i64>)
         ("kind" = String, Path, description = "`options` or `futures`"),
     ),
     responses(
-        (status = 202, description = "Loading; a load already running for the listing is returned. Poll GET /instruments/{id}/derivatives", body = LoadStarted),
+        (status = 202, description = "Loading (first load or reload); a load already running for the listing is returned. Poll GET /instruments/{id}/derivatives", body = LoadStarted),
         (status = 400, description = "Unknown kind"),
         (status = 404, description = "Unknown instrument, or no such market lists on it"),
         (status = 422, description = "No contract source for the market"),
@@ -1052,6 +1055,15 @@ mod tests {
         panic!("load did not finish");
     }
 
+    /// What the tab does on open: `POST .../load` for one market and kind.
+    async fn post_load(state: &AppState, id: i64, venue: &str, kind: &str) -> Uuid {
+        let (status, Json(started)) = load_derivatives(State(state.clone()), Path((id, venue.to_string(), kind.to_string())))
+            .await
+            .unwrap_or_else(|e| panic!("load refused: {}", e.message));
+        assert_eq!(status, StatusCode::ACCEPTED);
+        started.job_id
+    }
+
     async fn opra_entry(state: &AppState, id: i64) -> DerivativesEntry {
         let entries = derivatives_of(state, id).await.unwrap().expect("instrument exists");
         entries.into_iter().find(|e| e.venue == "OPRA" && e.kind == "options").expect("OPRA options entry")
@@ -1065,9 +1077,15 @@ mod tests {
         let source = Fake::new("FAKE_EMPTY", Answer::Contracts(vec![]));
         let state = state(&pool, &["FAKE_EMPTY"], vec![source.clone()]);
 
-        // No listing yet: the GET starts the load.
+        // No listing yet: the GET only says so and starts nothing (a header pick is no probe).
         let first = opra_entry(&state, u.id).await;
-        assert_eq!(first.status, ListingStatus::Loading);
+        assert_eq!(first.status, ListingStatus::NotLoaded);
+        assert!(!state.derivative_loads().running(&opra_key(u.id)));
+        assert_eq!(source.calls(), 0);
+
+        // The tab opens: the POST starts the load (this fake answers at once, so no
+        // `loading` is asserted here; the futures test below sees one).
+        post_load(&state, u.id, "OPRA", "options").await;
         settle(&state, &opra_key(u.id)).await;
 
         let second = opra_entry(&state, u.id).await;
@@ -1234,9 +1252,13 @@ mod tests {
         state.contract_sources().set(source.clone());
         let futures_entry = |entries: Vec<DerivativesEntry>| entries.into_iter().find(|e| e.kind == "futures").unwrap();
 
-        // Pick H7, then M7 while H7's load runs: one load for the root.
-        assert_eq!(futures_entry(derivatives_of(&state, h7).await.unwrap().unwrap()).status, ListingStatus::Loading);
+        // A pick alone loads nothing.
+        assert_eq!(futures_entry(derivatives_of(&state, h7).await.unwrap().unwrap()).status, ListingStatus::NotLoaded);
+        assert_eq!(source.calls(), 0);
+        // The tab opens on H7, then on M7 while H7's load runs: one load for the root.
+        let first = post_load(&state, h7, &code, "futures").await;
         assert_eq!(futures_entry(derivatives_of(&state, m7).await.unwrap().unwrap()).status, ListingStatus::Loading);
+        assert_eq!(post_load(&state, m7, &code, "futures").await, first, "the running job is shared");
         let key = LoadKey { subject: Subject::Root(code.clone()), venue: code.clone(), kind: ContractKindTag::Futures };
         settle(&state, &key).await;
         assert_eq!(source.calls(), 1);
