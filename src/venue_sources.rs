@@ -4,7 +4,8 @@
 
 use std::collections::HashMap;
 
-use gateway::md::products::{products, ProductKind};
+use gateway::md::contracts::ContractKindTag;
+use gateway::md::products::{products, Product, ProductKind};
 use sqlx::PgPool;
 
 /// The policy as loaded: per venue, products in rank order.
@@ -67,14 +68,33 @@ impl VenuePolicy {
     }
 }
 
+/// Whether a new row for `p` starts enabled on a venue whose derivatives
+/// markets list `listed` kinds: a product with a quote or close source that
+/// prices this market, or one that lists contracts of a kind the venue's
+/// markets list. A contract list is not a price, so a product that prices a
+/// different market may still relay it; its prices stay out (`rank`).
+fn starts_enabled(p: &Product, listed: &[ContractKindTag]) -> bool {
+    let prices = p.kind != ProductKind::DifferentMarket && (p.quotes || p.closes);
+    prices || p.contracts.iter().any(|k| listed.contains(k))
+}
+
 /// Inserts, per venue, the covering products that have no row yet (default
-/// order: own feed, broker relay, vendor, different market last and disabled;
-/// a product with no quote or close source yet is disabled too).
-/// Existing rows are never touched. Returns the rows inserted.
+/// order: own feed, broker relay, vendor, different market last; enabled as
+/// [`starts_enabled`] says). Existing rows are never touched. Returns the rows
+/// inserted.
 pub async fn seed(pool: &PgPool, venues: &[String]) -> Result<u64, sqlx::Error> {
     let registry = products();
+    let markets = crate::derivative_markets::load(pool).await?;
     let mut inserted = 0;
     for venue in venues {
+        let listed: Vec<ContractKindTag> = markets
+            .iter()
+            .filter(|m| &m.venue == venue)
+            .map(|m| match m.kind {
+                crate::derivative_markets::MarketKind::Options => ContractKindTag::Options,
+                crate::derivative_markets::MarketKind::Futures => ContractKindTag::Futures,
+            })
+            .collect();
         let mut missing: Vec<_> = registry.iter().filter(|p| p.covers.venue(venue)).collect();
         // Stable: registry order breaks ties within a kind. Enum order is the default order.
         missing.sort_by_key(|p| match p.kind {
@@ -94,8 +114,7 @@ pub async fn seed(pool: &PgPool, venues: &[String]) -> Result<u64, sqlx::Error> 
             .bind(venue)
             .bind(p.code)
             .bind(next)
-            // a different market, or a product with no source built yet, starts off
-            .bind(p.kind != ProductKind::DifferentMarket && (p.quotes || p.closes))
+            .bind(starts_enabled(p, &listed))
             .execute(pool)
             .await?;
             if r.rows_affected() > 0 {
@@ -165,7 +184,7 @@ mod tests {
         let pool = isolated_pool().await;
         clear(&pool).await;
         let n = seed(&pool, &["XNAS".into(), "OPRA".into(), "BINANCE".into()]).await.unwrap();
-        assert_eq!(n, 8);
+        assert_eq!(n, 10);
         let p = VenuePolicy::load(&pool).await.unwrap();
         // broker relay, vendors, then different markets (disabled)
         let t = |c: &str, on: bool| (c.to_string(), on);
@@ -180,7 +199,9 @@ mod tests {
                 t("DATABENTO_XNAS_BASIC", false),
             ]
         );
-        assert_eq!(p.order("OPRA"), vec![("DATABENTO".to_string(), true)]);
+        // OPRA lists options: Alpaca relays that list (enabled) though it never prices OPRA.
+        assert_eq!(p.order("OPRA"), vec![t("IBKR_TWS", true), t("DATABENTO", true), t("ALPACA", true)]);
+        assert_eq!(p.rank("OPRA", "ALPACA"), None, "no prices from a different market");
         assert_eq!(p.order("BINANCE"), vec![("BINANCE".to_string(), true)]);
         assert_eq!(seed(&pool, &["XNAS".into()]).await.unwrap(), 0, "idempotent");
     }
@@ -209,6 +230,16 @@ mod tests {
         assert!(changes.has_changed().unwrap(), "reloaded through the handle");
         assert_eq!(seed_new_venues(&pool, &handle).await.unwrap(), 0, "idempotent");
         sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    }
+
+    #[test]
+    fn a_contract_lister_starts_enabled_only_where_its_kind_is_listed() {
+        let get = |code: &str| products().into_iter().find(|p| p.code == code).unwrap();
+        let alpaca = get("ALPACA");
+        assert!(starts_enabled(&alpaca, &[ContractKindTag::Options]), "OPRA lists options");
+        assert!(!starts_enabled(&alpaca, &[]), "XNAS lists none: a different market stays off");
+        assert!(!starts_enabled(&alpaca, &[ContractKindTag::Futures]));
+        assert!(starts_enabled(&get("IBKR_TWS"), &[]), "it prices the venue");
     }
 
     #[tokio::test]

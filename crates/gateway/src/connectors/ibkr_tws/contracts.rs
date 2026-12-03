@@ -46,7 +46,7 @@ impl IbkrContracts {
     /// Every listed option on `underlying`, one request for the whole chain.
     async fn options(&self, market_venue: &str, underlying: &InstrumentRef) -> Result<Vec<ListedContract>, String> {
         if market_venue != US_OPTIONS {
-            return Err(format!("IBKR lists options only on {US_OPTIONS}, not on {market_venue}"));
+            return Err(format!("IBKR (TWS) cannot list options on {market_venue}: it lists US options ({US_OPTIONS}) only"));
         }
         let query = ContractQuery {
             symbol: Some(ibkr_symbol(&underlying.symbol)),
@@ -60,7 +60,8 @@ impl IbkrContracts {
 
     /// Every live contract of the futures root `root.symbol` on `market_venue`.
     async fn futures(&self, market_venue: &str, root: &InstrumentRef) -> Result<Vec<ListedContract>, String> {
-        let exchange = from_mic(market_venue).ok_or_else(|| format!("IBKR has no exchange for {market_venue}"))?;
+        let exchange = from_mic(market_venue)
+            .ok_or_else(|| format!("IBKR (TWS) cannot list futures on {market_venue}: it has no exchange for it"))?;
         let query = ContractQuery {
             symbol: Some(root.symbol.clone()),
             exchange: Some(exchange.to_string()),
@@ -68,7 +69,9 @@ impl IbkrContracts {
             ..ContractQuery::default()
         };
         let listed = self.client()?.contract_details(&query).await.map_err(|e| e.to_string())?;
-        let today = chrono::Utc::now().date_naive();
+        // The futures IBKR lists trade on US exchanges whose trading day is
+        // Chicago's (CME); a contract whose last day has passed there is gone.
+        let today = chrono::Utc::now().with_timezone(&chrono_tz::America::Chicago).date_naive();
         let mut seen = std::collections::HashSet::new();
         Ok(listed
             .iter()
@@ -117,7 +120,9 @@ impl IbkrContracts {
     /// The one contract `query` names; none or several is an error.
     async fn only_one(&self, what: &str, query: &ContractQuery) -> Result<TwsContract, String> {
         let mut found = self.client()?.contract_details(query).await.map_err(|e| e.to_string())?;
-        found.dedup_by_key(|c| c.con_id);
+        // IBKR may answer a contract more than once, in any order.
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|c| seen.insert(c.con_id));
         match found.len() {
             0 => Err(format!("IBKR has no contract for {what}")),
             1 => Ok(found.remove(0)),
@@ -131,10 +136,11 @@ fn ibkr_symbol(symbol: &str) -> String {
     symbol.replace('.', " ")
 }
 
-/// An IBKR option as a listed contract. Its local symbol is the OCC symbol
+/// An IBKR option as a listed contract (public so the binary can check that
+/// listing and importing map a contract the same way). Its local symbol is the OCC symbol
 /// padded to a 6-character root (`SPXW  261218C05000000`), and that root is
 /// its trading class. A contract without one is not a US-listed option.
-fn listed_option(c: &TwsContract, underlying: &str) -> Option<ListedContract> {
+pub fn listed_option(c: &TwsContract, underlying: &str) -> Option<ListedContract> {
     let Some((root, expiry, right, strike)) = occ::parse(&c.local_symbol.replace(' ', "")) else {
         tracing::warn!(con_id = c.con_id, local_symbol = %c.local_symbol, "IBKR option without an OCC symbol; skipped");
         return None;
@@ -150,8 +156,10 @@ fn listed_option(c: &TwsContract, underlying: &str) -> Option<ListedContract> {
         strike: Some(strike),
         multiplier: c.multiplier,
         exchange_symbol: None,
+        // The same mapping an import writes (see `resolve::to_broker_instrument`).
         provider_id: Some(c.con_id.to_string()),
-        provider_exchange: None,
+        provider_symbol: Some(c.local_symbol.clone()),
+        provider_exchange: Some(SMART.into()),
         tick_size: None,
         expires_at: c.last_trade_at,
     })
@@ -176,6 +184,7 @@ fn listed_future(c: &TwsContract, root: &str) -> Option<ListedContract> {
         multiplier: c.multiplier,
         exchange_symbol: Some(c.local_symbol.clone()).filter(|s| !s.is_empty()),
         provider_id: Some(c.con_id.to_string()),
+        provider_symbol: None,
         provider_exchange: Some(c.exchange.clone()),
         tick_size: Some(c.min_tick).filter(|t| *t > 0.0),
         expires_at: c.last_trade_at,
@@ -298,6 +307,11 @@ mod tests {
         assert_eq!((standard.expiry, standard.right, standard.strike), (day(2026, 12, 18), Some(OptionKind::Put), Some(4000.0)));
         assert_eq!(standard.multiplier, 100.0);
         assert_eq!((standard.provider_id.as_deref(), standard.exchange_symbol.as_deref()), (Some("11"), None));
+        assert_eq!(
+            (standard.provider_symbol.as_deref(), standard.provider_exchange.as_deref()),
+            (Some("SPX   261218P04000000"), Some("SMART")),
+            "mapped as an import maps it"
+        );
 
         let weekly = &listed[1];
         assert_eq!(weekly.option_root.as_deref(), Some("SPXW"), "the trading class keeps weeklies apart");
@@ -319,7 +333,7 @@ mod tests {
     #[tokio::test]
     async fn options_are_listed_only_on_the_us_options_market() {
         let err = source(FakeTws::new()).list("XCME", ContractKindTag::Options, &instrument("ES")).await.unwrap_err();
-        assert!(err.contains("OPRA"), "{err}");
+        assert_eq!(err, "IBKR (TWS) cannot list options on XCME: it lists US options (OPRA) only");
     }
 
     #[tokio::test]
@@ -391,6 +405,17 @@ mod tests {
         fake.add_contract(future(31, "ESZ6", day(2026, 12, 18)));
         let route = source(fake).route(&contract_ref("XCME", ContractKindTag::Futures, "ESZ6", "ES")).await.unwrap();
         assert_eq!(route, BrokerRoute { broker_symbol: "ESZ6".into(), broker_exchange: Some("CME".into()), native_id: Some("31".into()) });
+    }
+
+    #[tokio::test]
+    async fn routing_sees_one_contract_however_often_ibkr_answers_it() {
+        let fake = FakeTws::new();
+        let z6 = future(31, "ESZ6", day(2026, 12, 18));
+        // Not adjacent: a duplicate after another answer.
+        let wanted = ContractQuery { local_symbol: Some("ESZ6".into()), exchange: Some("CME".into()), sec_type: Some(SecType::Fut), ..ContractQuery::default() };
+        fake.details.lock().unwrap().insert(wanted, vec![z6.clone(), future(32, "ESZ6", day(2026, 12, 18)), z6]);
+        let err = source(fake).route(&contract_ref("XCME", ContractKindTag::Futures, "ESZ6", "ES")).await.unwrap_err();
+        assert_eq!(err, "IBKR has 2 contracts for ESZ6");
     }
 
     #[tokio::test]

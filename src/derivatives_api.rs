@@ -976,6 +976,7 @@ mod tests {
             multiplier: 100.0,
             exchange_symbol: None,
             provider_id: None,
+            provider_symbol: None,
             provider_exchange: None,
             tick_size: None,
             expires_at: None,

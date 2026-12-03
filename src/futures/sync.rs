@@ -39,8 +39,8 @@ struct Root {
 
 /// Lists every contract of each active `future_root` through its market's
 /// contract source and stores them (see `contracts::upsert`). A root with no
-/// market or source, or a contract without an exchange symbol, is reported in
-/// `skipped` and the rest still save. A source that fails fails the sync.
+/// market or source, a root whose sources all fail, or a contract without an
+/// exchange symbol, is reported in `skipped` and the rest still save.
 pub async fn sync_roots(state: &AppState) -> Result<SyncReport, String> {
     let pool = state.pool();
     let roots: Vec<Root> = sqlx::query_as("SELECT code, venue FROM future_root WHERE status = 'ACTIVE' ORDER BY code")
@@ -55,9 +55,16 @@ pub async fn sync_roots(state: &AppState) -> Result<SyncReport, String> {
             report.skipped.push(format!("{}: no futures market on {}", root.code, root.venue));
             continue;
         };
-        let Some((product, listed)) = list_root(state, market, &root.code).await? else {
-            report.skipped.push(format!("{}: no contract source for {}", root.code, market.venue));
-            continue;
+        let (product, listed) = match list_root(state, market, &root.code).await {
+            Ok(Some(answer)) => answer,
+            Ok(None) => {
+                report.skipped.push(format!("{}: no contract source for {}", root.code, market.venue));
+                continue;
+            }
+            Err(e) => {
+                report.skipped.push(e);
+                continue;
+            }
         };
         for c in &listed {
             if let Err(why) = contracts::canonical_symbol(market, c) {

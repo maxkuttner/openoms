@@ -132,7 +132,7 @@ pub struct RootSpec {
 pub fn to_broker_instrument(c: &TwsContract, root: Option<&RootSpec>) -> Result<BrokerInstrument, String> {
     // A US option's local symbol is its OCC symbol padded to a 6-character root.
     let occ_symbol = c.local_symbol.replace(' ', "");
-    let us_option = c.sec_type == SecType::Opt && occ::parse(&occ_symbol).is_some();
+    let us_option = c.sec_type == SecType::Opt && c.currency == "USD" && occ::parse(&occ_symbol).is_some();
     // Futures have no primary exchange; they trade where they are routed.
     let mic_of = if c.sec_type == SecType::Fut || c.primary_exchange.is_empty() { &c.exchange } else { &c.primary_exchange };
     let mic = match to_mic(mic_of) {

@@ -701,6 +701,71 @@ mod tests {
             .expect("connect isolated test database")
     }
 
+    /// Listing an IBKR option (contract store) and importing it (resolve +
+    /// save) land on one instrument with one, identical IBKR mapping.
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn listing_and_importing_an_ibkr_option_map_it_the_same_way() {
+        use gateway::connectors::ibkr_tws::client::SecType;
+        use gateway::connectors::ibkr_tws::contracts::listed_option;
+        let pool = isolated_pool().await;
+        // A root no other test uses (OCC roots are up to 6 letters and digits).
+        let root = format!("Z{}", &uuid::Uuid::new_v4().simple().to_string()[..5]).to_uppercase();
+        let underlying: i64 = sqlx::query_scalar(
+            "INSERT INTO instrument (symbol, venue, name, asset_class, instrument_class, currency, price_precision, price_increment) \
+             VALUES ($1, 'XNAS', $1, 'EQUITY', 'SPOT', 'USD', 2, 0.01) RETURNING id",
+        )
+        .bind(&root)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let c = TwsContract {
+            con_id: 990_000_077,
+            symbol: root.clone(),
+            exchange: "SMART".into(),
+            primary_exchange: "NASDAQ".into(),
+            currency: "USD".into(),
+            min_tick: 0.01,
+            lot_size: None,
+            name: root.clone(),
+            isin: None,
+            sec_type: SecType::Opt,
+            local_symbol: format!("{root:<6}261218C00200000"),
+            multiplier: 100.0,
+            last_trade: chrono::NaiveDate::from_ymd_opt(2026, 12, 18),
+            last_trade_at: None,
+            strike: Some(200.0),
+            right: Some("C".into()),
+        };
+        let opra = crate::derivative_markets::load(&pool).await.unwrap().into_iter().find(|m| m.venue == "OPRA").unwrap();
+        crate::contracts::upsert(&pool, &opra, Some(underlying), Some("IBKR_TWS"), &[listed_option(&c, &root).unwrap()]).await.unwrap();
+        let occ = format!("{root}261218C00200000");
+        let mapping = |pool: PgPool, occ: String| async move {
+            sqlx::query_as::<_, (i64, String, String, Option<String>, Option<String>)>(
+                "SELECT i.id, i.symbol, b.broker_symbol, b.broker_exchange, b.native_id \
+                 FROM broker_instrument b JOIN instrument i ON i.id = b.instrument_id \
+                 WHERE b.broker_code = 'IBKR_TWS' AND (i.symbol = $1 OR b.native_id = '990000077')",
+            )
+            .bind(occ)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let listed = mapping(pool.clone(), occ.clone()).await;
+
+        save_instruments(&pool, vec![to_broker_instrument(&c, None).unwrap()]).await.unwrap();
+        let imported = mapping(pool.clone(), occ.clone()).await;
+
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(imported, listed, "the import found the listed row and left it as it was");
+        let (id, symbol, broker_symbol, exchange, _) = imported[0].clone();
+        assert_eq!(symbol, occ);
+        assert_eq!((broker_symbol, exchange.as_deref()), (c.local_symbol.clone(), Some("SMART")));
+
+        sqlx::query("DELETE FROM instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM instrument WHERE id = $1").bind(underlying).execute(&pool).await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn a_future_is_saved_with_its_broker_expiry_and_resaves_keep_it() {

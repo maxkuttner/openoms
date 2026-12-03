@@ -35,6 +35,10 @@ pub struct ListedContract {
     pub exchange_symbol: Option<String>,
     /// The source's own id for the contract, kept only for routing.
     pub provider_id: Option<String>,
+    /// The source's own symbol for the contract, when it differs from the
+    /// canonical one (IBKR's padded `SPXW  261218C05000000`), kept only for
+    /// routing.
+    pub provider_symbol: Option<String>,
     /// Where the source routes the contract (its own exchange code), kept only
     /// for routing and quoting through it. `None`: its default.
     pub provider_exchange: Option<String>,

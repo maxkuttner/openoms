@@ -58,6 +58,7 @@ pub(crate) fn option_contract(c: &serde_json::Value, underlying: &str) -> Option
         exchange_symbol: None,
         // Alpaca routes options by symbol, so it keeps no id of its own.
         provider_id: None,
+        provider_symbol: None,
         provider_exchange: None,
         tick_size: None,
         expires_at: None,
@@ -76,7 +77,11 @@ impl ContractSource for AlpacaContracts {
 
     async fn list(&self, market_venue: &str, kind: ContractKindTag, underlying: &InstrumentRef) -> Result<Vec<ListedContract>, String> {
         if market_venue != US_OPTIONS || kind != ContractKindTag::Options {
-            return Err(format!("Alpaca lists only options on {US_OPTIONS}"));
+            let what = match kind {
+                ContractKindTag::Options => "options",
+                ContractKindTag::Futures => "futures",
+            };
+            return Err(format!("Alpaca cannot list {what} on {market_venue}: it lists US options ({US_OPTIONS}) only"));
         }
         self.adapter.list_option_contracts(&underlying.symbol).await.map_err(|e| e.to_string())
     }

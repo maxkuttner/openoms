@@ -230,10 +230,10 @@ async fn map_for_broker(
     canonical: &str,
     c: &ListedContract,
 ) -> sqlx::Result<()> {
-    if c.provider_id.is_none() && c.exchange_symbol.is_none() {
+    if c.provider_id.is_none() && c.provider_symbol.is_none() && c.exchange_symbol.is_none() {
         return Ok(());
     }
-    let broker_symbol = c.exchange_symbol.as_deref().unwrap_or(canonical);
+    let broker_symbol = c.provider_symbol.as_deref().or(c.exchange_symbol.as_deref()).unwrap_or(canonical);
     // No conflict target, so an existing row (this instrument and broker, or
     // this broker's symbol and exchange) skips this one instead of aborting
     // the transaction.
@@ -303,6 +303,7 @@ mod tests {
             multiplier: 100.0,
             exchange_symbol: None,
             provider_id: None,
+            provider_symbol: None,
             provider_exchange: None,
             tick_size: None,
             expires_at: None,
@@ -320,6 +321,7 @@ mod tests {
             multiplier: 50.0,
             exchange_symbol: exchange_symbol.map(str::to_string),
             provider_id: None,
+            provider_symbol: None,
             provider_exchange: None,
             tick_size: None,
             expires_at: None,
