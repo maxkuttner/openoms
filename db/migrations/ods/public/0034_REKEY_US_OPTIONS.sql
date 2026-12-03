@@ -82,7 +82,9 @@ UPDATE broker_instrument b SET instrument_id = r.keep_id, updated_at = now()
  WHERE b.instrument_id = r.id AND r.id <> r.keep_id;
 
 -- The oms tables exist only once the oms migrations have run; on a fresh
--- install they run after this file and there is nothing to repoint.
+-- install they run after this file and there is nothing to repoint. Each table
+-- is checked on its own: an older install may have some oms tables and not
+-- others (market_bar, alert, reported_fill came later than position).
 --
 -- The search path gains oms for the rest of this transaction: the position
 -- trigger (oms.position_enqueue_outbox) names its outbox table unqualified.
@@ -90,79 +92,99 @@ SET LOCAL search_path TO public, oms;
 
 DO $$
 BEGIN
-    IF to_regclass('oms.position') IS NULL THEN
-        RETURN;
-    END IF;
-
     -- position (instrument_id is text): a projection, so not merged here. Delete
     -- the merged-away ids' positions and the kept id's position in the same
     -- portfolios; boot rebuilds them from the repointed fills. The kept row goes
     -- first, while the merged-away rows still say which portfolios.
-    DELETE FROM oms.position p
-     USING option_rekey r
-     WHERE p.instrument_id = r.keep_id::text AND r.id <> r.keep_id
-       AND EXISTS (SELECT 1 FROM oms.position o
-                    WHERE o.instrument_id = r.id::text AND o.portfolio_id = p.portfolio_id);
-    DELETE FROM oms.position p
-     USING option_rekey r
-     WHERE p.instrument_id = r.id::text AND r.id <> r.keep_id;
+    IF to_regclass('oms.position') IS NOT NULL THEN
+        DELETE FROM oms.position p
+         USING option_rekey r
+         WHERE p.instrument_id = r.keep_id::text AND r.id <> r.keep_id
+           AND EXISTS (SELECT 1 FROM oms.position o
+                        WHERE o.instrument_id = r.id::text AND o.portfolio_id = p.portfolio_id);
+        DELETE FROM oms.position p
+         USING option_rekey r
+         WHERE p.instrument_id = r.id::text AND r.id <> r.keep_id;
+    END IF;
 
     -- risk_limits: unique (portfolio_id, instrument_id); text.
-    DELETE FROM oms.risk_limits l
-     USING option_rekey r
-     WHERE l.instrument_id = r.id::text AND r.id <> r.keep_id
-       AND EXISTS (SELECT 1 FROM oms.risk_limits o JOIN option_rekey ro ON o.instrument_id = ro.id::text
-                    WHERE ro.keep_id = r.keep_id AND ro.id < r.id AND o.portfolio_id = l.portfolio_id);
-    UPDATE oms.risk_limits l SET instrument_id = r.keep_id::text
-      FROM option_rekey r
-     WHERE l.instrument_id = r.id::text AND r.id <> r.keep_id;
+    IF to_regclass('oms.risk_limits') IS NOT NULL THEN
+        DELETE FROM oms.risk_limits l
+         USING option_rekey r
+         WHERE l.instrument_id = r.id::text AND r.id <> r.keep_id
+           AND EXISTS (SELECT 1 FROM oms.risk_limits o JOIN option_rekey ro ON o.instrument_id = ro.id::text
+                        WHERE ro.keep_id = r.keep_id AND ro.id < r.id AND o.portfolio_id = l.portfolio_id);
+        UPDATE oms.risk_limits l SET instrument_id = r.keep_id::text
+          FROM option_rekey r
+         WHERE l.instrument_id = r.id::text AND r.id <> r.keep_id;
+    END IF;
 
     -- watchlist_item: unique (principal_id, instrument_id); text.
-    DELETE FROM oms.watchlist_item w
-     USING option_rekey r
-     WHERE w.instrument_id = r.id::text AND r.id <> r.keep_id
-       AND EXISTS (SELECT 1 FROM oms.watchlist_item o JOIN option_rekey ro ON o.instrument_id = ro.id::text
-                    WHERE ro.keep_id = r.keep_id AND ro.id < r.id AND o.principal_id = w.principal_id);
-    UPDATE oms.watchlist_item w SET instrument_id = r.keep_id::text
-      FROM option_rekey r
-     WHERE w.instrument_id = r.id::text AND r.id <> r.keep_id;
+    IF to_regclass('oms.watchlist_item') IS NOT NULL THEN
+        DELETE FROM oms.watchlist_item w
+         USING option_rekey r
+         WHERE w.instrument_id = r.id::text AND r.id <> r.keep_id
+           AND EXISTS (SELECT 1 FROM oms.watchlist_item o JOIN option_rekey ro ON o.instrument_id = ro.id::text
+                        WHERE ro.keep_id = r.keep_id AND ro.id < r.id AND o.principal_id = w.principal_id);
+        UPDATE oms.watchlist_item w SET instrument_id = r.keep_id::text
+          FROM option_rekey r
+         WHERE w.instrument_id = r.id::text AND r.id <> r.keep_id;
+    END IF;
 
     -- daily_close: unique (instrument_id, session_date).
-    DELETE FROM oms.daily_close c
-     USING option_rekey r
-     WHERE c.instrument_id = r.id AND r.id <> r.keep_id
-       AND EXISTS (SELECT 1 FROM oms.daily_close o JOIN option_rekey ro ON o.instrument_id = ro.id
-                    WHERE ro.keep_id = r.keep_id AND ro.id < r.id AND o.session_date = c.session_date);
-    UPDATE oms.daily_close c SET instrument_id = r.keep_id
-      FROM option_rekey r
-     WHERE c.instrument_id = r.id AND r.id <> r.keep_id;
+    IF to_regclass('oms.daily_close') IS NOT NULL THEN
+        DELETE FROM oms.daily_close c
+         USING option_rekey r
+         WHERE c.instrument_id = r.id AND r.id <> r.keep_id
+           AND EXISTS (SELECT 1 FROM oms.daily_close o JOIN option_rekey ro ON o.instrument_id = ro.id
+                        WHERE ro.keep_id = r.keep_id AND ro.id < r.id AND o.session_date = c.session_date);
+        UPDATE oms.daily_close c SET instrument_id = r.keep_id
+          FROM option_rekey r
+         WHERE c.instrument_id = r.id AND r.id <> r.keep_id;
+    END IF;
 
     -- market_bar: unique (instrument_id, tier, open_time).
-    DELETE FROM oms.market_bar b
-     USING option_rekey r
-     WHERE b.instrument_id = r.id AND r.id <> r.keep_id
-       AND EXISTS (SELECT 1 FROM oms.market_bar o JOIN option_rekey ro ON o.instrument_id = ro.id
-                    WHERE ro.keep_id = r.keep_id AND ro.id < r.id
-                      AND o.tier = b.tier AND o.open_time = b.open_time);
-    UPDATE oms.market_bar b SET instrument_id = r.keep_id
-      FROM option_rekey r
-     WHERE b.instrument_id = r.id AND r.id <> r.keep_id;
+    IF to_regclass('oms.market_bar') IS NOT NULL THEN
+        DELETE FROM oms.market_bar b
+         USING option_rekey r
+         WHERE b.instrument_id = r.id AND r.id <> r.keep_id
+           AND EXISTS (SELECT 1 FROM oms.market_bar o JOIN option_rekey ro ON o.instrument_id = ro.id
+                        WHERE ro.keep_id = r.keep_id AND ro.id < r.id
+                          AND o.tier = b.tier AND o.open_time = b.open_time);
+        UPDATE oms.market_bar b SET instrument_id = r.keep_id
+          FROM option_rekey r
+         WHERE b.instrument_id = r.id AND r.id <> r.keep_id;
+    END IF;
 
     -- Tables without a unique key on the instrument: just move the rows.
-    UPDATE oms.order_state t SET instrument_id = r.keep_id::text
-      FROM option_rekey r WHERE t.instrument_id = r.id::text AND r.id <> r.keep_id;
-    UPDATE oms.allocation t SET instrument_id = r.keep_id::text
-      FROM option_rekey r WHERE t.instrument_id = r.id::text AND r.id <> r.keep_id;
-    UPDATE oms.order_fee t SET instrument_id = r.keep_id::text
-      FROM option_rekey r WHERE t.instrument_id = r.id::text AND r.id <> r.keep_id;
-    UPDATE oms.kafka_position_outbox t SET instrument_id = r.keep_id::text
-      FROM option_rekey r WHERE t.instrument_id = r.id::text AND r.id <> r.keep_id;
-    UPDATE oms.reported_fill t SET instrument_id = r.keep_id
-      FROM option_rekey r WHERE t.instrument_id = r.id AND r.id <> r.keep_id;
-    UPDATE oms.alert t SET instrument_id = r.keep_id
-      FROM option_rekey r WHERE t.instrument_id = r.id AND r.id <> r.keep_id;
-    UPDATE oms.market_bar_fetch t SET instrument_id = r.keep_id
-      FROM option_rekey r WHERE t.instrument_id = r.id AND r.id <> r.keep_id;
+    IF to_regclass('oms.order_state') IS NOT NULL THEN
+        UPDATE oms.order_state t SET instrument_id = r.keep_id::text
+          FROM option_rekey r WHERE t.instrument_id = r.id::text AND r.id <> r.keep_id;
+    END IF;
+    IF to_regclass('oms.allocation') IS NOT NULL THEN
+        UPDATE oms.allocation t SET instrument_id = r.keep_id::text
+          FROM option_rekey r WHERE t.instrument_id = r.id::text AND r.id <> r.keep_id;
+    END IF;
+    IF to_regclass('oms.order_fee') IS NOT NULL THEN
+        UPDATE oms.order_fee t SET instrument_id = r.keep_id::text
+          FROM option_rekey r WHERE t.instrument_id = r.id::text AND r.id <> r.keep_id;
+    END IF;
+    IF to_regclass('oms.kafka_position_outbox') IS NOT NULL THEN
+        UPDATE oms.kafka_position_outbox t SET instrument_id = r.keep_id::text
+          FROM option_rekey r WHERE t.instrument_id = r.id::text AND r.id <> r.keep_id;
+    END IF;
+    IF to_regclass('oms.reported_fill') IS NOT NULL THEN
+        UPDATE oms.reported_fill t SET instrument_id = r.keep_id
+          FROM option_rekey r WHERE t.instrument_id = r.id AND r.id <> r.keep_id;
+    END IF;
+    IF to_regclass('oms.alert') IS NOT NULL THEN
+        UPDATE oms.alert t SET instrument_id = r.keep_id
+          FROM option_rekey r WHERE t.instrument_id = r.id AND r.id <> r.keep_id;
+    END IF;
+    IF to_regclass('oms.market_bar_fetch') IS NOT NULL THEN
+        UPDATE oms.market_bar_fetch t SET instrument_id = r.keep_id
+          FROM option_rekey r WHERE t.instrument_id = r.id AND r.id <> r.keep_id;
+    END IF;
 END
 $$;
 

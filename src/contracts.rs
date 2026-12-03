@@ -751,6 +751,24 @@ mod tests {
         tx.rollback().await.unwrap();
     }
 
+    /// An install whose oms schema predates some tables (here: no bars, alerts
+    /// or reported fills yet) still runs the re-key: each table is checked on
+    /// its own, not just `oms.position`.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn rekey_runs_without_the_newer_oms_tables() {
+        // A database of its own: dropping shared tables would block other tests.
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        sqlx::raw_sql("DROP TABLE oms.market_bar_fetch, oms.market_bar, oms.alert, oms.reported_fill CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL search_path TO public, oms").execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(REKEY_SQL).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn rekey_keeps_weekly_roots_apart() {
