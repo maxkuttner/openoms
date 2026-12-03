@@ -3559,99 +3559,6 @@
         ]
       }
     },
-    "/instruments/options/chain": {
-      "get": {
-        "tags": [
-          "orders"
-        ],
-        "summary": "Get an option chain for an underlying and expiry",
-        "operationId": "get_option_chain",
-        "parameters": [
-          {
-            "name": "underlying",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "expiry",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "date"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Strike-sorted chain rows",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/ChainRow"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic_auth": []
-          },
-          {
-            "bearer_token": []
-          }
-        ]
-      }
-    },
-    "/instruments/options/expiries": {
-      "get": {
-        "tags": [
-          "orders"
-        ],
-        "summary": "List option expiries for an underlying",
-        "operationId": "list_option_expiries",
-        "parameters": [
-          {
-            "name": "underlying",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Sorted distinct expiry dates",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic_auth": []
-          },
-          {
-            "bearer_token": []
-          }
-        ]
-      }
-    },
     "/instruments/{id}/derivatives": {
       "get": {
         "tags": [
@@ -5214,7 +5121,7 @@
       },
       "ChainLeg": {
         "type": "object",
-        "description": "One instrument on one side of one strike, for a chain row.",
+        "description": "One instrument on one side of one strike, for a chain row\n(`GET /instruments/{id}/options`, see `derivatives_api`).",
         "required": [
           "instrument_id",
           "symbol"

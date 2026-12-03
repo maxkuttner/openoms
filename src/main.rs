@@ -139,10 +139,8 @@ mod first_run_tests;
         order_events::get_order_events,
         order_events::get_order_events_admin,
         instruments_api::list_instruments_for_trader,
-        instruments_api::list_option_expiries,
         bars::get_bars,
         market_stream::ws_market_stream,
-        instruments_api::get_option_chain,
         derivatives_api::get_derivatives,
         derivatives_api::load_derivatives,
         derivatives_api::get_options,
@@ -999,8 +997,6 @@ fn build_app(
             post(handlers::create_allocations).get(handlers::list_allocations),
         )
         .route("/instruments", get(instruments_api::list_instruments_for_trader))
-        .route("/instruments/options/expiries", get(instruments_api::list_option_expiries))
-        .route("/instruments/options/chain", get(instruments_api::get_option_chain))
         .route("/instruments/:id/derivatives", get(derivatives_api::get_derivatives))
         .route("/instruments/:id/derivatives/:venue/:kind/load", post(derivatives_api::load_derivatives))
         .route("/instruments/:id/options", get(derivatives_api::get_options))
