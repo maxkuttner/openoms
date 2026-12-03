@@ -6,6 +6,7 @@
 
 use crate::connectors::ibkr_tws::exchanges;
 use crate::md::bars::BarTier;
+use crate::md::contracts::ContractKindTag;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProductKind {
@@ -52,6 +53,8 @@ pub struct Product {
     pub trades: bool,
     /// Order book levels per side it offers: 1 = top of book, 0 = none.
     pub depth: u8,
+    /// Contract lists it can serve (options chains, futures expiries); empty = none.
+    pub contracts: &'static [ContractKindTag],
 }
 
 const ALL_TIERS: &[BarTier] = &[BarTier::M1, BarTier::H1, BarTier::D1];
@@ -82,7 +85,7 @@ fn alpaca_us(v: &str) -> bool {
 }
 
 fn own(code: &'static str, provider: &'static str, label: &'static str, covers: fn(&str) -> bool) -> Product {
-    Product { code, provider, label, covers: Covers::By(covers), quotes: true, closes: true, kind: ProductKind::OwnFeed, bars: &[], trades: false, depth: 1 }
+    Product { code, provider, label, covers: Covers::By(covers), quotes: true, closes: true, kind: ProductKind::OwnFeed, bars: &[], trades: false, depth: 1, contracts: &[] }
 }
 
 /// Alpaca for a given market-data feed. Only visibility on the board: no Alpaca
@@ -90,7 +93,7 @@ fn own(code: &'static str, provider: &'static str, label: &'static str, covers: 
 /// venue's data); anything else (free `iex`) prices IEX only.
 pub fn alpaca(feed: &str) -> Product {
     let kind = if feed.eq_ignore_ascii_case("sip") { ProductKind::BrokerRelay } else { ProductKind::DifferentMarket };
-    Product { code: "ALPACA", provider: "Alpaca", label: "Alpaca", covers: Covers::By(alpaca_us), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0 }
+    Product { code: "ALPACA", provider: "Alpaca", label: "Alpaca", covers: Covers::By(alpaca_us), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0, contracts: &[] }
 }
 
 pub fn products() -> Vec<Product> {
@@ -99,10 +102,10 @@ pub fn products() -> Vec<Product> {
         own("BYBIT", "Bybit", "Bybit", bybit),
         own("OKX", "OKX", "OKX", okx),
         own("COINBASE", "Coinbase", "Coinbase", coinbase),
-        Product { code: "IBKR_TWS", provider: "Interactive Brokers", label: "IBKR (TWS)", covers: Covers::By(ibkr), quotes: true, closes: true, kind: ProductKind::BrokerRelay, bars: ALL_TIERS, trades: true, depth: 1 },
+        Product { code: "IBKR_TWS", provider: "Interactive Brokers", label: "IBKR (TWS)", covers: Covers::By(ibkr), quotes: true, closes: true, kind: ProductKind::BrokerRelay, bars: ALL_TIERS, trades: true, depth: 1, contracts: &[] },
         // Databento OPRA keeps its original code: venue_source rows and the
         // OPRA feed's `source_code` already use it.
-        Product { code: "DATABENTO", provider: "Databento", label: "Databento OPRA.PILLAR", covers: Covers::By(opra), quotes: true, closes: true, kind: ProductKind::Vendor, bars: ALL_TIERS, trades: true, depth: 1 },
+        Product { code: "DATABENTO", provider: "Databento", label: "Databento OPRA.PILLAR", covers: Covers::By(opra), quotes: true, closes: true, kind: ProductKind::Vendor, bars: ALL_TIERS, trades: true, depth: 1, contracts: &[] },
         // No Alpaca data-feed setting exists in the credentials; free IEX is the default.
         alpaca("iex"),
     ]
@@ -180,7 +183,7 @@ pub const DATABENTO_DATASETS: &[Dataset] = &[
 /// The product of a Databento dataset: listed only, no feed built yet.
 fn databento(d: &'static Dataset) -> Product {
     let kind = if d.single_us_exchange { ProductKind::DifferentMarket } else { ProductKind::Vendor };
-    Product { code: d.code, provider: "Databento", label: d.label, covers: Covers::Mics(d.mics), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0 }
+    Product { code: d.code, provider: "Databento", label: d.label, covers: Covers::Mics(d.mics), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0, contracts: &[] }
 }
 
 
@@ -190,6 +193,11 @@ mod tests {
 
     fn get(code: &str) -> Product {
         products().into_iter().find(|p| p.code == code).unwrap()
+    }
+
+    #[test]
+    fn products_declare_no_contracts_yet() {
+        assert!(products().iter().all(|p| p.contracts.is_empty()));
     }
 
     #[test]

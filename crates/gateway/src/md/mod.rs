@@ -8,7 +8,9 @@
 
 pub mod bars;
 pub mod closes;
+pub mod contracts;
 pub mod live;
+pub mod occ;
 pub mod opra;
 pub mod plans;
 pub mod products;

@@ -189,6 +189,11 @@ pub trait Connector: Send + Sync {
         None
     }
 
+    /// Its contract lists (options chains, futures expiries) from public data, if any.
+    fn contract_sources(&self) -> Vec<Arc<dyn crate::md::contracts::ContractSource>> {
+        vec![]
+    }
+
     /// Its market data served over its connections' sessions, if any (see [`ConnectionFeed`]).
     fn connection_feed(&self) -> Option<ConnectionFeed> {
         None
