@@ -8,7 +8,10 @@ use sqlx::{query_scalar, Row};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use dataprovider::OptionKind;
 use gateway::adapter::{BrokerError, BrokerOrderRequest};
+use gateway::md::contracts::ContractKindTag;
+use gateway::routing::ContractRef;
 
 use crate::app_state::AppState;
 use crate::auth::AuthContext;
@@ -126,6 +129,88 @@ pub(crate) async fn granted_account(
         [one] => Ok(one),
         _ => Err(unprocessable("choose a venue")),
     }
+}
+
+/// Make sure the broker has a `broker_instrument` row for a listed contract,
+/// asking its contract routing for the broker's own id when it has none yet.
+/// Instruments that are not listed contracts are left to the usual mapping check.
+pub(crate) async fn ensure_route(state: &AppState, instrument_id: i64, broker_code: &str) -> Result<(), ApiError> {
+    let pool = state.pool();
+    let internal = |e: sqlx::Error| crate::handlers::internal("failed to resolve contract route", e);
+
+    let has_row: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM broker_instrument WHERE instrument_id = $1 AND broker_code = $2)")
+        .bind(instrument_id)
+        .bind(broker_code)
+        .fetch_one(pool)
+        .await
+        .map_err(internal)?;
+    if has_row {
+        return Ok(());
+    }
+
+    // The contract as the instrument and its derivative row describe it.
+    // No derivative row: not a listed contract, nothing to resolve.
+    let found: Option<(String, String, String, Option<String>, Option<String>, Option<f64>, chrono::NaiveDate, f64)> = sqlx::query_as(
+        "SELECT i.venue, i.instrument_class, i.symbol, \
+                COALESCE(d.underlying_symbol, u.symbol), d.option_kind, d.strike_price::float8, \
+                d.expiry_date, i.contract_size::float8 \
+         FROM instrument i \
+         JOIN instrument_derivative d ON d.instrument_id = i.id \
+         LEFT JOIN instrument u ON u.id = d.underlying_id \
+         WHERE i.id = $1 AND d.expiry_date IS NOT NULL",
+    )
+    .bind(instrument_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
+    let Some((market_venue, class, canonical_symbol, underlying_symbol, option_kind, strike, expiry, multiplier)) = found else {
+        return Ok(());
+    };
+    let kind = match class.as_str() {
+        "OPTION" => ContractKindTag::Options,
+        "FUTURE" => ContractKindTag::Futures,
+        _ => return Ok(()),
+    };
+
+    let routing = state.contract_routes().get(broker_code).filter(|r| r.trades(&market_venue, kind));
+    let Some(routing) = routing else {
+        let markets = crate::derivative_markets::load(pool).await.map_err(internal)?;
+        let wanted = match kind {
+            ContractKindTag::Options => crate::derivative_markets::MarketKind::Options,
+            ContractKindTag::Futures => crate::derivative_markets::MarketKind::Futures,
+        };
+        let label = markets.iter().find(|m| m.venue == market_venue && m.kind == wanted).map_or(market_venue, |m| m.label.clone());
+        return Err(ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: format!("{broker_code} cannot trade {label}"),
+        });
+    };
+
+    let contract = ContractRef {
+        market_venue,
+        kind,
+        canonical_symbol,
+        underlying_symbol: underlying_symbol.unwrap_or_default(),
+        expiry,
+        right: option_kind.map(|k| if k == "PUT" { OptionKind::Put } else { OptionKind::Call }),
+        strike,
+        multiplier,
+    };
+    let route = routing.route(&contract).await.map_err(|message| ApiError { status: StatusCode::UNPROCESSABLE_ENTITY, message })?;
+    // Two orders may resolve the same contract at once; the first row wins.
+    sqlx::query(
+        "INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, broker_exchange, native_id, is_tradeable) \
+         VALUES ($1, $2, $3, $4, $5, true) ON CONFLICT (instrument_id, broker_code) DO NOTHING",
+    )
+    .bind(instrument_id)
+    .bind(broker_code)
+    .bind(&route.broker_symbol)
+    .bind(&route.broker_exchange)
+    .bind(&route.native_id)
+    .execute(pool)
+    .await
+    .map_err(internal)?;
+    Ok(())
 }
 
 /// Insert an order's state row (status and quantities as `s` has them).
@@ -815,6 +900,9 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
         });
     }
 
+    // A listed contract may not have this broker's row yet: resolve it now.
+    ensure_route(state, instrument_id_bigint, &broker_code).await?;
+
     // Validate broker mapping exists and is tradeable; retrieve broker-specific symbol.
     // Resolves through broker_instrument (the broker routing mapping).
     let broker_instrument_row = sqlx::query(
@@ -1299,6 +1387,7 @@ async fn cancel_locally(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn venue_rules_come_from_the_connector_code_not_the_connection_code() {
@@ -1504,6 +1593,126 @@ pub(crate) mod tests {
         let r = submit(&state, &me, g_request(pf, spot), Origin::Api).await;
         assert!(r.as_ref().map_or_else(|e| !e.message.starts_with("not granted"), |_| true), "{r:?}");
         assert_eq!(g_order_conn(&pool, pf).await, vec![a]);
+    }
+
+    // ── Lazy contract routing ────────────────────────────────────────────────
+
+    /// A fake broker routing that trades options only, and counts its lookups.
+    struct FakeRouting {
+        code: &'static str,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl gateway::routing::ContractRouting for FakeRouting {
+        fn broker_code(&self) -> &'static str {
+            self.code
+        }
+        fn trades(&self, _: &str, kind: gateway::md::contracts::ContractKindTag) -> bool {
+            kind == gateway::md::contracts::ContractKindTag::Options
+        }
+        async fn route(&self, c: &gateway::routing::ContractRef) -> Result<gateway::routing::BrokerRoute, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(c.underlying_symbol, "AAPL");
+            assert_eq!(c.right, Some(dataprovider::OptionKind::Call));
+            assert_eq!(c.strike, Some(150.0));
+            assert_eq!(c.multiplier, 100.0);
+            Ok(gateway::routing::BrokerRoute {
+                broker_symbol: format!("B-{}", c.canonical_symbol),
+                broker_exchange: Some("SMART".into()),
+                native_id: Some(format!("N-{}", c.canonical_symbol)),
+            })
+        }
+    }
+
+    /// An option contract listed by its own market, with no broker rows.
+    async fn listed_option(pool: &sqlx::PgPool) -> i64 {
+        let id = g_instrument(pool, "LR").await;
+        let venue = format!("MKT{}", &Uuid::new_v4().simple().to_string()[..8]);
+        sqlx::query("INSERT INTO venue (code, name) VALUES ($1, 'Test market')").bind(&venue).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO derivative_market (venue, kind, label, underlying_asset_classes, identity_scheme) VALUES ($1, 'options', 'Test Options Exchange', '{EQUITY}', 'occ')")
+            .bind(&venue).execute(pool).await.unwrap();
+        sqlx::query("UPDATE instrument SET venue = $2, instrument_class = 'OPTION', contract_size = 100 WHERE id = $1")
+            .bind(id).bind(&venue).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO instrument_derivative (instrument_id, underlying_symbol, option_kind, strike_price, expiry_date) VALUES ($1, 'AAPL', 'CALL', 150, '2027-01-15')")
+            .bind(id).execute(pool).await.unwrap();
+        id
+    }
+
+    fn fake_routing(code: &'static str) -> Arc<FakeRouting> {
+        Arc::new(FakeRouting { code, calls: std::sync::atomic::AtomicUsize::new(0) })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn lazy_route_resolves_or_refuses() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let inst = listed_option(&pool).await;
+        let trading = fake_routing("GTA");
+        state.contract_routes().set(trading.clone());
+
+        // A broker that trades the market gets its row from the routing.
+        ensure_route(&state, inst, "GTA").await.unwrap();
+        let row: (String, Option<String>, Option<String>, bool) = sqlx::query_as(
+            "SELECT broker_symbol, broker_exchange, native_id, is_tradeable FROM broker_instrument WHERE instrument_id = $1 AND broker_code = 'GTA'",
+        )
+        .bind(inst).fetch_one(&pool).await.unwrap();
+        assert!(row.0.starts_with("B-") && row.1.as_deref() == Some("SMART") && row.2.as_deref().is_some_and(|n| n.starts_with("N-")) && row.3);
+
+        // A broker with no routing cannot trade it, and gets no row.
+        let e = ensure_route(&state, inst, "GTB").await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "GTB cannot trade Test Options Exchange"));
+
+        // Nor can a broker whose routing does not trade the kind.
+        sqlx::query("UPDATE instrument SET instrument_class = 'FUTURE' WHERE id = $1").bind(inst).execute(&pool).await.unwrap();
+        state.contract_routes().set(fake_routing("GTC"));
+        // The market lists no futures here, so the message falls back to the venue code.
+        let venue: String = sqlx::query_scalar("SELECT venue FROM instrument WHERE id = $1").bind(inst).fetch_one(&pool).await.unwrap();
+        let e = ensure_route(&state, inst, "GTC").await.unwrap_err();
+        assert_eq!((e.status, e.message), (StatusCode::UNPROCESSABLE_ENTITY, format!("GTC cannot trade {venue}")));
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM broker_instrument WHERE instrument_id = $1 AND broker_code <> 'GTA'")
+            .bind(inst).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn existing_route_is_not_reresolved() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let inst = listed_option(&pool).await;
+        let routing = fake_routing("GTA");
+        state.contract_routes().set(routing.clone());
+        g_list(&pool, inst, "GTA").await;
+        ensure_route(&state, inst, "GTA").await.unwrap();
+        assert_eq!(routing.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let symbol: String = sqlx::query_scalar("SELECT broker_symbol FROM broker_instrument WHERE instrument_id = $1").bind(inst).fetch_one(&pool).await.unwrap();
+        assert_eq!(symbol, "GT");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn submit_resolves_a_missing_route() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let pf = crate::groups_api::tests::portfolio(&pool).await;
+        let me = g_trader(&pool, pf).await;
+        let inst = listed_option(&pool).await;
+        let a = g_connection(&pool, "GTA").await;
+        state.contract_routes().set(fake_routing("GTA"));
+        grant_venues(&pool, pf, &[&a]).await;
+        g_defaults(&pool, &[crate::access_grants::GrantKey::Orders, crate::access_grants::GrantKey::Options]).await;
+        // No broker lists the contract yet, so the venue is chosen explicitly.
+        let account: Uuid = sqlx::query_scalar("SELECT id FROM account WHERE portfolio_id = $1").bind(pf).fetch_one(&pool).await.unwrap();
+        let mut req = g_request(pf, inst);
+        req.account_id = Some(account.to_string());
+        req.time_in_force = TimeInForce::Day;
+        let r = submit(&state, &me, req, Origin::Api).await;
+        assert!(r.as_ref().map_or_else(|e| !e.message.contains("no tradeable mapping"), |_| true), "{r:?}");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM broker_instrument WHERE instrument_id = $1 AND broker_code = 'GTA'")
+            .bind(inst).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 1);
     }
 
     /// Venue grants for IBKR-family connections, which carry an account ref.

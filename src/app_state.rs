@@ -118,6 +118,8 @@ pub struct AppState {
     close_sources: gateway::md::closes::CloseSources,
     /// Sources of bar history, by product; connectors register theirs here.
     bar_sources: gateway::md::bars::BarSources,
+    /// How brokers trade contracts other providers listed, by broker code.
+    contract_routes: gateway::routing::ContractRoutes,
     /// Bar history fetches in progress, so concurrent chart requests share one.
     bar_fetches: crate::bars::InFlight,
     /// Handles for Databento and Alpaca/Binance REST execution tasks. Public
@@ -173,6 +175,7 @@ impl AppState {
             calendars: crate::pricing::CalendarCache::default(),
             close_sources: gateway::md::closes::CloseSources::new(),
             bar_sources: gateway::md::bars::BarSources::new(),
+            contract_routes: gateway::routing::ContractRoutes::new(),
             bar_fetches: crate::bars::InFlight::default(),
             streams: StreamRegistry::new(),
             event_bus,
@@ -227,6 +230,7 @@ impl AppState {
     pub fn calendars(&self) -> &crate::pricing::CalendarCache { &self.calendars }
     pub fn close_sources(&self) -> &gateway::md::closes::CloseSources { &self.close_sources }
     pub fn bar_sources(&self) -> &gateway::md::bars::BarSources { &self.bar_sources }
+    pub fn contract_routes(&self) -> &gateway::routing::ContractRoutes { &self.contract_routes }
     pub fn bar_fetches(&self) -> &crate::bars::InFlight { &self.bar_fetches }
 
     pub fn streams(&self) -> &StreamRegistry {
