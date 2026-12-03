@@ -81,6 +81,8 @@ mod currencies_api;
 mod marks;
 mod venue_calendar;
 mod derivative_markets;
+#[allow(dead_code)] // the chain loader (next task) calls it
+mod contracts;
 mod valuation;
 mod closes;
 mod bar_store;
