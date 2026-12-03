@@ -75,13 +75,14 @@ fn coinbase(v: &str) -> bool {
     v == "COINBASE"
 }
 fn ibkr(v: &str) -> bool {
-    exchanges::knows_mic(v)
+    exchanges::relays(v)
 }
 fn opra(v: &str) -> bool {
     v == "OPRA"
 }
+/// Alpaca's US equities, and the US options market it lists contracts on.
 fn alpaca_us(v: &str) -> bool {
-    ALPACA_MICS.contains(&v)
+    ALPACA_MICS.contains(&v) || v == exchanges::US_OPTIONS
 }
 
 fn own(code: &'static str, provider: &'static str, label: &'static str, covers: fn(&str) -> bool) -> Product {
@@ -93,7 +94,7 @@ fn own(code: &'static str, provider: &'static str, label: &'static str, covers: 
 /// venue's data); anything else (free `iex`) prices IEX only.
 pub fn alpaca(feed: &str) -> Product {
     let kind = if feed.eq_ignore_ascii_case("sip") { ProductKind::BrokerRelay } else { ProductKind::DifferentMarket };
-    Product { code: "ALPACA", provider: "Alpaca", label: "Alpaca", covers: Covers::By(alpaca_us), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0, contracts: &[] }
+    Product { code: "ALPACA", provider: "Alpaca", label: "Alpaca", covers: Covers::By(alpaca_us), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0, contracts: &[ContractKindTag::Options] }
 }
 
 pub fn products() -> Vec<Product> {
@@ -102,7 +103,7 @@ pub fn products() -> Vec<Product> {
         own("BYBIT", "Bybit", "Bybit", bybit),
         own("OKX", "OKX", "OKX", okx),
         own("COINBASE", "Coinbase", "Coinbase", coinbase),
-        Product { code: "IBKR_TWS", provider: "Interactive Brokers", label: "IBKR (TWS)", covers: Covers::By(ibkr), quotes: true, closes: true, kind: ProductKind::BrokerRelay, bars: ALL_TIERS, trades: true, depth: 1, contracts: &[] },
+        Product { code: "IBKR_TWS", provider: "Interactive Brokers", label: "IBKR (TWS)", covers: Covers::By(ibkr), quotes: true, closes: true, kind: ProductKind::BrokerRelay, bars: ALL_TIERS, trades: true, depth: 1, contracts: &[ContractKindTag::Options, ContractKindTag::Futures] },
         // Databento OPRA keeps its original code: venue_source rows and the
         // OPRA feed's `source_code` already use it.
         Product { code: "DATABENTO", provider: "Databento", label: "Databento OPRA.PILLAR", covers: Covers::By(opra), quotes: true, closes: true, kind: ProductKind::Vendor, bars: ALL_TIERS, trades: true, depth: 1, contracts: &[] },
@@ -195,9 +196,13 @@ mod tests {
         products().into_iter().find(|p| p.code == code).unwrap()
     }
 
+    /// Only the connectors with a contract source declare contracts.
     #[test]
-    fn products_declare_no_contracts_yet() {
-        assert!(products().iter().all(|p| p.contracts.is_empty()));
+    fn contract_lists_come_from_ibkr_and_alpaca() {
+        let listing: Vec<_> = products().into_iter().filter(|p| !p.contracts.is_empty()).map(|p| p.code).collect();
+        assert_eq!(listing, ["IBKR_TWS", "ALPACA"]);
+        // Alpaca lists OPRA's contracts but relays no OPRA quotes.
+        assert!(get("ALPACA").covers.venue("OPRA") && !get("ALPACA").quotes);
     }
 
     #[test]

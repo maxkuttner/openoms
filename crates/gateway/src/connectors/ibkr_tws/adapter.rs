@@ -283,6 +283,15 @@ fn parse_kind(req: &BrokerOrderRequest) -> Result<OrderKind, BrokerError> {
 
 #[async_trait::async_trait]
 impl BrokerAdapter for IbkrTwsAdapter {
+    /// US options and exchange futures, over whichever IBKR session is up.
+    fn contract_source(&self) -> Option<Arc<dyn crate::md::contracts::ContractSource>> {
+        Some(Arc::new(super::contracts::IbkrContracts::process_wide()))
+    }
+
+    fn contract_routing(&self) -> Option<Arc<dyn crate::routing::ContractRouting>> {
+        Some(Arc::new(super::contracts::IbkrContracts::process_wide()))
+    }
+
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
         if !req.legs.is_empty() {
             return self.submit_bag(req).await;

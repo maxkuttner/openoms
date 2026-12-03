@@ -1301,9 +1301,13 @@ async fn serve() {
     setup::bootstrap::ensure_broker_connections(&pool).await;
     setup::bootstrap::ensure_feed_connections(&pool).await;
 
-    // Default source order for every venue with live instruments; rows a user
-    // has changed are left alone.
-    match sqlx::query_scalar::<_, String>("SELECT DISTINCT venue FROM instrument WHERE status = 'ACTIVE'")
+    // Default source order for every venue with live instruments, and every
+    // derivatives market (its contract sources are picked from that order even
+    // before it lists a contract); rows a user has changed are left alone.
+    match sqlx::query_scalar::<_, String>(
+        "SELECT venue FROM instrument WHERE status = 'ACTIVE' \
+         UNION SELECT venue FROM derivative_market UNION SELECT venue FROM future_root",
+    )
         .fetch_all(&pool)
         .await
     {
@@ -1660,7 +1664,7 @@ async fn serve() {
     // Re-resolve imported IBKR instruments daily at 06:00 UTC while a TWS session is live.
     tokio::spawn(instruments_import::run_nightly(state.pool().clone()));
     // Pull every listed contract of each future_root from IBKR daily.
-    tokio::spawn(futures::sync::run(state.pool().clone()));
+    tokio::spawn(futures::sync::run(state.clone()));
 
     // Delete browser sessions past their absolute cap. Idle expiry is already
     // enforced on read (`sessions::lookup_session`'s join to `principal`), so

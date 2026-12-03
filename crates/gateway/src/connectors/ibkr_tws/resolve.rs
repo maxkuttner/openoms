@@ -7,8 +7,9 @@
 use dataprovider::{DerivativeDef, InstrumentDef, OptionKind};
 
 use super::client::{ContractQuery, SecType, TwsClient, TwsContract};
-use super::exchanges::{from_mic, to_mic};
+use super::exchanges::{from_mic, to_mic, US_OPTIONS};
 use crate::adapter::BrokerInstrument;
+use crate::md::occ;
 
 /// One data row of an import CSV. `line` is 1-based, counting the header.
 #[derive(Debug, Clone, PartialEq)]
@@ -125,13 +126,20 @@ pub struct RootSpec {
 
 /// The OMS's record of a resolved contract, routed by conId.
 /// STK: `symbol@MIC`, `EQUITY` / `SPOT`. FUT: `localSymbol@MIC`, `FUTURE`, with the
-/// multiplier and last-trade date IBKR gave. OPT: `EQUITY` / `OPTION`.
+/// multiplier and last-trade date IBKR gave. OPT: `EQUITY` / `OPTION`; a US
+/// option is `OCC symbol@OPRA`, the consolidated market's own contract.
 /// `root` is required for FUT and ignored otherwise.
 pub fn to_broker_instrument(c: &TwsContract, root: Option<&RootSpec>) -> Result<BrokerInstrument, String> {
+    // A US option's local symbol is its OCC symbol padded to a 6-character root.
+    let occ_symbol = c.local_symbol.replace(' ', "");
+    let us_option = c.sec_type == SecType::Opt && occ::parse(&occ_symbol).is_some();
     // Futures have no primary exchange; they trade where they are routed.
     let mic_of = if c.sec_type == SecType::Fut || c.primary_exchange.is_empty() { &c.exchange } else { &c.primary_exchange };
-    let mic = to_mic(mic_of)
-        .ok_or_else(|| format!("{} trades on '{}', an exchange the OMS has no MIC for", c.symbol, mic_of))?;
+    let mic = match to_mic(mic_of) {
+        _ if us_option => US_OPTIONS,
+        Some(mic) => mic,
+        None => return Err(format!("{} trades on '{}', an exchange the OMS has no MIC for", c.symbol, mic_of)),
+    };
     if c.min_tick <= 0.0 {
         return Err(format!("IBKR gave no minimum tick for {} (conId {})", c.symbol, c.con_id));
     }
@@ -164,7 +172,7 @@ pub fn to_broker_instrument(c: &TwsContract, root: Option<&RootSpec>) -> Result<
             let Some(expiry) = c.last_trade else {
                 return Err(format!("IBKR gave no last trade date for {} (conId {})", c.local_symbol, c.con_id));
             };
-            definition.symbol = c.local_symbol.clone();
+            definition.symbol = if us_option { occ_symbol } else { c.local_symbol.clone() };
             definition.contract_size = c.multiplier;
             if c.sec_type == SecType::Fut {
                 let root = root.ok_or_else(|| {
@@ -361,12 +369,48 @@ mod tests {
         let b = to_broker_instrument(&c, None).unwrap();
         let d = &b.definition;
         assert_eq!((d.asset_class.as_str(), d.instrument_class.as_str()), ("EQUITY", "OPTION"));
-        assert_eq!(d.symbol, "AAPL  261218C00200000");
+        assert_eq!((d.symbol.as_str(), d.venue.as_str()), ("AAPL261218C00200000", "OPRA"));
         assert_eq!(d.contract_size, 100.0);
         let dv = d.derivative.as_ref().unwrap();
         assert_eq!(dv.underlying_symbol, "AAPL");
         assert_eq!(dv.strike_price, Some(200.0));
         assert!(matches!(dv.option_kind, Some(dataprovider::OptionKind::Call)));
+    }
+
+    fn spxw_call() -> TwsContract {
+        TwsContract {
+            con_id: 701,
+            symbol: "SPX".into(),
+            exchange: "SMART".into(),
+            // Index options list on Cboe, an exchange with no MIC in the table.
+            primary_exchange: "CBOE".into(),
+            currency: "USD".into(),
+            min_tick: 0.05,
+            lot_size: None,
+            name: "S&P 500 Stock Index".into(),
+            isin: None,
+            sec_type: SecType::Opt,
+            local_symbol: "SPXW  261218C05000000".into(),
+            multiplier: 100.0,
+            last_trade: chrono::NaiveDate::from_ymd_opt(2026, 12, 18),
+            last_trade_at: None,
+            strike: Some(5000.0),
+            right: Some("C".into()),
+        }
+    }
+
+    /// A US option is the consolidated market's contract: venue OPRA, the OCC
+    /// symbol without IBKR's padding, so it is the row the contract store keys.
+    #[test]
+    fn us_option_resolves_to_opra_with_the_occ_symbol() {
+        let b = to_broker_instrument(&spxw_call(), None).unwrap();
+        let d = &b.definition;
+        assert_eq!((d.symbol.as_str(), d.venue.as_str()), ("SPXW261218C05000000", "OPRA"));
+        assert_eq!(d.derivative.as_ref().unwrap().underlying_symbol, "SPX");
+        // IBKR still routes it by its own local symbol and conId.
+        assert_eq!(b.broker_symbol, "SPXW  261218C05000000");
+        assert_eq!(b.broker_exchange.as_deref(), Some("SMART"));
+        assert_eq!(d.native_id.as_deref(), Some("701"));
     }
 
     #[test]

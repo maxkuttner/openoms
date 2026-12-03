@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use dataprovider::{InstrumentRef, OptionKind};
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,15 @@ pub struct ListedContract {
     pub exchange_symbol: Option<String>,
     /// The source's own id for the contract, kept only for routing.
     pub provider_id: Option<String>,
+    /// Where the source routes the contract (its own exchange code), kept only
+    /// for routing and quoting through it. `None`: its default.
+    pub provider_exchange: Option<String>,
+    /// The contract's minimum price step, when the source states it (futures;
+    /// options tick in cents).
+    pub tick_size: Option<f64>,
+    /// The last trading instant, when the source states it; otherwise the
+    /// expiry sweep derives it from the venue calendar.
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// A product's list of contracts.
@@ -47,7 +56,9 @@ pub trait ContractSource: Send + Sync {
     fn kinds(&self) -> &'static [ContractKindTag];
 
     /// The contracts `market_venue` lists of `kind` on `underlying`.
-    /// `Ok(vec![])` means the market lists none.
+    /// `Ok(vec![])` means the market lists none. For futures, `underlying`
+    /// names the futures root: its `symbol` is the root code (a root is not
+    /// an instrument, so its `id` is 0).
     async fn list(&self, market_venue: &str, kind: ContractKindTag, underlying: &InstrumentRef) -> Result<Vec<ListedContract>, String>;
 }
 

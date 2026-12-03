@@ -182,6 +182,18 @@ pub trait BrokerAdapter: Send + Sync {
             "order status not supported by this adapter".to_string(),
         ))
     }
+
+    /// The contracts this broker can list (options chains, futures months),
+    /// over this connection. `None` (the default): it lists none.
+    fn contract_source(&self) -> Option<Arc<dyn crate::md::contracts::ContractSource>> {
+        None
+    }
+
+    /// How this broker trades contracts listed elsewhere, over this
+    /// connection. `None` (the default): it routes none.
+    fn contract_routing(&self) -> Option<Arc<dyn crate::routing::ContractRouting>> {
+        None
+    }
 }
 
 /// Composes two adapters: order routing (`writer`) over one transport, reconciliation

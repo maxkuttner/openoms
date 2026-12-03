@@ -1,4 +1,5 @@
 pub mod adapter;
+pub mod contracts;
 pub mod stream;
 
 use futures_util::future::BoxFuture;

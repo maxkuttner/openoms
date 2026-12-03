@@ -792,7 +792,7 @@ impl FeedSymbology for IbkrQuotes {
 
     /// The conId, for a listing on a venue IBKR relays that has an IBKR contract.
     fn feed_symbol_of(&self, i: &InstrumentRef) -> Option<String> {
-        let venue = i.venue.as_deref().filter(|v| exchanges::knows_mic(v))?;
+        let venue = i.venue.as_deref().filter(|v| exchanges::relays(v))?;
         match self.listings.get(i.id) {
             Lookup::Known(l) => {
                 self.venues.lock().unwrap().insert(i.id, venue.to_string());
@@ -1147,7 +1147,7 @@ impl CloseSource for IbkrCloses {
     }
 
     async fn close(&self, inst: &InstrumentRef, session: NaiveDate) -> Result<Option<(f64, CloseKind)>, String> {
-        if !inst.venue.as_deref().is_some_and(exchanges::knows_mic) {
+        if !inst.venue.as_deref().is_some_and(exchanges::relays) {
             return Ok(None);
         }
         let l = match self.listings.resolve(inst.id).await? {
@@ -1250,7 +1250,7 @@ impl BarSource for IbkrBars {
     /// bars and says from where on they are complete; a run of empty answers
     /// ends the listing's history (see [`empty_run_ends`]).
     async fn bars(&self, inst: &InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, FetchError> {
-        if !inst.venue.as_deref().is_some_and(exchanges::knows_mic) {
+        if !inst.venue.as_deref().is_some_and(exchanges::relays) {
             return Ok(Vec::new());
         }
         let l = match self.listings.resolve(inst.id).await? {

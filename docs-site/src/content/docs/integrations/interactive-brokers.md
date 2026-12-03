@@ -150,9 +150,17 @@ It is one data product among those a venue can have; see
 ### Futures
 
 CME index futures trade through the TWS API connection: **ES**, **MES** and **NQ** on
-CME (`XCME`). The OMS loads their contracts from IBKR once a day and on demand with
-`POST /admin/futures/sync` (admin). Each root is a row in the `future_root` table, so
-adding another root means adding a row there.
+CME (`XCME`). The OMS loads their contracts once a day, and on demand with
+`POST /admin/futures/sync` (admin), from the first contract source in the market's Data
+feeds order — IBKR, while it is connected. Each root is a row in the `future_root`
+table, so adding another root means adding a row there. Its code is the symbol IBKR
+knows the root by.
+
+### Options
+
+While connected, IBKR lists US options (the `OPRA` market) when an underlying's Options
+tab is opened, and routes orders for any US option, whichever source listed it: the OMS
+looks up IBKR's contract on the first order.
 
 **Front month.** Type the root, for example `ES`, in instrument search to get the
 current front contract. The front contract switches on the roll date, which is the last

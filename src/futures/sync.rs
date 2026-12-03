@@ -1,24 +1,22 @@
 //! Daily sync of listed futures contracts: for each active `future_root`, ask
-//! IBKR for every listed contract and upsert it into the catalog.
+//! its market's contract source (the first capable product in the market's
+//! Data feeds order) for every listed contract and store them.
 
 use std::time::Duration;
 
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
+use gateway::md::contracts::{ContractKindTag, ListedContract};
 use serde::Serialize;
-use sqlx::PgPool;
-
-use gateway::connectors::ibkr_tws::client::{ContractQuery, SecType, TwsClient, TwsContract, TwsError};
-use gateway::connectors::ibkr_tws::resolve::{to_broker_instrument, RootSpec};
-use gateway::connectors::ibkr_tws::{connection_code, live_client};
 
 use crate::admin::AdminError;
 use crate::app_state::AppState;
-use crate::instruments_import::{live, save_instruments, EnvParam};
-use crate::setup::brokers::Broker;
+use crate::contracts;
+use crate::derivative_markets::{self, DerivativeMarket, MarketKind};
+use crate::derivatives_api::{broker_code, capable_sources, root_instrument};
 
-/// Delay before the first sync after boot, so the TWS session can come up.
+/// Delay before the first sync after boot, so broker sessions can come up.
 const FIRST_RUN_DELAY: Duration = Duration::from_secs(60);
 const INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
@@ -29,81 +27,72 @@ pub struct SyncReport {
     pub roots: usize,
     /// Contracts saved.
     pub contracts: usize,
-    /// Contracts IBKR listed that could not be mapped, with the reason.
+    /// Roots or contracts that could not be stored, with the reason.
     pub skipped: Vec<String>,
 }
 
 #[derive(sqlx::FromRow)]
 struct Root {
     code: String,
-    asset_class: String,
-    broker_symbol: String,
-    broker_exchange: String,
-    currency: String,
+    venue: String,
 }
 
-/// Pulls every listed contract of each active `future_root` from IBKR and saves
-/// them. Contracts whose last trade day (America/Chicago) is past are dropped; one
-/// that cannot be mapped is reported in `skipped` and the rest still save.
-pub async fn sync_roots(pool: &PgPool, client: &dyn TwsClient) -> Result<SyncReport, String> {
-    let roots: Vec<Root> = sqlx::query_as(
-        "SELECT code, asset_class, broker_symbol, broker_exchange, currency \
-         FROM future_root WHERE status = 'ACTIVE' ORDER BY code",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    // Postgres owns the tz database (see expiry.rs).
-    let today: chrono::NaiveDate = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'America/Chicago')::date")
-        .fetch_one(pool)
+/// Lists every contract of each active `future_root` through its market's
+/// contract source and stores them (see `contracts::upsert`). A root with no
+/// market or source, or a contract without an exchange symbol, is reported in
+/// `skipped` and the rest still save. A source that fails fails the sync.
+pub async fn sync_roots(state: &AppState) -> Result<SyncReport, String> {
+    let pool = state.pool();
+    let roots: Vec<Root> = sqlx::query_as("SELECT code, venue FROM future_root WHERE status = 'ACTIVE' ORDER BY code")
+        .fetch_all(pool)
         .await
         .map_err(|e| e.to_string())?;
+    let markets = derivative_markets::load(pool).await.map_err(|e| e.to_string())?;
 
     let mut report = SyncReport { roots: roots.len(), ..Default::default() };
-    let mut instruments = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     for root in &roots {
-        let q = ContractQuery {
-            symbol: Some(root.broker_symbol.clone()),
-            exchange: Some(root.broker_exchange.clone()),
-            currency: Some(root.currency.clone()),
-            sec_type: Some(SecType::Fut),
-            ..Default::default()
+        let Some(market) = markets.iter().find(|m| m.kind == MarketKind::Futures && m.venue == root.venue) else {
+            report.skipped.push(format!("{}: no futures market on {}", root.code, root.venue));
+            continue;
         };
-        let listed = client.contract_details(&q).await.map_err(|e: TwsError| format!("{}: {e}", root.code))?;
-        let spec = RootSpec { code: root.code.clone(), asset_class: root.asset_class.clone() };
-        for c in listed.iter().filter(|c| live_contract(c, today) && seen.insert(c.con_id)) {
-            match to_broker_instrument(c, Some(&spec)) {
-                Ok(i) => instruments.push(i),
-                Err(e) => report.skipped.push(format!("{}: {e}", c.local_symbol)),
+        let Some((product, listed)) = list_root(state, market, &root.code).await? else {
+            report.skipped.push(format!("{}: no contract source for {}", root.code, market.venue));
+            continue;
+        };
+        for c in &listed {
+            if let Err(why) = contracts::canonical_symbol(market, c) {
+                report.skipped.push(format!("{}: {why}", root.code));
             }
         }
-    }
-    report.contracts = instruments.len();
-    if !instruments.is_empty() {
-        save_instruments(pool, instruments).await.map_err(|e| e.to_string())?;
+        let stored = contracts::upsert(pool, market, None, broker_code(product), &listed).await.map_err(|e| e.to_string())?;
+        report.contracts += stored.inserted + stored.existing;
     }
     Ok(report)
 }
 
-/// A contract with no known last trade day is kept; mapping reports it.
-fn live_contract(c: &TwsContract, today: chrono::NaiveDate) -> bool {
-    c.last_trade.is_none_or(|d| d >= today)
+/// The root's contracts from the first capable source that answers, with that
+/// source's product; `None` when the market has no capable source.
+async fn list_root(state: &AppState, market: &DerivativeMarket, root: &str) -> Result<Option<(&'static str, Vec<ListedContract>)>, String> {
+    let mut last_error = None;
+    for source in capable_sources(state, &market.venue, ContractKindTag::Futures) {
+        match source.list(&market.venue, ContractKindTag::Futures, &root_instrument(root, &market.venue)).await {
+            Ok(listed) => return Ok(Some((source.product(), listed))),
+            Err(e) => last_error = Some(format!("{root}: {e}")),
+        }
+    }
+    match last_error {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
 }
 
-/// Daily loop: first run 60 s after start, then every 24 h. Waits for the next
-/// tick when no IBKR_TWS session is live.
-pub async fn run(pool: PgPool) {
-    let Some(broker) = Broker::of("IBKR_TWS") else { return };
-    let code = connection_code(&broker.environment());
+/// Daily loop: first run 60 s after start, then every 24 h.
+pub async fn run(state: AppState) {
     tokio::time::sleep(FIRST_RUN_DELAY).await;
     loop {
-        match live_client(&code) {
-            None => tracing::info!("futures sync skipped: no live IBKR_TWS session"),
-            Some(client) => match sync_roots(&pool, client.as_ref()).await {
-                Ok(r) => tracing::info!(roots = r.roots, contracts = r.contracts, skipped = r.skipped.len(), "futures sync done"),
-                Err(e) => tracing::error!(error = %e, "futures sync failed"),
-            },
+        match sync_roots(&state).await {
+            Ok(r) => tracing::info!(roots = r.roots, contracts = r.contracts, skipped = ?r.skipped, "futures sync done"),
+            Err(e) => tracing::error!(error = %e, "futures sync failed"),
         }
         tokio::time::sleep(INTERVAL).await;
     }
@@ -111,26 +100,36 @@ pub async fn run(pool: PgPool) {
 
 #[utoipa::path(
     post, path = "/admin/futures/sync", tag = "admin",
-    params(EnvParam),
     responses(
-        (status = 200, description = "Contracts synced from IBKR", body = SyncReport),
-        (status = 502, description = "IBKR or the database failed"),
-        (status = 503, description = "IBKR gateway is not connected"),
+        (status = 200, description = "Contracts synced from each root's contract source", body = SyncReport),
+        (status = 502, description = "A contract source or the database failed"),
     ),
     security(("bearer_token" = []))
 )]
-pub async fn sync_now(State(state): State<AppState>, Query(p): Query<EnvParam>) -> Result<Json<SyncReport>, AdminError> {
-    let client = live(p.env.as_deref())?;
-    sync_roots(state.pool(), client.as_ref())
-        .await
-        .map(Json)
-        .map_err(|e| AdminError::new(StatusCode::BAD_GATEWAY, e))
+pub async fn sync_now(State(state): State<AppState>) -> Result<Json<SyncReport>, AdminError> {
+    sync_roots(&state).await.map(Json).map_err(|e| AdminError::new(StatusCode::BAD_GATEWAY, e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
     use chrono::{DateTime, NaiveDate, Utc};
+    use gateway::connectors::ibkr_tws::client::{ContractQuery, SecType, TwsClient, TwsContract, TwsError};
+    use gateway::connectors::ibkr_tws::contracts::IbkrContracts;
+    use sqlx::PgPool;
+
+    use crate::venue_sources::VenuePolicy;
+
+    /// A state whose XCME order is IBKR, its contract source answering from `fake`.
+    fn state(pool: &PgPool, fake: Listed) -> AppState {
+        let state = crate::handlers::tests::test_app_state(pool.clone());
+        state.venue_policy().set(VenuePolicy::from_rows(&[("XCME", "IBKR_TWS", 0, true)]));
+        let client: Arc<dyn TwsClient> = Arc::new(fake);
+        state.contract_sources().set(Arc::new(IbkrContracts::new(Arc::new(move || Some(client.clone())))));
+        state
+    }
 
     /// Answers `contract_details` from a list, filtered like IBKR does.
     struct Listed(Vec<TwsContract>);
@@ -216,7 +215,7 @@ mod tests {
             // already expired: dropped, not saved
             fut(990_005_004, "ES", "ESH0", 2020, 3, 20),
         ]);
-        let report = sync_roots(&pool, &fake).await.unwrap();
+        let report = sync_roots(&state(&pool, fake)).await.unwrap();
         assert_eq!((report.roots, report.contracts), (3, 3), "{report:?}");
         assert!(report.skipped.is_empty());
 
@@ -254,9 +253,10 @@ mod tests {
             fut(990_005_002, "ES", "ESH7", 2037, 3, 19),
             fut(990_005_003, "MES", "MESZ6", 2036, 12, 18),
         ]);
-        sync_roots(&pool, &fake).await.unwrap();
+        let state = state(&pool, fake);
+        sync_roots(&state).await.unwrap();
         let before = counts(&pool).await;
-        let again = sync_roots(&pool, &fake).await.unwrap();
+        let again = sync_roots(&state).await.unwrap();
         assert_eq!(again.contracts, 3);
         assert_eq!(counts(&pool).await, before);
     }
@@ -269,7 +269,7 @@ mod tests {
         let mut bad = fut(990_005_002, "ES", "", 2037, 3, 19);
         bad.local_symbol.clear();
         let fake = Listed(vec![fut(990_005_001, "ES", "ESZ6", 2036, 12, 18), bad]);
-        let report = sync_roots(&pool, &fake).await.unwrap();
+        let report = sync_roots(&state(&pool, fake)).await.unwrap();
         assert_eq!(report.contracts, 1);
         assert_eq!(report.skipped.len(), 1, "{report:?}");
     }

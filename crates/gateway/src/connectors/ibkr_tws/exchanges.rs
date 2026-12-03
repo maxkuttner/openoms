@@ -32,6 +32,15 @@ pub fn knows_mic(mic: &str) -> bool {
     from_mic(mic).is_some()
 }
 
+/// The consolidated US options market. IBKR quotes and trades US options
+/// there by conId, routed SMART.
+pub const US_OPTIONS: &str = "OPRA";
+
+/// Whether IBKR relays this venue: an exchange it maps, or US options.
+pub fn relays(venue: &str) -> bool {
+    knows_mic(venue) || venue == US_OPTIONS
+}
+
 pub fn from_mic(mic: &str) -> Option<&'static str> {
     TABLE.iter().find(|(_, m)| *m == mic).map(|(i, _)| *i)
 }

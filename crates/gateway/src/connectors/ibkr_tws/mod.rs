@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod client;
+pub mod contracts;
 pub mod exchanges;
 pub mod feed;
 pub mod probe;

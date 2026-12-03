@@ -12,7 +12,7 @@ options, REST order entry and a streaming execution feed.
 |---|---|
 | Order entry | REST |
 | Executions | Alpaca's trade-updates stream: fills, partial fills, cancels, rejects |
-| Instruments | US equities and ETFs; US equity options for the underlyings you choose |
+| Instruments | US equities and ETFs; US options (listed when you open an underlying's Options tab) |
 | Catalog | Admin Panel → Connectivity → Broker connections → **Instrument universe** |
 | Prices | Not from Alpaca — see [Limits](#limits) |
 
@@ -69,8 +69,9 @@ From a terminal, the same load is:
 oms setup sync-broker --broker alpaca
 ```
 
-Option chains are not part of the universe. To seed chains for particular underlyings
-from the terminal: `oms setup sync-broker --broker alpaca --underlyings SPY,QQQ`.
+Option chains are not part of the universe. Alpaca lists an underlying's US options
+when its Options tab is opened, if Alpaca is enabled for the US options market (OPRA)
+in Data feeds.
 
 ## Data plan
 

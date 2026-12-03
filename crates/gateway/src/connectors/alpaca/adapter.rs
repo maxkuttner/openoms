@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use dataprovider::{DerivativeDef, InstrumentDef, OptionKind};
+use dataprovider::InstrumentDef;
 use reqwest::Client;
 use serde::Serialize;
 use tracing::{info, warn};
@@ -13,6 +14,7 @@ use crate::adapter::{
     BrokerOrderResponse, InstrumentProvider,
 };
 use crate::venue_event::{Cursor, ExecutionSource, PullHints, PullPage, VenueFill, VenueOrderStatus, VenueOrderUpdate};
+use crate::md::contracts::ListedContract;
 use crate::contract::{BrokerOpenOrder, BrokerOrderOutcome, BrokerOrderState};
 
 /// Map Alpaca's `exchange` label to the ISO 10383 MIC used by `public.venue`.
@@ -220,30 +222,23 @@ impl AlpacaAdapter {
         Ok(instruments)
     }
 
-    /// Active option contracts for the given underlyings, following pagination
-    /// (`GET /v2/options/contracts`). The compact OSI is both the master symbol and
-    /// the order-entry handle; options route by symbol, so the routing native id is
-    /// left None. Strike/expiry/kind come straight from Alpaca's contract fields.
+    /// Every active option contract on `underlying`, following pagination
+    /// (`GET /v2/options/contracts`), as US options market contracts.
     ///
     /// `expiration_date_gte` is not a filter here — it is what makes the endpoint
     /// return the whole chain. Without it Alpaca answers with only the nearest one or
     /// two expiries and no `next_page_token`, so the pagination loop below sees a
     /// complete response and the far month/LEAPS contracts never arrive. Pinning it
-    /// to today asks for everything still live; already-expired contracts are dropped
-    /// again at ingest (`setup::catalog`), which uses the same UTC date.
-    pub async fn list_option_contracts(
-        &self,
-        underlyings: &[String],
-    ) -> Result<Vec<BrokerInstrument>, BrokerError> {
+    /// to today asks for everything still live.
+    pub async fn list_option_contracts(&self, underlying: &str) -> Result<Vec<ListedContract>, BrokerError> {
         let mut out = Vec::new();
         let mut page_token: Option<String> = None;
         let today = chrono::Utc::now().date_naive();
         loop {
             let mut url = format!(
                 "{}/v2/options/contracts?status=active&limit=10000\
-                 &expiration_date_gte={today}&underlying_symbols={}",
-                self.base_url,
-                underlyings.join(",")
+                 &expiration_date_gte={today}&underlying_symbols={underlying}",
+                self.base_url
             );
             if let Some(tok) = &page_token {
                 url.push_str("&page_token=");
@@ -255,51 +250,8 @@ impl AlpacaAdapter {
             }
             let body: serde_json::Value =
                 resp.json().await.map_err(|e| BrokerError::Network(e.to_string()))?;
-            for c in body["option_contracts"].as_array().unwrap_or(&Vec::new()) {
-                let Some(symbol) = c["symbol"].as_str() else { continue };
-                let Some(underlying) = c["underlying_symbol"].as_str() else { continue };
-                let option_kind = match c["type"].as_str() {
-                    Some("call") => Some(OptionKind::Call),
-                    Some("put") => Some(OptionKind::Put),
-                    _ => None,
-                };
-                let derivative = DerivativeDef {
-                    underlying_symbol: underlying.to_string(),
-                    option_kind,
-                    strike_price: c["strike_price"].as_str().and_then(|s| s.parse().ok()),
-                    expiry_date: c["expiration_date"]
-                        .as_str()
-                        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
-                    expires_at: None,
-                    activation_date: None,
-                };
-                let definition = InstrumentDef {
-                    symbol: symbol.to_string(),
-                    venue: "OPRA".to_string(),
-                    currency: "USD".to_string(),
-                    asset_class: "EQUITY".to_string(),
-                    instrument_class: "OPTION".to_string(),
-                    name: c["name"].as_str().map(|s| s.to_string()),
-                    price_precision: 2,
-                    price_increment: 0.01,
-                    size_increment: 1.0,
-                    lot_size: None,
-                    contract_size: c["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(100.0),
-                    native_id: None,
-                    provider_exchange: Some("OPRA".to_string()),
-                    derivative: Some(derivative),
-                };
-                out.push(BrokerInstrument {
-                    broker_symbol: symbol.to_string(),
-                    broker_exchange: Some("OPRA".to_string()),
-                    is_tradeable: c["tradable"].as_bool().unwrap_or(false),
-                    min_quantity: Some(1.0), // options trade in whole contracts
-                    max_quantity: None,
-                    min_notional: None,
-                    max_notional: None,
-                    definition,
-                });
-            }
+            let entries = body["option_contracts"].as_array().map(Vec::as_slice).unwrap_or_default();
+            out.extend(entries.iter().filter_map(|c| super::contracts::option_contract(c, underlying)));
             page_token = body["next_page_token"].as_str().map(|s| s.to_string());
             if page_token.is_none() {
                 break;
@@ -312,7 +264,7 @@ impl AlpacaAdapter {
 #[async_trait::async_trait]
 impl InstrumentProvider for AlpacaAdapter {
     /// US equities only: options are listed per underlying, on demand, by the
-    /// contract source.
+    /// contract source (see `super::contracts`).
     async fn list_instruments(&self) -> Result<Vec<BrokerInstrument>, BrokerError> {
         self.list_equity_instruments().await
     }
@@ -320,6 +272,15 @@ impl InstrumentProvider for AlpacaAdapter {
 
 #[async_trait::async_trait]
 impl BrokerAdapter for AlpacaAdapter {
+    /// US options over this connection's key.
+    fn contract_source(&self) -> Option<Arc<dyn crate::md::contracts::ContractSource>> {
+        Some(Arc::new(super::contracts::AlpacaContracts::new(self.clone())))
+    }
+
+    fn contract_routing(&self) -> Option<Arc<dyn crate::routing::ContractRouting>> {
+        Some(Arc::new(super::contracts::AlpacaContracts::new(self.clone())))
+    }
+
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
         crate::adapter::refuse_legs(req, "ALPACA")?;
         let url = format!("{}/v2/orders", self.base_url);

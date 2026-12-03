@@ -13,7 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use futures_util::StreamExt;
-use ibapi::contracts::{ComboLeg, Contract, Currency, Exchange, LegAction, SecurityType, Symbol};
+use ibapi::contracts::{ComboLeg, Contract, Currency, Exchange, LegAction, OptionRight, SecurityType, Symbol};
 use ibapi::market_data::historical::{BarSize, BarTimestamp, WhatToShow};
 use ibapi::market_data::realtime::TickTypes;
 use ibapi::market_data::MarketDataType;
@@ -361,6 +361,20 @@ pub struct ContractQuery {
     pub local_symbol: Option<String>,
     pub sec_type: Option<SecType>,
     pub include_expired: bool,
+    /// One option's terms, to find that contract (with `symbol` and `sec_type: Opt`).
+    pub option: Option<OptionTerms>,
+}
+
+/// An option contract's terms as IBKR matches them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OptionTerms {
+    pub expiry: NaiveDate,
+    /// `"C"` or `"P"`.
+    pub right: &'static str,
+    /// The strike in thousandths, as OCC writes it (kept whole so a query can be a map key).
+    pub strike_thousandths: u64,
+    /// IBKR's trading class: the OCC root (`SPXW` for SPX weeklies).
+    pub trading_class: String,
 }
 
 impl ContractQuery {
@@ -957,6 +971,16 @@ impl TwsClient for IbapiClient {
             include_expired: q.include_expired,
             ..Contract::default()
         };
+        let contract = match &q.option {
+            None => contract,
+            Some(o) => Contract {
+                last_trade_date_or_contract_month: o.expiry.format("%Y%m%d").to_string(),
+                right: Some(if o.right == "C" { OptionRight::Call } else { OptionRight::Put }),
+                strike: o.strike_thousandths as f64 / 1000.0,
+                trading_class: o.trading_class.clone(),
+                ..contract
+            },
+        };
         let details = self.client.contract_details(&contract).await?;
         Ok(details
             .into_iter()
@@ -1311,6 +1335,12 @@ impl TwsClient for FakeTws {
                     && q.currency.as_ref().is_none_or(|u| *u == c.currency)
                     && q.con_id.is_none_or(|i| i == c.con_id)
                     && q.local_symbol.as_ref().is_none_or(|l| *l == c.local_symbol)
+                    && q.option.as_ref().is_none_or(|o| {
+                        c.last_trade == Some(o.expiry)
+                            && c.right.as_deref() == Some(o.right)
+                            && c.strike.is_some_and(|k| (k * 1000.0).round() as u64 == o.strike_thousandths)
+                            && c.local_symbol.split(' ').next() == Some(o.trading_class.as_str())
+                    })
             })
             .cloned()
             .collect())

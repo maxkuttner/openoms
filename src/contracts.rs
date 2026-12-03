@@ -7,6 +7,8 @@
 //! the exchange's own symbol elsewhere. A source's own ids for the contract are
 //! kept only as `broker_instrument` rows of the product that listed it.
 
+use std::collections::HashMap;
+
 use dataprovider::OptionKind;
 use gateway::md::contracts::{ContractKindTag, ListedContract};
 use gateway::md::occ;
@@ -47,35 +49,35 @@ pub(crate) fn occ_root(underlying: &str) -> String {
     underlying.chars().filter(|ch| *ch != '.' && *ch != ' ').collect()
 }
 
-/// What a new contract copies from its underlying.
-#[derive(sqlx::FromRow)]
-struct Underlying {
+/// What a new contract copies: an option its underlying's class and
+/// currency, a future its root's (a root is a `future_root` row, not an
+/// instrument).
+#[derive(sqlx::FromRow, Clone)]
+struct Defaults {
     asset_class: String,
     currency: String,
-    price_precision: i32,
-    price_increment: f64,
 }
 
-/// Store `contracts` that `market` lists on `underlying_id`: one instrument per
-/// (market venue, canonical symbol), with its derivative row. `broker_code` is
-/// the listing product's broker, `None` for a data-only vendor (it quotes by
-/// the canonical symbol, so it needs no mapping). A contract without a
-/// canonical symbol is skipped and logged.
+/// Store `contracts` that `market` lists: one instrument per (market venue,
+/// canonical symbol), with its derivative row. Options are listed on
+/// `underlying_id`; futures on their root (`underlying_id` is `None`).
+/// `broker_code` is the listing product's broker, `None` for a data-only
+/// vendor (it quotes by the canonical symbol, so it needs no mapping). A
+/// contract without a canonical symbol, or without an underlying or root to
+/// copy from, is skipped and logged.
 pub async fn upsert(
     pool: &PgPool,
     market: &DerivativeMarket,
-    underlying_id: i64,
+    underlying_id: Option<i64>,
     broker_code: Option<&str>,
     contracts: &[ListedContract],
 ) -> sqlx::Result<UpsertSummary> {
     let mut tx = pool.begin().await?;
-    let underlying: Underlying = sqlx::query_as(
-        "SELECT asset_class, currency, price_precision, price_increment::float8 AS price_increment \
-         FROM instrument WHERE id = $1",
-    )
-    .bind(underlying_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let underlying: Option<Defaults> = match underlying_id {
+        Some(id) => Some(sqlx::query_as("SELECT asset_class, currency FROM instrument WHERE id = $1").bind(id).fetch_one(&mut *tx).await?),
+        None => None,
+    };
+    let mut roots: HashMap<String, Option<Defaults>> = HashMap::new();
 
     let mut summary = UpsertSummary::default();
     for c in contracts {
@@ -86,7 +88,15 @@ pub async fn upsert(
                 continue;
             }
         };
-        let (id, inserted) = upsert_instrument(&mut tx, market, &underlying, &symbol, c).await?;
+        let defaults = match c.kind {
+            ContractKindTag::Options => underlying.clone(),
+            ContractKindTag::Futures => root_defaults(&mut tx, &mut roots, &c.underlying_symbol).await?,
+        };
+        let Some(defaults) = defaults else {
+            tracing::warn!(symbol, underlying = %c.underlying_symbol, "listed contract skipped: no underlying or futures root to copy from");
+            continue;
+        };
+        let (id, inserted) = upsert_instrument(&mut tx, market, &defaults, &symbol, c).await?;
         if inserted {
             summary.inserted += 1;
         } else {
@@ -101,17 +111,39 @@ pub async fn upsert(
     Ok(summary)
 }
 
+/// The `future_root` row a future copies from, read once per root.
+async fn root_defaults(
+    tx: &mut sqlx::PgConnection,
+    roots: &mut HashMap<String, Option<Defaults>>,
+    root: &str,
+) -> sqlx::Result<Option<Defaults>> {
+    if let Some(known) = roots.get(root) {
+        return Ok(known.clone());
+    }
+    let row: Option<Defaults> = sqlx::query_as("SELECT asset_class, currency FROM future_root WHERE code = $1")
+        .bind(root)
+        .fetch_optional(&mut *tx)
+        .await?;
+    roots.insert(root.to_string(), row.clone());
+    Ok(row)
+}
+
+/// Decimal places a tick needs: 0.25 -> 2, 0.0005 -> 4.
+fn decimals(tick: f64) -> i32 {
+    (0..=8).find(|p| ((tick * 10f64.powi(*p)).round() - tick * 10f64.powi(*p)).abs() < 1e-9).unwrap_or(8)
+}
+
 /// The instrument row for the contract, created if new. Returns its id and
 /// whether it was created. An existing row keeps its fields.
 async fn upsert_instrument(
     tx: &mut sqlx::PgConnection,
     market: &DerivativeMarket,
-    underlying: &Underlying,
+    defaults: &Defaults,
     symbol: &str,
     c: &ListedContract,
 ) -> sqlx::Result<(i64, bool)> {
-    // Options quote in cents; a future ticks like the contract it was picked
-    // from (the underlying, for a futures market). Sources give no tick size.
+    // Options quote in cents; a future ticks as its source says (cents when
+    // it does not say).
     let (class, name, precision, increment) = match (c.kind, c.right, c.strike) {
         (ContractKindTag::Options, Some(right), Some(strike)) => {
             let right = match right {
@@ -121,12 +153,10 @@ async fn upsert_instrument(
             ("OPTION", format!("{} {} {strike} {right}", c.underlying_symbol, c.expiry), 2, 0.01)
         }
         (ContractKindTag::Options, _, _) => ("OPTION", format!("{} {} option", c.underlying_symbol, c.expiry), 2, 0.01),
-        (ContractKindTag::Futures, _, _) => (
-            "FUTURE",
-            format!("{} {}", c.underlying_symbol, c.expiry),
-            underlying.price_precision,
-            underlying.price_increment,
-        ),
+        (ContractKindTag::Futures, _, _) => {
+            let tick = c.tick_size.unwrap_or(0.01);
+            ("FUTURE", format!("{} {}", c.underlying_symbol, c.expiry), decimals(tick), tick)
+        }
     };
     let contract_size = if c.multiplier > 0.0 { c.multiplier } else { 1.0 };
     let new_id: Option<i64> = sqlx::query_scalar(
@@ -138,9 +168,9 @@ async fn upsert_instrument(
     .bind(symbol)
     .bind(&market.venue)
     .bind(name)
-    .bind(&underlying.asset_class)
+    .bind(&defaults.asset_class)
     .bind(class)
-    .bind(&underlying.currency)
+    .bind(&defaults.currency)
     .bind(precision)
     .bind(increment)
     .bind(contract_size)
@@ -159,10 +189,11 @@ async fn upsert_instrument(
 
 /// The contract's derivative row. An option links to its underlying; a future
 /// links to its root through `underlying_symbol` only, as every futures
-/// contract does (a root is not an instrument).
-async fn upsert_derivative(tx: &mut sqlx::PgConnection, id: i64, underlying_id: i64, c: &ListedContract) -> sqlx::Result<()> {
+/// contract does (a root is not an instrument). A last trading instant the
+/// source stated is kept; without one the expiry sweep derives it.
+async fn upsert_derivative(tx: &mut sqlx::PgConnection, id: i64, underlying_id: Option<i64>, c: &ListedContract) -> sqlx::Result<()> {
     let linked_underlying = match c.kind {
-        ContractKindTag::Options => Some(underlying_id),
+        ContractKindTag::Options => underlying_id,
         ContractKindTag::Futures => None,
     };
     let option_kind = c.right.map(|right| match right {
@@ -170,11 +201,12 @@ async fn upsert_derivative(tx: &mut sqlx::PgConnection, id: i64, underlying_id: 
         OptionKind::Put => "PUT",
     });
     sqlx::query(
-        "INSERT INTO instrument_derivative (instrument_id, underlying_id, underlying_symbol, option_kind, strike_price, expiry_date) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
+        "INSERT INTO instrument_derivative (instrument_id, underlying_id, underlying_symbol, option_kind, strike_price, expiry_date, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT (instrument_id) DO UPDATE SET \
             underlying_id = EXCLUDED.underlying_id, underlying_symbol = EXCLUDED.underlying_symbol, \
-            option_kind = EXCLUDED.option_kind, strike_price = EXCLUDED.strike_price, expiry_date = EXCLUDED.expiry_date",
+            option_kind = EXCLUDED.option_kind, strike_price = EXCLUDED.strike_price, expiry_date = EXCLUDED.expiry_date, \
+            expires_at = COALESCE(EXCLUDED.expires_at, instrument_derivative.expires_at)",
     )
     .bind(id)
     .bind(linked_underlying)
@@ -182,6 +214,7 @@ async fn upsert_derivative(tx: &mut sqlx::PgConnection, id: i64, underlying_id: 
     .bind(option_kind)
     .bind(c.strike)
     .bind(c.expiry)
+    .bind(c.expires_at)
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -201,16 +234,17 @@ async fn map_for_broker(
         return Ok(());
     }
     let broker_symbol = c.exchange_symbol.as_deref().unwrap_or(canonical);
-    // No conflict target, so an existing (instrument, broker) row skips this one
-    // instead of aborting the transaction. broker_exchange is left NULL and
-    // NULLs never collide, so the (broker, symbol, exchange) key does not fire.
+    // No conflict target, so an existing row (this instrument and broker, or
+    // this broker's symbol and exchange) skips this one instead of aborting
+    // the transaction.
     let added = sqlx::query(
-        "INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, native_id, is_tradeable) \
-         VALUES ($1, $2, $3, $4, true) ON CONFLICT DO NOTHING",
+        "INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, broker_exchange, native_id, is_tradeable) \
+         VALUES ($1, $2, $3, $4, $5, true) ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(broker_code)
     .bind(broker_symbol)
+    .bind(&c.provider_exchange)
     .bind(&c.provider_id)
     .execute(&mut *tx)
     .await?
@@ -269,6 +303,9 @@ mod tests {
             multiplier: 100.0,
             exchange_symbol: None,
             provider_id: None,
+            provider_exchange: None,
+            tick_size: None,
+            expires_at: None,
         }
     }
 
@@ -283,6 +320,9 @@ mod tests {
             multiplier: 50.0,
             exchange_symbol: exchange_symbol.map(str::to_string),
             provider_id: None,
+            provider_exchange: None,
+            tick_size: None,
+            expires_at: None,
         }
     }
 
@@ -355,6 +395,60 @@ mod tests {
         .unwrap()
     }
 
+    /// A futures root is not an instrument: a future takes its asset class and
+    /// currency from its `future_root` row, and its tick, last trading instant
+    /// and routing exchange from the source.
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn a_future_takes_its_roots_class_and_the_sources_terms() {
+        let pool = test_pool().await;
+        let root = unique_root();
+        sqlx::query(
+            "INSERT INTO public.future_root (code, venue, name, asset_class, currency, broker_symbol, broker_exchange, \
+                                             contract_months, roll_offset_days, roll_warn_days) \
+             VALUES ($1, 'XCME', 'Test root', 'COMMODITY', 'USD', $1, 'CME', 'HMUZ', 8, 3)",
+        )
+        .bind(&root)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let symbol = format!("{root}Z6");
+        let at = expiry().and_hms_opt(14, 30, 0).unwrap().and_utc();
+        let mut listed = future(&root, Some(&symbol));
+        listed.provider_id = Some("990077001".into());
+        listed.provider_exchange = Some("CME".into());
+        listed.tick_size = Some(0.25);
+        listed.expires_at = Some(at);
+        let summary = upsert(&pool, &exchange_futures(), None, Some("IBKR_TWS"), &[listed.clone()]).await.unwrap();
+        assert_eq!(summary, UpsertSummary { inserted: 1, existing: 0 });
+        assert_eq!(upsert(&pool, &exchange_futures(), None, Some("IBKR_TWS"), &[listed]).await.unwrap().existing, 1);
+
+        let (id, class, asset, precision, increment, size, under, expires): (i64, String, String, i32, f64, f64, String, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as(
+                "SELECT i.id, i.instrument_class, i.asset_class, i.price_precision, i.price_increment::float8, \
+                        i.contract_size::float8, d.underlying_symbol, d.expires_at \
+                 FROM public.instrument i JOIN public.instrument_derivative d ON d.instrument_id = i.id \
+                 WHERE i.symbol = $1 AND i.venue = 'XCME'",
+            )
+            .bind(&symbol)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!((class.as_str(), asset.as_str(), precision, increment, size), ("FUTURE", "COMMODITY", 2, 0.25, 50.0));
+        assert_eq!((under.as_str(), expires), (root.as_str(), Some(at)));
+        let route: (String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT broker_symbol, broker_exchange, native_id FROM public.broker_instrument WHERE instrument_id = $1 AND broker_code = 'IBKR_TWS'",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(route, (symbol.clone(), Some("CME".into()), Some("990077001".into())));
+
+        sqlx::query("DELETE FROM public.instrument WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM public.future_root WHERE code = $1").bind(&root).execute(&pool).await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn same_contract_from_two_sources_is_one_instrument() {
@@ -368,8 +462,8 @@ mod tests {
         from_a.exchange_symbol = Some(occ.clone());
         let mut from_b = call(&root, 200.0);
         from_b.provider_id = Some("4711".into());
-        let a = upsert(&pool, &opra(), under, Some("TSTA"), &[from_a]).await.unwrap();
-        let b = upsert(&pool, &opra(), under, Some("TSTB"), &[from_b]).await.unwrap();
+        let a = upsert(&pool, &opra(), Some(under), Some("TSTA"), &[from_a]).await.unwrap();
+        let b = upsert(&pool, &opra(), Some(under), Some("TSTB"), &[from_b]).await.unwrap();
         assert_eq!(a, UpsertSummary { inserted: 1, existing: 0 });
         assert_eq!(b, UpsertSummary { inserted: 0, existing: 1 });
 
@@ -420,8 +514,8 @@ mod tests {
         contracts[0].provider_id = Some("1".into());
         contracts[1].provider_id = Some("2".into());
 
-        let first = upsert(&pool, &opra(), under, Some("TSTA"), &contracts).await.unwrap();
-        let second = upsert(&pool, &opra(), under, Some("TSTA"), &contracts).await.unwrap();
+        let first = upsert(&pool, &opra(), Some(under), Some("TSTA"), &contracts).await.unwrap();
+        let second = upsert(&pool, &opra(), Some(under), Some("TSTA"), &contracts).await.unwrap();
         assert_eq!(first, UpsertSummary { inserted: 2, existing: 0 });
         assert_eq!(second, UpsertSummary { inserted: 0, existing: 2 });
 
@@ -448,8 +542,8 @@ mod tests {
         let mut later = call(&root, 100.0);
         later.provider_id = Some("222".into());
 
-        upsert(&pool, &opra(), under, Some("TSTA"), &[first]).await.unwrap();
-        let summary = upsert(&pool, &opra(), under, Some("TSTA"), &[later]).await.unwrap();
+        upsert(&pool, &opra(), Some(under), Some("TSTA"), &[first]).await.unwrap();
+        let summary = upsert(&pool, &opra(), Some(under), Some("TSTA"), &[later]).await.unwrap();
         assert_eq!(summary, UpsertSummary { inserted: 0, existing: 1 });
         let id: i64 = sqlx::query_scalar("SELECT instrument_id FROM public.instrument_derivative WHERE underlying_id = $1")
             .bind(under)
@@ -471,7 +565,7 @@ mod tests {
         let mut weekly = call(&root, 200.0);
         weekly.option_root = Some(format!("{root}W"));
 
-        let summary = upsert(&pool, &opra(), under, None, &[standard, weekly]).await.unwrap();
+        let summary = upsert(&pool, &opra(), Some(under), None, &[standard, weekly]).await.unwrap();
         assert_eq!(summary, UpsertSummary { inserted: 2, existing: 0 });
         let symbols: Vec<String> = sqlx::query_scalar(
             "SELECT i.symbol FROM public.instrument i JOIN public.instrument_derivative d ON d.instrument_id = i.id \

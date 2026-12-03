@@ -1354,21 +1354,9 @@
           "admin"
         ],
         "operationId": "sync_now",
-        "parameters": [
-          {
-            "name": "env",
-            "in": "query",
-            "description": "Connection environment whose gateway to ask: `PAPER` (default) or `LIVE`.",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "nullable": true
-            }
-          }
-        ],
         "responses": {
           "200": {
-            "description": "Contracts synced from IBKR",
+            "description": "Contracts synced from each root's contract source",
             "content": {
               "application/json": {
                 "schema": {
@@ -1381,10 +1369,7 @@
             "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
           },
           "502": {
-            "description": "IBKR or the database failed"
-          },
-          "503": {
-            "description": "IBKR gateway is not connected"
+            "description": "A contract source or the database failed"
           }
         },
         "security": [
@@ -7911,7 +7896,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Contracts IBKR listed that could not be mapped, with the reason."
+            "description": "Roots or contracts that could not be stored, with the reason."
           }
         }
       },

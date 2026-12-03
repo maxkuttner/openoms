@@ -265,13 +265,15 @@ async fn underlying(pool: &PgPool, id: i64) -> sqlx::Result<Option<(InstrumentRe
 
 /// The sources that can list `kind` on `venue`, best first: products in the
 /// venue's Data feeds order that are enabled, have a registered contract
-/// source, and whose source lists that kind.
-fn capable_sources(state: &AppState, venue: &str, kind: ContractKindTag) -> Vec<Arc<dyn ContractSource>> {
+/// source, and whose source lists that kind. Enabled, not ranked: a product
+/// that prices a different market (never ranked for prices) may still relay
+/// the market's contract list.
+pub(crate) fn capable_sources(state: &AppState, venue: &str, kind: ContractKindTag) -> Vec<Arc<dyn ContractSource>> {
     let policy = state.venue_policy().current();
     policy
         .order(venue)
         .into_iter()
-        .filter(|(code, _)| policy.rank(venue, code).is_some())
+        .filter(|(_, enabled)| *enabled)
         .filter_map(|(code, _)| state.contract_sources().get(&code))
         .filter(|source| source.kinds().contains(&kind))
         .collect()
@@ -298,9 +300,15 @@ fn quotes_available(
     })
 }
 
+/// A futures root as a contract source is asked about it: by its code, on
+/// its market. A root is not an instrument, so it has no id.
+pub(crate) fn root_instrument(root: &str, venue: &str) -> InstrumentRef {
+    InstrumentRef { id: 0, symbol: root.to_string(), instrument_class: None, asset_class: None, venue: Some(venue.to_string()) }
+}
+
 /// The broker a product trades through, for storing its contract ids; a
 /// data-only vendor has no connector and so no broker.
-fn broker_code(product: &str) -> Option<&'static str> {
+pub(crate) fn broker_code(product: &str) -> Option<&'static str> {
     gateway::connectors::by_code(product).map(|c| c.manifest().code)
 }
 
@@ -617,16 +625,21 @@ pub fn start_load(
 /// is recorded, so the entry keeps reading `no_source`.
 async fn load(state: &AppState, underlying: &InstrumentRef, market: &DerivativeMarket, key: &LoadKey) -> sqlx::Result<()> {
     let kind = key.kind;
+    // A futures listing asks about its root, not the contract it was picked from.
+    let asked = match &key.subject {
+        Subject::Root(root) => root_instrument(root, &market.venue),
+        Subject::Underlying(_) => underlying.clone(),
+    };
     let mut last_failure: Option<(&'static str, String)> = None;
     for source in capable_sources(state, &market.venue, kind) {
         let product = source.product();
-        let answer = match tokio::time::timeout(LIST_TIMEOUT, source.list(&market.venue, kind, underlying)).await {
+        let answer = match tokio::time::timeout(LIST_TIMEOUT, source.list(&market.venue, kind, &asked)).await {
             Ok(answer) => answer,
             Err(_) => Err(format!("no answer within {} s", LIST_TIMEOUT.as_secs())),
         };
         match answer {
             Ok(contracts) => {
-                let stored = crate::contracts::upsert(state.pool(), market, underlying.id, broker_code(product), &contracts).await?;
+                let stored = crate::contracts::upsert(state.pool(), market, key.underlying_id(), broker_code(product), &contracts).await?;
                 tracing::info!(?key, product, ?stored, "contracts loaded");
                 let status = if contracts.is_empty() { "not_listed" } else { "ready" };
                 return save_listing(state.pool(), key, status, Some(product), None).await;
@@ -963,6 +976,9 @@ mod tests {
             multiplier: 100.0,
             exchange_symbol: None,
             provider_id: None,
+            provider_exchange: None,
+            tick_size: None,
+            expires_at: None,
         }
     }
 

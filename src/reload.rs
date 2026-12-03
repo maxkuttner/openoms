@@ -298,6 +298,7 @@ pub async fn restart_databento_feed(
 /// reload needs no restart here. Boot and every reload call this after
 /// swapping the registry.
 pub async fn sync_connection_feeds(state: &AppState) {
+    sync_contract_services(state);
     for connector in connectors::all() {
         let Some(feed) = connector.connection_feed() else { continue };
         let code = connector.manifest().code;
@@ -324,6 +325,27 @@ pub async fn sync_connection_feeds(state: &AppState) {
                 state.stream_health().remove(code, feed.scope, StreamKind::Feed);
                 (feed.stopped)();
             }
+        }
+    }
+}
+
+/// Register each connector's contract source and contract routing from one
+/// of its registered connections (LIVE's, else PAPER's), and drop them when
+/// none is registered. Called on boot and every reload, after the swap.
+pub fn sync_contract_services(state: &AppState) {
+    for connector in connectors::all() {
+        let code = connector.manifest().code;
+        let adapter = {
+            let registry = state.registry();
+            registry.get(code, "LIVE").or_else(|| registry.get(code, "PAPER"))
+        };
+        match adapter.as_ref().and_then(|a| a.contract_source()) {
+            Some(source) => state.contract_sources().set(source),
+            None => state.contract_sources().remove(code),
+        }
+        match adapter.as_ref().and_then(|a| a.contract_routing()) {
+            Some(routing) => state.contract_routes().set(routing),
+            None => state.contract_routes().remove(code),
         }
     }
 }
@@ -631,6 +653,37 @@ mod tests {
             assert!(!state.streams().contains(feed.stream_code), "{code}: quote feed stopped");
         }
         assert!(health.snapshot().iter().all(|h| h.kind != StreamKind::Feed), "its health entry goes too");
+    }
+
+    /// A connector's contract source and routing are registered while one of
+    /// its connections is, and dropped when none is left.
+    #[tokio::test]
+    async fn contract_services_follow_the_registry() {
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://x@localhost/x").unwrap();
+        let state = crate::handlers::tests::test_app_state(pool);
+        let ibkr = Arc::new(gateway::connectors::ibkr_tws::adapter::IbkrTwsAdapter::new(Arc::default()));
+        let mut registry = BrokerRegistry::new();
+        registry.register("ALPACA", "PAPER", stub_adapter());
+        registry.register("IBKR_TWS", "LIVE", ibkr);
+        state.swap_registry(registry);
+        sync_contract_services(&state);
+        for code in ["ALPACA", "IBKR_TWS"] {
+            assert!(state.contract_sources().get(code).is_some(), "{code}: contract source registered");
+            assert!(state.contract_routes().get(code).is_some(), "{code}: contract routing registered");
+        }
+        assert!(state.contract_sources().get("BINANCE").is_none(), "a connector without contracts registers none");
+
+        let mut registry = BrokerRegistry::new();
+        registry.register("IBKR_TWS", "LIVE", Arc::new(gateway::connectors::ibkr_tws::adapter::IbkrTwsAdapter::new(Arc::default())));
+        state.swap_registry(registry);
+        sync_contract_services(&state);
+        assert!(state.contract_sources().get("ALPACA").is_none(), "disconnected: source removed");
+        assert!(state.contract_routes().get("ALPACA").is_none(), "disconnected: routing removed");
+        assert!(state.contract_sources().get("IBKR_TWS").is_some());
+
+        state.swap_registry(BrokerRegistry::new());
+        sync_contract_services(&state);
+        assert!(state.contract_sources().get("IBKR_TWS").is_none() && state.contract_routes().get("IBKR_TWS").is_none());
     }
 
     fn stub_adapter() -> Arc<AlpacaAdapter> {
