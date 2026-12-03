@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   rollLegs, searchRootEntries, rollBadgeDue, bannerText, defaultSpreadPrice, clampQty, defaultQty,
   venueToday, visibleRollAlerts, rollOffer, daysUntil, spreadTickOf,
+  basisVsFrontMonth, frontMonth, openContracts, rootPick, type ListedFuture,
   type FutureRoot, type AlertRow, type RollTargetRow,
 } from "./futures.ts";
 import { staleFor } from "./api/liveUpdatesCore.ts";
@@ -151,4 +152,41 @@ test("an alerts notice stales the alerts query only", () => {
   const stale = staleFor({ type: "alerts" });
   assert.equal(stale(["/alerts"]), true);
   assert.equal(stale(["/orders"]), false);
+});
+
+// --- Futures tab: front month and basis ----------------------------------
+
+const perp: ListedFuture = { instrument_id: 1, symbol: "BTC-PERP", expiry: null, perpetual: true };
+const dec: ListedFuture = { instrument_id: 2, symbol: "ESZ6", expiry: "2026-12-18", perpetual: false };
+const mar: ListedFuture = { instrument_id: 3, symbol: "ESH7", expiry: "2027-03-19", perpetual: false };
+const sep: ListedFuture = { instrument_id: 4, symbol: "ESU6", expiry: "2026-09-18", perpetual: false };
+
+test("frontMonth is the nearest contract not yet expired, never a perpetual", () => {
+  assert.equal(frontMonth([perp, sep, dec, mar], "2026-12-03")?.symbol, "ESZ6");
+  assert.equal(frontMonth([perp, sep, dec, mar], "2026-12-18")?.symbol, "ESZ6", "it still trades on its expiry day");
+  assert.equal(frontMonth([perp, sep, dec, mar], "2026-12-19")?.symbol, "ESH7");
+  assert.equal(frontMonth([perp], "2026-12-03"), null);
+});
+
+test("openContracts drops the expired ones and keeps perpetuals", () => {
+  assert.deepEqual(openContracts([perp, sep, dec, mar], "2026-12-03").map((c) => c.symbol), ["BTC-PERP", "ESZ6", "ESH7"]);
+});
+
+test("basisVsFrontMonth: contract price minus the front month's", () => {
+  const prices = { 1: 6010.5, 2: 6000.25, 3: 6050.75 };
+  const all = [perp, dec, mar];
+  assert.equal(basisVsFrontMonth(mar, all, prices, "2026-12-03"), 50.5);
+  assert.equal(basisVsFrontMonth(dec, all, prices, "2026-12-03"), 0, "the front month against itself");
+  assert.equal(basisVsFrontMonth(perp, all, prices, "2026-12-03"), 10.25);
+});
+
+test("basisVsFrontMonth is null without both prices or a front month", () => {
+  assert.equal(basisVsFrontMonth(mar, [dec, mar], { 3: 6050 }, "2026-12-03"), null, "front has no price");
+  assert.equal(basisVsFrontMonth(mar, [dec, mar], { 2: 6000, 3: null }, "2026-12-03"), null, "contract has no price");
+  assert.equal(basisVsFrontMonth(perp, [perp], { 1: 1 }, "2026-12-03"), null, "no dated contract");
+});
+
+test("rootPick: a root search hit picks the root's front month", () => {
+  const [hit] = searchRootEntries("es", [es]);
+  assert.deepEqual(rootPick(hit), { id: "11", symbol: "ESZ6", venue: "CME", name: "E-mini S&P 500" });
 });

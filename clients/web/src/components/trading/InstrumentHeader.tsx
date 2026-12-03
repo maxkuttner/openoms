@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { cn } from "@/lib/utils";
-import { notifyError } from "../../api/hooks";
-import { Layers, Search, Star } from "lucide-react";
+import { notifyError, useFutureRoots } from "../../api/hooks";
+import { Search, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandSeparator } from "@/components/ui/command";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Kbd } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useDebounced } from "@/lib/useDebounced";
@@ -13,6 +13,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "../../api/client";
 import { markPriceFields, priceDetails, priceLabel } from "../../venueSources";
 import { headerQuote, type HeaderQuote, type StreamState } from "../../marketStream";
+import { rootPick, searchRootEntries } from "../../futures";
 import type { MarkRow } from "./types";
 import type { SearchInstrument } from "./types";
 
@@ -72,15 +73,15 @@ const typing = (e: KeyboardEvent) => {
 };
 
 /**
- * Command-style instrument search: watchlist suggestions while empty, server matches
- * as you type, and the full dialog for options and combos. "/" opens it.
+ * Command-style instrument search: watchlist suggestions while empty, then futures roots
+ * (a root picks its front month) and server matches as you type. "/" opens it.
+ * Options and futures of the pick are in the Trade screen's tabs.
  */
 function InstrumentPicker({
-  instrument, onPick, onOpenSearch,
+  instrument, onPick,
 }: {
   instrument: PickedInstrument | null;
   onPick: (i: PickedInstrument) => void;
-  onOpenSearch: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
@@ -98,6 +99,9 @@ function InstrumentPicker({
     queryFn: () => api.get<SearchInstrument[]>(`/instruments?search=${encodeURIComponent(term)}&limit=20`),
     enabled: open && term.length > 0,
   });
+  // Roots are not instruments: matched here, they pick their front-month contract.
+  const roots = useFutureRoots();
+  const rootHits = searchRootEntries(term, open ? roots.data ?? [] : []);
   const qc = useQueryClient();
   const watched = new Set((watch.data ?? []).map((w) => w.instrument_id));
   const toggleWatch = (id: string) => (e: React.MouseEvent) => {
@@ -145,6 +149,17 @@ function InstrumentPicker({
                 ))}
               </CommandGroup>
             )}
+            {rootHits.length > 0 && (
+              <CommandGroup heading="Futures">
+                {rootHits.map((r) => (
+                  <CommandItem key={`r${r.root}`} value={`r${r.root}`} onSelect={() => pick(rootPick(r))}>
+                    <span className="font-medium">{r.label}</span>
+                    <span className="truncate text-muted-foreground">{r.name}</span>
+                    <span className="ml-auto text-xs text-muted-foreground">{r.venue} · front month</span>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            )}
             {term && (found.data ?? []).length > 0 && (
               <CommandGroup heading="Instruments">
                 {(found.data ?? []).map((r) => (
@@ -158,12 +173,6 @@ function InstrumentPicker({
                 ))}
               </CommandGroup>
             )}
-            <CommandSeparator />
-            <CommandGroup>
-              <CommandItem value="advanced" onSelect={() => { setOpen(false); onOpenSearch(); }}>
-                <Layers /> Options chains and combos…
-              </CommandItem>
-            </CommandGroup>
           </CommandList>
         </Command>
       </PopoverContent>
@@ -187,17 +196,16 @@ export function useInstrumentQuote(instrumentId: number | null, stream: StreamSt
 
 /** The trade screen's header strip: the instrument search and the instrument's quote. */
 export function InstrumentHeader({
-  quote, instrument, onPick, onOpenSearch,
+  quote, instrument, onPick,
 }: {
   quote: InstrumentQuote;
   instrument: PickedInstrument | null;
   onPick: (i: PickedInstrument) => void;
-  onOpenSearch: () => void;
 }) {
   const q = quote.quote;
   return (
     <header className="flex flex-wrap items-center gap-x-7 gap-y-3 rounded-md border bg-card px-4 py-3">
-      <InstrumentPicker instrument={instrument} onPick={onPick} onOpenSearch={onOpenSearch} />
+      <InstrumentPicker instrument={instrument} onPick={onPick} />
       {instrument && (
         <>
           <div className="flex flex-col gap-0.5">

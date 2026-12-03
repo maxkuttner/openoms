@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -8,35 +7,21 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
 import { api } from "../../api/client";
 import {
-  atmIndex, chainIds, chainRoot, chunks, isInTheMoney, needsSource, quoteFromMark, relayLine, statusCopy, visibleIds, withLoadError,
+  atmIndex, chainIds, chainRoot, chunks, isInTheMoney, quoteFromMark, relayLine, visibleIds,
   type DerivativesEntry, type MarkPrices, type OptionChainRow,
 } from "../../derivatives";
 import type { ChainQuote } from "../../marketStream";
 import type { Side, StrategyLeg } from "../trading/types";
 import type { LiveStream } from "./useMarketStream";
+import { ListingNotice, MarketSwitch, useListingLoad, type ContractPick } from "./DerivativesListing";
 
 /** Strikes either side of the money that get live quotes (the server's chain-quote budget). */
 const QUOTED_STRIKES = 10;
-/** How often to ask again while a market's contracts are still loading. */
-const LOADING_POLL_MS = 2000;
 /** Contract ids per /marks request (keeps the URL short on long chains). */
 const MARKS_PER_REQUEST = 150;
 
-/** A contract the trader clicked, for the order ticket: buy at the ask, sell at the bid. */
-export type ContractPick = { id: string; symbol: string; venue: string; name: string; side: Side; price?: number; fromChain: true };
-
 const fmt = (n: number | null | undefined) =>
   n === null || n === undefined ? "—" : n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
-/** The markets listing options or futures on an instrument; polled while any of them is loading. */
-export function useDerivatives(instrumentId: number | null) {
-  return useQuery<DerivativesEntry[]>({
-    queryKey: ["/instruments", instrumentId, "derivatives"],
-    queryFn: () => api.get<DerivativesEntry[]>(`/instruments/${instrumentId}/derivatives`),
-    enabled: instrumentId !== null,
-    refetchInterval: (q) => (q.state.data?.some((e) => e.status === "loading") ? LOADING_POLL_MS : false),
-  });
-}
 
 /** The Options tab: a market switch when several markets list options, then that market's chain. */
 export function OptionsTab({
@@ -56,29 +41,11 @@ export function OptionsTab({
   if (!entry) return null;
   return (
     <div className="flex h-full flex-col gap-2 rounded-md border bg-card p-3">
-      {markets.length > 1 && (
-        <ToggleGroup type="single" variant="outline" size="sm" value={entry.venue} onValueChange={(v) => v && setVenue(v)} aria-label="Market">
-          {markets.map((m) => <ToggleGroupItem key={m.venue} value={m.venue}>{m.market_label}</ToggleGroupItem>)}
-        </ToggleGroup>
-      )}
+      <MarketSwitch markets={markets} venue={entry.venue} onChange={setVenue} />
       {/* keyed so a new underlying or market starts from its own first expiry, root and no legs */}
       <OptionsMarket key={`${underlying.id}:${entry.venue}`} underlying={underlying} entry={entry}
         underlyingPrice={underlyingPrice} stream={stream} onPickContract={onPickContract} onPickLegs={onPickLegs} />
     </div>
-  );
-}
-
-/** The notice for a listing that has no grid to show (or no quotes for it), with what to do about it. */
-function ListingNotice({ underlying, entry, retry }: { underlying: { id: number; symbol: string }; entry: DerivativesEntry; retry: () => void }) {
-  const text = statusCopy(entry, underlying.symbol);
-  if (!text) return null;
-  const warn = entry.status === "failed" || needsSource(entry);
-  return (
-    <p className={cn("rounded-md border px-3 py-2 text-sm", warn ? "border-warn text-warn" : "text-muted-foreground")}>
-      {text}
-      {needsSource(entry) && <> · <Link to="/admin/data-feeds" className="underline">Data feeds</Link></>}
-      {entry.status === "failed" && <Button variant="link" size="sm" className="h-auto px-1.5" onClick={retry}>Retry</Button>}
-    </p>
   );
 }
 
@@ -101,24 +68,8 @@ function OptionsMarket({
 
   const ready = entry.status === "ready" && entry.expiries.length > 0;
 
-  // Contracts load when the tab opens, not on the header pick: a listing never loaded is
-  // started once here (this component is keyed per underlying and market); Retry asks again.
-  const qc = useQueryClient();
-  // Set when the load request itself is refused: the listing would otherwise read "not_loaded"
-  // (shown as loading) forever. Shown as a failed load with Retry.
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const startLoad = () => {
-    setLoadError(null);
-    api.post(`/instruments/${underlying.id}/derivatives/${encodeURIComponent(entry.venue)}/${entry.kind}/load`, {})
-      .then(() => qc.invalidateQueries({ queryKey: ["/instruments", underlying.id, "derivatives"] }))
-      .catch((err) => setLoadError(err instanceof Error ? err.message : String(err)));
-  };
-  const loadAsked = useRef(false);
-  useEffect(() => {
-    if (entry.status !== "not_loaded" || loadAsked.current) return;
-    loadAsked.current = true;
-    startLoad();
-  }, [entry.status]); // eslint-disable-line react-hooks/exhaustive-deps
+  // contracts load as the tab opens (this component is keyed per underlying and market)
+  const load = useListingLoad(underlying.id, entry);
   const expiry = chosenExpiry && entry.expiries.includes(chosenExpiry) ? chosenExpiry : entry.expiries[0] ?? null;
 
   const chain = useQuery<OptionChainRow[]>({
@@ -241,7 +192,7 @@ function OptionsMarket({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
-      <ListingNotice underlying={underlying} entry={withLoadError(entry, loadError)} retry={startLoad} />
+      <ListingNotice symbol={underlying.symbol} entry={load.shown} retry={load.retry} />
       {ready && (
         <>
           <div className="flex flex-wrap items-center gap-2">

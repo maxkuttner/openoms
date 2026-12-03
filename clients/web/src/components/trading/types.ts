@@ -47,19 +47,8 @@ export interface SearchInstrument {
   has_options: boolean;
 }
 
-// Mirrors src/instruments_api.rs's ChainLeg/ChainRow (GET /instruments/options/chain).
-export interface ChainLeg {
-  instrument_id: number;
-  symbol: string;
-}
-export interface ChainRow {
-  strike: number;
-  call: ChainLeg | null;
-  put: ChainLeg | null;
-}
-
-// One leg of a strategy assembled in InstrumentSearchModal, handed to
-// StrategyTicket on "Use this combo".
+// One leg of a strategy assembled in the Options tab's Strategy mode, handed to
+// StrategyTicket on "Open strategy ticket".
 export interface StrategyLeg {
   instrumentId: string;
   symbol: string;

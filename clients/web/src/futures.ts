@@ -56,6 +56,53 @@ export function searchRootEntries(query: string, roots: FutureRoot[]): RootEntry
   }));
 }
 
+/** The instrument a root search hit picks: the root's front month. */
+export function rootPick(entry: RootEntry): { id: string; symbol: string; venue: string; name: string } {
+  return { id: String(entry.instrument_id), symbol: entry.symbol, venue: entry.venue, name: entry.name };
+}
+
+/** One contract of a futures market (GET /instruments/{id}/futures). */
+export interface ListedFuture {
+  instrument_id: number;
+  symbol: string;
+  /** YYYY-MM-DD; null for a perpetual. */
+  expiry: string | null;
+  perpetual: boolean;
+}
+
+/** Perpetuals and the contracts still trading on `today` (a contract trades on its expiry day). */
+export function openContracts(contracts: ListedFuture[], today: string): ListedFuture[] {
+  return contracts.filter((c) => c.perpetual || c.expiry === null || c.expiry >= today);
+}
+
+/** The front month: the dated contract that expires next (today included); never a perpetual. */
+export function frontMonth(contracts: ListedFuture[], today: string): ListedFuture | null {
+  let front: ListedFuture | null = null;
+  for (const c of contracts) {
+    if (c.perpetual || c.expiry === null || c.expiry < today) continue;
+    if (front === null || c.expiry < front.expiry!) front = c;
+  }
+  return front;
+}
+
+/**
+ * Basis vs the front month: the contract's price minus the front month's (each its live
+ * last, else its mark). Null when either price is missing or there is no front month.
+ */
+export function basisVsFrontMonth(
+  contract: ListedFuture,
+  contracts: ListedFuture[],
+  prices: Record<number, number | null | undefined>,
+  today: string,
+): number | null {
+  const front = frontMonth(contracts, today);
+  if (front === null) return null;
+  const price = prices[contract.instrument_id];
+  const frontPrice = prices[front.instrument_id];
+  if (price == null || frontPrice == null) return null;
+  return Math.round((price - frontPrice) * 1e8) / 1e8; // no float dust like 50.50000000001
+}
+
 const fmtQty = (n: number) => String(Math.abs(n));
 
 /** The two legs of a roll: a long sells the near contract and buys the far; a short is the reverse. */

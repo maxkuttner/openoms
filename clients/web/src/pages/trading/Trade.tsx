@@ -8,10 +8,11 @@ import type { Me } from "../../access";
 import { TradeBlotter } from "../../components/trading/TradeBlotter";
 import { OrderTicket } from "../../components/trading/OrderTicket";
 import { StrategyTicket } from "../../components/trading/StrategyTicket";
-import { InstrumentSearchModal } from "../../components/trading/InstrumentSearchModal";
 import { AlertBanner } from "../../components/trading/AlertBanner";
 import { InstrumentHeader, useInstrumentQuote } from "../../components/trading/InstrumentHeader";
-import { OptionsTab, useDerivatives, type ContractPick } from "../../components/market/OptionsTab";
+import { OptionsTab } from "../../components/market/OptionsTab";
+import { FuturesTab } from "../../components/market/FuturesTab";
+import { useDerivatives, type ContractPick } from "../../components/market/DerivativesListing";
 import { tabsFor, type MarketTab } from "../../derivatives";
 import { OrderBook } from "../../components/market/OrderBook";
 import { PriceChart } from "../../components/market/PriceChart";
@@ -54,27 +55,26 @@ export function TradePage({ me }: { me: Me }) {
     side?: Side;
   } | null>(null);
 
-  // Set only when InstrumentSearchModal returns more than one leg — while
+  // Set when the Options tab's Strategy mode opens a strategy ticket — while
   // set, StrategyTicket renders in the order-ticket slot instead of
-  // OrderTicket. A single-leg pick (search or Watchlist) always goes through
-  // the unmodified OrderTicket via selectedInstrument above.
+  // OrderTicket. A single pick (search, Watchlist, a clicked contract) always
+  // goes through OrderTicket.
   const [pendingLegs, setPendingLegs] = useState<StrategyLeg[] | null>(null);
-  const [searchOpen, setSearchOpen] = useState(false);
   const instrumentId = selectedInstrument ? Number(selectedInstrument.id) : null;
   const stream = useMarketStream(instrumentId);
   const bookView = useBookView(instrumentId, stream.book);
   const quote = useInstrumentQuote(instrumentId, stream);
 
-  // A contract clicked in the Options tab: it goes on the ticket while the header,
-  // chart and book stay on the underlying; "← back to <underlying>" clears it.
+  // A contract clicked in the Options or Futures tab: it goes on the ticket while the
+  // header, chart and book stay on the pick; "← back to <symbol>" clears it.
   const [ticketPick, setTicketPick] = useState<ContractPick | null>(null);
 
   // The tabs next to the chart follow what the picked instrument has: Options when an
-  // options market lists for it, Futures for a futures root or contract (Task 9).
+  // options market lists for it, Futures when it is a futures contract (a root search
+  // picks the front month).
   const derivatives = useDerivatives(instrumentId);
   const entries = derivatives.data ?? [];
-  // FuturesTab (Task 9) hooks in here: until then its tab stays hidden.
-  const tabs: MarketTab[] = tabsFor(entries).filter((t) => t !== "futures");
+  const tabs: MarketTab[] = tabsFor(entries);
   const [chosenTab, setChosenTab] = useState<MarketTab>("chart");
   const marketTab = tabs.includes(chosenTab) ? chosenTab : "chart";
 
@@ -97,19 +97,12 @@ export function TradePage({ me }: { me: Me }) {
 
   return (
     <>
-      <InstrumentSearchModal
-        opened={searchOpen}
-        onClose={() => setSearchOpen(false)}
-        onPickSingle={pickUnderlying}
-        onPickLegs={(legs) => setPendingLegs(legs)}
-      />
       <div className="flex flex-col gap-3">
         <AlertBanner me={me} />
         <InstrumentHeader
           quote={quote}
           instrument={selectedInstrument}
           onPick={pickUnderlying}
-          onOpenSearch={() => setSearchOpen(true)}
         />
         <TradeLayout
           chart={
@@ -120,6 +113,7 @@ export function TradePage({ me }: { me: Me }) {
                   <TabsList>
                     <TabsTrigger value="chart">Chart</TabsTrigger>
                     {tabs.includes("options") && <TabsTrigger value="options">Options</TabsTrigger>}
+                    {tabs.includes("futures") && <TabsTrigger value="futures">Futures</TabsTrigger>}
                   </TabsList>
                 )}
                 {/* kept mounted while Options shows, so the chart keeps its loaded history */}
@@ -134,6 +128,14 @@ export function TradePage({ me }: { me: Me }) {
                     stream={stream}
                     onPickContract={(pick) => { setPendingLegs(null); setTicketPick(pick); }}
                     onPickLegs={(legs) => { setTicketPick(null); setPendingLegs(legs); }}
+                  />
+                </TabsContent>
+                <TabsContent value="futures" className="min-h-0 flex-1">
+                  <FuturesTab
+                    instrument={{ id: Number(selectedInstrument.id), symbol: selectedInstrument.symbol }}
+                    entries={entries}
+                    stream={stream}
+                    onPickContract={(pick) => { setPendingLegs(null); setTicketPick(pick); }}
                   />
                 </TabsContent>
               </Tabs>
@@ -160,7 +162,7 @@ export function TradePage({ me }: { me: Me }) {
             </Button>
           )}
           {pendingLegs && (
-            // Keyed by the combo's own legs so a new "Use this combo" pick
+            // Keyed by the strategy's own legs so a new "Open strategy ticket"
             // mounts a fresh ticket (fresh order ids, fresh per-leg status)
             // instead of reusing one still showing a previous attempt's
             // results. The ticket itself decides when it's done — it stays
