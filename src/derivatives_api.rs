@@ -10,7 +10,10 @@
 //! no listing and no running job starts the load itself, so the client only
 //! polls; `POST .../load` is for an explicit reload. Running jobs are kept in
 //! memory only: they are short, and a restart simply loads again on the next
-//! tab open.
+//! tab open. At most [`MAX_CONCURRENT_LOADS`] run at once.
+//!
+//! A listing belongs to the options' underlying instrument, or, for futures, to
+//! the futures root: every contract of one root shares one listing and one load.
 //!
 //! No provider is named here: products come from the venue order and the
 //! registered `ContractSources`.
@@ -28,35 +31,88 @@ use gateway::md::contracts::{ContractKindTag, ContractSource};
 use gateway::md::products::products;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
-use crate::derivative_markets::{self, DerivativeMarket, MarketKind, UnderlyingInfo};
+use crate::derivative_markets::{self, DerivativeMarket, IdentityScheme, MarketKind, UnderlyingInfo};
 use crate::handlers::ApiError;
 use crate::instruments_api::{ChainLeg, ChainRow};
 
 /// How long one source may take to list a market's contracts before the next is asked.
 const LIST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Loads running against sources at once (tab opens, reloads and the refresh together).
+const MAX_CONCURRENT_LOADS: usize = 4;
+
 /// UTC time of day the daily refresh runs.
 const REFRESH_AT: (u32, u32) = (2, 0);
 
-/// Which listing a load is for: (underlying instrument id, market venue, kind).
-pub type LoadKey = (i64, String, ContractKindTag);
+/// What a listing is about: an underlying instrument, or a futures root.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Subject {
+    Underlying(i64),
+    Root(String),
+}
 
-/// The loads running now, one per key, with their job ids.
-#[derive(Clone, Default)]
-pub struct Loads(Arc<Mutex<HashMap<LoadKey, Uuid>>>);
+/// One listing: its subject, the market venue and the kind.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LoadKey {
+    pub subject: Subject,
+    pub venue: String,
+    pub kind: ContractKindTag,
+}
+
+impl LoadKey {
+    fn underlying_id(&self) -> Option<i64> {
+        match &self.subject {
+            Subject::Underlying(id) => Some(*id),
+            Subject::Root(_) => None,
+        }
+    }
+
+    fn root(&self) -> Option<&str> {
+        match &self.subject {
+            Subject::Underlying(_) => None,
+            Subject::Root(root) => Some(root),
+        }
+    }
+}
+
+/// The listing `market` keeps for an instrument: futures by the instrument's
+/// root (a futures market only matches an instrument that has one), anything
+/// else by the instrument itself.
+pub fn listing_key(instrument_id: i64, future_root: Option<&str>, market: &DerivativeMarket) -> LoadKey {
+    let subject = match (market.kind, future_root) {
+        (MarketKind::Futures, Some(root)) => Subject::Root(root.to_string()),
+        _ => Subject::Underlying(instrument_id),
+    };
+    LoadKey { subject, venue: market.venue.clone(), kind: tag_of(market.kind) }
+}
+
+/// The loads running now, one per listing, with their job ids; and the permits
+/// that cap how many ask their sources at once.
+#[derive(Clone)]
+pub struct Loads {
+    running: Arc<Mutex<HashMap<LoadKey, Uuid>>>,
+    permits: Arc<Semaphore>,
+}
+
+impl Default for Loads {
+    fn default() -> Self {
+        Self { running: Arc::default(), permits: Arc::new(Semaphore::new(MAX_CONCURRENT_LOADS)) }
+    }
+}
 
 impl Loads {
     pub fn running(&self, key: &LoadKey) -> bool {
-        self.0.lock().unwrap().contains_key(key)
+        self.running.lock().unwrap().contains_key(key)
     }
 
     /// Claim `key` for a new job: `Ok(new id)`, or `Err(running job's id)`.
     fn claim(&self, key: &LoadKey) -> Result<Uuid, Uuid> {
-        let mut running = self.0.lock().unwrap();
+        let mut running = self.running.lock().unwrap();
         if let Some(id) = running.get(key) {
             return Err(*id);
         }
@@ -66,7 +122,7 @@ impl Loads {
     }
 
     fn release(&self, key: &LoadKey) {
-        self.0.lock().unwrap().remove(key);
+        self.running.lock().unwrap().remove(key);
     }
 }
 
@@ -107,10 +163,15 @@ pub struct DerivativesEntry {
     /// First product in the venue's order that can list this kind; null = none.
     pub relay: Option<Relay>,
     pub status: ListingStatus,
+    /// Why the last load failed. Set with `ready`/`not_listed` too when a
+    /// reload failed and the earlier answer was kept.
     pub error: Option<String>,
     /// Expiry dates of the stored contracts, ascending.
     #[schema(value_type = Vec<String>, format = Date)]
     pub expiries: Vec<NaiveDate>,
+    /// Option roots of the stored contracts (e.g. SPX and SPXW), ascending;
+    /// empty for futures and for markets without OCC symbols.
+    pub roots: Vec<String>,
     /// Whether any enabled, entitled product quotes the market.
     pub quotes_available: bool,
 }
@@ -134,6 +195,9 @@ pub struct ChainParams {
     /// The options market's venue, e.g. `OPRA`.
     pub venue: String,
     pub expiry: NaiveDate,
+    /// Option root (e.g. `SPXW`). Default: the root named like the underlying
+    /// if it lists this expiry, else the first root listing it.
+    pub root: Option<String>,
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -167,10 +231,6 @@ fn parse_kind(s: &str) -> Option<ContractKindTag> {
         "futures" => Some(ContractKindTag::Futures),
         _ => None,
     }
-}
-
-fn key_of(underlying_id: i64, market: &DerivativeMarket) -> LoadKey {
-    (underlying_id, market.venue.clone(), tag_of(market.kind))
 }
 
 fn internal(e: sqlx::Error) -> ApiError {
@@ -245,20 +305,28 @@ fn broker_code(product: &str) -> Option<&'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// Stored listings and contracts
+// Stored listings
 // ---------------------------------------------------------------------------
 
+/// The listing's stored status and error, if it was ever loaded.
 async fn stored_listing(pool: &PgPool, key: &LoadKey) -> sqlx::Result<Option<(String, Option<String>)>> {
-    sqlx::query_as("SELECT status, error FROM derivative_listing WHERE underlying_id = $1 AND venue = $2 AND kind = $3")
-        .bind(key.0)
-        .bind(&key.1)
-        .bind(kind_name(key.2))
-        .fetch_optional(pool)
-        .await
+    sqlx::query_as(
+        "SELECT status, error FROM derivative_listing \
+          WHERE underlying_id IS NOT DISTINCT FROM $1 AND future_root IS NOT DISTINCT FROM $2 \
+            AND venue = $3 AND kind = $4",
+    )
+    .bind(key.underlying_id())
+    .bind(key.root())
+    .bind(&key.venue)
+    .bind(kind_name(key.kind))
+    .fetch_optional(pool)
+    .await
 }
 
 /// Record what a load learned. A new row counts as viewed now: a load starts
 /// from a tab (or an explicit reload). The refresh never touches `viewed_at`.
+/// Update first, else insert: a row has one of two keys (see migration 0035),
+/// and only one load per listing runs at a time.
 async fn save_listing(
     pool: &PgPool,
     key: &LoadKey,
@@ -266,21 +334,62 @@ async fn save_listing(
     product: Option<&str>,
     error: Option<&str>,
 ) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO derivative_listing (underlying_id, venue, kind, status, product, error, checked_at, viewed_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, now(), now()) \
-         ON CONFLICT (underlying_id, venue, kind) DO UPDATE SET \
-            status = EXCLUDED.status, product = EXCLUDED.product, error = EXCLUDED.error, checked_at = now()",
+    let updated = sqlx::query(
+        "UPDATE derivative_listing SET status = $5, product = $6, error = $7, checked_at = now() \
+          WHERE underlying_id IS NOT DISTINCT FROM $1 AND future_root IS NOT DISTINCT FROM $2 \
+            AND venue = $3 AND kind = $4",
     )
-    .bind(key.0)
-    .bind(&key.1)
-    .bind(kind_name(key.2))
+    .bind(key.underlying_id())
+    .bind(key.root())
+    .bind(&key.venue)
+    .bind(kind_name(key.kind))
+    .bind(status)
+    .bind(product)
+    .bind(error)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if updated > 0 {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO derivative_listing (underlying_id, future_root, venue, kind, status, product, error, checked_at, viewed_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())",
+    )
+    .bind(key.underlying_id())
+    .bind(key.root())
+    .bind(&key.venue)
+    .bind(kind_name(key.kind))
     .bind(status)
     .bind(product)
     .bind(error)
     .execute(pool)
     .await
     .map(|_| ())
+}
+
+/// Record a failed load. An earlier answer (`ready` or `not_listed`) is kept
+/// with its product, and only the error is noted: a source being down today
+/// does not make yesterday's chain wrong.
+async fn record_failure(pool: &PgPool, key: &LoadKey, product: Option<&str>, error: &str) -> sqlx::Result<()> {
+    let earlier = stored_listing(pool, key).await?;
+    if matches!(earlier, Some((ref status, _)) if status == "ready" || status == "not_listed") {
+        tracing::warn!(?key, %error, "contract reload failed; the earlier listing is kept");
+        return sqlx::query(
+            "UPDATE derivative_listing SET error = $5 \
+              WHERE underlying_id IS NOT DISTINCT FROM $1 AND future_root IS NOT DISTINCT FROM $2 \
+                AND venue = $3 AND kind = $4",
+        )
+        .bind(key.underlying_id())
+        .bind(key.root())
+        .bind(&key.venue)
+        .bind(kind_name(key.kind))
+        .bind(error)
+        .execute(pool)
+        .await
+        .map(|_| ());
+    }
+    save_listing(pool, key, "failed", product, Some(error)).await
 }
 
 /// The status a listing row stores, read back.
@@ -292,6 +401,14 @@ fn parse_status(s: &str) -> ListingStatus {
         _ => ListingStatus::Failed,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Stored contracts
+// ---------------------------------------------------------------------------
+
+/// An unpadded OCC symbol (root, YYMMDD, C/P, 8-digit strike): its root is
+/// everything before the last 15 characters.
+const OCC_SYMBOL: &str = "^[A-Z0-9]+[0-9]{6}[CP][0-9]{8}$";
 
 /// Expiries of the active contracts `market` lists on the instrument: options
 /// by their underlying, futures by their root.
@@ -323,6 +440,32 @@ async fn expiries(pool: &PgPool, id: i64, market: &DerivativeMarket, info: &Unde
     }
 }
 
+/// OCC roots of the active options `market` lists on `underlying_id`
+/// (only `expiry`'s, when given), ascending. Empty unless the market uses OCC symbols.
+async fn option_roots(
+    pool: &PgPool,
+    underlying_id: i64,
+    market: &DerivativeMarket,
+    expiry: Option<NaiveDate>,
+) -> sqlx::Result<Vec<String>> {
+    if market.kind != MarketKind::Options || market.identity_scheme != IdentityScheme::Occ {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT left(i.symbol, length(i.symbol) - 15) \
+           FROM instrument_derivative d JOIN instrument i ON i.id = d.instrument_id \
+          WHERE d.underlying_id = $1 AND i.venue = $2 AND i.instrument_class = 'OPTION' AND i.status = 'ACTIVE' \
+            AND i.symbol ~ $3 AND ($4::date IS NULL OR d.expiry_date = $4) \
+          ORDER BY 1",
+    )
+    .bind(underlying_id)
+    .bind(&market.venue)
+    .bind(OCC_SYMBOL)
+    .bind(expiry)
+    .fetch_all(pool)
+    .await
+}
+
 /// A strike's call and put, as the chain query returns them.
 #[derive(sqlx::FromRow)]
 struct StrikeRow {
@@ -334,12 +477,15 @@ struct StrikeRow {
 }
 
 /// One row per strike of the options `venue` lists on `underlying_id` at
-/// `expiry`, call and put side by side; a side never listed is null.
-///
-/// Two option roots on one underlying (e.g. a weekly next to the monthly) can
-/// list the same strike and right on the same date; the lower instrument id
-/// is shown then.
-pub async fn option_chain(pool: &PgPool, underlying_id: i64, venue: &str, expiry: NaiveDate) -> sqlx::Result<Vec<ChainRow>> {
+/// `expiry`, call and put side by side; a side never listed is null. With a
+/// `root`, only that OCC root's contracts (SPX and SPXW never mix).
+pub async fn option_chain(
+    pool: &PgPool,
+    underlying_id: i64,
+    venue: &str,
+    expiry: NaiveDate,
+    root: Option<&str>,
+) -> sqlx::Result<Vec<ChainRow>> {
     let rows: Vec<StrikeRow> = sqlx::query_as(
         "WITH legs AS ( \
             SELECT DISTINCT ON (d.strike_price, d.option_kind) \
@@ -347,6 +493,7 @@ pub async fn option_chain(pool: &PgPool, underlying_id: i64, venue: &str, expiry
               FROM instrument_derivative d JOIN instrument i ON i.id = d.instrument_id \
              WHERE d.underlying_id = $1 AND i.venue = $2 AND d.expiry_date = $3 \
                AND i.instrument_class = 'OPTION' AND i.status = 'ACTIVE' AND d.strike_price IS NOT NULL \
+               AND ($4::text IS NULL OR (i.symbol ~ $5 AND left(i.symbol, length(i.symbol) - 15) = $4)) \
              ORDER BY d.strike_price, d.option_kind, i.id) \
          SELECT strike, \
                 max(id) FILTER (WHERE option_kind = 'CALL') AS call_id, max(symbol) FILTER (WHERE option_kind = 'CALL') AS call_symbol, \
@@ -356,6 +503,8 @@ pub async fn option_chain(pool: &PgPool, underlying_id: i64, venue: &str, expiry
     .bind(underlying_id)
     .bind(venue)
     .bind(expiry)
+    .bind(root)
+    .bind(OCC_SYMBOL)
     .fetch_all(pool)
     .await?;
     let leg = |id: Option<i64>, symbol: Option<String>| match (id, symbol) {
@@ -366,6 +515,37 @@ pub async fn option_chain(pool: &PgPool, underlying_id: i64, venue: &str, expiry
         .into_iter()
         .map(|r| ChainRow { strike: r.strike, call: leg(r.call_id, r.call_symbol), put: leg(r.put_id, r.put_symbol) })
         .collect())
+}
+
+/// The chain `GET /instruments/{id}/options` serves: `None` for an unknown
+/// instrument. Without a `root`, the root named like the underlying is shown
+/// if it lists `expiry`, else the first root that does.
+pub async fn chain_for(
+    pool: &PgPool,
+    id: i64,
+    venue: &str,
+    expiry: NaiveDate,
+    root: Option<&str>,
+) -> sqlx::Result<Option<Vec<ChainRow>>> {
+    let Some((inst, info)) = underlying(pool, id).await? else {
+        return Ok(None);
+    };
+    let markets = derivative_markets::load(pool).await?;
+    let Some(market) = derivative_markets::markets_for(&markets, &info)
+        .into_iter()
+        .find(|m| m.venue == venue && m.kind == MarketKind::Options)
+    else {
+        return Ok(Some(vec![]));
+    };
+    let root = match root {
+        Some(root) => Some(root.to_string()),
+        None => {
+            let roots = option_roots(pool, id, market, Some(expiry)).await?;
+            let own = crate::contracts::occ_root(&inst.symbol);
+            if roots.contains(&own) { Some(own) } else { roots.into_iter().next() }
+        }
+    };
+    option_chain(pool, id, venue, expiry, root.as_deref()).await.map(Some)
 }
 
 /// The futures (and perpetuals) `venue` lists on `root`: perpetuals first,
@@ -392,17 +572,24 @@ async fn futures_of(pool: &PgPool, root: &str, venue: &str) -> sqlx::Result<Vec<
 // Load jobs
 // ---------------------------------------------------------------------------
 
-/// Start loading `market`'s contracts on `underlying`, unless a load for the
-/// same listing is already running. Returns the job id (the running one's, if
-/// any) and the new job's handle (`None` when an existing job was returned).
-pub fn start_load(state: &AppState, underlying: InstrumentRef, market: DerivativeMarket) -> (Uuid, Option<JoinHandle<()>>) {
-    let key = key_of(underlying.id, &market);
+/// Start loading `market`'s contracts for listing `key`, asking the sources
+/// about `underlying` (for futures, any contract of the root), unless a load
+/// for the listing is already running. Returns the job id (the running one's,
+/// if any) and the new job's handle (`None` when an existing job was returned).
+pub fn start_load(
+    state: &AppState,
+    key: LoadKey,
+    underlying: InstrumentRef,
+    market: DerivativeMarket,
+) -> (Uuid, Option<JoinHandle<()>>) {
     let id = match state.derivative_loads().claim(&key) {
         Ok(id) => id,
         Err(running) => return (running, None),
     };
     let state = state.clone();
     let handle = tokio::spawn(async move {
+        // Waits here while too many loads run; the listing reads `loading` meanwhile.
+        let permit = state.derivative_loads().permits.clone().acquire_owned().await;
         // Its own task, so a panicking source still releases the key.
         let job_state = state.clone();
         let job_key = key.clone();
@@ -412,9 +599,10 @@ pub fn start_load(state: &AppState, underlying: InstrumentRef, market: Derivativ
             Ok(Err(e)) => Err(e.to_string()),
             Err(e) => Err(format!("the contract load crashed: {e}")),
         };
+        drop(permit);
         if let Err(error) = outcome {
-            tracing::error!(underlying = key.0, venue = %key.1, %error, "contract load failed");
-            if let Err(e) = save_listing(state.pool(), &key, "failed", None, Some(&error)).await {
+            tracing::error!(?key, %error, "contract load failed");
+            if let Err(e) = record_failure(state.pool(), &key, None, &error).await {
                 tracing::error!(error = %e, "could not record the failed contract load");
             }
         }
@@ -424,11 +612,11 @@ pub fn start_load(state: &AppState, underlying: InstrumentRef, market: Derivativ
 }
 
 /// Ask each capable source in turn; the first answer is stored (`ready`, or
-/// `not_listed` when it lists nothing). When every source fails the listing
-/// is `failed` with the last error. With no capable source nothing is
-/// recorded, so the entry keeps reading `no_source`.
+/// `not_listed` when it lists nothing). When every source fails, the last
+/// error is recorded (see [`record_failure`]). With no capable source nothing
+/// is recorded, so the entry keeps reading `no_source`.
 async fn load(state: &AppState, underlying: &InstrumentRef, market: &DerivativeMarket, key: &LoadKey) -> sqlx::Result<()> {
-    let kind = tag_of(market.kind);
+    let kind = key.kind;
     let mut last_failure: Option<(&'static str, String)> = None;
     for source in capable_sources(state, &market.venue, kind) {
         let product = source.product();
@@ -439,18 +627,18 @@ async fn load(state: &AppState, underlying: &InstrumentRef, market: &DerivativeM
         match answer {
             Ok(contracts) => {
                 let stored = crate::contracts::upsert(state.pool(), market, underlying.id, broker_code(product), &contracts).await?;
-                tracing::info!(underlying = underlying.id, venue = %market.venue, product, ?stored, "contracts loaded");
+                tracing::info!(?key, product, ?stored, "contracts loaded");
                 let status = if contracts.is_empty() { "not_listed" } else { "ready" };
                 return save_listing(state.pool(), key, status, Some(product), None).await;
             }
             Err(error) => {
-                tracing::warn!(underlying = underlying.id, venue = %market.venue, product, %error, "contract source failed; trying the next");
+                tracing::warn!(?key, product, %error, "contract source failed; trying the next");
                 last_failure = Some((product, error));
             }
         }
     }
     match last_failure {
-        Some((product, error)) => save_listing(state.pool(), key, "failed", Some(product), Some(&error)).await,
+        Some((product, error)) => record_failure(state.pool(), key, Some(product), &error).await,
         None => Ok(()),
     }
 }
@@ -467,16 +655,17 @@ pub async fn derivatives_of(state: &AppState, id: i64) -> sqlx::Result<Option<Ve
     let Some((inst, info)) = underlying(pool, id).await? else {
         return Ok(None);
     };
-    sqlx::query("UPDATE derivative_listing SET viewed_at = now() WHERE underlying_id = $1")
+    sqlx::query("UPDATE derivative_listing SET viewed_at = now() WHERE underlying_id = $1 OR future_root = $2")
         .bind(id)
+        .bind(&info.future_root)
         .execute(pool)
         .await?;
     let markets = derivative_markets::load(pool).await?;
     let entitlements = crate::data_plans::entitlements(pool).await?;
     let mut out = Vec::new();
     for market in derivative_markets::markets_for(&markets, &info) {
-        let key = key_of(id, market);
-        let sources = capable_sources(state, &market.venue, key.2);
+        let key = listing_key(id, info.future_root.as_deref(), market);
+        let sources = capable_sources(state, &market.venue, key.kind);
         let (status, error) = if state.derivative_loads().running(&key) {
             (ListingStatus::Loading, None)
         } else if let Some((status, error)) = stored_listing(pool, &key).await? {
@@ -484,17 +673,18 @@ pub async fn derivatives_of(state: &AppState, id: i64) -> sqlx::Result<Option<Ve
         } else if sources.is_empty() {
             (ListingStatus::NoSource, None)
         } else {
-            start_load(state, inst.clone(), market.clone());
+            start_load(state, key.clone(), inst.clone(), market.clone());
             (ListingStatus::Loading, None)
         };
         out.push(DerivativesEntry {
-            kind: kind_name(key.2).to_string(),
+            kind: kind_name(key.kind).to_string(),
             venue: market.venue.clone(),
             market_label: market.label.clone(),
             relay: sources.first().map(|s| relay_of(s.product())),
             status,
             error,
             expiries: expiries(pool, id, market, &info).await?,
+            roots: option_roots(pool, id, market, None).await?,
             quotes_available: quotes_available(state, &market.venue, &entitlements),
         });
     }
@@ -556,15 +746,19 @@ pub async fn load_derivatives(
             message: format!("No contract source for {}: set up a source", market.label),
         });
     }
-    let (job_id, _) = start_load(&state, inst, market.clone());
+    let key = listing_key(id, info.future_root.as_deref(), market);
+    let (job_id, _) = start_load(&state, key, inst, market.clone());
     Ok((StatusCode::ACCEPTED, Json(LoadStarted { job_id })))
 }
 
-/// Get the option chain a market lists on an instrument, for one expiry
+/// Get the option chain a market lists on an instrument, for one expiry and root
 #[utoipa::path(
     get, path = "/instruments/{id}/options", tag = "orders",
     params(("id" = i64, Path, description = "Underlying instrument id"), ChainParams),
-    responses((status = 200, description = "Strike-sorted chain rows; a side never listed is null", body = [ChainRow])),
+    responses(
+        (status = 200, description = "Strike-sorted chain rows of one root; a side never listed is null", body = [ChainRow]),
+        (status = 404, description = "Unknown instrument"),
+    ),
     security(("basic_auth" = []), ("bearer_token" = []))
 )]
 pub async fn get_options(
@@ -572,7 +766,11 @@ pub async fn get_options(
     Path(id): Path<i64>,
     Query(q): Query<ChainParams>,
 ) -> Result<Json<Vec<ChainRow>>, ApiError> {
-    option_chain(state.pool(), id, &q.venue, q.expiry).await.map(Json).map_err(internal)
+    chain_for(state.pool(), id, &q.venue, q.expiry, q.root.as_deref())
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .ok_or_else(not_found)
 }
 
 /// List the futures a market lists on an instrument's root
@@ -605,24 +803,50 @@ fn next_refresh(now: DateTime<Utc>) -> DateTime<Utc> {
     if today > now { today } else { today + chrono::Duration::days(1) }
 }
 
-/// Listings worth refreshing: viewed in the last 7 days, or on an underlying
-/// that is held, directly or through one of its contracts.
-async fn listings_to_refresh(pool: &PgPool) -> sqlx::Result<Vec<(i64, String, String)>> {
+/// A listing row as the refresh reads it: (underlying_id, future_root, venue, kind).
+type ListingRow = (Option<i64>, Option<String>, String, String);
+
+/// Listings worth refreshing: viewed in the last 7 days, or held: the
+/// underlying itself, one of its contracts, or any contract of the root.
+async fn listings_to_refresh(pool: &PgPool) -> sqlx::Result<Vec<ListingRow>> {
     sqlx::query_as(
-        "SELECT l.underlying_id, l.venue, l.kind FROM derivative_listing l \
+        "SELECT l.underlying_id, l.future_root, l.venue, l.kind FROM derivative_listing l \
           WHERE l.viewed_at > now() - interval '7 days' \
              OR EXISTS (SELECT 1 FROM position p WHERE p.net_qty <> 0 AND ( \
                     p.instrument_id = l.underlying_id::text \
                  OR p.instrument_id IN (SELECT d.instrument_id::text FROM instrument_derivative d \
-                                         WHERE d.underlying_id = l.underlying_id))) \
-          ORDER BY l.underlying_id, l.venue, l.kind",
+                                         WHERE d.underlying_id = l.underlying_id \
+                                            OR d.underlying_symbol = l.future_root))) \
+          ORDER BY l.future_root, l.underlying_id, l.venue, l.kind",
     )
     .fetch_all(pool)
     .await
 }
 
-/// Reload every listing worth refreshing, one at a time (sources are external
-/// services; no burst at 02:00).
+/// The instrument to ask the sources about for a listing: its underlying, or
+/// for a root the nearest active contract on the market.
+async fn instrument_for(pool: &PgPool, key: &LoadKey) -> sqlx::Result<Option<InstrumentRef>> {
+    let id = match &key.subject {
+        Subject::Underlying(id) => *id,
+        Subject::Root(root) => {
+            let front: Option<i64> = sqlx::query_scalar(
+                "SELECT i.id FROM instrument_derivative d JOIN instrument i ON i.id = d.instrument_id \
+                  WHERE d.underlying_symbol = $1 AND i.venue = $2 AND i.instrument_class = 'FUTURE' AND i.status = 'ACTIVE' \
+                  ORDER BY d.expiry_date LIMIT 1",
+            )
+            .bind(root)
+            .bind(&key.venue)
+            .fetch_optional(pool)
+            .await?;
+            let Some(id) = front else { return Ok(None) };
+            id
+        }
+    };
+    crate::bars::instrument(pool, id).await
+}
+
+/// Reload every listing worth refreshing. Each waits for its load before the
+/// next starts, so the refresh holds at most one of the shared load permits.
 async fn refresh_once(state: &AppState) {
     let rows = match listings_to_refresh(state.pool()).await {
         Ok(rows) => rows,
@@ -639,11 +863,17 @@ async fn refresh_once(state: &AppState) {
         }
     };
     tracing::info!(listings = rows.len(), "contract refresh");
-    for (underlying_id, venue, kind) in rows {
+    for (underlying_id, future_root, venue, kind) in rows {
         let Some(market) = markets.iter().find(|m| m.venue == venue && Some(tag_of(m.kind)) == parse_kind(&kind)) else {
             continue;
         };
-        let inst = match crate::bars::instrument(state.pool(), underlying_id).await {
+        let subject = match (underlying_id, future_root) {
+            (Some(id), _) => Subject::Underlying(id),
+            (None, Some(root)) => Subject::Root(root),
+            (None, None) => continue, // the CHECK forbids it
+        };
+        let key = LoadKey { subject, venue, kind: tag_of(market.kind) };
+        let inst = match instrument_for(state.pool(), &key).await {
             Ok(Some(inst)) => inst,
             Ok(None) => continue,
             Err(e) => {
@@ -651,7 +881,7 @@ async fn refresh_once(state: &AppState) {
                 continue;
             }
         };
-        if let (_, Some(handle)) = start_load(state, inst, market.clone()) {
+        if let (_, Some(handle)) = start_load(state, key, inst, market.clone()) {
             let _ = handle.await;
         }
     }
@@ -745,6 +975,7 @@ mod tests {
     /// optional delay (to hold a load open while a second one is asked for).
     struct Fake {
         product: &'static str,
+        kinds: &'static [ContractKindTag],
         answer: Answer,
         delay: Duration,
         calls: AtomicUsize,
@@ -752,7 +983,7 @@ mod tests {
 
     impl Fake {
         fn new(product: &'static str, answer: Answer) -> Arc<Fake> {
-            Arc::new(Fake { product, answer, delay: Duration::ZERO, calls: AtomicUsize::new(0) })
+            Arc::new(Fake { product, kinds: &[ContractKindTag::Options], answer, delay: Duration::ZERO, calls: AtomicUsize::new(0) })
         }
         fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
@@ -765,7 +996,7 @@ mod tests {
             self.product
         }
         fn kinds(&self) -> &'static [ContractKindTag] {
-            &[ContractKindTag::Options]
+            self.kinds
         }
         async fn list(&self, _: &str, _: ContractKindTag, _: &InstrumentRef) -> Result<Vec<ListedContract>, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -790,7 +1021,7 @@ mod tests {
     }
 
     fn opra_key(id: i64) -> LoadKey {
-        (id, "OPRA".to_string(), ContractKindTag::Options)
+        LoadKey { subject: Subject::Underlying(id), venue: "OPRA".to_string(), kind: ContractKindTag::Options }
     }
 
     /// Wait (up to 5 s) for the load on `key` to finish.
@@ -844,7 +1075,7 @@ mod tests {
 
         // A errs, B answers: ready via B.
         let market = opra_market(&pool).await;
-        let (_, handle) = start_load(&state, u.clone(), market.clone());
+        let (_, handle) = start_load(&state, opra_key(u.id), u.clone(), market.clone());
         handle.expect("a new load").await.unwrap();
         let entry = opra_entry(&state, u.id).await;
         assert_eq!(entry.status, ListingStatus::Ready);
@@ -860,16 +1091,149 @@ mod tests {
         assert_eq!(product.as_deref(), Some("FAKE_UP"));
         assert_eq!((down.calls(), up.calls()), (1, 1));
 
-        // Both err: failed, with the last error.
+        // Both err on a listing never loaded: failed, with the last error.
+        let v = equity(&pool).await;
         let other = Fake::new("FAKE_OTHER", Answer::Fail("rate limited"));
         let state = self::state(&pool, &["FAKE_DOWN", "FAKE_OTHER"], vec![down.clone(), other]);
-        let (_, handle) = start_load(&state, u.clone(), market);
+        let (_, handle) = start_load(&state, opra_key(v.id), v.clone(), market);
         handle.expect("a new load").await.unwrap();
-        let entry = opra_entry(&state, u.id).await;
+        let entry = opra_entry(&state, v.id).await;
         assert_eq!(entry.status, ListingStatus::Failed);
         assert_eq!(entry.error.as_deref(), Some("rate limited"));
 
         cleanup(&pool, u.id).await;
+        cleanup(&pool, v.id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn refresh_failure_keeps_a_ready_listing() {
+        let pool = test_pool().await;
+        let u = equity(&pool).await;
+        let market = opra_market(&pool).await;
+        let up = Fake::new("FAKE_UP", Answer::Contracts(vec![option(&u.symbol, OptionKind::Call, 100.0)]));
+        let state = state(&pool, &["FAKE_UP"], vec![up]);
+        let (_, handle) = start_load(&state, opra_key(u.id), u.clone(), market.clone());
+        handle.unwrap().await.unwrap();
+
+        // The next reload fails: the chain stays ready, from the same product, with the error noted.
+        let down = Fake::new("FAKE_DOWN", Answer::Fail("not connected"));
+        let state = self::state(&pool, &["FAKE_DOWN"], vec![down]);
+        let (_, handle) = start_load(&state, opra_key(u.id), u.clone(), market);
+        handle.unwrap().await.unwrap();
+        let entry = opra_entry(&state, u.id).await;
+        assert_eq!(entry.status, ListingStatus::Ready);
+        assert_eq!(entry.error.as_deref(), Some("not connected"));
+        assert_eq!(entry.expiries, vec![expiry()]);
+        let product: Option<String> = sqlx::query_scalar(
+            "SELECT product FROM derivative_listing WHERE underlying_id = $1 AND venue = 'OPRA' AND kind = 'options'",
+        )
+        .bind(u.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(product.as_deref(), Some("FAKE_UP"));
+
+        cleanup(&pool, u.id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn spx_and_spxw_chains_are_separate() {
+        let pool = test_pool().await;
+        let u = equity(&pool).await;
+        let weekly_root = format!("{}W", u.symbol);
+        let mut weekly = option(&u.symbol, OptionKind::Call, 100.0);
+        weekly.option_root = Some(weekly_root.clone());
+        let contracts = vec![option(&u.symbol, OptionKind::Call, 100.0), weekly, option(&u.symbol, OptionKind::Put, 100.0)];
+        let state = state(&pool, &["FAKE_CHAIN"], vec![Fake::new("FAKE_CHAIN", Answer::Contracts(contracts))]);
+        let (_, handle) = start_load(&state, opra_key(u.id), u.clone(), opra_market(&pool).await);
+        handle.unwrap().await.unwrap();
+
+        let entry = opra_entry(&state, u.id).await;
+        assert_eq!(entry.roots, vec![u.symbol.clone(), weekly_root.clone()]);
+
+        // Default: the root named like the underlying, call and put both its own.
+        let monthly = chain_for(&pool, u.id, "OPRA", expiry(), None).await.unwrap().unwrap();
+        assert_eq!(monthly.len(), 1);
+        assert!(monthly[0].call.as_ref().unwrap().symbol.starts_with(&format!("{}2", u.symbol)));
+        assert!(monthly[0].put.is_some());
+        // The weekly root: its own call, no put.
+        let weekly = chain_for(&pool, u.id, "OPRA", expiry(), Some(&weekly_root)).await.unwrap().unwrap();
+        assert_eq!(weekly.len(), 1);
+        assert!(weekly[0].call.as_ref().unwrap().symbol.starts_with(&weekly_root));
+        assert!(weekly[0].put.is_none());
+        // Unknown instrument: None (404).
+        assert!(chain_for(&pool, -1, "OPRA", expiry(), None).await.unwrap().is_none());
+
+        cleanup(&pool, u.id).await;
+    }
+
+    /// A futures venue with root `code` and two contracts of it (H7, M7).
+    async fn futures_root(pool: &PgPool) -> (String, i64, i64) {
+        let code = format!("T{}", &Uuid::new_v4().simple().to_string()[..7]).to_uppercase();
+        sqlx::query("INSERT INTO public.venue (code, name) VALUES ($1, 'Test Futures Exchange')")
+            .bind(&code).execute(pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO public.future_root (code, venue, name, asset_class, currency, broker_symbol, \
+                                             broker_exchange, contract_months, roll_offset_days, roll_warn_days) \
+             VALUES ($1, $1, 'Test root', 'INDEX', 'USD', $1, 'TEST', 'HMUZ', 8, 3)")
+            .bind(&code).execute(pool).await.unwrap();
+        let mut ids = vec![];
+        for (month, expiry) in [("H7", "2027-03-19"), ("M7", "2027-06-18")] {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO public.instrument (symbol, venue, name, asset_class, instrument_class, currency, status, price_precision, price_increment) \
+                 VALUES ($1 || $2, $1, $1 || $2, 'INDEX', 'FUTURE', 'USD', 'ACTIVE', 2, 0.25) RETURNING id",
+            )
+            .bind(&code).bind(month).fetch_one(pool).await.unwrap();
+            sqlx::query("INSERT INTO public.instrument_derivative (instrument_id, underlying_symbol, expiry_date) VALUES ($1, $2, $3::date)")
+                .bind(id).bind(&code).bind(expiry).execute(pool).await.unwrap();
+            ids.push(id);
+        }
+        (code, ids[0], ids[1])
+    }
+
+    async fn drop_futures_root(pool: &PgPool, code: &str) {
+        sqlx::query("DELETE FROM public.derivative_listing WHERE future_root = $1 OR venue = $1").bind(code).execute(pool).await.unwrap();
+        sqlx::query("DELETE FROM public.instrument WHERE venue = $1").bind(code).execute(pool).await.unwrap();
+        sqlx::query("DELETE FROM public.future_root WHERE code = $1").bind(code).execute(pool).await.unwrap();
+        sqlx::query("DELETE FROM public.venue WHERE code = $1").bind(code).execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn picking_two_months_of_one_root_shares_one_load() {
+        let pool = test_pool().await;
+        let (code, h7, m7) = futures_root(&pool).await;
+        let source = Arc::new(Fake {
+            product: "FAKE_FUT",
+            kinds: &[ContractKindTag::Futures],
+            answer: Answer::Contracts(vec![]),
+            delay: Duration::from_millis(300),
+            calls: AtomicUsize::new(0),
+        });
+        let state = crate::handlers::tests::test_app_state(pool.clone());
+        state.venue_policy().set(VenuePolicy::from_rows(&[(code.as_str(), "FAKE_FUT", 0, true)]));
+        state.contract_sources().set(source.clone());
+        let futures_entry = |entries: Vec<DerivativesEntry>| entries.into_iter().find(|e| e.kind == "futures").unwrap();
+
+        // Pick H7, then M7 while H7's load runs: one load for the root.
+        assert_eq!(futures_entry(derivatives_of(&state, h7).await.unwrap().unwrap()).status, ListingStatus::Loading);
+        assert_eq!(futures_entry(derivatives_of(&state, m7).await.unwrap().unwrap()).status, ListingStatus::Loading);
+        let key = LoadKey { subject: Subject::Root(code.clone()), venue: code.clone(), kind: ContractKindTag::Futures };
+        settle(&state, &key).await;
+        assert_eq!(source.calls(), 1);
+        // One listing, on the root; both months read it.
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM derivative_listing WHERE venue = $1 AND kind = 'futures'")
+            .bind(&code).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 1);
+        let root: Option<String> = sqlx::query_scalar("SELECT future_root FROM derivative_listing WHERE venue = $1 AND kind = 'futures'")
+            .bind(&code).fetch_one(&pool).await.unwrap();
+        assert_eq!(root.as_deref(), Some(code.as_str()));
+        assert_eq!(futures_entry(derivatives_of(&state, m7).await.unwrap().unwrap()).status, ListingStatus::NotListed);
+        assert_eq!(source.calls(), 1);
+
+        drop_futures_root(&pool, &code).await;
     }
 
     #[tokio::test]
@@ -898,6 +1262,7 @@ mod tests {
         let u = equity(&pool).await;
         let slow = Arc::new(Fake {
             product: "FAKE_SLOW",
+            kinds: &[ContractKindTag::Options],
             answer: Answer::Contracts(vec![]),
             delay: Duration::from_millis(300),
             calls: AtomicUsize::new(0),
@@ -905,8 +1270,8 @@ mod tests {
         let state = state(&pool, &["FAKE_SLOW"], vec![slow.clone()]);
         let market = opra_market(&pool).await;
 
-        let (first, handle) = start_load(&state, u.clone(), market.clone());
-        let (second, again) = start_load(&state, u.clone(), market);
+        let (first, handle) = start_load(&state, opra_key(u.id), u.clone(), market.clone());
+        let (second, again) = start_load(&state, opra_key(u.id), u.clone(), market);
         assert_eq!(first, second, "the running job is returned");
         assert!(again.is_none(), "no second job");
         handle.unwrap().await.unwrap();
@@ -929,10 +1294,10 @@ mod tests {
         ];
         let source = Fake::new("FAKE_CHAIN", Answer::Contracts(contracts));
         let state = state(&pool, &["FAKE_CHAIN"], vec![source]);
-        let (_, handle) = start_load(&state, u.clone(), opra_market(&pool).await);
+        let (_, handle) = start_load(&state, opra_key(u.id), u.clone(), opra_market(&pool).await);
         handle.unwrap().await.unwrap();
 
-        let rows: Vec<ChainRow> = option_chain(&pool, u.id, "OPRA", expiry()).await.unwrap();
+        let rows: Vec<ChainRow> = option_chain(&pool, u.id, "OPRA", expiry(), None).await.unwrap();
         let strikes: Vec<f64> = rows.iter().map(|r| r.strike).collect();
         assert_eq!(strikes, vec![95.0, 100.0, 105.0]);
         assert!(rows[0].call.is_none() && rows[0].put.is_some());
@@ -941,7 +1306,7 @@ mod tests {
         assert!(atm.put.as_ref().unwrap().symbol.ends_with("P00100000"));
         assert!(rows[2].call.is_some() && rows[2].put.is_none());
         // Another expiry has no rows.
-        assert!(option_chain(&pool, u.id, "OPRA", expiry().succ_opt().unwrap()).await.unwrap().is_empty());
+        assert!(option_chain(&pool, u.id, "OPRA", expiry().succ_opt().unwrap(), None).await.unwrap().is_empty());
 
         cleanup(&pool, u.id).await;
     }
@@ -963,14 +1328,14 @@ mod tests {
             .await
             .unwrap();
         }
-        let due: Vec<i64> = listings_to_refresh(&pool).await.unwrap().into_iter().map(|r| r.0).collect();
+        let due: Vec<i64> = listings_to_refresh(&pool).await.unwrap().into_iter().filter_map(|r| r.0).collect();
         assert!(due.contains(&recent.id));
         assert!(!due.contains(&stale.id), "not viewed for 8 days and not held");
 
         // A GET marks the listing viewed again.
         let state = state(&pool, &[], vec![]);
         derivatives_of(&state, stale.id).await.unwrap();
-        let due: Vec<i64> = listings_to_refresh(&pool).await.unwrap().into_iter().map(|r| r.0).collect();
+        let due: Vec<i64> = listings_to_refresh(&pool).await.unwrap().into_iter().filter_map(|r| r.0).collect();
         assert!(due.contains(&stale.id));
 
         cleanup(&pool, recent.id).await;

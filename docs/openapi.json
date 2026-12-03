@@ -3843,7 +3843,7 @@
         "tags": [
           "orders"
         ],
-        "summary": "Get the option chain a market lists on an instrument, for one expiry",
+        "summary": "Get the option chain a market lists on an instrument, for one expiry and root",
         "operationId": "get_options",
         "parameters": [
           {
@@ -3873,11 +3873,21 @@
               "type": "string",
               "format": "date"
             }
+          },
+          {
+            "name": "root",
+            "in": "path",
+            "description": "Option root (e.g. `SPXW`). Default: the root named like the underlying\nif it lists this expiry, else the first root listing it.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Strike-sorted chain rows; a side never listed is null",
+            "description": "Strike-sorted chain rows of one root; a side never listed is null",
             "content": {
               "application/json": {
                 "schema": {
@@ -3888,6 +3898,9 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "Unknown instrument"
           }
         },
         "security": [
@@ -5899,11 +5912,13 @@
           "market_label",
           "status",
           "expiries",
+          "roots",
           "quotes_available"
         ],
         "properties": {
           "error": {
             "type": "string",
+            "description": "Why the last load failed. Set with `ready`/`not_listed` too when a\nreload failed and the earlier answer was kept.",
             "nullable": true
           },
           "expiries": {
@@ -5932,6 +5947,13 @@
               }
             ],
             "nullable": true
+          },
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Option roots of the stored contracts (e.g. SPX and SPXW), ascending;\nempty for futures and for markets without OCC symbols."
           },
           "status": {
             "$ref": "#/components/schemas/ListingStatus"

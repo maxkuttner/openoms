@@ -43,7 +43,7 @@ pub fn canonical_symbol(market: &DerivativeMarket, c: &ListedContract) -> Result
 
 /// The OCC root as OCC writes it: sources spell share classes `BRK.B` or
 /// `BRK B`, OCC writes `BRKB`. The re-key migration (0034) strips the same.
-fn occ_root(underlying: &str) -> String {
+pub(crate) fn occ_root(underlying: &str) -> String {
     underlying.chars().filter(|ch| *ch != '.' && *ch != ' ').collect()
 }
 
