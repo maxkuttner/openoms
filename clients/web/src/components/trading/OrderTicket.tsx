@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -75,8 +75,9 @@ export function OrderTicket({
   // InstrumentSelect dropdown, clearing/reset, etc.) — this just adopts an
   // externally-picked value on change, it does not make the fields fully
   // controlled.
-  // `price` is set by a bid/ask click in the Options tab: the order starts as a limit at that price.
-  selectedWatchlistInstrument?: { id: string; symbol: string; venue: string; name: string; side?: Side; price?: number } | null;
+  // `fromChain` marks a contract clicked in the Options tab; its `price` (the clicked bid/ask,
+  // when quoted) starts the order as a limit at that price.
+  selectedWatchlistInstrument?: { id: string; symbol: string; venue: string; name: string; side?: Side; price?: number; fromChain?: boolean } | null;
 }) {
   // 403 from the server should be unreachable because of this filter — see the
   // 403 branch below, which treats it as a bug report rather than a routine
@@ -123,14 +124,28 @@ export function OrderTicket({
       // silently flip that intent. A Watchlist click never carries a side,
       // so it keeps the ticket's existing default.
       if (selectedWatchlistInstrument.side) setSide(selectedWatchlistInstrument.side);
-      // A clicked bid/ask starts a limit at that price. Any other pick starts at market with
-      // no limit: a price typed or clicked for the previous instrument (an option's premium,
-      // say, after "← back to" its underlying) must never carry over to this one.
-      const price = selectedWatchlistInstrument.price;
-      setOrderType(price !== undefined ? "limit" : "market");
-      setLimitPrice(price ?? "");
+      if (selectedWatchlistInstrument.fromChain) {
+        // The first contract from the chain saves the ticket as it was, so "← back to"
+        // the underlying gets it back; a clicked bid/ask starts a limit at that price.
+        if (!beforeChain.current) beforeChain.current = { side, quantity, orderType, tif, limitPrice };
+        const price = selectedWatchlistInstrument.price;
+        if (price !== undefined) {
+          setOrderType("limit");
+          setLimitPrice(price);
+        }
+      } else if (beforeChain.current) {
+        // Leaving the chain (back, or a new pick): the option's side, size and premium never
+        // stay on the ticket; it returns to what it held before the first contract.
+        const saved = beforeChain.current;
+        beforeChain.current = null;
+        setSide(selectedWatchlistInstrument.side ?? saved.side);
+        setQuantity(saved.quantity);
+        setOrderType(saved.orderType);
+        setTif(saved.tif);
+        setLimitPrice(saved.limitPrice);
+      }
     }
-  }, [selectedWatchlistInstrument]);
+  }, [selectedWatchlistInstrument]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const venues = useQuery<VenueOption[]>({
     queryKey: ["/portfolios", portfolioId, "venues", instrumentId],
@@ -147,6 +162,8 @@ export function OrderTicket({
   const [orderType, setOrderType] = useState<OrderType>("market");
   const [tif, setTif] = useState<TimeInForce>("day");
   const [limitPrice, setLimitPrice] = useState<number | string>("");
+  // The ticket's fields as they were before the first Options-tab contract came on it.
+  const beforeChain = useRef<{ side: Side; quantity: number | string; orderType: OrderType; tif: TimeInForce; limitPrice: number | string } | null>(null);
 
   // The idempotency key. POST /orders/submit takes a client-generated order_id
   // which IS the idempotency key — a repeat of the same id is answered with

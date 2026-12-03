@@ -11,7 +11,8 @@ export type DerivativesEntry = {
   market_label: string;
   /** The product contracts come from; null when there is none. */
   relay: { product: string; label: string } | null;
-  status: "ready" | "loading" | "not_listed" | "no_source" | "failed";
+  /** `not_loaded`: never loaded; the tab starts the load (POST .../load) when it opens. */
+  status: "ready" | "not_loaded" | "loading" | "not_listed" | "no_source" | "failed";
   error: string | null;
   /** YYYY-MM-DD, ascending. */
   expiries: string[];
@@ -38,6 +39,7 @@ export function tabsFor(entries: DerivativesEntry[]): MarketTab[] {
 export function statusCopy(entry: DerivativesEntry, symbol: string): string | null {
   const market = entry.market_label;
   switch (entry.status) {
+    case "not_loaded": // the tab starts the load as it opens
     case "loading":
       return `Loading contracts from ${market}…`;
     case "no_source":
@@ -101,6 +103,26 @@ export function chainRoot(chain: OptionChainRow[]): string | null {
   const leg = chain.find((r) => r.call || r.put);
   const symbol = leg?.call?.symbol ?? leg?.put?.symbol;
   return symbol?.match(OCC)?.[1] ?? null;
+}
+
+/** Every contract id in the chain, calls and puts. */
+export function chainIds(chain: OptionChainRow[]): number[] {
+  return chain.flatMap((r) => [r.call?.instrument_id, r.put?.instrument_id]).filter((id): id is number => id !== undefined);
+}
+
+/** `items` split into runs of at most `size` (keeps each /marks URL short). */
+export function chunks<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+/** The fields of a /marks row the chain shows. */
+export type MarkPrices = { bid: number | null; ask: number | null; price: number | null; step: "mid" | "last" | "close" | null };
+
+/** A contract's mark as grid prices, for strikes outside the live window: a mid is no trade, so not a "last". */
+export function quoteFromMark(mark: MarkPrices): { bid: number | null; ask: number | null; last: number | null } {
+  return { bid: mark.bid, ask: mark.ask, last: mark.step === "mid" ? null : mark.price };
 }
 
 /** A call is in the money below the underlying's price, a put above it. */

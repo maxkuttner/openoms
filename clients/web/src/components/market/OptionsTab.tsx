@@ -9,8 +9,8 @@ import { cn } from "@/lib/utils";
 import { api } from "../../api/client";
 import { notifyError } from "../../api/hooks";
 import {
-  atmIndex, chainRoot, isInTheMoney, needsSource, relayLine, statusCopy, visibleIds,
-  type DerivativesEntry, type OptionChainRow,
+  atmIndex, chainIds, chainRoot, chunks, isInTheMoney, needsSource, quoteFromMark, relayLine, statusCopy, visibleIds,
+  type DerivativesEntry, type MarkPrices, type OptionChainRow,
 } from "../../derivatives";
 import type { ChainQuote } from "../../marketStream";
 import type { Side, StrategyLeg } from "../trading/types";
@@ -20,9 +20,11 @@ import type { LiveStream } from "./useMarketStream";
 const QUOTED_STRIKES = 10;
 /** How often to ask again while a market's contracts are still loading. */
 const LOADING_POLL_MS = 2000;
+/** Contract ids per /marks request (keeps the URL short on long chains). */
+const MARKS_PER_REQUEST = 150;
 
 /** A contract the trader clicked, for the order ticket: buy at the ask, sell at the bid. */
-export type ContractPick = { id: string; symbol: string; venue: string; name: string; side: Side; price?: number };
+export type ContractPick = { id: string; symbol: string; venue: string; name: string; side: Side; price?: number; fromChain: true };
 
 const fmt = (n: number | null | undefined) =>
   n === null || n === undefined ? "—" : n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -68,14 +70,9 @@ export function OptionsTab({
 }
 
 /** The notice for a listing that has no grid to show (or no quotes for it), with what to do about it. */
-function ListingNotice({ underlying, entry }: { underlying: { id: number; symbol: string }; entry: DerivativesEntry }) {
-  const qc = useQueryClient();
+function ListingNotice({ underlying, entry, retry }: { underlying: { id: number; symbol: string }; entry: DerivativesEntry; retry: () => void }) {
   const text = statusCopy(entry, underlying.symbol);
   if (!text) return null;
-  const retry = () =>
-    api.post(`/instruments/${underlying.id}/derivatives/${encodeURIComponent(entry.venue)}/${entry.kind}/load`, {})
-      .then(() => qc.invalidateQueries({ queryKey: ["/instruments", underlying.id, "derivatives"] }))
-      .catch(notifyError);
   const warn = entry.status === "failed" || needsSource(entry);
   return (
     <p className={cn("rounded-md border px-3 py-2 text-sm", warn ? "border-warn text-warn" : "text-muted-foreground")}>
@@ -103,6 +100,20 @@ function OptionsMarket({
   const [legs, setLegs] = useState<StrategyLeg[]>([]);
 
   const ready = entry.status === "ready" && entry.expiries.length > 0;
+
+  // Contracts load when the tab opens, not on the header pick: a listing never loaded is
+  // started once here (this component is keyed per underlying and market); Retry asks again.
+  const qc = useQueryClient();
+  const startLoad = () =>
+    api.post(`/instruments/${underlying.id}/derivatives/${encodeURIComponent(entry.venue)}/${entry.kind}/load`, {})
+      .then(() => qc.invalidateQueries({ queryKey: ["/instruments", underlying.id, "derivatives"] }))
+      .catch(notifyError);
+  const loadAsked = useRef(false);
+  useEffect(() => {
+    if (entry.status !== "not_loaded" || loadAsked.current) return;
+    loadAsked.current = true;
+    startLoad();
+  }, [entry.status]); // eslint-disable-line react-hooks/exhaustive-deps
   const expiry = chosenExpiry && entry.expiries.includes(chosenExpiry) ? chosenExpiry : entry.expiries[0] ?? null;
 
   const chain = useQuery<OptionChainRow[]>({
@@ -125,7 +136,28 @@ function OptionsMarket({
   useEffect(() => { watch(ids); }, [idsKey, watch]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => watch([]), [watch]);
 
-  const quote = (id: number | undefined): ChainQuote | undefined => (id === undefined ? undefined : stream.quotes[id]);
+  // Last marks for the whole chain, once per expiry and root: what strikes outside the live window show.
+  const marks = useQuery<Record<number, MarkPrices>>({
+    queryKey: ["/marks", "option-chain", underlying.id, entry.venue, expiry, chosenRoot],
+    queryFn: async () => {
+      const pages = await Promise.all(chunks(chainIds(rows), MARKS_PER_REQUEST).map((ids) =>
+        api.get<(MarkPrices & { instrument_id: number })[]>(`/marks?instrument_ids=${ids.join(",")}`)));
+      const byId: Record<number, MarkPrices> = {};
+      for (const m of pages.flat()) byId[m.instrument_id] = m;
+      return byId;
+    },
+    enabled: rows.length > 0,
+    staleTime: Infinity,
+  });
+
+  // A live quote wins; otherwise the contract's last mark, if it has one.
+  const quote = (id: number | undefined): Pick<ChainQuote, "bid" | "ask" | "last"> | undefined => {
+    if (id === undefined) return undefined;
+    const live = stream.quotes[id];
+    if (live) return live;
+    const mark = marks.data?.[id];
+    return mark ? quoteFromMark(mark) : undefined;
+  };
   const delayed = ids.some((id) => stream.quotes[id]?.delayed);
 
   // Bring the money into view once per chain, or once the first price arrives (not on every tick).
@@ -166,7 +198,7 @@ function OptionsMarket({
     if (!leg) return;
     if (mode === "single") {
       onPickContract({
-        id: leg.instrumentId, symbol: leg.symbol, venue: entry.venue, name: leg.symbol, side: tradeSide,
+        id: leg.instrumentId, symbol: leg.symbol, venue: entry.venue, name: leg.symbol, side: tradeSide, fromChain: true,
         price: leg.referencePrice ?? undefined,
       });
       return;
@@ -201,7 +233,7 @@ function OptionsMarket({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
-      <ListingNotice underlying={underlying} entry={entry} />
+      <ListingNotice underlying={underlying} entry={entry} retry={startLoad} />
       {ready && (
         <>
           <div className="flex flex-wrap items-center gap-2">

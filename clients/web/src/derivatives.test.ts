@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  atmIndex, chainRoot, statusCopy, relayLine, tabsFor, visibleIds, isInTheMoney,
+  atmIndex, chainRoot, statusCopy, relayLine, tabsFor, visibleIds, isInTheMoney, quoteFromMark, chunks, chainIds,
   type DerivativesEntry, type OptionChainRow,
 } from "./derivatives.ts";
 
@@ -30,6 +30,7 @@ test("status copy for each status, word for word", () => {
   assert.equal(statusCopy(entry({ status: "not_listed" }), "SPY"), "No options available for SPY");
   assert.equal(statusCopy(entry({ status: "no_source", relay: null }), "SPY"), "No contract source for US options (OPRA): set up a source");
   assert.equal(statusCopy(entry({ status: "loading" }), "SPY"), "Loading contracts from US options (OPRA)…");
+  assert.equal(statusCopy(entry({ status: "not_loaded" }), "SPY"), "Loading contracts from US options (OPRA)…", "the tab starts the load as it opens");
   assert.equal(statusCopy(entry({ status: "failed", error: "timeout" }), "SPY"), "Could not load contracts from US options (OPRA): timeout");
   assert.equal(statusCopy(entry({ quotes_available: false }), "SPY"), "No quotes for US options (OPRA): set up a source");
   assert.equal(statusCopy(entry(), "SPY"), null);
@@ -96,4 +97,18 @@ test("in the money: calls below the price, puts above it", () => {
   assert.equal(isInTheMoney("put", 105, 100), true);
   assert.equal(isInTheMoney("put", 95, 100), false);
   assert.equal(isInTheMoney("call", 95, null), false);
+});
+
+test("a mark stands in for strikes without live quotes: bid, ask, and a last or close as last", () => {
+  const mark = { bid: 1, ask: 1.2, price: 1.1, step: "mid" as const };
+  assert.deepEqual(quoteFromMark(mark), { bid: 1, ask: 1.2, last: null }, "a mid is no trade");
+  assert.deepEqual(quoteFromMark({ ...mark, step: "last" }), { bid: 1, ask: 1.2, last: 1.1 });
+  assert.deepEqual(quoteFromMark({ bid: null, ask: null, price: 0.9, step: "close" }), { bid: null, ask: null, last: 0.9 });
+  assert.deepEqual(quoteFromMark({ bid: null, ask: null, price: null, step: null }), { bid: null, ask: null, last: null });
+});
+
+test("every contract id of a chain, in chunks small enough for one /marks URL", () => {
+  assert.deepEqual(chainIds(chain(2)), [1000, 2000, 1001, 2001]);
+  assert.deepEqual(chunks([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+  assert.deepEqual(chunks([], 2), []);
 });

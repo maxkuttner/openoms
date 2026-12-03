@@ -122,7 +122,8 @@ export function TradePage({ me }: { me: Me }) {
                     {tabs.includes("options") && <TabsTrigger value="options">Options</TabsTrigger>}
                   </TabsList>
                 )}
-                <TabsContent value="chart" className="min-h-0 flex-1">
+                {/* kept mounted while Options shows, so the chart keeps its loaded history */}
+                <TabsContent value="chart" forceMount className="min-h-0 flex-1 data-[state=inactive]:hidden">
                   <PriceChart instrumentId={Number(selectedInstrument.id)} stream={stream} portfolioIds={me.portfolios.filter((p) => p.can_view).map((p) => p.portfolio_id)} />
                 </TabsContent>
                 <TabsContent value="options" className="min-h-0 flex-1">
@@ -158,7 +159,7 @@ export function TradePage({ me }: { me: Me }) {
               ← back to {selectedInstrument.symbol}
             </Button>
           )}
-          {pendingLegs ? (
+          {pendingLegs && (
             // Keyed by the combo's own legs so a new "Use this combo" pick
             // mounts a fresh ticket (fresh order ids, fresh per-leg status)
             // instead of reusing one still showing a previous attempt's
@@ -174,13 +175,15 @@ export function TradePage({ me }: { me: Me }) {
                 if (orderIds.length > 0) onOrdersSubmitted(orderIds[orderIds.length - 1]);
               }}
             />
-          ) : (
+          )}
+          {/* hidden, not unmounted, behind a strategy: "← back to" finds the ticket as it was */}
+          <div className={pendingLegs ? "hidden" : undefined}>
             <OrderTicket
               portfolios={me.portfolios}
               selectedWatchlistInstrument={ticketPick ?? selectedInstrument}
               onSubmitted={onOrdersSubmitted}
             />
-          )}
+          </div>
         </div>
           }
           bottom={
