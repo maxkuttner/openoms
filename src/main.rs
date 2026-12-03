@@ -80,6 +80,7 @@ mod data_plans_api;
 mod currencies_api;
 mod marks;
 mod venue_calendar;
+mod derivative_markets;
 mod valuation;
 mod closes;
 mod bar_store;
