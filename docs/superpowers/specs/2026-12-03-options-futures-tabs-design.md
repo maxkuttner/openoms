@@ -31,8 +31,10 @@ relays of that market.** Same rule as stocks and SIP (marks-and-closes spec):
 ## Goals
 
 1. **Header picks the underlying; tabs follow what exists for it**: `Chart`,
-   `Options` (when any options market lists it), `Futures` (when any futures market
-   does). Several markets for one underlying → a venue switch inside the tab.
+   `Options` for **every instrument that can have options** (see Decided by the user),
+   `Futures` for futures roots and contracts. Several markets for one underlying → a
+   venue switch inside the tab. When none exist the tab stays and says
+   **"No options available for <symbol>"**.
 2. **Options tab**: expiry chips; calls | strike | puts grid (bid, ask, last), in-the-
    money side shaded, at-the-money row marked; `Single | Strategy` switch (strategy uses
    the existing strategy ticket and combo builder); market/relay line with Delayed badge.
@@ -133,11 +135,17 @@ step is replaced by the tab (combos move to the tab's Strategy mode).
   its contracts shows that root's months (and perpetuals where a market has them).
   Picking SPY or the S&P index shows no futures; no root-to-underlying link is added.
   Basis is measured against the front month. Roots stay curated in `future_root`.
+- **Options tab on everything that can have options:** stocks and securities that may
+  carry options always show the tab; when none are listed it says **"No options available
+  for <symbol>"** (also when no contract source exists, it says which source to set up).
 
 ## Decided (Claude's calls; the user may correct)
 
-- **Options tab** shows for every US equity/ETF (OPRA may list it); `not_listed` only
-  after the contract source answers. No probe on every header pick (IBKR pacing).
+- Which instruments "can have options": stocks, ETFs and ADRs, indices, futures (options
+  on futures), and crypto spot pairs on markets that list crypto options. Excluded: the
+  options themselves, FX spot and bonds for now. Whether a given one actually has
+  options is learned from the contract source when the tab opens (no probe on every
+  header pick, for IBKR pacing).
 - **One identity per option:** the OCC symbol on venue `OPRA`, deduped on it across
   sources. Each broker that can trade OPRA options gets its `broker_instrument` routing
   derived from the OCC symbol (IBKR conId resolved on demand at order time if not
