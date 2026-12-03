@@ -237,7 +237,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
             .await
             .map_err(|e| internal("failed to load trading grants", e))?
     };
-    let account_id = order_entry::granted_account(&pool, pf, from.id, None, &grants).await?;
+    let account_id = order_entry::granted_account(&pool, state.contract_routes(), pf, from.id, None, &grants).await?;
     let route = order_entry::account_route(&pool, account_id).await?;
     let facts = crate::grants::OrderFacts {
         connection: route.broker_connection_code.clone(),
