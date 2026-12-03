@@ -759,38 +759,21 @@ pub async fn get_portfolio_venues(
             })
             .collect()
     };
-    let rows = sqlx::query(
-        "SELECT bi.broker_code, bi.is_tradeable, bc.environment, \
-                bc.code AS broker_connection_code, bc.status AS connection_status, \
-                a.id AS account_id \
-         FROM broker_instrument bi \
-         JOIN broker_connection bc ON bc.broker_code = bi.broker_code \
-         JOIN account a ON a.broker_connection_code = bc.code AND a.portfolio_id = $2 AND a.status = 'ACTIVE' \
-         WHERE bi.instrument_id = $1 AND bc.code = ANY($3)",
-    )
-    .bind(instrument_id)
-    .bind(portfolio_id)
-    .bind(&granted)
-    .fetch_all(state.pool())
-    .await
-    .map_err(|err| ApiError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("failed to load venues: {:?}", err),
-    })?;
-
-    let options = rows
+    // The same venues an order without an explicit account chooses among, so
+    // the ticket shows a Venue selector exactly when submit would ask for one.
+    let venues = crate::order_entry::granted_venues(state.pool(), state.contract_routes(), portfolio_id, instrument_id, &granted).await?;
+    let options = crate::order_entry::offered_venues(&venues)
         .into_iter()
-        .map(|row| {
-            let is_tradeable: bool = row.get("is_tradeable");
-            let connection_status: Option<String> = row.get("connection_status");
-            let account_id: Option<Uuid> = row.get("account_id");
-            let (eligible, reason) =
-                classify_venue(is_tradeable, connection_status.as_deref(), account_id.is_some());
+        .map(|v| {
+            // A broker that can route a listed contract but has no row yet gets
+            // one on the first order, so it counts as tradeable.
+            let is_tradeable = v.mapped_tradeable.unwrap_or(true);
+            let (eligible, reason) = classify_venue(is_tradeable, v.connection_status.as_deref(), true);
             VenueOption {
-                broker_code: row.get("broker_code"),
-                environment: row.get("environment"),
-                broker_connection_code: row.get("broker_connection_code"),
-                account_id,
+                broker_code: v.broker_code.clone(),
+                environment: v.environment.clone(),
+                broker_connection_code: Some(v.connection_code.clone()),
+                account_id: Some(v.account_id),
                 eligible,
                 reason: reason.map(str::to_string),
             }
