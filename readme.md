@@ -9,11 +9,25 @@
   </a>
 </p>
 
-*An* open source multi-client order management system.
+OpenOMS is an open source order management system for several clients.
+It takes orders from the web app, the API and strategies, and checks them against risk limits.
+It sends them to brokers and exchanges, and books the fills.
+It also keeps positions, prices and P&L in one PostgreSQL database.
+
+```mermaid
+flowchart LR
+    web["Web app<br/>clients/web"] --> oms
+    api["API and FIX clients,<br/>strategies"] --> oms
+    oms["OMS binary<br/>src/"] --> gw["gateway crate<br/>crates/gateway<br/>(connectors)"]
+    gw --> brokers["Brokers and exchanges"]
+    feeds["Market data feeds"] --> gw
+    oms --> db[("PostgreSQL")]
+```
 
 ---
 
 ## Install
+
 
 ```sh
 curl -fsSL https://openoms.dev/install.sh | sh
@@ -30,23 +44,29 @@ provider are optional. See
 
 Prebuilt binaries cover macOS (Apple Silicon) and Linux (x86_64, OpenSSL 3).
 
-## Documentation
-
-**[openoms.dev](https://openoms.dev)**
-
 ## Develop
+
+You need Rust (stable), cmake, a C++ compiler (for the FIX engine), OpenSSL 3, Docker and Node 22.
 
 ```sh
 git clone git@github.com:maxkuttner/openoms.git && cd openoms
 docker compose -f compose.dev.yaml up -d      # a local Postgres 16
-(cd cockpit && npm ci && npm run build)       # the cockpit bundle the binary embeds
-cargo run -- init                             # press Enter through the prompts; password `postgres`
+(cd clients/web && npm ci && npm run build)   # the web bundle the binary embeds
+export OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)   # macOS only
+cargo run -- init                             # press Enter through the prompts
 cargo run                                     # the OMS on localhost:3001
 ```
 
-Needs Rust (stable), cmake and a C++ compiler (the embedded FIX engine), OpenSSL 3
-(`brew install openssl@3` on macOS) and Node 22. For the cockpit with hot reload:
-`cd cockpit && npm run dev` (localhost:5173).
+For the web app with hot reload, run `cd clients/web && npm run dev` (localhost:5173).
 
-The documentation site lives in [`docs-site/`](docs-site/) (Starlight):
-`cd docs-site && npm ci && npm run dev`.
+Run the tests with `cargo test --workspace`.
+Tests that need a database are `#[ignore]`.
+To run them, set `OMS_TEST_DATABASE_URL` to a throwaway database, then run `cargo test -- --ignored --skip real_docker`.
+These tests change the database. Never point them at data you want to keep.
+The `real_docker` test replaces the local `oms-postgres` container, so skip it.
+
+## Where next
+
+- [Architecture](docs/contributing/architecture.md): the parts of the OMS and where the code lives.
+- [Adding a connector](docs/contributing/adding-a-connector.md): connect a new broker or exchange.
+- [User documentation](https://openoms.dev): setup, configuration, trading. The source is in `docs-site/`.

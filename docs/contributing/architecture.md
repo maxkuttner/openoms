@@ -1,0 +1,86 @@
+# Architecture
+
+The OMS is one Rust binary (`src/`) and three library crates (`crates/`).
+The binary owns the database, the HTTP API and the order flow.
+The `gateway` crate owns everything that talks to a broker or exchange.
+
+## Crates
+
+- `crates/gateway`: connectors, the FIX engine glue, and the market data gateway (`md/`).
+  It has no database and no Kafka. `boundary_tests::gateway_depends_on_no_database_or_kafka` enforces this.
+- `crates/dataprovider`: the shared quote types and the `LiveQuoteFeed` and `FeedSymbology` traits.
+- `crates/risk`: pure pre-trade risk rules (`evaluate`). No I/O, no clock, no storage.
+
+## Order flow
+
+An order passes through four steps. Each step has one owner.
+
+1. **Order entry** (`src/order_entry.rs`): the one order path.
+   REST, the FIX acceptor and Flatten all submit and cancel here.
+   Every order gets the same checks, including `risk_engine.rs`.
+2. **Order engine** (`src/order_engine.rs`): the one writer of order state.
+   It applies each venue event in turn. Connectors report events to it. They never write to the database.
+3. **Execution** (`src/execution.rs`, `src/reconciler.rs`): a reconciler per connection moves venue events into the engine.
+   It also pulls the fills that the stream missed. One transaction books each fill and its events.
+4. **Positions** (`src/positions.rs`): the read model of net quantity, cost basis and realized P&L.
+   Unrealized P&L is not stored. It needs a mark.
+
+The order state machine lives in `src/domain/orders/`.
+
+## Market data
+
+- **Feeds** (`crates/gateway/src/md/`, `src/feeds.rs`): each feed turns a venue's wire protocol into normalized quotes.
+  `src/feeds.rs` finds a feed by its code.
+- **Marks** (`src/marks.rs`, `src/mark_router.rs`): `mark_router` is the only writer of marks.
+  When several sources can price an instrument, the best-ranked source that still sends quotes wins.
+- **Venue sources** (`src/venue_sources.rs`): the `venue_source` table sets which product serves a venue, in what order.
+  Admins change the order on the Data feeds board.
+  The product list comes from `crates/gateway/src/md/products.rs`.
+- **Market stream** (`src/market_stream.rs`): `GET /market/stream` sends a listing's live candle, order book and trades to the web app.
+
+## Options and futures
+
+- `src/derivative_markets.rs`: which markets list options or futures, and which instruments each covers.
+- `src/contracts.rs`: the contract store. Each listed contract is one instrument per market.
+- `src/derivatives_api.rs`: the API behind the Options and Futures tabs.
+- A connector lists contracts with a `ContractSource` (`crates/gateway/src/md/contracts.rs`).
+  A broker trades a contract that another connector listed through `ContractRouting` (`crates/gateway/src/routing.rs`).
+- `src/futures/` holds the futures roots, front-month logic and the sync job.
+
+## Auth and users
+
+- `src/local_auth.rs`, `src/oidc.rs`, `src/sessions.rs`: passwords, authenticator codes, single sign-on and sessions.
+- `src/auth.rs`, `src/auth_api.rs`, `src/accounts.rs`: the request middleware, the `/auth/*` routes and account creation.
+- `src/authz.rs`, `src/access_grants.rs`, `src/users_api.rs`: roles and portfolio access. A role is data in the `role_permission` table.
+
+## Setup and database
+
+- `oms init`, `oms database migrate` and the other subcommands live in `src/setup/`.
+- `db/migrations/ods/` holds the SQL migrations in two schemas.
+  `public` holds reference data: venues, currencies, instruments and calendars.
+  `oms` holds the OMS's own tables: orders, principals, connections and settings.
+- `db/scripts/` holds seed SQL. `db/access/` holds role and grant definitions.
+
+## Web app
+
+`clients/web` is a Vite, React and TypeScript app, built with shadcn/ui.
+`npm run build` writes `clients/web/dist`. `src/cockpit.rs` embeds that folder in the binary and serves it at `/app/`.
+Trading screens are for every user. The Admin Panel is for admins.
+
+## Where things live
+
+| To change | Look in |
+|---|---|
+| A broker or exchange | `crates/gateway/src/connectors/<name>/` |
+| The connector list | `crates/gateway/src/connectors/mod.rs` (`all()`) |
+| What data a product serves | `crates/gateway/src/md/products.rs` |
+| Pre-trade risk rules | `crates/risk/src/` |
+| Order checks and booking | `src/order_entry.rs`, `src/order_engine.rs` |
+| Order state machine | `src/domain/orders/` |
+| Prices and marks | `src/marks.rs`, `src/mark_router.rs` |
+| Options and futures | `src/contracts.rs`, `src/derivatives_api.rs`, `src/futures/` |
+| Sign-in and permissions | `src/auth.rs`, `src/authz.rs`, `src/local_auth.rs` |
+| Database schema | `db/migrations/ods/` |
+| CLI setup commands | `src/setup/` |
+| Web app | `clients/web/src/` |
+| User documentation | `docs-site/src/content/docs/` |
