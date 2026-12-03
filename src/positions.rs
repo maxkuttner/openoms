@@ -792,6 +792,39 @@ pub async fn rebuild_if_empty(pool: &PgPool) -> Result<Option<usize>, sqlx::Erro
     rebuild_positions(pool).await.map(Some)
 }
 
+/// Every (instrument_id, portfolio_id) with booked inputs: fills or fees,
+/// allocation transfers, reported fills. `$1` limits it to one portfolio (NULL: all).
+const INPUT_KEYS: &str = "SELECT os.instrument_id, os.portfolio_id FROM order_state os \
+       WHERE ($1::uuid IS NULL OR os.portfolio_id = $1) \
+         AND EXISTS (SELECT 1 FROM order_event e WHERE e.order_id = os.order_id \
+                     AND e.event_type IN ('order_partially_filled', 'order_filled', 'order_fee_charged')) \
+     UNION SELECT instrument_id, from_portfolio_id FROM allocation WHERE ($1::uuid IS NULL OR from_portfolio_id = $1) \
+     UNION SELECT instrument_id, to_portfolio_id FROM allocation WHERE ($1::uuid IS NULL OR to_portfolio_id = $1) \
+     UNION SELECT rf.instrument_id::text, COALESCE(rf.portfolio_id, s.portfolio_id) FROM reported_fill rf JOIN strategy s ON s.code = rf.strategy_code \
+       WHERE ($1::uuid IS NULL OR COALESCE(rf.portfolio_id, s.portfolio_id) = $1)";
+
+/// Boot repair: rebuild every position that has booked inputs but no row, e.g.
+/// after a migration merged two instruments and dropped their positions
+/// (public 0034). Returns how many it rebuilt; idempotent, and cheap when there
+/// is nothing to do (one query).
+pub async fn rebuild_missing(pool: &PgPool) -> Result<usize, sqlx::Error> {
+    let missing: Vec<(String, Uuid)> = sqlx::query_as(&format!(
+        "SELECT k.instrument_id, k.portfolio_id FROM ({INPUT_KEYS}) k(instrument_id, portfolio_id) \
+         WHERE NOT EXISTS (SELECT 1 FROM position p \
+                            WHERE p.portfolio_id = k.portfolio_id AND p.instrument_id = k.instrument_id)"
+    ))
+    .bind(None::<Uuid>)
+    .fetch_all(pool)
+    .await?;
+    for (instrument_id, portfolio_id) in &missing {
+        let mut tx = pool.begin().await?;
+        lock_position(&mut tx, *portfolio_id, instrument_id).await?;
+        rebuild_position(&mut tx, *portfolio_id, instrument_id).await?;
+        tx.commit().await?;
+    }
+    Ok(missing.len())
+}
+
 /// [`rebuild_positions`] limited to one portfolio (`Some`), leaving every other
 /// portfolio's positions untouched; `None` rebuilds everything.
 ///
@@ -803,15 +836,10 @@ pub async fn rebuild_if_empty(pool: &PgPool) -> Result<Option<usize>, sqlx::Erro
 pub async fn rebuild_positions_scoped(pool: &PgPool, portfolio: Option<Uuid>) -> Result<usize, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let mut keys: Vec<(String, Uuid)> = sqlx::query_as(
-        "SELECT instrument_id, portfolio_id FROM position WHERE ($1::uuid IS NULL OR portfolio_id = $1) \
-         UNION SELECT os.instrument_id, os.portfolio_id FROM order_state os \
-           WHERE ($1::uuid IS NULL OR os.portfolio_id = $1) \
-             AND EXISTS (SELECT 1 FROM order_event e WHERE e.order_id = os.order_id \
-                         AND e.event_type IN ('order_partially_filled', 'order_filled', 'order_fee_charged')) \
-         UNION SELECT instrument_id, from_portfolio_id FROM allocation WHERE ($1::uuid IS NULL OR from_portfolio_id = $1) \
-         UNION SELECT instrument_id, to_portfolio_id FROM allocation WHERE ($1::uuid IS NULL OR to_portfolio_id = $1) \
-         UNION SELECT rf.instrument_id::text, COALESCE(rf.portfolio_id, s.portfolio_id) FROM reported_fill rf JOIN strategy s ON s.code = rf.strategy_code \
-           WHERE ($1::uuid IS NULL OR COALESCE(rf.portfolio_id, s.portfolio_id) = $1)",
+        &format!(
+            "SELECT instrument_id, portfolio_id FROM position WHERE ($1::uuid IS NULL OR portfolio_id = $1) \
+             UNION {INPUT_KEYS}"
+        ),
     )
     .bind(portfolio)
     .fetch_all(&mut *tx)
@@ -1582,6 +1610,28 @@ mod tests {
             // long 1@80, sell@120 → +40 flat, buy 2@100; 1 transferred out at cost → long 1@100
             close(got, PositionMath { net_qty: 1.0, avg_cost: 100.0, realized_pnl: 40.0 }, "block");
             close(fund_pos, PositionMath { net_qty: 1.0, avg_cost: 100.0, realized_pnl: 0.0 }, "fund");
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a live Postgres; run with --ignored"]
+        async fn rebuild_missing_restores_a_dropped_position() {
+            let pool = test_pool().await;
+            let b = book(&pool).await;
+            fill(&pool, &b, OrderSide::Buy, "b0", 1.0, 80.0, t(0)).await;
+            fill(&pool, &b, OrderSide::Sell, "s1", 0.5, 120.0, t(1)).await;
+            let before = pos(&pool, b.portfolio, &b.instrument).await;
+            // As the instrument-merge migration leaves it: fills, no position row.
+            sqlx::query("DELETE FROM position WHERE portfolio_id = $1").bind(b.portfolio).execute(&pool).await.unwrap();
+            let rebuilt = rebuild_missing(&pool).await;
+            let after = pos(&pool, b.portfolio, &b.instrument).await;
+            // Idempotent: the row exists now, so a second pass leaves it alone.
+            let again = rebuild_missing(&pool).await;
+            let after_again = pos(&pool, b.portfolio, &b.instrument).await;
+            drop_book(&pool, &b).await;
+            assert!(rebuilt.unwrap() >= 1);
+            again.unwrap();
+            assert_eq!(after, before);
+            assert_eq!(after_again, before);
         }
 
         #[tokio::test]

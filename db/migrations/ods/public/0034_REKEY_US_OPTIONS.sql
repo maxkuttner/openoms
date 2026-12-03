@@ -11,12 +11,19 @@
 -- or underlying's venue is one OPRA covers (derivative_market.underlying_venues).
 -- Anything else (e.g. an option on a London stock) is left alone.
 --
+-- The OCC symbol is the row's own symbol when it already is one (spaces removed,
+-- so IBKR's padded `SPXW  260918C…` counts): the option's root can differ from
+-- its underlying (SPXW weeklies on SPX, adjusted AAPL1, minis), and those are
+-- different contracts. Only a symbol in another form is rebuilt from the
+-- underlying's symbol.
+--
 -- Merging keeps the lower id. Every table holding an instrument id is repointed
 -- from the higher id to the kept one; where a table has a unique key that
 -- includes the instrument id and a lower id of the same contract already has
--- that key, the higher id's row is dropped instead. Positions are a projection
--- of orders, allocations and reported fills (all repointed), so a position
--- rebuild restores any quantity dropped here.
+-- that key, the higher id's row is dropped instead. Positions are different:
+-- they are a projection of orders, allocations and reported fills (all
+-- repointed), so a merged contract's positions are deleted and the server
+-- rebuilds them at boot (positions::rebuild_missing).
 --
 -- Idempotent: a second run finds every option on its key and changes nothing.
 
@@ -24,11 +31,16 @@
 CREATE TEMP TABLE option_rekey AS
 WITH us_option AS (
     SELECT i.id,
-           -- OCC: root (no dots or spaces) + YYMMDD + C/P + strike x 1000 in 8 digits.
-           replace(replace(COALESCE(d.underlying_symbol, u.symbol), '.', ''), ' ', '')
-             || to_char(d.expiry_date, 'YYMMDD')
-             || CASE d.option_kind WHEN 'CALL' THEN 'C' ELSE 'P' END
-             || lpad(round(d.strike_price * 1000)::bigint::text, 8, '0') AS occ
+           CASE
+             -- Already an OCC symbol: root (1-6) + YYMMDD + C/P + strike x 1000 in 8 digits.
+             WHEN replace(i.symbol, ' ', '') ~ '^[A-Z0-9]{1,6}[0-9]{6}[CP][0-9]{8}$'
+               THEN replace(i.symbol, ' ', '')
+             -- Otherwise build it, with the underlying's symbol (no dots or spaces) as root.
+             ELSE replace(replace(COALESCE(d.underlying_symbol, u.symbol), '.', ''), ' ', '')
+                    || to_char(d.expiry_date, 'YYMMDD')
+                    || CASE d.option_kind WHEN 'CALL' THEN 'C' ELSE 'P' END
+                    || lpad(round(d.strike_price * 1000)::bigint::text, 8, '0')
+           END AS occ
       FROM instrument i
       JOIN instrument_derivative d ON d.instrument_id = i.id
       LEFT JOIN instrument u ON u.id = d.underlying_id
@@ -51,7 +63,15 @@ SELECT id, occ, min(id) OVER (PARTITION BY occ) AS keep_id
 -- merged-away row when a lower id of the same contract (the kept one first of
 -- all) already has a row with the same key, then move what is left.
 
--- broker_instrument: unique (instrument_id, broker_code).
+-- broker_instrument: unique (instrument_id, broker_code). When both rows map the
+-- same broker, the kept mapping first takes the other's native id if it has none
+-- (routing needs it).
+UPDATE broker_instrument k SET native_id = o.native_id, updated_at = now()
+  FROM option_rekey r
+  JOIN broker_instrument o ON o.instrument_id = r.id
+ WHERE r.id <> r.keep_id
+   AND k.instrument_id = r.keep_id AND k.broker_code = o.broker_code
+   AND k.native_id IS NULL AND o.native_id IS NOT NULL;
 DELETE FROM broker_instrument b
  USING option_rekey r
  WHERE b.instrument_id = r.id AND r.id <> r.keep_id
@@ -74,14 +94,17 @@ BEGIN
         RETURN;
     END IF;
 
-    -- position: unique (portfolio_id, instrument_id); instrument_id is text.
+    -- position (instrument_id is text): a projection, so not merged here. Delete
+    -- the merged-away ids' positions and the kept id's position in the same
+    -- portfolios; boot rebuilds them from the repointed fills. The kept row goes
+    -- first, while the merged-away rows still say which portfolios.
     DELETE FROM oms.position p
      USING option_rekey r
-     WHERE p.instrument_id = r.id::text AND r.id <> r.keep_id
-       AND EXISTS (SELECT 1 FROM oms.position o JOIN option_rekey ro ON o.instrument_id = ro.id::text
-                    WHERE ro.keep_id = r.keep_id AND ro.id < r.id AND o.portfolio_id = p.portfolio_id);
-    UPDATE oms.position p SET instrument_id = r.keep_id::text
-      FROM option_rekey r
+     WHERE p.instrument_id = r.keep_id::text AND r.id <> r.keep_id
+       AND EXISTS (SELECT 1 FROM oms.position o
+                    WHERE o.instrument_id = r.id::text AND o.portfolio_id = p.portfolio_id);
+    DELETE FROM oms.position p
+     USING option_rekey r
      WHERE p.instrument_id = r.id::text AND r.id <> r.keep_id;
 
     -- risk_limits: unique (portfolio_id, instrument_id); text.
@@ -150,6 +173,20 @@ DELETE FROM instrument i
 
 -- 4. Move each kept option to its key. Skipped if some other row already holds
 --    that key (it cannot be merged safely); that option keeps its old key.
+DO $$
+DECLARE
+    skipped integer;
+BEGIN
+    SELECT count(*) INTO skipped
+      FROM option_rekey r JOIN instrument i ON i.id = r.id
+     WHERE r.id = r.keep_id
+       AND (i.venue, i.symbol) IS DISTINCT FROM ('OPRA', r.occ)
+       AND EXISTS (SELECT 1 FROM instrument o WHERE o.venue = 'OPRA' AND o.symbol = r.occ AND o.id <> i.id);
+    IF skipped > 0 THEN
+        RAISE NOTICE 'options re-key: % option(s) kept their old key; another instrument holds their OPRA symbol', skipped;
+    END IF;
+END
+$$;
 UPDATE instrument i SET venue = 'OPRA', symbol = r.occ, updated_at = now()
   FROM option_rekey r
  WHERE i.id = r.id AND r.id = r.keep_id

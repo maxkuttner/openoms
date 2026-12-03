@@ -14,11 +14,12 @@ use sqlx::PgPool;
 
 use crate::derivative_markets::{DerivativeMarket, IdentityScheme};
 
-/// How many contracts were new, and how many were already known.
+/// How many contracts were new (`inserted`), and how many were already stored
+/// (`existing`: their derivative row is refreshed, the instrument left as is).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct UpsertSummary {
     pub inserted: usize,
-    pub updated: usize,
+    pub existing: usize,
 }
 
 /// The contract's symbol on `market`: the OCC symbol on an OCC market (needs a
@@ -29,7 +30,9 @@ pub fn canonical_symbol(market: &DerivativeMarket, c: &ListedContract) -> Result
             let (Some(right), Some(strike)) = (c.right, c.strike) else {
                 return Err(format!("{} option on {} has no right or strike", market.venue, c.underlying_symbol));
             };
-            Ok(occ::symbol(&occ_root(&c.underlying_symbol), c.expiry, right, strike))
+            // The option's own root (SPXW, AAPL1) when the source gives one.
+            let root = c.option_root.as_deref().unwrap_or(&c.underlying_symbol);
+            Ok(occ::symbol(&occ_root(root), c.expiry, right, strike))
         }
         IdentityScheme::Exchange => match &c.exchange_symbol {
             Some(symbol) if !symbol.is_empty() => Ok(symbol.clone()),
@@ -38,7 +41,7 @@ pub fn canonical_symbol(market: &DerivativeMarket, c: &ListedContract) -> Result
     }
 }
 
-/// The OCC root of an underlying: sources spell share classes `BRK.B` or
+/// The OCC root as OCC writes it: sources spell share classes `BRK.B` or
 /// `BRK B`, OCC writes `BRKB`. The re-key migration (0034) strips the same.
 fn occ_root(underlying: &str) -> String {
     underlying.chars().filter(|ch| *ch != '.' && *ch != ' ').collect()
@@ -87,7 +90,7 @@ pub async fn upsert(
         if inserted {
             summary.inserted += 1;
         } else {
-            summary.updated += 1;
+            summary.existing += 1;
         }
         upsert_derivative(&mut tx, id, underlying_id, c).await?;
         if let Some(broker_code) = broker_code {
@@ -198,9 +201,9 @@ async fn map_for_broker(
         return Ok(());
     }
     let broker_symbol = c.exchange_symbol.as_deref().unwrap_or(canonical);
-    // No conflict target: either unique key, (instrument, broker) or
-    // (broker, symbol, exchange), skips the row instead of aborting the
-    // transaction, so one bad mapping never loses the contracts.
+    // No conflict target, so an existing (instrument, broker) row skips this one
+    // instead of aborting the transaction. broker_exchange is left NULL and
+    // NULLs never collide, so the (broker, symbol, exchange) key does not fire.
     let added = sqlx::query(
         "INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, native_id, is_tradeable) \
          VALUES ($1, $2, $3, $4, true) ON CONFLICT DO NOTHING",
@@ -259,6 +262,7 @@ mod tests {
         ListedContract {
             kind: ContractKindTag::Options,
             underlying_symbol: underlying.into(),
+            option_root: None,
             expiry: expiry(),
             right: Some(OptionKind::Call),
             strike: Some(strike),
@@ -272,6 +276,7 @@ mod tests {
         ListedContract {
             kind: ContractKindTag::Futures,
             underlying_symbol: root.into(),
+            option_root: None,
             expiry: expiry(),
             right: None,
             strike: None,
@@ -288,6 +293,10 @@ mod tests {
         assert_eq!(canonical_symbol(&opra(), &call("BRK.B", 500.0)).unwrap(), "BRKB261218C00500000");
         assert_eq!(canonical_symbol(&opra(), &call("BRK B", 500.0)).unwrap(), "BRKB261218C00500000");
         // An option without a right or strike has no OCC symbol.
+        // A weekly's own root wins over the underlying's symbol.
+        let mut weekly = call("SPX", 5000.0);
+        weekly.option_root = Some("SPXW".into());
+        assert_eq!(canonical_symbol(&opra(), &weekly).unwrap(), "SPXW261218C05000000");
         let mut no_strike = call("SPY", 770.0);
         no_strike.strike = None;
         assert!(canonical_symbol(&opra(), &no_strike).is_err());
@@ -361,8 +370,8 @@ mod tests {
         from_b.provider_id = Some("4711".into());
         let a = upsert(&pool, &opra(), under, Some("TSTA"), &[from_a]).await.unwrap();
         let b = upsert(&pool, &opra(), under, Some("TSTB"), &[from_b]).await.unwrap();
-        assert_eq!(a, UpsertSummary { inserted: 1, updated: 0 });
-        assert_eq!(b, UpsertSummary { inserted: 0, updated: 1 });
+        assert_eq!(a, UpsertSummary { inserted: 1, existing: 0 });
+        assert_eq!(b, UpsertSummary { inserted: 0, existing: 1 });
 
         let rows: Vec<(i64, String, String)> = sqlx::query_as(
             "SELECT i.id, i.venue, i.instrument_class FROM public.instrument i \
@@ -413,8 +422,8 @@ mod tests {
 
         let first = upsert(&pool, &opra(), under, Some("TSTA"), &contracts).await.unwrap();
         let second = upsert(&pool, &opra(), under, Some("TSTA"), &contracts).await.unwrap();
-        assert_eq!(first, UpsertSummary { inserted: 2, updated: 0 });
-        assert_eq!(second, UpsertSummary { inserted: 0, updated: 2 });
+        assert_eq!(first, UpsertSummary { inserted: 2, existing: 0 });
+        assert_eq!(second, UpsertSummary { inserted: 0, existing: 2 });
 
         let (instruments, maps): (i64, i64) = sqlx::query_as(
             "SELECT count(DISTINCT d.instrument_id), count(b.id) FROM public.instrument_derivative d \
@@ -441,7 +450,7 @@ mod tests {
 
         upsert(&pool, &opra(), under, Some("TSTA"), &[first]).await.unwrap();
         let summary = upsert(&pool, &opra(), under, Some("TSTA"), &[later]).await.unwrap();
-        assert_eq!(summary, UpsertSummary { inserted: 0, updated: 1 });
+        assert_eq!(summary, UpsertSummary { inserted: 0, existing: 1 });
         let id: i64 = sqlx::query_scalar("SELECT instrument_id FROM public.instrument_derivative WHERE underlying_id = $1")
             .bind(under)
             .fetch_one(&pool)
@@ -454,30 +463,30 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
-    async fn rekey_migration_merges_duplicate_options() {
+    async fn a_weekly_root_is_its_own_contract_on_the_same_underlying() {
         let pool = test_pool().await;
         let root = unique_root();
-        let occ = format!("{root}261218C00200000");
-        // Everything happens in one transaction that is rolled back: the
-        // migration touches every option in the database.
-        let mut tx = pool.begin().await.unwrap();
-        // The position trigger names its outbox table without a schema.
-        sqlx::query("SET LOCAL search_path TO public, oms").execute(&mut *tx).await.unwrap();
+        let under = spot(&pool, &root, "XNAS").await;
+        let standard = call(&root, 200.0);
+        let mut weekly = call(&root, 200.0);
+        weekly.option_root = Some(format!("{root}W"));
 
-        let spot_in = |symbol: String, venue: &'static str| {
-            sqlx::query_scalar::<_, i64>(
-                "INSERT INTO public.instrument (symbol, venue, name, asset_class, instrument_class, currency, price_precision, price_increment) \
-                 VALUES ($1, $2, $1, 'EQUITY', 'SPOT', 'USD', 2, 0.01) RETURNING id",
-            )
-            .bind(symbol)
-            .bind(venue)
-        };
-        let under = spot_in(root.clone(), "XNAS").fetch_one(&mut *tx).await.unwrap();
-        let london = spot_in(format!("{root}L"), "XLON").fetch_one(&mut *tx).await.unwrap();
+        let summary = upsert(&pool, &opra(), under, None, &[standard, weekly]).await.unwrap();
+        assert_eq!(summary, UpsertSummary { inserted: 2, existing: 0 });
+        let symbols: Vec<String> = sqlx::query_scalar(
+            "SELECT i.symbol FROM public.instrument i JOIN public.instrument_derivative d ON d.instrument_id = i.id \
+             WHERE d.underlying_id = $1 ORDER BY i.symbol",
+        )
+        .bind(under)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(symbols, vec![format!("{root}261218C00200000"), format!("{root}W261218C00200000")]);
+        cleanup(&pool, under).await;
+    }
 
-        // Two rows for the same contract, as two brokers once stored it; and one
-        // option on a London underlying, which is not a US-listed option.
-        async fn option(
+    /// An option row (call, strike 200, 2026-12-18) with its derivative row.
+    async fn option(
             tx: &mut sqlx::PgConnection,
             symbol: &str,
             venue: &str,
@@ -505,27 +514,56 @@ mod tests {
             .unwrap();
             id
         }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn rekey_migration_merges_duplicate_options() {
+        let pool = test_pool().await;
+        let root = unique_root();
+        let occ = format!("{root}261218C00200000");
+        // Everything happens in one transaction that is rolled back: the
+        // migration touches every option in the database.
+        let mut tx = pool.begin().await.unwrap();
+        // The position trigger names its outbox table without a schema.
+        sqlx::query("SET LOCAL search_path TO public, oms").execute(&mut *tx).await.unwrap();
+
+        let spot_in = |symbol: String, venue: &'static str| {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO public.instrument (symbol, venue, name, asset_class, instrument_class, currency, price_precision, price_increment) \
+                 VALUES ($1, $2, $1, 'EQUITY', 'SPOT', 'USD', 2, 0.01) RETURNING id",
+            )
+            .bind(symbol)
+            .bind(venue)
+        };
+        let under = spot_in(root.clone(), "XNAS").fetch_one(&mut *tx).await.unwrap();
+        let london = spot_in(format!("{root}L"), "XLON").fetch_one(&mut *tx).await.unwrap();
+
+        // Two rows for the same contract, as two brokers once stored it; and one
+        // option on a London underlying, which is not a US-listed option.
         let keep = option(&mut tx, &format!("{root}  261218C00200000"), "XNAS", under, &root).await;
         let lose = option(&mut tx, &occ, "OPRA", under, &root).await;
         let foreign = option(&mut tx, &format!("{root}L DEC26 200 C"), "XLON", london, &format!("{root}L")).await;
 
         // Both brokers' mappings, one broker on both rows (the winner's row stays).
-        for (id, broker, symbol) in [
-            (keep, "TSTA", format!("{root}-A")),
-            (lose, "TSTA", format!("{root}-A2")),
-            (lose, "TSTB", format!("{root}-B")),
+        // The loser's native id for the shared broker is copied onto the kept row.
+        for (id, broker, symbol, native) in [
+            (keep, "TSTA", format!("{root}-A"), None),
+            (lose, "TSTA", format!("{root}-A2"), Some("N2")),
+            (lose, "TSTB", format!("{root}-B"), None),
         ] {
-            sqlx::query("INSERT INTO public.broker_instrument (instrument_id, broker_code, broker_symbol) VALUES ($1, $2, $3)")
+            sqlx::query("INSERT INTO public.broker_instrument (instrument_id, broker_code, broker_symbol, native_id) VALUES ($1, $2, $3, $4)")
                 .bind(id)
                 .bind(broker)
                 .bind(symbol)
+                .bind(native)
                 .execute(&mut *tx)
                 .await
                 .unwrap();
         }
-        // Positions keyed by the text id: one per portfolio moves over, a clash keeps the winner's.
-        let (p1, p2) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        for p in [p1, p2] {
+        // Positions of a merged contract are dropped (the kept one too, where the
+        // portfolio held both): boot rebuilds them from the repointed fills.
+        let (p1, p2, p3) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for p in [p1, p2, p3] {
             sqlx::query("INSERT INTO oms.portfolio (id, code, name, status) VALUES ($1, $2, $2, 'ACTIVE')")
                 .bind(p)
                 .bind(p.to_string())
@@ -533,7 +571,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        for (portfolio, id, qty) in [(p1, keep, 1), (p1, lose, 2), (p2, lose, 3)] {
+        for (portfolio, id, qty) in [(p1, keep, 1), (p1, lose, 2), (p2, lose, 3), (p3, keep, 5)] {
             sqlx::query("INSERT INTO oms.position (portfolio_id, instrument_id, net_qty) VALUES ($1, $2, $3)")
                 .bind(portfolio)
                 .bind(id.to_string())
@@ -566,8 +604,8 @@ mod tests {
             "duplicates merged onto the lower id, re-keyed to OPRA + OCC; the London option untouched"
         );
 
-        let maps: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT instrument_id, broker_code, broker_symbol FROM public.broker_instrument \
+        let maps: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT instrument_id, broker_code, broker_symbol, native_id FROM public.broker_instrument \
              WHERE instrument_id IN ($1, $2) ORDER BY broker_code",
         )
         .bind(keep)
@@ -575,19 +613,69 @@ mod tests {
         .fetch_all(&mut *tx)
         .await
         .unwrap();
-        assert_eq!(maps, vec![(keep, "TSTA".into(), format!("{root}-A")), (keep, "TSTB".into(), format!("{root}-B"))]);
+        assert_eq!(
+            maps,
+            vec![
+                (keep, "TSTA".into(), format!("{root}-A"), Some("N2".into())),
+                (keep, "TSTB".into(), format!("{root}-B"), None)
+            ]
+        );
 
         let positions: Vec<(uuid::Uuid, String, i64)> = sqlx::query_as(
             "SELECT portfolio_id, instrument_id, net_qty::bigint FROM oms.position \
-             WHERE portfolio_id IN ($1, $2) ORDER BY net_qty",
+             WHERE portfolio_id IN ($1, $2, $3) ORDER BY net_qty",
         )
         .bind(p1)
         .bind(p2)
+        .bind(p3)
         .fetch_all(&mut *tx)
         .await
         .unwrap();
-        assert_eq!(positions, vec![(p1, keep.to_string(), 1), (p2, keep.to_string(), 3)]);
+        // Only the portfolio that held the kept row alone keeps its position.
+        assert_eq!(positions, vec![(p3, keep.to_string(), 5)], "merged ones are rebuilt at boot from the fills");
 
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn rekey_keeps_weekly_roots_apart() {
+        let pool = test_pool().await;
+        // OCC roots are at most 6 characters: a 5-character root and its weekly.
+        let root = unique_root()[..5].to_string();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL search_path TO public, oms").execute(&mut *tx).await.unwrap();
+        let under: i64 = sqlx::query_scalar(
+            "INSERT INTO public.instrument (symbol, venue, name, asset_class, instrument_class, currency, price_precision, price_increment) \
+             VALUES ($1, 'XNAS', $1, 'INDEX', 'SPOT', 'USD', 2, 0.01) RETURNING id",
+        )
+        .bind(&root)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        // As IBKR stores them: OSI symbols with the root padded to 6, both on the
+        // same underlying with the same expiry, right and strike.
+        let standard = option(&mut tx, &format!("{root:<6}261218C00200000"), "XNAS", under, &root).await;
+        let weekly = option(&mut tx, &format!("{root}W261218C00200000"), "XNAS", under, &root).await;
+
+        sqlx::raw_sql(REKEY_SQL).execute(&mut *tx).await.unwrap();
+
+        let rows: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT i.id, i.venue, i.symbol FROM public.instrument i \
+             JOIN public.instrument_derivative d ON d.instrument_id = i.id WHERE d.underlying_id = $1 ORDER BY i.id",
+        )
+        .bind(under)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (standard, "OPRA".to_string(), format!("{root}261218C00200000")),
+                (weekly, "OPRA".to_string(), format!("{root}W261218C00200000")),
+            ],
+            "the weekly keeps its own root"
+        );
         tx.rollback().await.unwrap();
     }
 }

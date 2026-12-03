@@ -1460,6 +1460,17 @@ async fn serve() {
         }
     }
 
+    // Rebuild positions that have fills but no row: a migration that merges
+    // instruments (public 0034) drops the merged positions instead of guessing.
+    match positions::rebuild_missing(&pool).await {
+        Ok(0) => {}
+        Ok(n) => info!(positions = n, "rebuilt missing positions from the event log"),
+        Err(e) => {
+            error!(error = ?e, "failed to rebuild missing positions; refusing to start");
+            std::process::exit(1);
+        }
+    }
+
     // The order engine: the only place that books. Connectors send it execution
     // events instead of writing to the database (see `order_engine.rs`). Started
     // before any connector, though its channel would buffer either way.

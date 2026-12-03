@@ -23,6 +23,10 @@ pub enum ContractKindTag {
 pub struct ListedContract {
     pub kind: ContractKindTag,
     pub underlying_symbol: String,
+    /// The option's own root when it differs from the underlying's symbol
+    /// (SPXW weeklies on SPX, adjusted AAPL1, minis). `None`: the underlying's
+    /// symbol is the root. Futures leave it `None`.
+    pub option_root: Option<String>,
     pub expiry: NaiveDate,
     pub right: Option<OptionKind>,
     pub strike: Option<f64>,
