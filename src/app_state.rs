@@ -11,21 +11,16 @@ use gateway::contract::EngineHandle;
 use crate::marks::MarkStore;
 use gateway::stream_health::StreamHealthRegistry;
 
-/// Handles for the supervised feed tasks, keyed by connection code, so a
-/// credential change can stop one and start its replacement.
+/// Handles for the supervised feed tasks, by connection code.
+/// A credential change stops one task and starts its replacement.
 ///
-/// A `Mutex<HashMap<..>>`, unlike the broker registry's `ArcSwap`: feeds are
-/// not on the order path, so a lock here costs nothing, and what this needs is
-/// point `insert`/`remove` on individual entries — `ArcSwap` only publishes
-/// whole-snapshot replacements, which is the wrong shape for "stop and restart
-/// just this one feed" without disturbing the others.
+/// This type uses a `Mutex<HashMap<..>>`, not the `ArcSwap` of the broker registry.
+/// Feeds are not on the order path, so the lock costs nothing.
+/// It needs `insert` and `remove` on single entries. `ArcSwap` only replaces a whole snapshot.
 ///
-/// `abort()` rather than a graceful stop is acceptable *for feeds specifically*:
-/// `stream_supervisor` already treats a dropped stream as a disconnect to
-/// reconnect from, so losing an in-flight quote to an abort is indistinguishable
-/// from losing it to a network blip — which the system already tolerates by
-/// design. That reasoning does not extend to broker sessions, which is exactly
-/// why FIX is out of scope for this plan.
+/// `abort()` is acceptable for feeds. `stream_supervisor` treats a dropped stream as a disconnect and reconnects.
+/// Losing an in-flight quote to an abort equals losing it to a network error.
+/// This reasoning does not apply to broker sessions, so FIX is out of scope.
 #[derive(Clone, Default)]
 pub struct StreamRegistry {
     handles: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
@@ -36,10 +31,9 @@ impl StreamRegistry {
         Self::default()
     }
 
-    /// Register a freshly spawned feed task under `code`. Does not stop
-    /// anything already registered there — callers replacing a running feed
-    /// must call `abort_and_remove` first (see `reload.rs`), or the old task
-    /// keeps running unsupervised, double-subscribed alongside the new one.
+    /// Registers a new feed task under `code`. It does not stop a task already there.
+    /// A caller that replaces a running feed must call `abort_and_remove` first (see `reload.rs`).
+    /// Otherwise the old task keeps running unsupervised and double-subscribes.
     pub fn insert(&self, code: impl Into<String>, handle: JoinHandle<()>) {
         self.handles.lock().unwrap().insert(code.into(), handle);
     }
@@ -49,13 +43,12 @@ impl StreamRegistry {
         self.handles.lock().unwrap().contains_key(code)
     }
 
-    /// Stop, join and forget the task registered under `code`, if any. Returns
-    /// whether a task was removed. A no-op when
-    /// nothing is registered there — e.g. first boot, or a feed that never
-    /// started.
+    /// Stops, joins and removes the task under `code`, if any.
+    /// Returns whether a task was removed. Does nothing if no task is registered,
+    /// for example on first boot.
     pub async fn abort_and_remove(&self, code: &str) -> bool {
-        // Drop the map lock before waiting. abort() only schedules cancellation;
-        // joining proves the old task has released its socket before replacement.
+        // Drop the map lock before waiting. abort() only schedules the cancel.
+        // The join proves the old task has released its socket before the replacement starts.
         let handle = self.handles.lock().unwrap().remove(code);
         if let Some(handle) = handle {
             handle.abort();
@@ -90,22 +83,19 @@ pub struct AppState {
     /// SHA-256 of this boot's host token (see `admin_bootstrap::write_host_token`);
     /// `None` when none was written. Only loopback peers may present it.
     pub host_token_hash: Option<String>,
-    /// Cookie policy + TTLs for browser sessions. Derived once at boot from
-    /// the OIDC public base URL, or the bind address when OIDC is off (see
-    /// `sessions::cookie_policy`) rather than per request, and carried whole
-    /// rather than as separate constructor arguments — see
-    /// `auth::authenticate`, its only reader.
+    /// Cookie policy and TTLs for browser sessions.
+    /// Boot derives it once from the OIDC public base URL, or the bind address if OIDC is off
+    /// (see `sessions::cookie_policy`). `auth::authenticate` is its only reader.
     pub session_config: crate::sessions::SessionConfig,
-    /// What boot learned about OIDC sign-in; shared by every clone so the
-    /// admin console can say why sign-in is or is not on.
+    /// What boot learned about OIDC sign-in. Every clone shares it, so the admin console can say why sign-in is on or off.
     oidc_status: Arc<std::sync::RwLock<OidcStatus>>,
-    /// Swappable so a credential change can publish a new registry without
-    /// restarting: readers on the order path take an atomic load, and an order
-    /// already routing holds its own `Arc` and finishes against the adapter it
-    /// started with. A `Mutex` here would put a lock on every order.
+    /// Swappable, so a credential change publishes a new registry without a restart.
+    /// Readers on the order path take an atomic load.
+    /// An order already routing holds its own `Arc` and finishes with the adapter it started with.
+    /// A `Mutex` here would put a lock on every order.
     registry: Arc<ArcSwap<BrokerRegistry>>,
-    /// Serialize the entire reload, including store reads and stream joins.
-    /// Order readers still use ArcSwap and never acquire this lock.
+    /// Serializes the whole reload, including store reads and stream joins.
+    /// Order readers use `ArcSwap` and never take this lock.
     reload_lock: Arc<tokio::sync::Mutex<()>>,
     stream_health: StreamHealthRegistry,
     marks: MarkStore,
@@ -129,15 +119,13 @@ pub struct AppState {
     /// Handles for Databento and Alpaca/Binance REST execution tasks. Public
     /// Binance/Bybit market-data feeds are never registered here.
     streams: StreamRegistry,
-    /// The in-process event bus. Stored so a reload can hand a restarted
-    /// adapter or feed the *same* bus boot wired up rather than a copy nothing
-    /// reads.
+    /// The in-process event bus. A reload gives a restarted adapter or feed this same bus,
+    /// not a copy that nothing reads.
     event_bus: EventBus,
-    /// The order engine's inbox, so a reload can hand restarted connectors the
-    /// same engine boot started.
+    /// The order engine's inbox. A reload gives restarted connectors the engine that boot started.
     engine: EngineHandle,
-    /// The market data gateway. Stored so a reload can restart a credentialed
-    /// feed on the same gateway whose quotes the boot-time `mark_router` reads.
+    /// The market data gateway. A reload restarts a credentialed feed on the same gateway
+    /// that the boot-time `mark_router` reads.
     market_data: Arc<MarketDataGateway>,
     /// The live 1m bar of each watched listing, built from the gateway's hub
     /// (spawned at boot, see `main`).
@@ -206,17 +194,15 @@ impl AppState {
         &self.pool
     }
 
-    /// The live registry. The returned guard derefs to `BrokerRegistry`, so
-    /// existing call sites are unchanged; hold it only as long as needed.
+    /// The live registry. The guard derefs to `BrokerRegistry`. Hold it only as long as needed.
     pub fn registry(&self) -> arc_swap::Guard<Arc<BrokerRegistry>> {
         self.registry.load()
     }
 
-    /// Publish a new registry. Readers see it
-    /// on their next load; anything already holding an adapter is unaffected.
-    /// Called by the `/admin/connections/reload` handler in `admin.rs`, and by
-    /// boot itself (see `serve()`) so the very first publish exercises the same
-    /// path.
+    /// Publishes a new registry. Readers see it on their next load.
+    /// Code that already holds an adapter is unaffected.
+    /// The `/admin/connections/reload` handler in `admin.rs` calls it.
+    /// Boot calls it too (see `serve()`), so the first publish uses the same path.
     pub fn swap_registry(&self, registry: BrokerRegistry) {
         self.registry.store(Arc::new(registry));
     }
@@ -245,8 +231,7 @@ impl AppState {
         &self.streams
     }
 
-    /// The process's one event bus. Cloning it is cheap — it hands out handles
-    /// onto the same two lanes.
+    /// The process's one event bus. A clone is cheap and shares the same two lanes.
     pub fn event_bus(&self) -> &EventBus {
         &self.event_bus
     }
@@ -317,14 +302,10 @@ mod tests {
         ))
     }
 
-    /// A reader that already resolved an adapter must keep working across a swap.
-    /// This is the property that makes reload safe on the order path: an order in
-    /// flight holds its own `Arc` and finishes against the adapter it started
-    /// with, rather than having it replaced underneath.
+    /// A reader that already resolved an adapter keeps working across a swap.
+    /// This makes reload safe on the order path: an order in flight finishes with the adapter it started with.
     ///
-    /// `#[tokio::test]`, not `#[test]`: `PgPool::connect_lazy` spawns a background
-    /// maintenance task at construction even though it never actually connects, so
-    /// it needs a Tokio context to exist in.
+    /// The test uses `#[tokio::test]` because `PgPool::connect_lazy` spawns a background task and needs a Tokio context.
     #[tokio::test]
     async fn a_held_adapter_survives_a_swap() {
         let state = sample_state();
@@ -340,8 +321,7 @@ mod tests {
         assert!(state.registry().get("ALPACA", "PAPER").is_none());
     }
 
-    /// Two swaps in a row must both land — a writer must not be able to publish a
-    /// stale registry over a newer one.
+    /// Two swaps in a row both land. A writer cannot publish a stale registry over a newer one.
     #[tokio::test]
     async fn the_last_swap_wins() {
         let state = sample_state();
@@ -352,9 +332,8 @@ mod tests {
         assert!(state.registry().get("ALPACA", "LIVE").is_some());
     }
 
-    /// Aborting a feed must actually stop it, and re-inserting under the same
-    /// code must not leave the old task running — two Databento sessions would
-    /// double-subscribe and double-count marks.
+    /// Aborting a feed stops it. Re-inserting under the same code leaves no old task running.
+    /// Two Databento sessions would double-subscribe and double-count marks.
     #[tokio::test]
     async fn replacing_a_stream_aborts_the_previous_one() {
         let reg = StreamRegistry::new();

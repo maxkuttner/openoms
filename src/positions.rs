@@ -1,7 +1,7 @@
-//! Position projection (read model): net holding + cost basis + realized P&L per
-//! (portfolio, instrument), maintained from fill events. Not part of the
-//! event-sourced order aggregate. Unrealized P&L is intentionally absent — it needs
-//! a market-data mark (later).
+//! Position projection (read model). It holds net quantity, cost basis and realized P&L
+//! per (portfolio, instrument), and fill events keep it current.
+//! It is not part of the event-sourced order aggregate.
+//! Unrealized P&L is not stored. It needs a market-data mark.
 
 use std::collections::HashMap;
 
@@ -19,8 +19,8 @@ use crate::domain::orders::events::{OrderDomainEvent, OrderEventPayload};
 use crate::domain::orders::state::OrderSide;
 use crate::fees::FeeEffect;
 
-/// The signed holding + average cost + realized P&L. `avg_cost` is the average price
-/// of the *open* position (>= 0; 0 when flat). Pure value type — no DB.
+/// The signed holding, average cost and realized P&L. This type has no database access.
+/// `avg_cost` is the average price of the open position (>= 0; 0 when flat).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PositionMath {
     pub net_qty: f64, // signed: + long, - short
@@ -31,7 +31,7 @@ pub struct PositionMath {
 impl PositionMath {
     pub const FLAT: PositionMath = PositionMath { net_qty: 0.0, avg_cost: 0.0, realized_pnl: 0.0 };
 
-    /// Apply one fill (`qty` > 0) using average-cost accounting.
+    /// Applies one fill (`qty` > 0) with average-cost accounting.
     pub fn apply_fill(self, side: OrderSide, qty: f64, price: f64) -> PositionMath {
         let signed = match side {
             OrderSide::Buy => qty,
@@ -39,11 +39,11 @@ impl PositionMath {
         };
         let (n, c) = (self.net_qty, self.avg_cost);
 
-        // flat -> open at the fill price
+        // Flat to open, at the fill price.
         if n == 0.0 {
             return PositionMath { net_qty: signed, avg_cost: price, ..self };
         }
-        // increasing (fill same sign as the position) -> blend the cost
+        // Increasing (the fill has the sign of the position): blend the cost.
         if (n > 0.0) == (signed > 0.0) {
             let new_abs = n.abs() + qty;
             return PositionMath {
@@ -52,7 +52,7 @@ impl PositionMath {
                 ..self
             };
         }
-        // reducing / closing / flipping (fill opposite the position)
+        // Reducing, closing or flipping (the fill has the opposite sign).
         let close = qty.min(n.abs());
         let sign_n = if n > 0.0 { 1.0 } else { -1.0 };
         let realized_pnl = self.realized_pnl + close * (price - c) * sign_n;
@@ -64,7 +64,7 @@ impl PositionMath {
                 realized_pnl,
             }
         } else {
-            // flips through zero -> remainder opens a new position at the fill price
+            // The fill flips through zero. The remainder opens a new position at the fill price.
             let remainder = qty - n.abs();
             PositionMath {
                 net_qty: if signed > 0.0 { remainder } else { -remainder },
@@ -74,9 +74,11 @@ impl PositionMath {
         }
     }
 
-    /// Apply a venue fee (charge > 0, rebate < 0). Quote: realized P&L. Base: the
-    /// held quantity always drops by the amount, cost and realized unchanged (it may
-    /// leave a residual or cross zero). Other: no position effect.
+    /// Applies a venue fee (charge > 0, rebate < 0).
+    /// Quote fee: it changes realized P&L.
+    /// Base fee: the held quantity drops by the amount. Cost and realized P&L stay unchanged.
+    /// The quantity may leave a residual or cross zero.
+    /// Other fee: no position effect.
     pub fn apply_fee(self, amount: f64, effect: FeeEffect) -> PositionMath {
         match effect {
             FeeEffect::Quote => PositionMath { realized_pnl: self.realized_pnl - amount, ..self },
@@ -85,9 +87,9 @@ impl PositionMath {
         }
     }
 
-    /// Reduce the open position by `qty` toward zero, preserving cost basis and
-    /// realizing **no** P&L — the source side of an allocation transfer (a conduit).
-    /// Caller guarantees `qty <= |net_qty|`.
+    /// Reduces the open position by `qty` toward zero. Cost basis stays and no P&L is realized.
+    /// This is the source side of an allocation transfer, which only passes the position on.
+    /// The caller guarantees `qty <= |net_qty|`.
     pub fn reduce_at_cost(self, qty: f64) -> PositionMath {
         let sign_n = if self.net_qty >= 0.0 { 1.0 } else { -1.0 };
         let net_qty = self.net_qty - sign_n * qty;
@@ -99,8 +101,8 @@ impl PositionMath {
     }
 }
 
-/// Instrument class, as stored in `instrument.instrument_class`. Selects the
-/// valuation formula in [`value`].
+/// Instrument class, as stored in `instrument.instrument_class`.
+/// It selects the valuation formula in [`value`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstrumentClass {
     Spot,
@@ -111,7 +113,7 @@ pub enum InstrumentClass {
 }
 
 impl InstrumentClass {
-    /// Map the DB code; unknown codes fall back to `Other`.
+    /// Maps the database code. An unknown code gives `Other`.
     pub fn from_db(code: &str) -> InstrumentClass {
         match code {
             "SPOT" => InstrumentClass::Spot,
@@ -125,15 +127,15 @@ impl InstrumentClass {
 
 /// Mark-to-market valuation of an open position.
 ///
-/// Both figures are signed through `net_qty`, so a short (`net_qty < 0`) yields a
-/// negative market value and profits when the mark falls below `avg_cost`.
-/// `contract_size` scales into money — 100 for an option, 1 for spot. Dispatches on
-/// `class`; every class is linear today.
+/// Both figures take their sign from `net_qty`.
+/// A short (`net_qty < 0`) has a negative market value and profits when the mark falls below `avg_cost`.
+/// `contract_size` scales the result into money: 100 for an option, 1 for spot.
+/// The function dispatches on `class`. Every class is linear today.
 pub fn value(class: InstrumentClass, net_qty: f64, avg_cost: f64, contract_size: f64, mid: f64) -> Valuation {
     match class {
-        // Inverse (coin-margined) perpetuals will need a separate arm here:
-        // qty × size × (1/avg − 1/mark) for unrealized P&L, with market value
-        // in the base coin. Until then they fall through to the linear formula.
+        // Inverse (coin-margined) perpetuals need a separate arm here.
+        // Unrealized P&L is qty × size × (1/avg − 1/mark), and market value is in the base coin.
+        // Until then they use the linear formula.
         InstrumentClass::Spot
         | InstrumentClass::Future
         | InstrumentClass::Option
@@ -153,11 +155,12 @@ pub struct Valuation {
 
 /// A position row as returned by the API.
 ///
-/// `realized_pnl` comes from the projection; the mark-dependent fields come from
-/// the valuation ladder at request time (see [`crate::pricing`]): mid, last
-/// trade, or the last official close. They are `None` when the ladder finds no
-/// price — a position we can hold but not value is a first-class state, not an
-/// error, so it renders as a gap with `no_price_reason` rather than a zero.
+/// `realized_pnl` comes from the projection.
+/// The mark-dependent fields come from the valuation ladder at request time (see [`crate::pricing`]).
+/// The ladder uses the mid, the last trade, or the last official close.
+/// The fields are `None` when the ladder finds no price.
+/// A position that cannot be valued is a normal state, not an error.
+/// It shows as a gap with `no_price_reason`, not as a zero.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct Position {
     pub portfolio_id: Uuid,
@@ -166,7 +169,7 @@ pub struct Position {
     pub instrument_symbol: Option<String>,
     /// Display name of the instrument; None when the master row is missing.
     pub instrument_name: Option<String>,
-    /// The instrument's own currency; every amount on this row is in it (no FX).
+    /// The instrument's own currency. Every amount on this row uses it, with no FX.
     pub currency: String,
     pub net_qty: f64,
     pub avg_cost: f64,
@@ -174,8 +177,8 @@ pub struct Position {
     pub updated_at: DateTime<Utc>,
     #[serde(flatten)]
     pub marked: Marked,
-    /// Fees in currencies that don't touch the position (e.g. BNB on a USDT pair),
-    /// summed per currency. Empty when none.
+    /// Fees in currencies that do not touch the position (for example BNB on a USDT pair),
+    /// summed per currency. Empty when there are none.
     pub other_fees: Vec<FeeAmount>,
 }
 
@@ -184,16 +187,16 @@ pub struct Position {
 pub struct Marked {
     /// The price the position is valued at; None = no price.
     pub mark: Option<f64>,
-    /// `net_qty * mark * contract_size` — signed, so shorts are negative.
+    /// `net_qty * mark * contract_size`. It is signed, so shorts are negative.
     pub market_value: Option<f64>,
-    /// `(mark - avg_cost) * net_qty * contract_size` — signed-correct for shorts.
+    /// `(mark - avg_cost) * net_qty * contract_size`. It is signed, so it is correct for shorts.
     pub unrealized_pnl: Option<f64>,
     /// As-of time of the price: the quote's receipt, or the session's close.
     pub mark_ts: Option<DateTime<Utc>>,
     /// Which rung of the ladder priced it: `mid`, `last` or `close`.
     pub mark_step: Option<String>,
-    /// Priced at the session's last mark after the venue closed, before its
-    /// official close is stored (`mark_step` is `last`): "at close".
+    /// Priced at the last mark of the session, after the venue closed and before the official close is stored.
+    /// `mark_step` is `last`. This is "at close".
     pub mark_at_close: bool,
     /// Product code of the source (feed for mid/last, close source for close).
     pub mark_source: Option<String>,
@@ -216,7 +219,7 @@ pub fn mark_position(class: InstrumentClass, net_qty: f64, avg_cost: f64, contra
         Ladder::NoPrice { reason } => Marked { no_price_reason: Some(reason.clone()), prev_close, ..Marked::default() },
         Ladder::Priced { price, step, source, delayed, as_of, close_date, at_close } => {
             let now = value(class, net_qty, avg_cost, contract_size, *price);
-            // value now minus value at the previous session's close
+            // Value now minus value at the close of the previous session.
             let day_pnl = prev_close.map(|prev| now.market_value - value(class, net_qty, avg_cost, contract_size, prev).market_value);
             Marked {
                 mark: Some(*price),
@@ -236,8 +239,8 @@ pub fn mark_position(class: InstrumentClass, net_qty: f64, avg_cost: f64, contra
     }
 }
 
-/// Totals of one currency's positions. Mark-dependent sums cover priced
-/// positions only; `unpriced` counts the open positions left out.
+/// Totals of the positions in one currency.
+/// Mark-dependent sums cover priced positions only. `unpriced` counts the open positions left out.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct CurrencyTotals {
     pub currency: String,
@@ -257,8 +260,8 @@ pub struct CurrencyTotals {
     pub day_pnl_missing: u32,
 }
 
-/// Portfolio totals: per currency (amounts of different currencies are never
-/// added), plus how many open positions have no price.
+/// Portfolio totals, per currency. Amounts of different currencies are never added.
+/// Also counts the open positions that have no price.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct PortfolioTotals {
     /// Position rows (open and flat).
@@ -269,8 +272,8 @@ pub struct PortfolioTotals {
     pub currencies: Vec<CurrencyTotals>,
 }
 
-/// Sum positions into [`PortfolioTotals`]. A flat position counts toward
-/// realized P&L only; it is never "unpriced".
+/// Sums positions into [`PortfolioTotals`].
+/// A flat position counts toward realized P&L only. It is never "unpriced".
 pub fn totals(positions: &[Position]) -> PortfolioTotals {
     let mut out = PortfolioTotals::default();
     for p in positions {
@@ -307,7 +310,7 @@ pub fn totals(positions: &[Position]) -> PortfolioTotals {
     out
 }
 
-/// Read the current position (FOR UPDATE), or FLAT if none.
+/// Reads the current position with FOR UPDATE, or FLAT if none exists.
 async fn load(
     conn: &mut PgConnection,
     portfolio_id: Uuid,
@@ -357,14 +360,14 @@ async fn upsert(
     Ok(())
 }
 
-/// Canonical replay order of position inputs — the one place it is defined, used by
-/// the per-position rebuild and the full rebuild. A fill's time is its trade time
-/// (`occurred_at`, else booking time); a fee takes its fill's time; equal times
-/// break on execution id (bytewise), a fee after its own fill, then on append order.
+/// Canonical replay order of position inputs. This is the only definition.
+/// The per-position rebuild and the full rebuild both use it.
+/// A fill's time is its trade time (`occurred_at`, else booking time). A fee takes the time of its fill.
+/// Equal times break on execution id (bytewise), then a fee after its own fill, then append order.
 const CANONICAL_ORDER: &str = "trade_at, execution_id COLLATE \"C\", is_fee, global_position";
 
-/// Trade time of the fill `exec` (an execution id expression) on order `order`, or
-/// NULL when that fill isn't booked.
+/// Trade time of the fill `exec` (an execution id expression) on order `order`.
+/// NULL when that fill is not booked.
 fn fill_time_sql(order: &str, exec: &str) -> String {
     format!(
         "(SELECT COALESCE(f.occurred_at, f.created_at) FROM order_event f \
@@ -374,14 +377,16 @@ fn fill_time_sql(order: &str, exec: &str) -> String {
     )
 }
 
-/// Every input the incremental path applies — fills, fees and allocation
-/// transfers — for one portfolio ($1, NULL = all) and instrument ($2, NULL = all),
-/// in [`CANONICAL_ORDER`]. Transfers sit at their own time and touch both sides.
-/// Reported fills (and their Quote/Base fees) join through their own pinned
-/// portfolio (an admin rebook) or else their strategy's, at their trade time; like transfers they carry no global_position,
-/// which sorts NULLS LAST and only breaks ties the earlier keys leave. A reported
-/// row's execution id is `venue|account_ref|exec_id` (what ingest passes to
-/// [`persist_fill`]), so one exec id reused on two venues still sorts one way.
+/// Every input the incremental path applies, in [`CANONICAL_ORDER`].
+/// Inputs are fills, fees and allocation transfers, for one portfolio ($1, NULL = all)
+/// and one instrument ($2, NULL = all).
+/// A transfer sits at its own time and touches both sides.
+/// A reported fill (and its Quote or Base fees) joins through its own pinned portfolio (an admin rebook),
+/// else through the portfolio of its strategy, at its trade time.
+/// Reported fills and transfers carry no global_position.
+/// A missing global_position sorts NULLS LAST. This key only breaks ties that the earlier keys leave.
+/// The execution id of a reported row is `venue|account_ref|exec_id`, which ingest passes to [`persist_fill`].
+/// So one exec id reused on two venues still sorts one way.
 fn replay_sql() -> String {
     let fee_fill_time = fill_time_sql("e.order_id", "e.payload_json->'payload'->>'execution_id'");
     format!(
@@ -422,10 +427,10 @@ fn replay_sql() -> String {
     )
 }
 
-/// An input's place in [`CANONICAL_ORDER`] short of the append order: a newcomer is
-/// appended last, so it sorts before the position's last input exactly when its
-/// key is smaller. Derived `Ord` matches the SQL: execution ids compare bytewise
-/// (`COLLATE "C"`), a missing one sorts last (NULLS LAST), a fee after its fill.
+/// An input's place in [`CANONICAL_ORDER`], without the append order.
+/// A new input is appended last. It sorts before the last input of the position exactly when its key is smaller.
+/// The derived `Ord` matches the SQL: execution ids compare bytewise (`COLLATE "C"`),
+/// a missing one sorts last (NULLS LAST), and a fee sorts after its fill.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct OrderKey {
     at: DateTime<Utc>,
@@ -453,21 +458,21 @@ impl OrderKey {
     }
 }
 
-/// A replayed position: the math, its last ordered input, and how many fills.
+/// A replayed position: the position math, its last ordered input, and the fill count.
 #[derive(Default)]
 struct Replayed {
     math: Option<PositionMath>,
-    /// Last ordered input (fill, base fee, transfer): what a newcomer must not precede.
+    /// Last ordered input (fill, base fee, transfer). A new input must not sort before it.
     last: Option<OrderKey>,
     fills: usize,
 }
 
-/// Note an ordered input; rows come in canonical order, so the latest note is the last.
+/// Notes an ordered input. Rows arrive in canonical order, so the latest note is the last.
 fn bump(acc: &mut HashMap<(Uuid, String), Replayed>, key: &(Uuid, String), at: OrderKey) {
     acc.entry(key.clone()).or_default().last = Some(at);
 }
 
-/// Fold canonical-ordered replay rows into one position per (portfolio, instrument).
+/// Folds canonical-ordered replay rows into one position per (portfolio, instrument).
 fn replay(rows: &[sqlx::postgres::PgRow]) -> HashMap<(Uuid, String), Replayed> {
     let mut acc: HashMap<(Uuid, String), Replayed> = HashMap::new();
     for r in rows {
@@ -524,7 +529,7 @@ fn replay(rows: &[sqlx::postgres::PgRow]) -> HashMap<(Uuid, String), Replayed> {
                         Box::new(move |p| p.apply_fill(side, fill_qty, fill_price))
                     }
                     OrderEventPayload::OrderFeeCharged { amount, effect, .. } if effect != FeeEffect::Other => {
-                        // a quote fee commutes, so only a base fee holds a place in the order
+                        // A quote fee commutes, so only a base fee holds a place in the order.
                         if effect == FeeEffect::Base {
                             bump(&mut acc, &key, trade_at.clone());
                         }
@@ -540,8 +545,8 @@ fn replay(rows: &[sqlx::postgres::PgRow]) -> HashMap<(Uuid, String), Replayed> {
     acc
 }
 
-/// Serialize every writer of one (portfolio, instrument) position for the rest of
-/// the transaction, also when its row doesn't exist yet (FOR UPDATE can't lock that).
+/// Serializes every writer of one (portfolio, instrument) position until the transaction ends.
+/// It also works when the row does not exist yet, which FOR UPDATE cannot lock.
 async fn lock_position(conn: &mut PgConnection, portfolio_id: Uuid, instrument_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text || '/' || $2, 0))")
         .bind(portfolio_id)
@@ -551,8 +556,8 @@ async fn lock_position(conn: &mut PgConnection, portfolio_id: Uuid, instrument_i
     Ok(())
 }
 
-/// Lock every (portfolio, instrument) position in `portfolios` in one global
-/// (sorted) order, so transactions touching overlapping sets can't deadlock.
+/// Locks every (portfolio, instrument) position in `portfolios` in one global sorted order.
+/// Transactions that touch overlapping sets then cannot deadlock.
 /// Later per-position locks in the same transaction are re-entrant no-ops.
 pub async fn lock_positions(conn: &mut PgConnection, portfolios: &[Uuid], instrument_id: &str) -> Result<(), sqlx::Error> {
     let mut sorted = portfolios.to_vec();
@@ -564,8 +569,8 @@ pub async fn lock_positions(conn: &mut PgConnection, portfolios: &[Uuid], instru
     Ok(())
 }
 
-/// Lock the position ([`lock_position`]) and read its last ordered input's key
-/// (None when absent or legacy).
+/// Locks the position with [`lock_position`] and reads the key of its last ordered input.
+/// Returns None when the position is absent or legacy.
 async fn lock_last_key(
     conn: &mut PgConnection,
     portfolio_id: Uuid,
@@ -583,7 +588,7 @@ async fn lock_last_key(
     Ok(row.and_then(|(at, exec, is_fee)| Some(OrderKey::new(at?, exec.as_deref(), is_fee.unwrap_or(false)))))
 }
 
-/// Record the position's last ordered input (None clears it).
+/// Records the last ordered input of the position. None clears it.
 async fn set_last_key(
     conn: &mut PgConnection,
     portfolio_id: Uuid,
@@ -604,14 +609,14 @@ async fn set_last_key(
     Ok(())
 }
 
-/// True when `key` sorts before the position's last input: it must be replayed.
+/// True when `key` sorts before the last input of the position. The position must then be replayed.
 fn is_late(last: Option<&OrderKey>, key: &OrderKey) -> bool {
     last.is_some_and(|l| key < l)
 }
 
-/// Rebuild one (portfolio, instrument) position from its booked inputs in
-/// canonical order, inside the caller's transaction. Writes only the position row.
-/// Returns how many fills it replayed.
+/// Rebuilds one (portfolio, instrument) position from its booked inputs in canonical order.
+/// It runs inside the caller's transaction and writes only the position row.
+/// Returns the number of fills it replayed.
 pub async fn rebuild_position(
     conn: &mut PgConnection,
     portfolio_id: Uuid,
@@ -636,13 +641,14 @@ pub async fn rebuild_position(
     Ok(replayed.fills)
 }
 
-/// Apply one fill to its position inside the caller's transaction (so it commits
-/// atomically with the order_state update + event append). The caller appends the
-/// fill's event first. A fill whose canonical key `(trade_time, execution_id)`
-/// sorts before the position's last input rebuilds the position in canonical
-/// order; one that sorts after it applies incrementally.
-/// Returns true when it rebuilt: the rebuild already includes every appended
-/// event, so the caller applies no further fills of the same append.
+/// Applies one fill to its position inside the caller's transaction.
+/// It commits atomically with the order_state update and the event append.
+/// The caller appends the event of the fill first.
+/// A fill whose canonical key `(trade_time, execution_id)` sorts before the last input
+/// of the position rebuilds the position in canonical order.
+/// A fill that sorts after it applies incrementally.
+/// Returns true when it rebuilt. The rebuild already includes every appended event,
+/// so the caller applies no further fills of the same append.
 #[allow(clippy::too_many_arguments)]
 pub async fn persist_fill(
     conn: &mut PgConnection,
@@ -665,12 +671,13 @@ pub async fn persist_fill(
     Ok(false)
 }
 
-/// Apply one venue fee to its position inside the caller's transaction; the caller
-/// appends the fee's event first. An `Other` fee has no position effect and writes
-/// nothing. A quote fee only moves realized P&L, so its place in the order doesn't
-/// matter. A base fee changes quantity: it sits at its fill's key, and one that
-/// sorts before the position's last input rebuilds the position. Returns true when
-/// it rebuilt.
+/// Applies one venue fee to its position inside the caller's transaction.
+/// The caller appends the event of the fee first.
+/// An `Other` fee has no position effect and writes nothing.
+/// A quote fee only changes realized P&L, so its place in the order does not matter.
+/// A base fee changes quantity. It sits at the key of its fill.
+/// A base fee that sorts before the last input of the position rebuilds the position.
+/// Returns true when it rebuilt.
 #[allow(clippy::too_many_arguments)]
 pub async fn persist_fee(
     conn: &mut PgConnection,
@@ -687,7 +694,7 @@ pub async fn persist_fee(
     let last = lock_last_key(conn, portfolio_id, instrument_id).await?;
     let mut fee_key = None;
     if effect == FeeEffect::Base {
-        // its fill's trade time; a fee ahead of its fill sits at its own booking time
+        // A fee takes the trade time of its fill. A fee ahead of its fill sits at its own booking time.
         let at: DateTime<Utc> = sqlx::query_scalar(&format!("SELECT COALESCE({}, now())", fill_time_sql("$1", "$2")))
             .bind(order_id)
             .bind(execution_id)
@@ -702,17 +709,18 @@ pub async fn persist_fee(
     }
     let next = load(conn, portfolio_id, instrument_id).await?.apply_fee(amount, effect);
     upsert(conn, portfolio_id, instrument_id, next).await?;
-    // a quote fee holds no place in the order: the last key stays
+    // A quote fee holds no place in the order, so the last key stays.
     if let Some(key) = fee_key {
         set_last_key(conn, portfolio_id, instrument_id, Some(&key)).await?;
     }
     Ok(false)
 }
 
-/// [`persist_fee`] for a reported fill's fee (no order): the caller inserts the
-/// `reported_fill` row first. A base fee sits at its fill's key
-/// `(trade_time, exec_id)` and rebuilds when late; a quote fee commutes; `Other`
-/// writes nothing. Returns true when it rebuilt.
+/// Like [`persist_fee`], for the fee of a reported fill, which has no order.
+/// The caller inserts the `reported_fill` row first.
+/// A base fee sits at the key `(trade_time, exec_id)` of its fill and rebuilds when late.
+/// A quote fee commutes. An `Other` fee writes nothing.
+/// Returns true when it rebuilt.
 #[allow(clippy::too_many_arguments)]
 pub async fn persist_reported_fee(
     conn: &mut PgConnection,
@@ -740,12 +748,13 @@ pub async fn persist_reported_fee(
     Ok(false)
 }
 
-/// Cost-preserving allocation transfer of `qty` (> 0) of `instrument_id` from one
-/// portfolio to another at `price`, inside the caller's tx. The source reduces at
-/// cost (no P&L — a conduit); the destination books at `price` via the normal fill
-/// logic. Caller validates `qty <= |source net_qty|` and inserts the `allocation`
-/// row first: the transfer sits at its time (`now()`, the row's `created_at`), and
-/// a side whose latest input isn't older rebuilds from the log instead.
+/// Allocation transfer of `qty` (> 0) of `instrument_id` from one portfolio to another at `price`.
+/// It preserves cost and runs inside the caller's transaction.
+/// The source reduces at cost and realizes no P&L.
+/// The destination books at `price` through the normal fill logic.
+/// The caller validates `qty <= |source net_qty|` and inserts the `allocation` row first.
+/// The transfer sits at its own time (`now()`, the `created_at` of the row).
+/// A side whose latest input is not older rebuilds from the log instead.
 pub async fn persist_transfer(
     conn: &mut PgConnection,
     from_portfolio: Uuid,
@@ -755,8 +764,9 @@ pub async fn persist_transfer(
     qty: f64,
     price: f64,
 ) -> Result<(), sqlx::Error> {
-    // both sides locked in one order (a caller with several transfers in one tx
-    // locks them all up front with lock_positions; these then re-enter)
+    // Lock both sides in one order.
+    // A caller with several transfers in one transaction locks them all first with lock_positions.
+    // These locks then re-enter.
     lock_positions(conn, &[from_portfolio, to_portfolio], instrument_id).await?;
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(&mut *conn).await?;
     let key = OrderKey::new(now, None, false);
@@ -773,17 +783,17 @@ pub async fn persist_transfer(
     Ok(())
 }
 
-/// Recovery / backfill: rebuild every position by replaying fills, fees and
-/// allocation transfers in canonical (trade-time) order — the same order and inputs
-/// as the late-fill rebuild. Idempotent (derived data).
+/// Recovery and backfill. Rebuilds every position by replaying fills, fees and
+/// allocation transfers in canonical (trade-time) order.
+/// The late-fill rebuild uses the same order and inputs. Repeated runs give the same result.
 pub async fn rebuild_positions(pool: &PgPool) -> Result<usize, sqlx::Error> {
     rebuild_positions_scoped(pool, None).await
 }
 
-/// Boot backfill: when the position projection is empty, rebuild it from the event
-/// log (Some(rows written)); otherwise do nothing (None). Boot calls it before
-/// anything that can book a fill starts. Migration 0067 empties the table so every
-/// row gets its trade-time key here.
+/// Boot backfill. If the position projection is empty, rebuilds it from the event log
+/// and returns Some(rows written). Otherwise does nothing and returns None.
+/// Boot calls it before anything that can book a fill starts.
+/// Migration 0067 empties the table, so every row gets its trade-time key here.
 pub async fn rebuild_if_empty(pool: &PgPool) -> Result<Option<usize>, sqlx::Error> {
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM position").fetch_one(pool).await?;
     if n > 0 {
@@ -792,8 +802,8 @@ pub async fn rebuild_if_empty(pool: &PgPool) -> Result<Option<usize>, sqlx::Erro
     rebuild_positions(pool).await.map(Some)
 }
 
-/// Every (instrument_id, portfolio_id) with booked inputs: fills or fees,
-/// allocation transfers, reported fills. `$1` limits it to one portfolio (NULL: all).
+/// Every (instrument_id, portfolio_id) with booked inputs: fills, fees, allocation transfers, reported fills.
+/// `$1` limits it to one portfolio (NULL: all).
 const INPUT_KEYS: &str = "SELECT os.instrument_id, os.portfolio_id FROM order_state os \
        WHERE ($1::uuid IS NULL OR os.portfolio_id = $1) \
          AND EXISTS (SELECT 1 FROM order_event e WHERE e.order_id = os.order_id \
@@ -803,10 +813,10 @@ const INPUT_KEYS: &str = "SELECT os.instrument_id, os.portfolio_id FROM order_st
      UNION SELECT rf.instrument_id::text, COALESCE(rf.portfolio_id, s.portfolio_id) FROM reported_fill rf JOIN strategy s ON s.code = rf.strategy_code \
        WHERE ($1::uuid IS NULL OR COALESCE(rf.portfolio_id, s.portfolio_id) = $1)";
 
-/// Boot repair: rebuild every position that has booked inputs but no row, e.g.
-/// after a migration merged two instruments and dropped their positions
-/// (public 0034). Returns how many it rebuilt; idempotent, and cheap when there
-/// is nothing to do (one query).
+/// Boot repair. Rebuilds every position that has booked inputs but no row.
+/// For example, migration 0034 (public) merged two instruments and dropped their positions.
+/// Returns the number of positions rebuilt. Repeated runs give the same result.
+/// It costs one query when there is nothing to do.
 pub async fn rebuild_missing(pool: &PgPool) -> Result<usize, sqlx::Error> {
     let missing: Vec<(String, Uuid)> = sqlx::query_as(&format!(
         "SELECT k.instrument_id, k.portfolio_id FROM ({INPUT_KEYS}) k(instrument_id, portfolio_id) \
@@ -825,14 +835,15 @@ pub async fn rebuild_missing(pool: &PgPool) -> Result<usize, sqlx::Error> {
     Ok(missing.len())
 }
 
-/// [`rebuild_positions`] limited to one portfolio (`Some`), leaving every other
-/// portfolio's positions untouched; `None` rebuilds everything.
+/// [`rebuild_positions`] limited to one portfolio (`Some`). Other portfolios stay unchanged.
+/// `None` rebuilds everything.
 ///
-/// Safe against concurrent booking: it takes the incremental path's per-position
-/// advisory lock for every position it rewrites (existing rows plus every key with
-/// inputs), in one (instrument, portfolio) order, then reads the inputs inside the
-/// transaction. A position that first appears after the key list was taken is
-/// neither locked nor touched: its own writer maintains it.
+/// It is safe against concurrent booking.
+/// It takes the per-position advisory lock of the incremental path for every position it rewrites.
+/// These are the existing rows plus every key with inputs. The locks follow one (instrument, portfolio) order.
+/// It then reads the inputs inside the transaction.
+/// A position that first appears after the key list was taken is neither locked nor touched.
+/// Its own writer maintains it.
 pub async fn rebuild_positions_scoped(pool: &PgPool, portfolio: Option<Uuid>) -> Result<usize, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let mut keys: Vec<(String, Uuid)> = sqlx::query_as(

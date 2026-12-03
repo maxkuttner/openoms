@@ -1,26 +1,22 @@
-//! Routes normalized quotes from every feed into the [`MarkStore`], choosing which
-//! source wins when more than one can price an instrument.
+//! Routes normalized quotes from every feed into the [`MarkStore`].
+//! It chooses which source wins when several sources can price an instrument.
 //!
-//! This is the only writer, so "which source is authoritative" is decided in one
-//! place rather than by whichever feed ticked last. The policy is **ranked primary
-//! with staleness-driven failover**: the best-ranked source that is still producing
-//! quotes owns the mark; when it goes quiet, the next one takes over and the switch
-//! is logged.
+//! This module is the only writer of marks, so one place decides which source is authoritative.
+//! The policy is ranked primary with failover on staleness.
+//! The best-ranked source that still produces quotes owns the mark.
+//! When it goes quiet, the next source takes over, and the switch is logged.
 //!
-//! Ranking is per **venue** (the listing's own venue, `venue_source` rows): a quote
-//! is only ever a mark for a listing if its product relays that venue. A product
-//! with no rank for the listing's venue (not listed, disabled, or a different
-//! market) is dropped — never fall back to another venue's price.
+//! Ranking is per venue (the listing's own venue, from `venue_source` rows).
+//! A quote becomes a mark only if its product relays that venue.
+//! A product with no rank for the venue is dropped. It is not listed, disabled, or for a different market.
+//! The router never falls back to the price of another venue.
 //!
-//! Staleness — rather than a health/disconnect signal — is the trigger because it
-//! catches the failure that a connection state cannot: a socket that is up and
-//! subscribed but silently no longer delivering. A feed that stops ticking is
-//! useless whether or not its TCP connection admits it.
+//! Staleness triggers failover, not a disconnect signal.
+//! A socket can stay up and subscribed but stop delivering. A feed that stops ticking is useless.
 //!
-//! This is not A/B line arbitration. That is per-message sequence-number
-//! reconciliation between two redundant lines of the *same* feed, at microsecond
-//! granularity. This is cross-vendor, at seconds, between genuinely different books
-//! — Binance and Bybit quote the same pair but are not the same market.
+//! This is not A/B line arbitration, which reconciles sequence numbers between two lines of the same feed.
+//! Here the router picks between different vendors, at the scale of seconds.
+//! Binance and Bybit quote the same pair but are different markets.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -44,24 +40,23 @@ use crate::venue_sources::VenuePolicy;
 
 /// How long a source may go quiet before a worse-ranked source may take over.
 ///
-/// Must exceed the natural gap between quotes on the quietest instrument a feed
-/// covers, or the mark will flap between sources on an idle book.
+/// It must exceed the normal gap between quotes on the quietest instrument of a feed.
+/// Otherwise the mark flaps between sources on an idle book.
 const STALE_AFTER_SECS: i64 = 10;
 
-/// The venue policy the running router ranks by, shared through `AppState`.
+/// The venue policy that the running router ranks by. `AppState` shares it.
 ///
-/// Whoever saves the policy (the admin API) calls
-/// [`reload`](PolicyHandle::reload) afterwards. Every change is signalled to
-/// whoever [subscribed](PolicyHandle::subscribe), so the router sweeps marks the
-/// new policy no longer allows at once, not on its next quote.
+/// Code that saves the policy (the admin API) then calls [`reload`](PolicyHandle::reload).
+/// Every change signals the [subscribers](PolicyHandle::subscribe).
+/// The router then sweeps the marks that the new policy forbids at once, not at its next quote.
 #[derive(Clone)]
 pub struct PolicyHandle(Arc<Shared>);
 
 struct Shared {
     policy: ArcSwap<VenuePolicy>,
     changed: watch::Sender<()>,
-    /// Serialises reloads: a reload that finishes later also read the table
-    /// later, so it can never put an older policy over a newer one.
+    /// Serializes reloads. A later reload also reads the table later,
+    /// so it never puts an older policy over a newer one.
     reloading: Mutex<()>,
 }
 
@@ -91,8 +86,8 @@ impl PolicyHandle {
         self.reload_with(VenuePolicy::load(pool)).await
     }
 
-    /// [`reload`](PolicyHandle::reload) with the read supplied: `load` runs
-    /// under the reload lock, so concurrent reloads apply in the order they read.
+    /// Like [`reload`](PolicyHandle::reload), with the read supplied by the caller.
+    /// `load` runs under the reload lock, so concurrent reloads apply in the order they read.
     pub async fn reload_with<E>(&self, load: impl Future<Output = Result<VenuePolicy, E>>) -> Result<(), E> {
         let _one_at_a_time = self.0.reloading.lock().await;
         let policy = load.await?;
@@ -115,7 +110,7 @@ impl PolicyHandle {
     }
 }
 
-/// How often the router re-reads the venue calendars (for session marks).
+/// How often the router re-reads the venue calendars, for session marks.
 const CALENDARS_EVERY: Duration = Duration::from_secs(60);
 
 /// A venue whose seed failed is tried again after this long.
@@ -142,8 +137,8 @@ struct Active {
     at: DateTime<Utc>,
 }
 
-/// Drain quotes into the store until every feed has dropped its sender. A
-/// policy change sweeps marks right away, also while no quote arrives.
+/// Drains quotes into the store until every feed drops its sender.
+/// A policy change sweeps marks at once, even when no quote arrives.
 pub async fn run(
     mut quotes: mpsc::Receiver<Quote>,
     marks: MarkStore,
@@ -156,11 +151,11 @@ pub async fn run(
     let mut venues: HashMap<i64, String> = HashMap::new();
     let mut active: HashMap<i64, Active> = HashMap::new();
     let mut seeded = SeedBook::default();
-    // Subscribe before reading the policy: a reload in between is then seen.
+    // Subscribe before the policy read, so a reload in between is seen.
     let mut changes = policy.subscribe();
     let mut seen_policy = policy.current();
     let mut count: u64 = 0;
-    // The venue calendars, re-read from the shared cache at most once a minute.
+    // The venue calendars. The router re-reads the shared cache at most once a minute.
     let mut cals: Arc<HashMap<String, VenueCalendar>> = Arc::default();
     let mut cals_at: Option<Instant> = None;
 
@@ -230,7 +225,7 @@ pub async fn run(
     info!(quotes = count, "mark router: all feeds closed, stopping");
 }
 
-/// Pick up a changed policy: sweep what it no longer allows.
+/// Applies a changed policy: sweeps the marks it no longer allows.
 fn refresh(
     policy: &PolicyHandle,
     seen: &mut Arc<VenuePolicy>,
@@ -245,10 +240,10 @@ fn refresh(
     }
 }
 
-/// First quote for a venue with no policy rows that some product covers: seed
-/// its default rows, then reload through the handle's shared reload path (the
-/// same one the admin API uses, so a newer saved policy is never overwritten).
-/// A failed attempt is retried after [`SEED_RETRY`]; a successful one never.
+/// Handles the first quote for a venue that has no policy rows but that some product covers.
+/// Seeds the default rows, then reloads through the shared reload path of the handle.
+/// The admin API uses the same path, so a newer saved policy is never overwritten.
+/// A failed attempt retries after [`SEED_RETRY`]. A successful attempt never repeats.
 async fn ensure_seeded<S, SF, L, LF>(
     policy: &PolicyHandle,
     venue: &str,
@@ -284,9 +279,8 @@ async fn ensure_seeded<S, SF, L, LF>(
     }
 }
 
-/// After a policy change, remove every mark (and ownership record) whose source no
-/// longer ranks for its listing's venue, so a disabled product's frozen price
-/// cannot keep valuing positions.
+/// After a policy change, removes every mark and ownership record whose source no longer ranks
+/// for its listing's venue. A disabled product's frozen price then cannot value positions.
 fn sweep(
     policy: &VenuePolicy,
     venues: &HashMap<i64, String>,
@@ -304,8 +298,8 @@ fn sweep(
     }
 }
 
-/// Rank `q` by its listing's venue and, if accepted, set the mark. A product with
-/// no rank for the venue is dropped.
+/// Ranks `q` by its listing's venue and sets the mark if `q` is accepted.
+/// A product with no rank for the venue is dropped.
 fn route(
     policy: &VenuePolicy,
     venue: &str,
@@ -332,30 +326,26 @@ fn route(
     true
 }
 
-/// Set the mark and mirror it on the bus's price lane, which carries every
-/// accepted mark: a last-only one too (its bid/ask read 0), since it prices
-/// positions just the same and the UI refetches on it. A mark inside one of
-/// the venue's sessions (`cal`) is also that session's last mark.
+/// Sets the mark and mirrors it on the bus price lane. The lane carries every accepted mark.
+/// This includes a last-only mark (bid and ask read 0), because it prices positions the same
+/// and the UI refetches on it. A mark inside a session of the venue (`cal`) is also that session's last mark.
 fn apply_accepted(marks: &MarkStore, bus: &EventBus, q: &Quote, cal: Option<&VenueCalendar>) {
     let mark = marks.set(q.instrument_id, q.bid, q.ask, q.last, q.source_code, q.delayed);
     record_session(marks, q.instrument_id, mark, cal);
     bus.publish_mark(MarkUpdate::from(q));
 }
 
-/// Keep `mark` as its session's last when it falls inside one (open to close
-/// plus the grace): an after-hours or pre-market quote leaves the session's
-/// last mark alone, so "at close" still prices from it.
+/// Keeps `mark` as the last mark of its session when it falls inside one (open to close plus the grace).
+/// An after-hours or pre-market quote leaves the session's last mark unchanged, so "at close" still prices from it.
 fn record_session(marks: &MarkStore, instrument_id: i64, mark: crate::marks::Mark, cal: Option<&VenueCalendar>) {
     if let Some(session) = session_of(cal, mark.ts) {
         marks.set_session(instrument_id, session, mark);
     }
 }
 
-/// Decide whether this quote may set the mark, updating ownership as a side effect.
+/// Decides whether this quote may set the mark. Updates ownership as a side effect.
 ///
-/// Logs every ownership change at info: a silent failover is one you cannot
-/// diagnose afterwards, and "why is the mark 0.15% off" is exactly the question
-/// this answers.
+/// Logs every ownership change at info level. A silent failover is hard to diagnose later.
 fn accept(active: &mut HashMap<i64, Active>, q: &Quote, rank: usize, incumbent_live: &dyn Fn(&str, DateTime<Utc>) -> bool) -> bool {
     match active.get(&q.instrument_id) {
         None => {
@@ -380,7 +370,7 @@ fn accept(active: &mut HashMap<i64, Active>, q: &Quote, rank: usize, incumbent_l
             true
         }
         Some(cur) if rank < cur.rank => {
-            // A better source appeared (or recovered) — take over immediately.
+            // A better source appeared or recovered. Take over at once.
             info!(
                 instrument_id = q.instrument_id,
                 from = cur.source,
@@ -395,9 +385,9 @@ fn accept(active: &mut HashMap<i64, Active>, q: &Quote, rank: usize, incumbent_l
             true
         }
         Some(cur) => {
-            // Worse or equal rank: only usable once the incumbent has gone quiet
-            // and its stream is not live since its last quote (a quiet book on a
-            // live stream is not a dead feed: don't flap to a backup).
+            // Worse or equal rank: usable only after the incumbent goes quiet
+            // and its stream has not been live since its last quote.
+            // A quiet book on a live stream is not a dead feed, so do not flap to a backup.
             let quiet_for = (q.ts_recv - cur.at).num_seconds();
             if quiet_for >= STALE_AFTER_SECS && !incumbent_live(cur.source, cur.at) {
                 warn!(
@@ -419,30 +409,29 @@ fn accept(active: &mut HashMap<i64, Active>, q: &Quote, rank: usize, incumbent_l
     }
 }
 
-/// Whether the incumbent's quiet is a quiet book, not a dead feed: its stream
-/// is live (heartbeat fresh) and has been since its last quote, and (IBKR) the
-/// listing still has its line.
+/// Whether the incumbent's silence is a quiet book, not a dead feed.
+/// Its stream is live (fresh heartbeat) and has been live since its last quote.
+/// For IBKR, the listing also still has its line.
 fn incumbent_still_live(health: &StreamHealthRegistry, instrument_id: i64, source: &str, since: DateTime<Utc>) -> bool {
     let line_gone = source == gateway::connectors::ibkr_tws::feed::SOURCE_CODE
         && gateway::connectors::ibkr_tws::feed::unsubscribed_reason(instrument_id).is_some();
     !line_gone && health.feed_live_since(source, since, Utc::now())
 }
 
-/// Can this book produce a meaningful mid?
+/// Whether this book can produce a meaningful mid.
 ///
-/// A zero *bid* is a real price, not a missing side: a deep-OTM option quoted
-/// 0.00 x 0.05 is genuinely worth about 0.025, and rejecting it would report "no
-/// data" for a contract the market is actively quoting — indistinguishable from
-/// having no feed at all. The missing-side sentinel is the vendor's undefined
-/// price, which feeds filter out before emitting.
+/// A zero bid is a real price, not a missing side.
+/// A deep out-of-the-money option quoted 0.00 x 0.05 is worth about 0.025.
+/// Rejecting it would report "no data" for a contract the market quotes.
+/// The missing-side sentinel is the vendor's undefined price. Feeds filter it out before they emit.
 ///
-/// Genuinely unusable: no offer at all, a negative price, or a crossed book
-/// (bid > ask), which means the two sides were read from inconsistent states.
+/// Unusable: no offer, a negative price, or a crossed book (bid > ask).
+/// A crossed book means the two sides come from inconsistent states.
 fn is_usable(bid: f64, ask: f64) -> bool {
     ask > 0.0 && bid >= 0.0 && bid <= ask
 }
 
-/// The listing's venue. Immutable, so cached forever after one lookup.
+/// The listing's venue. It never changes, so the first lookup is cached for good.
 async fn venue_of(pool: &PgPool, cache: &mut HashMap<i64, String>, instrument_id: i64) -> Option<String> {
     if let Some(v) = cache.get(&instrument_id) {
         return Some(v.clone());

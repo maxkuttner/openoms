@@ -1,6 +1,6 @@
-//! The one order path. REST (`handlers::orders_submit` / `orders_cancel`), the
-//! FIX acceptor for strategies and Flatten all submit and cancel through here,
-//! so every order gets the same checks and is booked the same way.
+//! The one order path. REST (`handlers::orders_submit`, `orders_cancel`),
+//! the FIX acceptor for strategies, and Flatten all submit and cancel here.
+//! Every order gets the same checks and is booked the same way.
 
 use axum::http::StatusCode;
 use chrono::Utc;
@@ -35,8 +35,8 @@ pub enum Origin {
     Api,
     Fix { cl_ord_id: String },
     Flatten,
-    /// Any order the OMS did not place: adopted from a venue's report (a
-    /// manual or third-party order).
+    /// An order the OMS did not place, adopted from a venue report.
+    /// It is a manual or third-party order.
     External,
 }
 
@@ -60,9 +60,9 @@ pub(crate) fn risk_api_error(order_id: Uuid, rejection: RiskRejection) -> ApiErr
     }
 }
 
-/// For a strategy order naming its instrument by broker symbol plus broker
-/// code: (the strategy's account for that broker, the instrument id).
-/// `None` when the order names its instrument another way.
+/// For a strategy order that names its instrument by broker symbol and broker code.
+/// Returns (the strategy's account for that broker, the instrument id).
+/// Returns `None` when the order names its instrument another way.
 async fn strategy_route(pool: &sqlx::PgPool, strategy: &Strategy, req: &SubmitOrderRequest) -> Result<Option<(Uuid, i64)>, ApiError> {
     let (None, Some(symbol), Some(venue)) = (&req.instrument_id, &req.symbol, &req.venue) else {
         return Ok(None);
@@ -87,8 +87,8 @@ async fn strategy_route(pool: &sqlx::PgPool, strategy: &Strategy, req: &SubmitOr
     Ok(Some((account, instrument_id)))
 }
 
-/// One granted venue for an instrument: the portfolio's ACTIVE account on a
-/// granted connection, and whether its broker routes the instrument.
+/// One granted venue for an instrument: the ACTIVE account of the portfolio on a granted connection,
+/// and whether its broker routes the instrument.
 pub(crate) struct GrantedVenue {
     pub account_id: Uuid,
     pub broker_code: String,
@@ -101,7 +101,7 @@ pub(crate) struct GrantedVenue {
     pub can_route: bool,
 }
 
-/// Every ACTIVE account the portfolio holds on the given (granted) connections,
+/// Every ACTIVE account of the portfolio on the given granted connections,
 /// with how its broker relates to the instrument.
 pub(crate) async fn granted_venues(
     pool: &sqlx::PgPool,
@@ -110,8 +110,8 @@ pub(crate) async fn granted_venues(
     instrument_id: i64,
     connections: &[String],
 ) -> Result<Vec<GrantedVenue>, ApiError> {
-    // A listed contract has no row until a broker first routes it, so a broker
-    // that can route its market counts as listing it too.
+    // A listed contract has no row until a broker first routes it.
+    // So a broker that can route its market counts as listing it.
     let contract = load_contract_ref(pool, instrument_id).await?;
     let rows: Vec<(Uuid, String, String, Option<String>, Option<String>, Option<bool>)> = sqlx::query_as(
         "SELECT a.id, bc.broker_code, bc.code, bc.environment, bc.status, \
@@ -136,9 +136,9 @@ pub(crate) async fn granted_venues(
         .collect())
 }
 
-/// The venues an order for the instrument may go to. A broker that already
-/// routes the contract wins over one that merely could (a roll must stay with
-/// the venue that holds the position).
+/// The venues an order for the instrument may go to.
+/// A broker that already routes the contract wins over one that only could.
+/// A roll must stay with the venue that holds the position.
 pub(crate) fn offered_venues(venues: &[GrantedVenue]) -> Vec<&GrantedVenue> {
     let mapped: Vec<&GrantedVenue> = venues.iter().filter(|v| v.mapped_tradeable.is_some()).collect();
     if !mapped.is_empty() {
@@ -147,11 +147,11 @@ pub(crate) fn offered_venues(venues: &[GrantedVenue]) -> Vec<&GrantedVenue> {
     venues.iter().filter(|v| v.can_route).collect()
 }
 
-/// The portfolio's account to route a non-strategy order through: the ACTIVE
-/// account a venue grant maintains. `account_portfolio_connection` allows one
-/// account per (portfolio, connection), and a grant adopts a pre-existing one
-/// (keeping its code), so the code is deliberately not matched. An explicit `account_id` must be one of
-/// them; without one, the single offered venue (the same list the ticket shows).
+/// The account that routes a non-strategy order: the ACTIVE account that a venue grant maintains.
+/// `account_portfolio_connection` allows one account per (portfolio, connection).
+/// A grant adopts an existing account and keeps its code, so the code is not matched.
+/// An explicit `account_id` must be one of the granted accounts.
+/// Without one, the single offered venue is used. This is the same list the ticket shows.
 pub(crate) async fn granted_account(
     pool: &sqlx::PgPool,
     routes: &gateway::routing::ContractRoutes,
@@ -184,9 +184,9 @@ pub(crate) async fn granted_account(
 /// How long a broker gets to resolve its own id for a contract.
 const ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Make sure the broker has a `broker_instrument` row for a listed contract,
-/// asking its contract routing for the broker's own id when it has none yet.
-/// Instruments that are not listed contracts are left to the usual mapping check.
+/// Ensures the broker has a `broker_instrument` row for a listed contract.
+/// If the row is missing, it asks the broker's contract routing for the broker's own id.
+/// An instrument that is not a listed contract goes to the usual mapping check.
 pub(crate) async fn ensure_route(state: &AppState, instrument_id: i64, broker_code: &str) -> Result<(), ApiError> {
     ensure_route_within(state, instrument_id, broker_code, ROUTE_TIMEOUT).await
 }
@@ -211,7 +211,7 @@ async fn ensure_route_within(state: &AppState, instrument_id: i64, broker_code: 
         return Ok(());
     };
 
-    // 3. The broker must be able to trade this contract's market.
+    // 3. The broker must be able to trade the market of this contract.
     let routing = state.contract_routes().get(broker_code).filter(|r| r.trades(&contract.market_venue, contract.kind));
     let Some(routing) = routing else {
         let label = market_label(pool, &contract).await?;
@@ -221,7 +221,7 @@ async fn ensure_route_within(state: &AppState, instrument_id: i64, broker_code: 
         });
     };
 
-    // 4. Ask the broker for its own id. It is a remote call, so it gets a deadline.
+    // 4. Ask the broker for its own id. This is a remote call, so it has a deadline.
     let could_not_resolve = |why: String| ApiError {
         status: StatusCode::BAD_GATEWAY,
         message: format!("{broker_code} could not resolve {}: {why}", contract.canonical_symbol),
@@ -232,7 +232,7 @@ async fn ensure_route_within(state: &AppState, instrument_id: i64, broker_code: 
         Err(_) => return Err(could_not_resolve("timed out".to_string())),
     };
 
-    // 5. Remember it. Two orders may resolve the same contract at once; the first row wins.
+    // 5. Store it. Two orders may resolve the same contract at once. The first row wins.
     let inserted = sqlx::query(
         "INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, broker_exchange, native_id, is_tradeable) \
          VALUES ($1, $2, $3, $4, $5, true) ON CONFLICT (instrument_id, broker_code) DO NOTHING",
@@ -255,8 +255,8 @@ async fn ensure_route_within(state: &AppState, instrument_id: i64, broker_code: 
     }
 }
 
-/// The instrument as a listed contract: `None` for anything that is not an
-/// option or future with a derivative row.
+/// The instrument as a listed contract.
+/// Returns `None` unless the instrument is an option or future with a derivative row.
 async fn load_contract_ref(pool: &sqlx::PgPool, instrument_id: i64) -> Result<Option<ContractRef>, ApiError> {
     let refuse = |message: &str| ApiError { status: StatusCode::UNPROCESSABLE_ENTITY, message: message.to_string() };
     let row: Option<(String, String, String, Option<String>, Option<String>, Option<f64>, chrono::NaiveDate, f64)> = sqlx::query_as(
@@ -285,7 +285,7 @@ async fn load_contract_ref(pool: &sqlx::PgPool, instrument_id: i64) -> Result<Op
     Ok(Some(ContractRef { market_venue, kind, canonical_symbol, underlying_symbol, expiry, right, strike, multiplier }))
 }
 
-/// What to call the contract's market in an error: its listing label, else its venue code.
+/// The name of the contract's market for an error message: its listing label, else its venue code.
 async fn market_label(pool: &sqlx::PgPool, contract: &ContractRef) -> Result<String, ApiError> {
     let wanted = match contract.kind {
         ContractKindTag::Options => crate::derivative_markets::MarketKind::Options,
@@ -373,9 +373,10 @@ pub(crate) async fn insert_order_state(
     Ok(())
 }
 
-/// Store an order the pre-trade checks refused: submitted, then rejected with
-/// the check's reason, in one transaction, published after commit. The audit
-/// trail and the blotter show it, and a FIX strategy is told from the queue.
+/// Stores an order that the pre-trade checks refused.
+/// One transaction stores it as submitted, then rejected with the check's reason.
+/// The events publish after commit. The audit trail and the blotter show the order.
+/// A FIX strategy learns of it from the queue.
 #[allow(clippy::too_many_arguments)]
 async fn record_rejection(
     state: &AppState,
@@ -400,8 +401,8 @@ async fn record_rejection(
     Ok(())
 }
 
-/// An order submitted and at once rejected with `reason`: its final state and
-/// the two events, for the caller to store.
+/// An order that is submitted and at once rejected with `reason`.
+/// Returns its final state and the two events. The caller stores them.
 pub(crate) fn rejected_order(
     auth: &AuthContext,
     order_id: Uuid,
@@ -447,16 +448,16 @@ pub(crate) fn submitted_order(auth: &AuthContext, cmd: SubmitOrder) -> Result<(O
 #[derive(Debug, PartialEq)]
 pub enum RouteResult {
     Routed,
-    /// The order closed first (a fast fill, or a cancel while routing).
+    /// The order closed first, by a fast fill or a cancel during routing.
     Terminal(OrderStatus),
-    /// Already routed, or otherwise past `submitted`: nothing to do.
+    /// The order is already routed or is past `submitted`. Nothing to do.
     NotSubmitted,
 }
 
-/// Record that the venue took a `submitted` order under `external_order_id`
-/// (TX2). Re-reads and retries on a concurrent update — a fast fill can land
-/// first. Used by order entry after the broker call, and by the order engine
-/// for an `Ack` recon found for a stuck order.
+/// Records that the venue took a `submitted` order under `external_order_id` (TX2).
+/// It re-reads and retries on a concurrent update, because a fast fill can land first.
+/// Order entry calls it after the broker call.
+/// The order engine calls it for an `Ack` that recon found for a stuck order.
 pub async fn persist_routed(
     pool: &sqlx::PgPool,
     bus: &crate::event_bus::EventBus,
@@ -468,10 +469,10 @@ pub async fn persist_routed(
     persist_route(pool, bus, order_id, venue, external_order_id, true, actor).await
 }
 
-/// Record that a leg of a multi-leg order went to the venue with its parent,
-/// which the venue knows as `parent_external_order_id`. The leg's own row keeps
-/// no venue id: the venue has no order of that id for it (and one venue order
-/// id belongs to one row).
+/// Records that a leg of a multi-leg order went to the venue with its parent.
+/// The venue knows the parent as `parent_external_order_id`.
+/// The leg's own row keeps no venue id. The venue has no order with that id for the leg,
+/// and one venue order id belongs to one row.
 pub async fn persist_leg_routed(
     pool: &sqlx::PgPool,
     bus: &crate::event_bus::EventBus,
@@ -546,9 +547,8 @@ async fn persist_route(
             if !store_external {
                 return Ok(RouteResult::NotSubmitted);
             }
-            // A fill landed first (partially filled, not closed): the venue's
-            // id still has to be on record, or nothing could cancel or
-            // reconcile the order.
+            // A fill landed first (partially filled, not closed).
+            // The venue id must still be on record. Otherwise nothing can cancel or reconcile the order.
             sqlx::query("UPDATE order_state SET external_order_id = $2 WHERE order_id = $1 AND external_order_id IS NULL")
                 .bind(order_id)
                 .bind(external_order_id)
@@ -594,8 +594,8 @@ async fn persist_route(
             message: "missing aggregate state after routing".to_string(),
         })?;
 
-        // If this fails the venue holds the order while the OMS records it
-        // submitted; recon's stuck-order sweep settles it.
+        // If this fails, the venue holds the order while the OMS records it as submitted.
+        // The stuck-order sweep of recon settles it.
         let mut tx2 = pool.begin().await.map_err(|err| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("failed to start TX2: {:?}", err),
@@ -672,12 +672,12 @@ async fn persist_route(
     Ok(RouteResult::Routed)
 }
 
-/// What a failed broker call means for an order already stored.
+/// What a failed broker call means for a stored order.
 #[derive(Debug, PartialEq)]
 pub enum RouteFailure {
-    /// The venue said no: the order is rejected.
+    /// The venue refused the order. The OMS rejects it.
     Rejected(String),
-    /// The order may or may not have reached the venue: recon settles it.
+    /// The order may or may not have reached the venue. Recon settles it.
     Unknown,
 }
 
@@ -688,10 +688,9 @@ pub fn route_failure(err: &BrokerError) -> RouteFailure {
     }
 }
 
-/// Book a definite reject of a stored order through the order engine.
 /// The connector's limit-rule exceptions. Takes the connector code
-/// (`broker_connection.broker_code`, e.g. `IBKR_TWS`), not the connection code
-/// (`IBKR_TWS-PAPER`), which names no connector.
+/// (`broker_connection.broker_code`, for example `IBKR_TWS`).
+/// The connection code (`IBKR_TWS-PAPER`) names no connector.
 fn venue_rules(broker_code: &str) -> risk::VenueRules {
     gateway::connectors::by_code(broker_code).map_or_else(risk::VenueRules::default, |c| risk::VenueRules {
         band_exempt: c.manifest().price_band_exempt,
@@ -699,12 +698,13 @@ fn venue_rules(broker_code: &str) -> risk::VenueRules {
     })
 }
 
+/// Books a definite reject of a stored order through the order engine.
 pub(crate) async fn book_reject(state: &AppState, order_id: Uuid, reason: String) {
     state.engine().reject(order_id, reason, "oms").await;
 }
 
-/// What a cancel did: asked the broker (it confirms on the execution stream),
-/// or cancelled an order that never reached one.
+/// What a cancel did: it asked the broker, which confirms on the execution stream,
+/// or it cancelled an order that never reached a broker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelOutcome {
     Requested,
@@ -719,8 +719,8 @@ pub(crate) struct AccountRoute {
     pub external_account_ref: String,
 }
 
-/// Where orders of `account_id` go: its broker_connection (broker_code,
-/// environment) and the custodial ref. Requires an ACTIVE connection.
+/// Where orders of `account_id` go: its `broker_connection` (broker_code, environment) and the custodial ref.
+/// Requires an ACTIVE connection.
 pub(crate) async fn account_route(pool: &sqlx::PgPool, account_id: Uuid) -> Result<AccountRoute, ApiError> {
     let row = sqlx::query(
         "SELECT bc.broker_code, bc.environment, bc.code AS broker_connection_code, \
@@ -748,8 +748,8 @@ pub(crate) async fn account_route(pool: &sqlx::PgPool, account_id: Uuid) -> Resu
     })
 }
 
-/// A connector refuses the instrument classes it cannot trade (the FIX
-/// IBKR connector has no futures path). An unknown connector is not blocked.
+/// A connector refuses the instrument classes it cannot trade.
+/// For example, the FIX IBKR connector has no futures path. An unknown connector is not blocked.
 pub(crate) fn connector_trades(broker_code: &str, instrument_class: &str) -> Result<(), ApiError> {
     if let Some(c) = gateway::connectors::by_code(broker_code) {
         if !c.manifest().instrument_classes.contains(&instrument_class) {
@@ -764,16 +764,16 @@ pub(crate) fn connector_trades(broker_code: &str, instrument_class: &str) -> Res
 
 /// How the broker call for a stored, `submitted` order went.
 pub(crate) enum Routing {
-    /// The venue took it under this id; what persisting the route found.
+    /// The venue took the order under this id. Carries the result of persisting the route.
     Taken(RouteResult, String),
-    /// The venue (or a missing adapter) refused it; the reject is booked.
+    /// The venue or a missing adapter refused the order. The reject is booked.
     Rejected(ApiError),
-    /// No definite answer: left `submitted` for recon.
+    /// No definite answer. The order stays `submitted` for recon.
     Unknown(ApiError),
 }
 
-/// Send a stored order to its broker and record the outcome (TX2). `cancel_symbol`
-/// is the broker symbol a cancel needs, should the order close while routing.
+/// Sends a stored order to its broker and records the outcome (TX2).
+/// `cancel_symbol` is the broker symbol that a cancel needs if the order closes while routing.
 pub(crate) async fn route_stored(
     state: &AppState,
     auth: &AuthContext,
@@ -826,31 +826,27 @@ pub(crate) async fn route_stored(
 
     // Persist the OrderRouted event in TX2.
     //
-    // A fast broker fill can race this: execution.rs's process_execution_report
-    // already retries on exactly this version conflict (a Binance market order
-    // can fill before we even get here), but until now this side of the same
-    // race just 500'd. Re-read + re-decide + retry, mirroring execution.rs's
-    // apply_once, instead of trusting the in-memory state from before the
-    // broker round-trip.
+    // A fast broker fill can race this write. `process_execution_report` in execution.rs
+    // retries on the same version conflict. `persist_routed` re-reads, re-decides and retries too.
+    // It does not trust the in-memory state from before the broker call.
     let result = persist_routed(state.pool(), state.event_bus(), order_id, broker_code, &broker_resp.external_order_id, &actor_for(auth)).await?;
     if let RouteResult::Terminal(status) = &result {
-        // Cancelled locally while the broker call was in flight (a Kill, or a
-        // strategy's session ending): the venue has the order the OMS no
-        // longer tracks, so cancel it there too.
+        // The order was cancelled locally during the broker call, by a Kill or a strategy session end.
+        // The venue holds an order that the OMS no longer tracks. Cancel it there too.
         if *status == OrderStatus::Canceled {
             warn!(order_id = %order_id, "order was cancelled while routing; cancelling it at the broker");
             if let Err(err) = adapter.cancel_order(&broker_resp.external_order_id, cancel_symbol).await {
                 error!(order_id = %order_id, error = %err, "could not cancel at the broker an order cancelled while routing");
             }
         }
-        // A fast fill or a cancel closed it first: the broker call succeeded
-        // and the terminal event is persisted, so this is success.
+        // A fast fill or a cancel closed the order first.
+        // The broker call succeeded and the terminal event is persisted, so this is success.
         info!(order_id = %order_id, status = ?status, "order reached a terminal state before routing could persist — treating as routed");
     }
     Ok(Routing::Taken(result, broker_resp.external_order_id))
 }
 
-/// Validate, risk-check, store and route one order; returns its OMS order id.
+/// Validates, risk-checks, stores and routes one order. Returns its OMS order id.
 pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderRequest, origin: Origin) -> Result<Uuid, ApiError> {
     info!(?req, principal_id = %auth.principal_id, "submit order received");
     crate::authz::require_mfa(auth)?;
@@ -864,8 +860,8 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
         status: StatusCode::BAD_REQUEST,
         message: "portfolio_id must be a UUID".to_string(),
     })?;
-    // A reported strategy's portfolio is reported-only: its fills arrive over
-    // the reporting API, never through the OMS order path.
+    // The portfolio of a reported strategy is reported-only.
+    // Its fills arrive over the reporting API, never through the OMS order path.
     if !matches!(origin, Origin::External) {
         let reported: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM strategy WHERE portfolio_id = $1 AND mode = 'REPORTED')",
@@ -881,9 +877,9 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
             });
         }
     }
-    // A strategy's portfolio is traded only by the strategy. Its orders may name
-    // the instrument by broker symbol plus broker code (`venue`), which also
-    // picks the strategy's account for that broker.
+    // Only the strategy trades the portfolio of a strategy.
+    // Its orders may name the instrument by broker symbol and broker code (`venue`).
+    // The broker code also picks the strategy's account for that broker.
     let strategy = state.strategies().by_portfolio_id(portfolio_id);
     if let Some(s) = &strategy {
         guard::may_trade(s, auth.principal_id).map_err(|r| risk_api_error(order_id, r))?;
@@ -893,16 +889,15 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
         None => None,
     };
 
-    // instrument.id is a BIGINT surrogate key (the mdm master instrument), not a UUID.
-    // The request may have named the instrument by symbol instead; either way the
-    // command below carries only the id.
+    // instrument.id is a BIGINT surrogate key, not a UUID.
+    // The request may name the instrument by symbol. The command below carries only the id.
     let instrument_id_bigint = match strategy_route {
         Some((_, instrument_id)) => instrument_id,
         None => resolve_instrument_ref(&pool, &req).await?,
     };
-    // A strategy's order keeps its own route. Anything else trades only through
-    // the portfolio's venue grants: an explicit account_id must be one of them,
-    // otherwise the single granted venue listing the instrument.
+    // A strategy order keeps its own route.
+    // Any other order trades only through the venue grants of the portfolio.
+    // An explicit account_id must be one of them. Otherwise the single granted venue that lists the instrument is used.
     let grants = match strategy_route {
         Some(_) => None,
         None => {
@@ -924,17 +919,17 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
         _ => None,
     };
 
-    // Boundary → domain: fold the resolved account into the pure SubmitOrder command.
+    // Boundary to domain: put the resolved account into the pure SubmitOrder command.
     let cmd = req.into_command(account_id.to_string(), instrument_id_bigint);
 
-    // Pre-flight: resolve the account's routing coordinates, so we can validate the
-    // instrument mapping before committing anything to the event store.
+    // Pre-flight: resolve the routing coordinates of the account.
+    // This validates the instrument mapping before anything is committed to the event store.
     let AccountRoute { broker_code, environment, broker_connection_code, external_account_ref } = account_route(&pool, account_id).await?;
 
-    // Validate instrument is ACTIVE.
-    // Fetch the instrument's status plus the metadata the risk/routing path needs:
-    // `contract_size` (the notional multiplier — 100 for options, 1 otherwise) and
-    // `instrument_class` (to apply option-specific order rules).
+    // Validate that the instrument is ACTIVE.
+    // Also fetch the metadata that risk and routing need:
+    // `contract_size` (the notional multiplier: 100 for options, 1 otherwise)
+    // and `instrument_class` (for option-specific order rules).
     let instrument_row = sqlx::query(
         "SELECT instrument_class, status, symbol, asset_class, venue, currency, \
                 contract_size::double precision AS contract_size \
@@ -976,8 +971,8 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
 
     connector_trades(&broker_code, &instrument_class)?;
 
-    // Options route to Alpaca as single-leg contract orders, which only accept
-    // a `day` time-in-force. Reject anything else up front with a clear message.
+    // Options route to Alpaca as single-leg contract orders. These accept only a `day` time-in-force.
+    // Reject any other value up front with a clear message.
     if instrument_class == "OPTION" && !matches!(cmd.time_in_force, TimeInForce::Day) {
         return Err(ApiError {
             status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -988,8 +983,8 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
     let principal_id = auth.principal_id;
     info!(principal_id = %principal_id, "resolved principal");
 
-    // orders.create on the target portfolio: the role allows it, the access
-    // row has can_trade, and the person holds the `orders` grant.
+    // Require orders.create on the target portfolio.
+    // The role allows it, the access row has can_trade, and the person holds the `orders` grant.
     let decision = crate::authz::check(&pool, principal_id, crate::authz::Permission::OrdersCreate, portfolio_id)
         .await
         .map_err(|err| crate::handlers::internal("failed to check grant", err))?;
@@ -997,18 +992,18 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
     info!(?decision, portfolio_id = %portfolio_id, account_id = %account_id, "checked trade grant");
 
     decision.map_err(|denied| denied.into_api("unauthorized"))?;
-    // An option needs the `options` grant too. The catalog has no combo
-    // instrument class, so OPTION is the only class this covers.
+    // An option also needs the `options` grant.
+    // The catalog has no combo instrument class, so OPTION is the only class to check.
     if instrument_class == "OPTION" {
         crate::authz::require_grant(&pool, auth, crate::access_grants::GrantKey::Options).await?;
     }
 
-    // Only an authorised order may make us ask a broker about a contract.
-    // A listed contract may not have this broker's row yet: resolve it now.
+    // Only an authorized order may make the OMS ask a broker about a contract.
+    // A listed contract may lack the row for this broker. Resolve it now.
     ensure_route(state, instrument_id_bigint, &broker_code).await?;
 
-    // Validate broker mapping exists and is tradeable; retrieve broker-specific symbol.
-    // Resolves through broker_instrument (the broker routing mapping).
+    // Validate that the broker mapping exists and is tradeable. Fetch the broker symbol.
+    // The lookup uses `broker_instrument`, the broker routing mapping.
     let broker_instrument_row = sqlx::query(
         "SELECT broker_symbol, native_id, min_quantity::float8 AS min_quantity \
          FROM broker_instrument \
@@ -1030,11 +1025,11 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
     let broker_symbol: String = broker_instrument_row.get("broker_symbol");
     let broker_native_id: Option<String> = broker_instrument_row.get("native_id");
 
-    // Broker-intrinsic floor only: reject below the broker's minimum order size
-    // (synced from the broker, e.g. Alpaca min_order_size; NULL = no minimum).
-    // All *admin* caps (max order/position quantity & notional) are policy, not
-    // broker facts — they live in risk_limits and are enforced by the risk engine
-    // (check_submit, below), keyed per (portfolio, account, instrument).
+    // This check covers only the broker's own floor: reject below its minimum order size.
+    // The size is synced from the broker, for example Alpaca min_order_size. NULL means no minimum.
+    // Admin caps (max order and position quantity and notional) are policy, not broker facts.
+    // They live in risk_limits. The risk engine enforces them in check_submit below,
+    // per (portfolio, account, instrument).
     let min_quantity: Option<f64> = broker_instrument_row.get("min_quantity");
     if let Some(min) = min_quantity {
         if cmd.quantity < min {
@@ -1045,8 +1040,8 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
         }
     }
 
-    // A strategy order's reference price, looked up before the transaction so
-    // waiting for a first quote never holds the strategy's row lock.
+    // Look up the reference price of a strategy order before the transaction.
+    // Waiting for a first quote then never holds the lock on the strategy row.
     let rules = venue_rules(&broker_code);
     let quote_currency: String = instrument_row.get("currency");
     let mark = match &strategy {
@@ -1069,7 +1064,7 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
         None => None,
     };
 
-    // start of the transaction
+    // Start TX1.
     let mut tx = pool.begin().await.map_err(|err| ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: format!("failed to start transaction: {:?}", err),
@@ -1093,13 +1088,13 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
         });
     }
 
-    // Pre-trade risk check. Runs inside TX1 so the FOR UPDATE lock on the
-    // risk_limits row serializes concurrent submits for the same
-    // portfolio/instrument scope until this transaction commits.
-    // The strategy row as it is now, locked, whatever the snapshot said: its
-    // state may have changed since (Kill), the lock serializes its submits and
-    // its session-end cancels, and a portfolio the snapshot missed is still
-    // the strategy's.
+    // Pre-trade risk check. It runs inside TX1.
+    // The FOR UPDATE lock on the risk_limits row serializes concurrent submits
+    // for the same portfolio and instrument scope until this transaction commits.
+    // Read the strategy row now and lock it, whatever the earlier snapshot said.
+    // Its state may have changed since then, for example by a Kill.
+    // The lock serializes its submits and its session-end cancels.
+    // A portfolio that the snapshot missed still belongs to the strategy.
     let risk = match strategies::by_portfolio(&mut tx, portfolio_id).await {
         Ok(Some(locked)) => {
             let gates = (|| {
@@ -1136,7 +1131,7 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
         }
     }
 
-    // create empty aggregate
+    // Create an empty aggregate.
     let aggregate = OrderAggregate::empty();
     let metadata = EventMetadata {
         event_id: Uuid::new_v4().into(),
@@ -1145,13 +1140,13 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
         occurred_at: None,
     };
 
-    // run through state machine and decide whether can proceed
+    // Run the state machine and decide whether the order may proceed.
     let events = aggregate
         .decide(OrderCommand::SubmitOrder(cmd), metadata)
         .map_err(map_rejection_to_api_error)?;
 
 
-    // apply event(s) suggested by the state machine
+    // Apply the events that the state machine returns.
     let mut applied = OrderAggregate::empty();
     for event in &events {
         applied.apply(event).map_err(|err| ApiError {
@@ -1161,7 +1156,7 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
     }
 
 
-    // Clone the aggregate state so applied remains usable for the RouteOrder command in TX2.
+    // Clone the aggregate state, so `applied` stays usable for the RouteOrder command in TX2.
     let state_after_submit = applied.state.clone().ok_or(ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "missing aggregate state after submit".to_string(),
@@ -1170,15 +1165,13 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
     insert_order_state(&mut tx, order_id, &state_after_submit, auth.principal_id, &broker_connection_code, &origin, &fix_cl_ord_id, None).await?;
 
 
-    // add events to be stored to db in order_event
+    // Collect the events to store in order_event.
     let mut new_events = Vec::with_capacity(events.len());
     for event in &events {
         new_events.push(domain_event_to_new_event(event)?);
     }
 
-    // log events:
-    // - to recover state (later potentially)
-    // - populate audit trail
+    // Log the events. They can recover state later and they fill the audit trail.
     let appended = event_store
         .append_events_in_tx(&mut tx, order_id, 0, &new_events)
         .await
@@ -1190,7 +1183,7 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
             }
         })?;
 
-    // commit transaction (TX1)
+    // Commit TX1.
     tx.commit().await.map_err(|err| ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: format!("failed to commit transaction: {:?}", err),
@@ -1199,8 +1192,8 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
     publish_appended(state.event_bus(), order_id, &new_events, &appended);
 
     // --- TX2: route order to broker ---
-    // broker_code, environment, external_account_ref, and broker_symbol were resolved in the
-    // pre-flight validation block before TX1.
+    // The pre-flight block before TX1 resolved broker_code, environment,
+    // external_account_ref and broker_symbol.
     let broker_req = BrokerOrderRequest {
         order_id: order_id.to_string(),
         symbol: broker_symbol.clone(),
@@ -1221,8 +1214,9 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
     Ok(order_id)
 }
 
-/// Cancel one order: `orders.cancel_any` in its portfolio, or `orders.cancel_own`
-/// for the caller's own (both need the portfolio grant's `can_trade`).
+/// Cancels one order. The caller needs `orders.cancel_any` in its portfolio,
+/// or `orders.cancel_own` for the caller's own order.
+/// Both need `can_trade` on the portfolio grant.
 pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
     info!(%order_id, principal_id = %auth.principal_id, "cancel order received");
     crate::authz::require_mfa(auth)?;
@@ -1231,7 +1225,7 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
 
     require_order_grant(&pool, auth.principal_id, order_id, OrderAccess::Cancel).await?;
 
-    // start transaction
+    // Start the transaction.
     let mut tx = pool.begin().await.map_err(|err| ApiError {
        status: StatusCode::INTERNAL_SERVER_ERROR,
        message: format!("failed to start transaction: {:?}", err),
@@ -1283,8 +1277,8 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
         }
     };
 
-    // A leg of a roll is cancelled with its roll: the venue holds one order for
-    // the roll, not one per leg.
+    // A leg of a roll is cancelled with its roll.
+    // The venue holds one order for the roll, not one per leg.
     if row.get::<Option<Uuid>, _>("parent_order_id").is_some() {
         return Err(ApiError {
             status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -1292,7 +1286,7 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
         });
     }
 
-    // Already done: nothing to cancel.
+    // The order is already terminal. Nothing to cancel.
     let status_str: String = row.get("status");
     if matches!(status_str.as_str(), "filled" | "canceled" | "rejected" | "expired") {
         return Err(ApiError {
@@ -1301,9 +1295,9 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
         });
     }
 
-    // Broker-confirmed cancel: if the order is live at a venue, request the cancel
-    // there and return 202 Accepted — the execution stream finalizes OrderCanceled
-    // when the broker confirms. (Fixes the fill-vs-cancel race.)
+    // Broker-confirmed cancel. If the order is live at a venue, request the cancel there
+    // and return 202 Accepted. The execution stream finalizes OrderCanceled when the broker confirms.
+    // This avoids the race between a fill and a cancel.
     if let Some(ext) = row.get::<Option<String>, _>("external_order_id") {
         let broker_connection_code: String = row.get("broker_connection_code");
         let conn = sqlx::query(
@@ -1327,9 +1321,9 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
                 message: format!("no adapter configured for {broker_code}/{environment}"),
             })?;
 
-        // The broker-native symbol — required by venues that scope cancels by
-        // symbol (Binance). Resolve from the same broker_instrument the submit used.
-        // order_state.instrument_id is TEXT (stringified bigint); the mapping key is BIGINT.
+        // The broker symbol. Venues that scope cancels by symbol (Binance) need it.
+        // Read it from the same broker_instrument row that the submit used.
+        // order_state.instrument_id is TEXT (a stringified bigint). The mapping key is BIGINT.
         let instrument_id_num: i64 = row.get::<String, _>("instrument_id").parse().unwrap_or_default();
         let broker_symbol: String = sqlx::query_scalar(
             "SELECT broker_symbol FROM broker_instrument \
@@ -1355,8 +1349,8 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
         return Ok(CancelOutcome::Requested);
     }
 
-    // No external_order_id: the order never reached a broker — cancel locally (no
-    // race), and with it any leg orders it is the parent of (same transaction).
+    // No external_order_id: the order never reached a broker. Cancel it locally, with no race.
+    // Cancel any leg orders of which it is the parent in the same transaction.
     let actor = actor_for(auth);
     let store = OrderEventStore::new(pool.clone());
     let mut published = vec![(order_id, cancel_locally(&store, &mut tx, state_from_row(&row)?, reason.clone(), &actor).await?)];
@@ -1387,8 +1381,8 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
     Ok(CancelOutcome::Canceled)
 }
 
-/// Cancel an order that never reached a broker, inside `tx`: the state
-/// update and the event; the caller publishes after commit.
+/// Cancels an order that never reached a broker, inside `tx`.
+/// It writes the state update and the event. The caller publishes after commit.
 async fn cancel_locally(
     store: &OrderEventStore,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1405,7 +1399,7 @@ async fn cancel_locally(
         occurred_at: None,
     };
 
-    // run through state machine and decide whether can proceed
+    // Run the state machine and decide whether the order may proceed.
     let events = aggregate
         .decide(OrderCommand::CancelOrder(CancelOrder { order_id: order_id.to_string(), reason }), metadata)
         .map_err(map_rejection_to_api_error)?;

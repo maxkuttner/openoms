@@ -1,18 +1,14 @@
-//! Broker-agnostic execution-report apply path.
+//! Applies broker-neutral execution reports to orders.
 //!
-//! Both broker fill streams (Alpaca, Binance, …) normalize their venue-native
-//! trade updates into an [`ExecutionReport`] keyed by our order UUID, then call
-//! [`process_execution_report`]. It rehydrates the order aggregate, applies the
-//! report through the state machine, and — in a single transaction — updates
-//! `order_state`, maintains the position projection, and appends the resulting
-//! events (the outbox trigger queues them for Kafka). On commit it publishes to
-//! the bus's order lane.
+//! A connector turns a venue trade update into an [`ExecutionReport`] keyed by our order UUID.
+//! [`process_execution_report`] loads the order aggregate and applies the report through the state machine.
+//! One transaction updates `order_state`, the position projection, and the event log.
+//! The outbox trigger queues the new events for Kafka. After commit, the bus order lane gets the events.
 //!
-//! Production venue fills go through `ingest` (venue trade times, exec-id
-//! dedupe via `venue_fill`). This path is what the engine still drives for
-//! rejects/cancels and tests; a fill here has no venue time, so it trades at its
-//! booking time flagged `trade_time_estimated`, and a fill whose execution id is
-//! already booked on the order is an idempotent no-op.
+//! Production venue fills go through `ingest`: venue trade times, exec-id dedupe in `venue_fill`.
+//! The engine uses this path for rejects, cancels, and tests.
+//! A fill here has no venue time. It trades at its booking time and gets `trade_time_estimated`.
+//! A fill whose execution id is already booked on the order is a no-op.
 
 use chrono::{SubsecRound, Utc};
 use sqlx::{PgPool, Row};
@@ -28,7 +24,7 @@ use crate::event_store::{NewOrderEvent, OrderEventStore};
 use crate::handlers::{parse_order_side, parse_order_status, parse_order_type, parse_time_in_force};
 use crate::positions;
 
-/// Signals an optimistic-concurrency version conflict — the caller retries.
+/// Signals an optimistic-concurrency version conflict. The caller retries.
 #[derive(Debug)]
 pub(crate) struct ConcurrencyRetry {
     pub(crate) expected: i64,
@@ -41,9 +37,9 @@ impl std::fmt::Display for ConcurrencyRetry {
 }
 impl std::error::Error for ConcurrencyRetry {}
 
-/// Apply one execution report to `order_id`, retrying on version conflicts. A
-/// fast broker fill (Binance market orders fill instantly) can race the
-/// OrderRouted version bump; re-read and re-apply rather than drop the fill.
+/// Applies one execution report to `order_id` and retries on version conflicts.
+/// A fast fill (a Binance market order) can race the OrderRouted version bump.
+/// The retry re-reads and re-applies the report, so the fill is not dropped.
 pub async fn process_execution_report(
     pool: &PgPool,
     order_id: Uuid,
@@ -54,8 +50,8 @@ pub async fn process_execution_report(
     retry_on_conflict(order_id, "execution", || apply_once(pool, order_id, report.clone(), actor, bus)).await
 }
 
-/// Run `attempt` up to five times while it fails with [`ConcurrencyRetry`],
-/// backing off a little more each time.
+/// Runs `attempt` up to five times while it fails with [`ConcurrencyRetry`].
+/// The wait grows after each failure.
 pub(crate) async fn retry_on_conflict<T, F, Fut>(
     order_id: Uuid,
     what: &str,
@@ -82,8 +78,7 @@ where
     unreachable!()
 }
 
-/// The order's current state as `order_state` holds it, or `None` when there is
-/// no such order.
+/// The order's current state from `order_state`, or `None` if the order does not exist.
 fn is_fill_event(e: &crate::domain::orders::events::OrderDomainEvent) -> bool {
     matches!(e.payload, OrderEventPayload::OrderPartiallyFilled { .. } | OrderEventPayload::OrderFilled { .. })
 }
@@ -112,7 +107,7 @@ pub(crate) async fn load_state(
     .await?;
     let Some(row) = row else { return Ok(None) };
 
-    // Reuse parse helpers from handlers — map errors to strings for the boxed error type
+    // Reuse the handler parse helpers. Map errors to strings for the boxed error type.
     let side = parse_order_side(row.get("side")).map_err(|e| e.message.clone())?;
     let order_type = parse_order_type(row.get("order_type")).map_err(|e| e.message.clone())?;
     let time_in_force = parse_time_in_force(row.get("time_in_force")).map_err(|e| e.message.clone())?;
@@ -166,8 +161,8 @@ async fn apply_once(
         }
     };
 
-    // an observed (external) order's status is the venue's: it still takes
-    // fills until booked cum reaches quantity
+    // An observed (external) order has the venue's status.
+    // It still takes fills until the booked cumulative quantity reaches the order quantity.
     let takes_fill = state.observed
         && matches!(report, ExecutionReport::Fill { .. })
         && state.cum_qty < state.original_qty;
@@ -175,7 +170,7 @@ async fn apply_once(
         warn!(order_id = %order_id, status = state.status.as_str(), "execution: order already in terminal state, skipping duplicate event");
         return Ok(());
     }
-    // A fill whose execution id is already booked on this order is a replay: no-op.
+    // A fill whose execution id is already booked on this order is a replay. Skip it.
     if let ExecutionReport::Fill { execution_id, .. } = &report {
         let booked: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM order_event WHERE order_id = $1 \
@@ -213,9 +208,9 @@ async fn apply_once(
             return Ok(());
         }
     };
-    // An OMS fill without a venue time trades at its booking time. Store it as
-    // occurred_at (at the DB's microsecond precision), so the key the position
-    // compares is the key a rebuild orders by, and flag it an estimate.
+    // A fill without a venue time trades at its booking time. Store that time as occurred_at,
+    // cut to the database's microsecond precision. The position then compares the same key
+    // that a rebuild orders by. Flag the fill as an estimate.
     let mut estimated = std::collections::HashSet::new();
     for event in events.iter_mut().filter(|e| is_fill_event(e)) {
         if event.occurred_at.is_none() {
@@ -290,9 +285,9 @@ async fn apply_once(
             }
         })?;
 
-    // Maintain the position projection from any fill events, in the same tx so it
-    // commits atomically with the order_state update + event append above. The
-    // events go first: a late fill rebuilds the position from the log.
+    // Update the position projection from any fill events, in the same transaction.
+    // It commits atomically with the order_state update and the event append above.
+    // The events go first, because a late fill rebuilds the position from the log.
     let portfolio_uuid = Uuid::parse_str(&new_state.portfolio_id)?;
     let mut any_fill = false;
     for event in &events {
@@ -326,7 +321,7 @@ async fn apply_once(
 
     if let Some(bus) = bus {
         publish_appended(bus, order_id, &new_events, &appended);
-        // quote feeds re-read the held set on this, to price newly held instruments
+        // Quote feeds re-read the held set on this event, to price newly held instruments.
         if any_fill {
             bus.publish_order(OrderLaneEvent::PositionChanged {
                 portfolio_id: portfolio_uuid,
@@ -356,9 +351,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// `seed_order_state` writes `version = 1` with no events behind it, while the
-    /// event store checks versions against the log. `version` picks which side
-    /// of that check the order lands on. Returns (order, portfolio, instrument).
+    /// `seed_order_state` writes `version = 1` with no events behind it.
+    /// The event store checks versions against the log. `version` picks the side of that check.
+    /// Returns (order, portfolio, instrument).
     pub(crate) async fn seeded_order(pool: &PgPool, version: i64) -> (Uuid, Uuid, String) {
         let (principal_id, _) = seed_principal(pool, "bus-fill").await;
         let instrument_id = seed_instrument(pool, "BUSFILL").await;
@@ -374,9 +369,9 @@ pub(crate) mod tests {
         (order_id, portfolio_id, instrument_id.to_string())
     }
 
-    /// Remove everything `seeded_order` and the code under test wrote, so runs
-    /// don't pile up held positions or unpublished outbox rows in the shared dev
-    /// DB. The order's events stay: `order_event` is append-only and refuses deletes.
+    /// Removes everything `seeded_order` and the code under test wrote.
+    /// Runs then leave no held positions or unpublished outbox rows in the shared dev DB.
+    /// The order's events stay, because `order_event` is append-only and refuses deletes.
     pub(crate) async fn remove_seeded(pool: &PgPool, order_id: Uuid) {
         let mut tx = pool.begin().await.expect("begin cleanup");
         sqlx::query("DELETE FROM order_fee WHERE order_id = $1")

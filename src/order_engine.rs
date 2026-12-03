@@ -1,11 +1,8 @@
 //! The order engine: the one place that books what venues report.
 //!
-//! Connectors (the broker streams and FIX sessions) only *report* what a venue
-//! did, as venue events on a [`GatewayMsg`] channel (through their
-//! connection's reconciler). The engine applies them one at a time through
-//! ingest, so order state has a single writer. A connector holds no database
-//! pool and no bus, so the booking rules live in one place, and a new
-//! connector cannot get them subtly wrong.
+//! Connectors only report venue events on a [`GatewayMsg`] channel.
+//! The engine applies them one at a time, so order state has one writer.
+//! A connector has no database pool and no bus. The booking rules stay in one place.
 
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -17,8 +14,7 @@ use crate::event_bus::EventBus;
 use crate::execution::process_execution_report;
 use gateway::contract::GatewayMsg;
 
-/// The only place that books. Applies messages one at a time, in the order
-/// connectors sent them.
+/// Books venue events. Applies messages one at a time, in the order connectors sent them.
 pub async fn run(mut rx: mpsc::Receiver<GatewayMsg>, pool: PgPool, bus: EventBus) {
     info!("order engine: started");
     while let Some(msg) = rx.recv().await {
@@ -33,8 +29,7 @@ pub async fn run(mut rx: mpsc::Receiver<GatewayMsg>, pool: PgPool, bus: EventBus
                 .await;
             }
             GatewayMsg::Venue { connection, event, instruments, reply } => {
-                // The provider rides on the message (the reconciler owns one per
-                // connection), so the engine keeps no per-connection state.
+                // The message carries the provider, so the engine keeps no per-connection state.
                 let mut outcome = None;
                 guarded(Uuid::nil(), async {
                     let res = crate::ingest::apply::ingest(&pool, &bus, &connection, event, instruments.as_deref()).await;
@@ -64,10 +59,9 @@ pub async fn run(mut rx: mpsc::Receiver<GatewayMsg>, pool: PgPool, bus: EventBus
     info!("order engine: every connector is gone, stopping");
 }
 
-/// Run one event's booking, containing a panic to that event. The engine is the
-/// only consumer of every connector's events; if a bug in one booking ended its
-/// task, every later fill from every venue would be dropped. Returns whether the
-/// booking completed.
+/// Runs one event's booking and contains a panic to that event.
+/// A panic that ended the engine task would drop every later fill from every venue.
+/// Returns whether the booking completed.
 async fn guarded(order_id: Uuid, booking: impl std::future::Future<Output = ()>) -> bool {
     use futures_util::FutureExt;
     match std::panic::AssertUnwindSafe(booking).catch_unwind().await {
@@ -84,8 +78,7 @@ mod tests {
     use super::*;
     use gateway::contract::EngineHandle;
 
-    /// One event whose booking panics must cost that event, not the engine:
-    /// with the engine gone, every later fill from every connector is lost.
+    /// A panicking booking costs that event only, not the engine.
     #[tokio::test]
     async fn a_panicking_booking_does_not_stop_the_engine() {
         let survived = guarded(Uuid::nil(), async { panic!("booking bug") }).await;

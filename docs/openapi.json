@@ -5691,7 +5691,7 @@
       },
       "CurrencyTotals": {
         "type": "object",
-        "description": "Totals of one currency's positions. Mark-dependent sums cover priced\npositions only; `unpriced` counts the open positions left out.",
+        "description": "Totals of the positions in one currency.\nMark-dependent sums cover priced positions only. `unpriced` counts the open positions left out.",
         "required": [
           "currency",
           "positions",
@@ -6363,7 +6363,7 @@
           },
           "mark_at_close": {
             "type": "boolean",
-            "description": "Priced at the session's last mark after the venue closed, before its\nofficial close is stored (`mark_step` is `last`): \"at close\"."
+            "description": "Priced at the last mark of the session, after the venue closed and before the official close is stored.\n`mark_step` is `last`. This is \"at close\"."
           },
           "mark_close_date": {
             "type": "string",
@@ -6394,7 +6394,7 @@
           "market_value": {
             "type": "number",
             "format": "double",
-            "description": "`net_qty * mark * contract_size` — signed, so shorts are negative.",
+            "description": "`net_qty * mark * contract_size`. It is signed, so shorts are negative.",
             "nullable": true
           },
           "no_price_reason": {
@@ -6411,7 +6411,7 @@
           "unrealized_pnl": {
             "type": "number",
             "format": "double",
-            "description": "`(mark - avg_cost) * net_qty * contract_size` — signed-correct for shorts.",
+            "description": "`(mark - avg_cost) * net_qty * contract_size`. It is signed, so it is correct for shorts.",
             "nullable": true
           }
         }
@@ -6888,7 +6888,7 @@
       },
       "PortfolioTotals": {
         "type": "object",
-        "description": "Portfolio totals: per currency (amounts of different currencies are never\nadded), plus how many open positions have no price.",
+        "description": "Portfolio totals, per currency. Amounts of different currencies are never added.\nAlso counts the open positions that have no price.",
         "required": [
           "positions",
           "unpriced",
@@ -6940,7 +6940,7 @@
               },
               "currency": {
                 "type": "string",
-                "description": "The instrument's own currency; every amount on this row is in it (no FX)."
+                "description": "The instrument's own currency. Every amount on this row uses it, with no FX."
               },
               "instrument_id": {
                 "type": "string"
@@ -6964,7 +6964,7 @@
                 "items": {
                   "$ref": "#/components/schemas/FeeAmount"
                 },
-                "description": "Fees in currencies that don't touch the position (e.g. BNB on a USDT pair),\nsummed per currency. Empty when none."
+                "description": "Fees in currencies that do not touch the position (for example BNB on a USDT pair),\nsummed per currency. Empty when there are none."
               },
               "portfolio_id": {
                 "type": "string",
@@ -6981,7 +6981,7 @@
             }
           }
         ],
-        "description": "A position row as returned by the API.\n\n`realized_pnl` comes from the projection; the mark-dependent fields come from\nthe valuation ladder at request time (see [`crate::pricing`]): mid, last\ntrade, or the last official close. They are `None` when the ladder finds no\nprice — a position we can hold but not value is a first-class state, not an\nerror, so it renders as a gap with `no_price_reason` rather than a zero."
+        "description": "A position row as returned by the API.\n\n`realized_pnl` comes from the projection.\nThe mark-dependent fields come from the valuation ladder at request time (see [`crate::pricing`]).\nThe ladder uses the mid, the last trade, or the last official close.\nThe fields are `None` when the ladder finds no price.\nA position that cannot be valued is a normal state, not an error.\nIt shows as a gap with `no_price_reason`, not as a zero."
       },
       "Principal": {
         "type": "object",

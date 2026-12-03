@@ -1,6 +1,6 @@
 //! Per-venue source policy: which data products serve a venue, in what order,
-//! and whether each is enabled. Rows live in `venue_source`; the registry of
-//! products is `gateway::md::products` (no DB code there).
+//! and whether each is enabled. Rows live in the `venue_source` table.
+//! The product registry is `gateway::md::products`, which has no database code.
 
 use std::collections::HashMap;
 
@@ -68,20 +68,19 @@ impl VenuePolicy {
     }
 }
 
-/// Whether a new row for `p` starts enabled on a venue whose derivatives
-/// markets list `listed` kinds: a product with a quote or close source that
-/// prices this market, or one that lists contracts of a kind the venue's
-/// markets list. A contract list is not a price, so a product that prices a
-/// different market may still relay it; its prices stay out (`rank`).
+/// Whether a new row for `p` starts enabled on a venue whose derivatives markets list `listed` kinds.
+/// It starts enabled if `p` has a quote or close source for this market.
+/// It also starts enabled if `p` lists contracts of a kind in `listed`.
+/// A contract list is not a price. A product for a different market may relay the list, but its prices stay out (`rank`).
 fn starts_enabled(p: &Product, listed: &[ContractKindTag]) -> bool {
     let prices = p.kind != ProductKind::DifferentMarket && (p.quotes || p.closes);
     prices || p.contracts.iter().any(|k| listed.contains(k))
 }
 
-/// Inserts, per venue, the covering products that have no row yet (default
-/// order: own feed, broker relay, vendor, different market last; enabled as
-/// [`starts_enabled`] says). Existing rows are never touched. Returns the rows
-/// inserted.
+/// Inserts, per venue, the covering products that have no row yet.
+/// Default order: own feed, broker relay, vendor, different market last.
+/// [`starts_enabled`] sets the enabled flag. Existing rows stay unchanged.
+/// Returns the number of rows inserted.
 pub async fn seed(pool: &PgPool, venues: &[String]) -> Result<u64, sqlx::Error> {
     let registry = products();
     let markets = crate::derivative_markets::load(pool).await?;
@@ -126,11 +125,11 @@ pub async fn seed(pool: &PgPool, venues: &[String]) -> Result<u64, sqlx::Error> 
     Ok(inserted)
 }
 
-/// Seed the default rows of every venue with active listings that has none
-/// yet (a venue that appeared after boot: an import, a universe load, a new
-/// position), then reload `policy` through its shared reload path. Venues the
-/// policy already lists cost no query beyond the venue read. Returns the rows
-/// inserted.
+/// Seeds the default rows of every venue that has active listings and no rows.
+/// Such a venue appears after boot, for example from an import or a new position.
+/// Then reloads `policy` through its shared reload path.
+/// Venues the policy already lists cost no query beyond the venue read.
+/// Returns the number of rows inserted.
 pub async fn seed_new_venues(pool: &PgPool, policy: &crate::mark_router::PolicyHandle) -> Result<u64, sqlx::Error> {
     let venues: Vec<String> = sqlx::query_scalar("SELECT DISTINCT venue FROM instrument WHERE status = 'ACTIVE'")
         .fetch_all(pool)

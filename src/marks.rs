@@ -7,8 +7,7 @@ use std::collections::HashMap;
 pub struct Mark {
     pub bid: f64,
     pub ask: f64,
-    /// Last trade price, if the source carried one. `bid`/`ask` are 0.0 for a
-    /// last-only mark.
+    /// Last trade price, if the source sent one. `bid` and `ask` are 0.0 for a last-only mark.
     pub last: Option<f64>,
     pub ts: DateTime<Utc>,
     /// Product code of the feed that produced this mark.
@@ -17,23 +16,21 @@ pub struct Mark {
 }
 
 impl Mark {
-    // mid-price of the mark
+    // Mid-price of the mark.
     pub fn mid(&self) -> f64 { (self.bid + self.ask) / 2.0 }
 
     /// A real book (ask > 0), as opposed to a last-only mark (bid = ask = 0).
     pub fn is_two_sided(&self) -> bool { self.ask > 0.0 }
 }
 
-// latest accepted mark per instrument; the event bus's price lane mirrors every
-// write (see `mark_router::apply_accepted`)
+// Latest accepted mark per instrument. The event bus price lane mirrors every
+// write (see `mark_router::apply_accepted`).
 #[derive(Clone, Default)]
 pub struct MarkStore {
-    // create a atomic smart pointer to a multiple-readers single-writer hashmap
-    // where the key is the instrument id and the value is the ``Mark`` struct
+    // Shared map from instrument id to `Mark`. Many readers, one writer.
     inner: Arc<RwLock<HashMap<i64, Mark>>>,
-    /// Per instrument, the last mark of the venue session it belongs to (see
-    /// `valuation::session_of`), with that session: what "at close" prices
-    /// from, untouched by after-hours quotes.
+    /// Per instrument, the last mark of each venue session (see `valuation::session_of`).
+    /// "At close" prices from this map. After-hours quotes do not change it.
     session: Arc<RwLock<HashMap<i64, (NaiveDate, Mark)>>>,
 }
 
@@ -74,8 +71,8 @@ impl MarkStore {
         self.session.read().ok().and_then(|m| m.get(&instrument_id).copied())
     }
 
-    /// The two-sided mark, if any. A last-only mark reads as "no mark" here until
-    /// the valuation ladder (`get_any`) replaces these callers.
+    /// The two-sided mark, if any. A last-only mark reads as "no mark" here.
+    /// This stays until the valuation ladder (`get_any`) replaces these callers.
     pub fn get(&self, instrument_id: i64) -> Option<Mark> {
         self.get_any(instrument_id).filter(Mark::is_two_sided)
     }

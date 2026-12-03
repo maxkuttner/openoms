@@ -1,12 +1,11 @@
-//! What is held and what has open orders, told to the market data gateway.
+//! Tells the market data gateway what is held and what has open orders.
 //!
-//! The core's half of market data: it reads the held set and the listings of
-//! open (non-terminal) orders from the database and keeps the gateway's
-//! subscriptions in step with them (owners `held` at [`Priority::Held`] and
-//! `orders` at [`Priority::Orders`]) — at start, on each order-lane event,
-//! and at least every minute. Each pass also
-//! seeds the source rows of venues listed since boot. Which feed covers
-//! what, and the sessions themselves, are the gateway's (`gateway::md`).
+//! This loop reads the held set and the listings of open (non-terminal) orders.
+//! It keeps the gateway subscriptions equal to them: owner `held` at [`Priority::Held`],
+//! owner `orders` at [`Priority::Orders`].
+//! It runs at start, on each order-lane event, and at least every minute.
+//! Each pass also seeds the source rows of venues listed since boot.
+//! Feed coverage and the sessions belong to the gateway (`gateway::md`).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -22,14 +21,14 @@ use tracing::{info, warn};
 use crate::event_bus::OrderLaneEvent;
 use crate::mark_router::PolicyHandle;
 
-/// This loop's owner names on the market data gateway.
+/// Owner names this loop uses on the market data gateway.
 const HELD: &str = "held";
 const ORDERS: &str = "orders";
 
-/// The backstop re-read interval, for positions this process didn't see change.
+/// Backstop re-read interval. It catches position changes this process did not see.
 const IDLE_RECHECK_SECS: u64 = 60;
 
-/// Every held instrument, with what a feed needs to decide whether it covers it.
+/// Every held instrument, with the data a feed needs to decide whether it covers it.
 pub async fn held_instruments(pool: &PgPool) -> Result<Vec<InstrumentRef>, sqlx::Error> {
     // position.instrument_id is text holding the numeric instrument.id.
     let rows = sqlx::query_as::<_, (i64, Option<String>, Option<String>, Option<String>, Option<String>)>(
@@ -96,7 +95,7 @@ fn listings_reader(
     }
 }
 
-/// What to tell the gateway, given what it was last told: (to subscribe, to unsubscribe).
+/// Computes the change to send, given what the gateway last got: (to subscribe, to unsubscribe).
 pub fn diff(sent: &BTreeSet<i64>, held: &[InstrumentRef]) -> (Vec<InstrumentRef>, Vec<i64>) {
     let now: BTreeSet<i64> = held.iter().map(|i| i.id).collect();
     let subscribe = held.iter().filter(|i| !sent.contains(&i.id)).cloned().collect();
@@ -104,8 +103,9 @@ pub fn diff(sent: &BTreeSet<i64>, held: &[InstrumentRef]) -> (Vec<InstrumentRef>
     (subscribe, unsubscribe)
 }
 
-/// Tell the gateway `owner` now wants exactly `now` at `priority`, given what
-/// it was last told (`sent`, kept up to date). The newly subscribed.
+/// Tells the gateway that `owner` now wants exactly `now` at `priority`.
+/// `sent` holds what the gateway last got, and this function updates it.
+/// Returns the newly subscribed instruments.
 pub fn sync_owner(md: &MdHandle, owner: &str, priority: Priority, sent: &mut BTreeSet<i64>, now: &[InstrumentRef]) -> Vec<InstrumentRef> {
     let (subscribe, unsubscribe) = diff(sent, now);
     if !subscribe.is_empty() {
@@ -123,13 +123,12 @@ pub fn sync_owner(md: &MdHandle, owner: &str, priority: Priority, sent: &mut BTr
     subscribe
 }
 
-/// Keep the gateway's subscriptions equal to the held set and the open
-/// orders' listings, for the life of the process. A failed read keeps the
-/// last set. The IBKR listings follow everything wanted (see
-/// `ibkr_tws::feed::follow_listings`).
+/// Keeps the gateway subscriptions equal to the held set and the open orders' listings.
+/// Runs for the life of the process. A failed read keeps the last set.
+/// The IBKR listings follow everything wanted (see `ibkr_tws::feed::follow_listings`).
 ///
-/// An instrument that newly enters the held set also gets its previous session's
-/// close backfilled (in the background, so it never holds the subscription up).
+/// A newly held instrument also gets its previous session close backfilled.
+/// The backfill runs in the background, so it never delays the subscription.
 pub async fn run(
     pool: PgPool,
     md: MdHandle,
@@ -137,19 +136,17 @@ pub async fn run(
     close_sources: CloseSources,
     policy: PolicyHandle,
 ) -> ! {
-    // Whoever wants a listing (held, orders, strategies, viewers), the IBKR
-    // feed needs its conId: follow the gateway's wanted set.
+    // The IBKR feed needs the conId of every wanted listing (held, orders, strategies, viewers).
+    // So it follows the gateway's wanted set.
     let listings = gateway::connectors::ibkr_tws::feed::listings();
     let read = listings_reader(pool.clone());
-    // A listing wanted before the next refresh (just opened in Trade) is read
-    // on demand by the IBKR history and close sources.
+    // The IBKR history and close sources read on demand a listing wanted before the next refresh.
     listings.set_reader(std::sync::Arc::new(read.clone()));
     tokio::spawn(gateway::connectors::ibkr_tws::feed::follow_listings(md.clone(), listings.clone(), read.clone()));
     let (mut held, mut orders) = (Vec::new(), Vec::new());
     let (mut sent_held, mut sent_orders) = (BTreeSet::new(), BTreeSet::new());
     loop {
-        // A venue listed after boot (an import, a universe load) gets its
-        // default source rows before anything on it is priced or shown.
+        // A venue listed after boot gets its default source rows before anything on it is priced.
         match crate::venue_sources::seed_new_venues(&pool, &policy).await {
             Ok(0) => {}
             Ok(n) => info!(rows = n, "market data: seeded source rows for new venues"),
@@ -165,8 +162,7 @@ pub async fn run(
         }
         let new = sync_owner(&md, HELD, Priority::Held, &mut sent_held, &held);
         sync_owner(&md, ORDERS, Priority::Orders, &mut sent_orders, &orders);
-        // The IBKR contracts of everything now wanted, before backfilling
-        // closes: the IBKR close source looks a listing up by its conId.
+        // Load the IBKR contracts before the close backfill. The IBKR close source looks up a listing by conId.
         listings.refresh(&md, &read).await;
         if !new.is_empty() {
             tokio::spawn(crate::closes::backfill(
@@ -191,9 +187,8 @@ enum Recheck {
     Closed,
 }
 
-/// A position change means the held set may have changed; an order event
-/// (one opened, filled, canceled, …) that the open orders may have. So does a
-/// lag: the skipped events may have included one, and re-reading is cheap.
+/// A position change may change the held set. An order event may change the open orders.
+/// A lag also triggers a re-read: the skipped events may include one, and a re-read is cheap.
 fn needs_recheck(r: &Result<OrderLaneEvent, broadcast::error::RecvError>) -> Recheck {
     match r {
         Ok(OrderLaneEvent::PositionChanged { .. } | OrderLaneEvent::Appended { .. }) => Recheck::Yes,
@@ -202,12 +197,11 @@ fn needs_recheck(r: &Result<OrderLaneEvent, broadcast::error::RecvError>) -> Rec
     }
 }
 
-/// Resolve on the next order-lane event that warrants a re-read. The lane only
-/// closes when the bus is gone; never end the session over it — a feed with no
-/// order lane still streams fine — so park instead.
+/// Resolves on the next order-lane event that needs a re-read.
+/// The lane closes only when the bus is gone. A feed without an order lane still streams,
+/// so this function parks instead of ending the session.
 ///
-/// Drains whatever is already queued before resolving: one re-read covers a
-/// whole burst of fills, so a sweep of partials costs one query, not one each.
+/// It drains queued events before it resolves. One re-read covers a burst of fills.
 async fn next_recheck(order_rx: &mut broadcast::Receiver<OrderLaneEvent>) {
     loop {
         match needs_recheck(&order_rx.recv().await) {
@@ -235,7 +229,7 @@ mod tests {
         assert_eq!(needs_recheck(&Ok(ev)), Recheck::Yes);
     }
 
-    /// An order event may open or close an order: the open orders are re-read.
+    /// An order event may open or close an order, so the open orders are re-read.
     #[test]
     fn an_order_event_means_recheck() {
         let ev = OrderLaneEvent::Appended {
@@ -251,7 +245,7 @@ mod tests {
         assert_eq!(needs_recheck(&Err(RecvError::Lagged(3))), Recheck::Yes);
     }
 
-    /// A sweep of partial fills must cost one held-set re-read, not one per fill.
+    /// A burst of partial fills costs one held-set re-read, not one per fill.
     #[tokio::test]
     async fn next_recheck_coalesces_a_burst() {
         let bus = crate::event_bus::EventBus::new();
