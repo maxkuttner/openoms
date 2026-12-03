@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  atmIndex, chainRoot, statusCopy, relayLine, tabsFor, visibleIds, isInTheMoney, quoteFromMark, chunks, chainIds, withLoadError,
+  atmIndex, chainRoot, statusCopy, relayLine, tabsFor, visibleIds, isInTheMoney, quoteFromMark, chunks, chainIds, shownListing, strategyNet, shownQuote,
   type DerivativesEntry, type OptionChainRow,
 } from "./derivatives.ts";
 
@@ -114,9 +114,39 @@ test("every contract id of a chain, in chunks small enough for one /marks URL", 
 });
 
 test("a refused load request reads as a failed listing, not as loading forever", () => {
-  const e = withLoadError(entry({ status: "not_loaded" }), "No contract source for US options (OPRA): set up a source");
+  const e = shownListing(entry({ status: "not_loaded" }), { error: "No contract source for US options (OPRA): set up a source", answered: true });
   assert.equal(e.status, "failed");
   assert.equal(statusCopy(e, "SPY"), "Could not load contracts from US options (OPRA): No contract source for US options (OPRA): set up a source");
   const same = entry({ status: "loading" });
-  assert.equal(withLoadError(same, null), same, "no error, the server's answer stands");
+  assert.equal(shownListing(same, { error: null, answered: true }), same, "no error, the server's answer stands");
+});
+
+test("a load that was accepted but left the listing not loaded reads as failed, with Retry", () => {
+  // Before the request is answered, not_loaded is just "starting".
+  const before = entry({ status: "not_loaded" });
+  assert.equal(shownListing(before, { error: null, answered: false }), before);
+  // Answered, yet the listing still (or again) reads not_loaded: the load stored nothing.
+  const stuck = shownListing(before, { error: null, answered: true });
+  assert.equal(stuck.status, "failed");
+  assert.match(statusCopy(stuck, "SPY") ?? "", /^Could not load contracts from US options \(OPRA\): /);
+  // Any other answer stands.
+  for (const status of ["loading", "ready", "not_listed", "no_source", "failed"] as const) {
+    const e = entry({ status });
+    assert.equal(shownListing(e, { error: null, answered: true }), e, status);
+  }
+});
+
+test("a strategy's net is a debit or credit only when every leg has a price", () => {
+  const leg = (side: "buy" | "sell", referencePrice: number | null) => ({ side, referencePrice });
+  assert.equal(strategyNet([leg("buy", 2.5), leg("sell", 1)]), 1.5, "debit");
+  assert.equal(strategyNet([leg("buy", 1), leg("sell", 2.5)]), -1.5, "credit");
+  assert.equal(strategyNet([leg("buy", 2.5), leg("sell", null)]), null, "a leg without a price: no net");
+  assert.equal(strategyNet([]), null);
+});
+
+test("a live quote wins over the last mark; only a live one is tradeable", () => {
+  const mark = { bid: 1, ask: 1.2, price: 1.1, step: "mid" as const };
+  assert.deepEqual(shownQuote({ bid: 2, ask: 2.2, last: null, delayed: true }, mark), { bid: 2, ask: 2.2, last: null, live: true });
+  assert.deepEqual(shownQuote(undefined, mark), { bid: 1, ask: 1.2, last: null, live: false });
+  assert.equal(shownQuote(undefined, undefined), undefined);
 });

@@ -7,21 +7,15 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
 import { api } from "../../api/client";
 import {
-  atmIndex, chainIds, chainRoot, chunks, isInTheMoney, quoteFromMark, relayLine, visibleIds,
-  type DerivativesEntry, type MarkPrices, type OptionChainRow,
+  atmIndex, chainIds, chainRoot, isInTheMoney, relayLine, shownQuote, strategyNet, visibleIds,
+  type DerivativesEntry, type OptionChainRow,
 } from "../../derivatives";
-import type { ChainQuote } from "../../marketStream";
 import type { Side, StrategyLeg } from "../trading/types";
 import type { LiveStream } from "./useMarketStream";
-import { ListingNotice, MarketSwitch, useListingLoad, type ContractPick } from "./DerivativesListing";
+import { fmt, ListingNotice, MarketSwitch, PriceButton, useListingLoad, useMarks, type ContractPick } from "./DerivativesListing";
 
 /** Strikes either side of the money that get live quotes (the server's chain-quote budget). */
 const QUOTED_STRIKES = 10;
-/** Contract ids per /marks request (keeps the URL short on long chains). */
-const MARKS_PER_REQUEST = 150;
-
-const fmt = (n: number | null | undefined) =>
-  n === null || n === undefined ? "—" : n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 /** The Options tab: a market switch when several markets list options, then that market's chain. */
 export function OptionsTab({
@@ -92,30 +86,9 @@ function OptionsMarket({
   useEffect(() => { watch(ids); }, [idsKey, watch]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => watch([]), [watch]);
 
-  // Last marks for the whole chain, once per expiry and root: what strikes outside the live window show.
-  const marks = useQuery<Record<number, MarkPrices>>({
-    queryKey: ["/marks", "option-chain", underlying.id, entry.venue, expiry, chosenRoot],
-    queryFn: async () => {
-      const pages = await Promise.all(chunks(chainIds(rows), MARKS_PER_REQUEST).map((ids) =>
-        api.get<(MarkPrices & { instrument_id: number })[]>(`/marks?instrument_ids=${ids.join(",")}`)));
-      const byId: Record<number, MarkPrices> = {};
-      for (const m of pages.flat()) byId[m.instrument_id] = m;
-      return byId;
-    },
-    enabled: rows.length > 0,
-    staleTime: Infinity,
-  });
-
-  // A live quote wins; otherwise the contract's last mark, if it has one. `live` says which:
-  // only a live price may go on the ticket (a mark can be hours old).
-  type ShownQuote = Pick<ChainQuote, "bid" | "ask" | "last"> & { live: boolean };
-  const quote = (id: number | undefined): ShownQuote | undefined => {
-    if (id === undefined) return undefined;
-    const live = stream.quotes[id];
-    if (live) return { ...live, live: true };
-    const mark = marks.data?.[id];
-    return mark ? { ...quoteFromMark(mark), live: false } : undefined;
-  };
+  // Last marks for the whole chain, once per chain: what strikes outside the live window show.
+  const marks = useMarks(chainIds(rows));
+  const quote = (id: number | undefined) => (id === undefined ? undefined : shownQuote(stream.quotes[id], marks.data?.[id]));
   const delayed = ids.some((id) => stream.quotes[id]?.delayed);
 
   // Bring the money into view once per chain, or once the first price arrives (not on every tick).
@@ -174,21 +147,16 @@ function OptionsMarket({
     const base = cn("num py-0.5 text-right", itm && "bg-muted/60", (!contract || !q?.live) && "text-muted-foreground");
     if (field === "last") return <TableCell key={`${side}last`} className={cn(base, "text-muted-foreground")}>{fmt(q?.last)}</TableCell>;
     const tradeSide: Side = field === "ask" ? "buy" : "sell";
-    const price = field === "ask" ? q?.ask : q?.bid;
     return (
       <TableCell key={`${side}${field}`} className={cn(base, "p-0")}>
-        <Button variant="ghost" size="sm" disabled={!contract} onClick={() => onCell(row, side, tradeSide)}
-          aria-label={contract ? `${tradeSide === "buy" ? "Buy" : "Sell"} ${contract.symbol}${q?.live ? ` at the ${field}` : ""}` : undefined}
-          className={cn("num h-6 w-full justify-end rounded-none px-2 text-xs font-normal",
-            q?.live ? (field === "ask" ? "text-buy" : "text-sell") : "text-muted-foreground",
-            picked(row, side, tradeSide) && (tradeSide === "buy" ? "bg-buy/15" : "bg-sell/15"))}>
-          {fmt(price)}
-        </Button>
+        <PriceButton field={field} price={q?.[field]} live={!!q?.live} symbol={contract?.symbol ?? null}
+          picked={picked(row, side, tradeSide)} onClick={() => onCell(row, side, tradeSide)} />
       </TableCell>
     );
   };
 
-  const net = legs.reduce((sum, l) => sum + (l.referencePrice ?? 0) * (l.side === "buy" ? 1 : -1), 0);
+  // No net while any leg lacks a price: summing it as 0 would show a wrong debit or credit.
+  const net = strategyNet(legs);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
@@ -266,7 +234,9 @@ function OptionsMarket({
               ) : (
                 <>
                   <span>{legs.length} {legs.length === 1 ? "leg" : "legs"}</span>
-                  <span className="num text-muted-foreground">net {fmt(Math.abs(net))} {net >= 0 ? "debit" : "credit"}</span>
+                  <span className="num text-muted-foreground">
+                    {net === null ? "net —" : `net ${fmt(Math.abs(net))} ${net >= 0 ? "debit" : "credit"}`}
+                  </span>
                   <Button variant="ghost" size="sm" onClick={() => setLegs([])}>Clear</Button>
                   <Button size="sm" className="ml-auto" onClick={() => onPickLegs(legs)}>Open strategy ticket</Button>
                 </>

@@ -4,18 +4,15 @@ import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { api } from "../../api/client";
-import { relayLine, type DerivativesEntry, type MarkPrices } from "../../derivatives";
+import { relayLine, shownQuote, type DerivativesEntry } from "../../derivatives";
 import { basisVsFrontMonth, frontMonth, openContracts, venueToday, type ListedFuture } from "../../futures";
 import { MAX_WATCH } from "../../marketStream";
 import type { Side } from "../trading/types";
-import { ListingNotice, MarketSwitch, useListingLoad, type ContractPick } from "./DerivativesListing";
+import { fmt, ListingNotice, MarketSwitch, PriceButton, useListingLoad, useMarks, type ContractPick } from "./DerivativesListing";
 import type { LiveStream } from "./useMarketStream";
 
 /** How often the last marks (what a contract without a live quote shows) are fetched again. */
 const MARKS_REFRESH_MS = 30_000;
-
-const fmt = (n: number | null | undefined) =>
-  n === null || n === undefined ? "—" : n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 const signed = (n: number | null) => (n === null ? "—" : `${n > 0 ? "+" : ""}${fmt(n)}`);
 
@@ -71,29 +68,12 @@ function FuturesMarket({
   useEffect(() => { watch(ids); }, [idsKey, watch]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => watch([]), [watch]);
 
-  // Last marks: what a contract shows until (or without) a live quote.
-  const marks = useQuery<Record<number, MarkPrices>>({
-    queryKey: ["/marks", "futures", instrument.id, entry.venue, idsKey],
-    queryFn: async () => {
-      const rows = await api.get<(MarkPrices & { instrument_id: number })[]>(`/marks?instrument_ids=${contracts.map((c) => c.instrument_id).join(",")}`);
-      const byId: Record<number, MarkPrices> = {};
-      for (const m of rows) byId[m.instrument_id] = m;
-      return byId;
-    },
-    enabled: contracts.length > 0,
-    refetchInterval: MARKS_REFRESH_MS,
-  });
-
-  // A live quote wins; else the last mark. `live` says which: only a live price goes on the ticket.
-  const quote = (id: number) => {
-    const live = stream.quotes[id];
-    if (live) return { bid: live.bid, ask: live.ask, last: live.last, live: true };
-    const mark = marks.data?.[id];
-    return mark ? { bid: mark.bid, ask: mark.ask, last: mark.step === "mid" ? null : mark.price, live: false } : null;
-  };
-  // Basis compares each contract's last (else its mark) with the front month's.
+  // Last marks of every listed contract: what one shows until (or without) a live quote.
+  const marks = useMarks(contracts.map((c) => c.instrument_id), MARKS_REFRESH_MS);
+  const quote = (id: number) => shownQuote(stream.quotes[id], marks.data?.[id]);
+  // Basis compares the price each row's Last column shows with the front month's.
   const prices: Record<number, number | null> = {};
-  for (const c of contracts) prices[c.instrument_id] = stream.quotes[c.instrument_id]?.last ?? marks.data?.[c.instrument_id]?.price ?? null;
+  for (const c of contracts) prices[c.instrument_id] = quote(c.instrument_id)?.last ?? null;
   const delayed = ids.some((id) => stream.quotes[id]?.delayed);
 
   const pick = (c: ListedFuture, side?: Side, price?: number | null) =>
@@ -101,16 +81,11 @@ function FuturesMarket({
 
   const priceButton = (c: ListedFuture, field: "bid" | "ask") => {
     const q = quote(c.instrument_id);
-    const side: Side = field === "ask" ? "buy" : "sell";
     const price = q?.[field] ?? null;
     return (
       <TableCell className="p-0">
-        <Button variant="ghost" size="sm" onClick={() => pick(c, side, q?.live ? price : null)}
-          aria-label={`${side === "buy" ? "Buy" : "Sell"} ${c.symbol}${q?.live ? ` at the ${field}` : ""}`}
-          className={cn("num h-6 w-full justify-end rounded-none px-2 text-xs font-normal",
-            q?.live ? (side === "buy" ? "text-buy" : "text-sell") : "text-muted-foreground")}>
-          {fmt(price)}
-        </Button>
+        <PriceButton field={field} price={price} live={!!q?.live} symbol={c.symbol}
+          onClick={() => pick(c, field === "ask" ? "buy" : "sell", q?.live ? price : null)} />
       </TableCell>
     );
   };

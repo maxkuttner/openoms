@@ -56,10 +56,21 @@ export function statusCopy(entry: DerivativesEntry, symbol: string): string | nu
   }
 }
 
-/** The listing as the tab shows it once its own load request was refused: failed, with
- *  that error, so the notice offers Retry instead of reading "Loading…" forever. */
-export function withLoadError(entry: DerivativesEntry, loadError: string | null): DerivativesEntry {
-  return loadError === null ? entry : { ...entry, status: "failed", error: loadError };
+/** The tab's own load request: its error when refused, and whether it was answered at all. */
+export type LoadRequest = { error: string | null; answered: boolean };
+
+/**
+ * The listing as the tab shows it, given its own load request. A refused request reads
+ * as failed with that error. An accepted one whose listing still (or again) reads
+ * `not_loaded` stored nothing (its source went away meanwhile), so it reads as failed
+ * too. Either way the notice offers Retry instead of "Loading…" forever.
+ */
+export function shownListing(entry: DerivativesEntry, load: LoadRequest): DerivativesEntry {
+  if (load.error !== null) return { ...entry, status: "failed", error: load.error };
+  if (load.answered && entry.status === "not_loaded") {
+    return { ...entry, status: "failed", error: "the load ended without contracts; try again" };
+  }
+  return entry;
 }
 
 /** True when the notice is about a missing source, so it should link to Data feeds. */
@@ -129,6 +140,25 @@ export type MarkPrices = { bid: number | null; ask: number | null; price: number
 /** A contract's mark as grid prices, for strikes outside the live window: a mid is no trade, so not a "last". */
 export function quoteFromMark(mark: MarkPrices): { bid: number | null; ask: number | null; last: number | null } {
   return { bid: mark.bid, ask: mark.ask, last: mark.step === "mid" ? null : mark.price };
+}
+
+/** What a contract shows: its live quote, else its last mark; `live` says which (only a
+ *  live price may go on the ticket: a mark can be hours old). */
+export type ShownQuote = { bid: number | null; ask: number | null; last: number | null; live: boolean };
+
+export function shownQuote(
+  live: { bid: number | null; ask: number | null; last: number | null } | undefined,
+  mark: MarkPrices | undefined,
+): ShownQuote | undefined {
+  if (live) return { bid: live.bid, ask: live.ask, last: live.last, live: true };
+  return mark ? { ...quoteFromMark(mark), live: false } : undefined;
+}
+
+/** A strategy's net price: positive a debit, negative a credit; null when any leg has no
+ *  price yet (a missing price is not zero). */
+export function strategyNet(legs: { side: "buy" | "sell"; referencePrice: number | null }[]): number | null {
+  if (legs.length === 0 || legs.some((l) => l.referencePrice === null)) return null;
+  return legs.reduce((sum, l) => sum + (l.referencePrice ?? 0) * (l.side === "buy" ? 1 : -1), 0);
 }
 
 /** A call is in the money below the underlying's price, a put above it. */
