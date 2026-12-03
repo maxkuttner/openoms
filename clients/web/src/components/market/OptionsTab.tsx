@@ -7,9 +7,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
 import { api } from "../../api/client";
-import { notifyError } from "../../api/hooks";
 import {
-  atmIndex, chainIds, chainRoot, chunks, isInTheMoney, needsSource, quoteFromMark, relayLine, statusCopy, visibleIds,
+  atmIndex, chainIds, chainRoot, chunks, isInTheMoney, needsSource, quoteFromMark, relayLine, statusCopy, visibleIds, withLoadError,
   type DerivativesEntry, type MarkPrices, type OptionChainRow,
 } from "../../derivatives";
 import type { ChainQuote } from "../../marketStream";
@@ -94,7 +93,8 @@ function OptionsMarket({
   onPickLegs: (legs: StrategyLeg[]) => void;
 }) {
   const [chosenExpiry, setExpiry] = useState<string | null>(null);
-  // null = the server's default root for the expiry (the underlying's own, if it lists it)
+  // null = the server's default root for the expiry (the underlying's own, if it lists it);
+  // a new expiry goes back to it, since a root may not list every date (SPX monthlies vs SPXW)
   const [chosenRoot, setRoot] = useState<string | null>(null);
   const [mode, setMode] = useState<"single" | "strategy">("single");
   const [legs, setLegs] = useState<StrategyLeg[]>([]);
@@ -104,10 +104,15 @@ function OptionsMarket({
   // Contracts load when the tab opens, not on the header pick: a listing never loaded is
   // started once here (this component is keyed per underlying and market); Retry asks again.
   const qc = useQueryClient();
-  const startLoad = () =>
+  // Set when the load request itself is refused: the listing would otherwise read "not_loaded"
+  // (shown as loading) forever. Shown as a failed load with Retry.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const startLoad = () => {
+    setLoadError(null);
     api.post(`/instruments/${underlying.id}/derivatives/${encodeURIComponent(entry.venue)}/${entry.kind}/load`, {})
       .then(() => qc.invalidateQueries({ queryKey: ["/instruments", underlying.id, "derivatives"] }))
-      .catch(notifyError);
+      .catch((err) => setLoadError(err instanceof Error ? err.message : String(err)));
+  };
   const loadAsked = useRef(false);
   useEffect(() => {
     if (entry.status !== "not_loaded" || loadAsked.current) return;
@@ -150,13 +155,15 @@ function OptionsMarket({
     staleTime: Infinity,
   });
 
-  // A live quote wins; otherwise the contract's last mark, if it has one.
-  const quote = (id: number | undefined): Pick<ChainQuote, "bid" | "ask" | "last"> | undefined => {
+  // A live quote wins; otherwise the contract's last mark, if it has one. `live` says which:
+  // only a live price may go on the ticket (a mark can be hours old).
+  type ShownQuote = Pick<ChainQuote, "bid" | "ask" | "last"> & { live: boolean };
+  const quote = (id: number | undefined): ShownQuote | undefined => {
     if (id === undefined) return undefined;
     const live = stream.quotes[id];
-    if (live) return live;
+    if (live) return { ...live, live: true };
     const mark = marks.data?.[id];
-    return mark ? quoteFromMark(mark) : undefined;
+    return mark ? { ...quoteFromMark(mark), live: false } : undefined;
   };
   const delayed = ids.some((id) => stream.quotes[id]?.delayed);
 
@@ -183,7 +190,8 @@ function OptionsMarket({
       strike: row.strike,
       expiry,
       side: tradeSide,
-      referencePrice: (tradeSide === "buy" ? q?.ask : q?.bid) ?? null,
+      // a mark-only cell puts the contract on without a price: the trader sets it
+      referencePrice: q?.live ? (tradeSide === "buy" ? q.ask : q.bid) ?? null : null,
     };
   }
 
@@ -212,19 +220,19 @@ function OptionsMarket({
     const contract = side === "call" ? row.call : row.put;
     const q = quote(contract?.instrument_id);
     const itm = isInTheMoney(side, row.strike, underlyingPrice);
-    const base = cn("num py-0.5 text-right", itm && "bg-muted/60", !contract && "text-muted-foreground");
+    const base = cn("num py-0.5 text-right", itm && "bg-muted/60", (!contract || !q?.live) && "text-muted-foreground");
     if (field === "last") return <TableCell key={`${side}last`} className={cn(base, "text-muted-foreground")}>{fmt(q?.last)}</TableCell>;
     const tradeSide: Side = field === "ask" ? "buy" : "sell";
     const price = field === "ask" ? q?.ask : q?.bid;
     return (
       <TableCell key={`${side}${field}`} className={cn(base, "p-0")}>
-        <button type="button" disabled={!contract} onClick={() => onCell(row, side, tradeSide)}
-          aria-label={contract ? `${tradeSide === "buy" ? "Buy" : "Sell"} ${contract.symbol} at the ${field}` : undefined}
-          className={cn("num w-full px-2 py-0.5 text-right enabled:cursor-pointer enabled:hover:bg-muted",
-            field === "ask" ? "text-buy" : "text-sell",
+        <Button variant="ghost" size="sm" disabled={!contract} onClick={() => onCell(row, side, tradeSide)}
+          aria-label={contract ? `${tradeSide === "buy" ? "Buy" : "Sell"} ${contract.symbol}${q?.live ? ` at the ${field}` : ""}` : undefined}
+          className={cn("num h-6 w-full justify-end rounded-none px-2 text-xs font-normal",
+            q?.live ? (field === "ask" ? "text-buy" : "text-sell") : "text-muted-foreground",
             picked(row, side, tradeSide) && (tradeSide === "buy" ? "bg-buy/15" : "bg-sell/15"))}>
           {fmt(price)}
-        </button>
+        </Button>
       </TableCell>
     );
   };
@@ -233,13 +241,13 @@ function OptionsMarket({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
-      <ListingNotice underlying={underlying} entry={entry} retry={startLoad} />
+      <ListingNotice underlying={underlying} entry={withLoadError(entry, loadError)} retry={startLoad} />
       {ready && (
         <>
           <div className="flex flex-wrap items-center gap-2">
             {/* long chains list dozens of expiries: one row that scrolls sideways */}
             <div className="min-w-0 flex-1 overflow-x-auto">
-              <ToggleGroup type="single" variant="outline" size="sm" value={expiry ?? ""} onValueChange={(v) => v && setExpiry(v)} aria-label="Expiry">
+              <ToggleGroup type="single" variant="outline" size="sm" value={expiry ?? ""} onValueChange={(v) => { if (v) { setExpiry(v); setRoot(null); } }} aria-label="Expiry">
                 {entry.expiries.map((e) => <ToggleGroupItem key={e} value={e} className="num">{e}</ToggleGroupItem>)}
               </ToggleGroup>
             </div>
@@ -259,7 +267,7 @@ function OptionsMarket({
           <div ref={scroller} className="min-h-0 flex-1 overflow-auto">
             {chain.isLoading && <p className="p-3 text-xs text-muted-foreground">Loading the chain…</p>}
             {chain.isSuccess && rows.length === 0 && (
-              <p className="p-3 text-xs text-muted-foreground">No {root ?? ""} contracts on {expiry}</p>
+              <p className="p-3 text-xs text-muted-foreground">{root ? `No ${root} contracts on ${expiry}` : `No contracts on ${expiry}`}</p>
             )}
             {rows.length > 0 && (
               <Table className="text-xs">
@@ -299,7 +307,7 @@ function OptionsMarket({
             )}
           </div>
           {mode === "single" ? (
-            <p className="text-xs text-muted-foreground">Click an ask to buy or a bid to sell; the contract goes on the ticket at that price.</p>
+            <p className="text-xs text-muted-foreground">Click an ask to buy or a bid to sell; the contract goes on the ticket at that price (greyed prices are last marks, not live: no price is set).</p>
           ) : (
             <div className="flex flex-wrap items-center gap-2 text-xs">
               {legs.length === 0 ? (

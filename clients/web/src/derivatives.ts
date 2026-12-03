@@ -56,6 +56,12 @@ export function statusCopy(entry: DerivativesEntry, symbol: string): string | nu
   }
 }
 
+/** The listing as the tab shows it once its own load request was refused: failed, with
+ *  that error, so the notice offers Retry instead of reading "Loading…" forever. */
+export function withLoadError(entry: DerivativesEntry, loadError: string | null): DerivativesEntry {
+  return loadError === null ? entry : { ...entry, status: "failed", error: loadError };
+}
+
 /** True when the notice is about a missing source, so it should link to Data feeds. */
 export const needsSource = (entry: DerivativesEntry): boolean =>
   entry.status === "no_source" || (entry.status === "ready" && entry.expiries.length > 0 && !entry.quotes_available);

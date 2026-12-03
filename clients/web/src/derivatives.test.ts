@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  atmIndex, chainRoot, statusCopy, relayLine, tabsFor, visibleIds, isInTheMoney, quoteFromMark, chunks, chainIds,
+  atmIndex, chainRoot, statusCopy, relayLine, tabsFor, visibleIds, isInTheMoney, quoteFromMark, chunks, chainIds, withLoadError,
   type DerivativesEntry, type OptionChainRow,
 } from "./derivatives.ts";
 
@@ -111,4 +111,12 @@ test("every contract id of a chain, in chunks small enough for one /marks URL", 
   assert.deepEqual(chainIds(chain(2)), [1000, 2000, 1001, 2001]);
   assert.deepEqual(chunks([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
   assert.deepEqual(chunks([], 2), []);
+});
+
+test("a refused load request reads as a failed listing, not as loading forever", () => {
+  const e = withLoadError(entry({ status: "not_loaded" }), "No contract source for US options (OPRA): set up a source");
+  assert.equal(e.status, "failed");
+  assert.equal(statusCopy(e, "SPY"), "Could not load contracts from US options (OPRA): No contract source for US options (OPRA): set up a source");
+  const same = entry({ status: "loading" });
+  assert.equal(withLoadError(same, null), same, "no error, the server's answer stands");
 });
