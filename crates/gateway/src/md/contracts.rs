@@ -59,6 +59,12 @@ pub trait ContractSource: Send + Sync {
     /// The kinds of contract it can list.
     fn kinds(&self) -> &'static [ContractKindTag];
 
+    /// Whether it can list `kind` on `market_venue` at all. A source that
+    /// lists a kind on some markets only (IBKR: options on the US options
+    /// market alone) says no for the others, so they read "no source"
+    /// instead of failing on every load.
+    fn lists(&self, market_venue: &str, kind: ContractKindTag) -> bool;
+
     /// The contracts `market_venue` lists of `kind` on `underlying`.
     /// `Ok(vec![])` means the market lists none. For futures, `underlying`
     /// names the futures root: its `symbol` is the root code (a root is not
@@ -103,6 +109,9 @@ mod tests {
         }
         fn kinds(&self) -> &'static [ContractKindTag] {
             &[ContractKindTag::Options]
+        }
+        fn lists(&self, _: &str, kind: ContractKindTag) -> bool {
+            kind == ContractKindTag::Options
         }
         async fn list(&self, _: &str, _: ContractKindTag, _: &InstrumentRef) -> Result<Vec<ListedContract>, String> {
             Ok(vec![])

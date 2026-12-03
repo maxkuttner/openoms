@@ -75,6 +75,10 @@ impl ContractSource for AlpacaContracts {
         &[ContractKindTag::Options]
     }
 
+    fn lists(&self, market_venue: &str, kind: ContractKindTag) -> bool {
+        market_venue == US_OPTIONS && kind == ContractKindTag::Options
+    }
+
     async fn list(&self, market_venue: &str, kind: ContractKindTag, underlying: &InstrumentRef) -> Result<Vec<ListedContract>, String> {
         if market_venue != US_OPTIONS || kind != ContractKindTag::Options {
             let what = match kind {
@@ -114,6 +118,14 @@ mod tests {
 
     fn contracts() -> AlpacaContracts {
         AlpacaContracts::new(AlpacaAdapter::new("k".into(), "s".into(), "PAPER"))
+    }
+
+    #[test]
+    fn lists_us_options_only() {
+        let alpaca = contracts();
+        assert!(alpaca.lists(US_OPTIONS, ContractKindTag::Options));
+        assert!(!alpaca.lists("XCME", ContractKindTag::Options));
+        assert!(!alpaca.lists(US_OPTIONS, ContractKindTag::Futures));
     }
 
     #[test]

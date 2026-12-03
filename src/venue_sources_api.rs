@@ -17,7 +17,7 @@ use axum::{
 };
 use dataprovider::InstrumentRef;
 use gateway::connectors::ibkr_tws::feed::{unsubscribed_reason, LINE_LIMIT_REASON, SOURCE_CODE as IBKR_TWS};
-use gateway::md::contracts::ContractKindTag;
+use gateway::md::contracts::{ContractKindTag, ContractSource};
 use gateway::md::plans::Level;
 use gateway::md::products::{products, Product, ProductKind};
 use gateway::stream_health::{StreamHealth, StreamKind, StreamState};
@@ -523,7 +523,11 @@ fn kind_name(kind: MarketKind) -> &'static str {
 
 /// The kinds `p` declares that the venue's `markets` list, in market order:
 /// a product's contract list only matters where a market lists that kind.
-fn listed_contracts(p: &Product, markets: &[&DerivativeMarket]) -> Vec<String> {
+/// When the product's contract source is registered (its connection is up),
+/// it also decides per market, as the Options and Futures tabs do (IBKR lists
+/// CME futures but not options on them). Without one the board can only go
+/// by what the product declares.
+fn listed_contracts(p: &Product, markets: &[&DerivativeMarket], source: Option<&dyn ContractSource>) -> Vec<String> {
     markets
         .iter()
         .filter(|m| {
@@ -531,7 +535,7 @@ fn listed_contracts(p: &Product, markets: &[&DerivativeMarket]) -> Vec<String> {
                 MarketKind::Options => ContractKindTag::Options,
                 MarketKind::Futures => ContractKindTag::Futures,
             };
-            p.contracts.contains(&tag)
+            p.contracts.contains(&tag) && source.is_none_or(|s| s.lists(&m.venue, tag))
         })
         .map(|m| kind_name(m.kind).to_string())
         .collect()
@@ -641,7 +645,7 @@ pub async fn list_venue_sources(State(state): State<AppState>) -> Result<Json<Ve
                         available: p.quotes || p.closes,
                         plan: evidence.map(|e| plan_info(p.code, e)),
                         note,
-                        contracts: listed_contracts(p, &markets_here),
+                        contracts: listed_contracts(p, &markets_here, state.contract_sources().get(p.code).as_deref()),
                     }
                 })
                 .collect();
@@ -1131,11 +1135,17 @@ mod tests {
         let ibkr = registry.iter().find(|p| p.code == IBKR_TWS).unwrap();
         let opra = market("OPRA", MarketKind::Options, "US listed options");
         let cme = market("XCME", MarketKind::Futures, "CME futures");
-        assert_eq!(listed_contracts(ibkr, &[&opra]), ["options"]);
-        assert_eq!(listed_contracts(ibkr, &[&cme, &opra]), ["futures", "options"]);
-        assert!(listed_contracts(ibkr, &[]).is_empty());
+        assert_eq!(listed_contracts(ibkr, &[&opra], None), ["options"]);
+        assert_eq!(listed_contracts(ibkr, &[&cme, &opra], None), ["futures", "options"]);
+        assert!(listed_contracts(ibkr, &[], None).is_empty());
         let binance = registry.iter().find(|p| p.code == "BINANCE").unwrap();
-        assert!(listed_contracts(binance, &[&opra]).is_empty(), "declares no contracts");
+        assert!(listed_contracts(binance, &[&opra], None).is_empty(), "declares no contracts");
+        // A registered source answers per market: IBKR lists CME futures but
+        // not options on them.
+        let source = gateway::connectors::ibkr_tws::contracts::IbkrContracts::new(std::sync::Arc::new(|| None));
+        let cme_options = market("XCME", MarketKind::Options, "CME options");
+        assert_eq!(listed_contracts(ibkr, &[&cme, &cme_options], Some(&source)), ["futures"]);
+        assert_eq!(listed_contracts(ibkr, &[&opra], Some(&source)), ["options"]);
         let shown = contract_markets(&[&cme]);
         assert_eq!((shown[0].kind.as_str(), shown[0].label.as_str()), ("futures", "CME futures"));
     }

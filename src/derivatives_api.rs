@@ -269,7 +269,7 @@ async fn underlying(pool: &PgPool, id: i64) -> sqlx::Result<Option<(InstrumentRe
 
 /// The sources that can list `kind` on `venue`, best first: products in the
 /// venue's Data feeds order that are enabled, have a registered contract
-/// source, and whose source lists that kind. Enabled, not ranked: a product
+/// source, and whose source lists that kind on that venue. Enabled, not ranked: a product
 /// that prices a different market (never ranked for prices) may still relay
 /// the market's contract list.
 pub(crate) fn capable_sources(state: &AppState, venue: &str, kind: ContractKindTag) -> Vec<Arc<dyn ContractSource>> {
@@ -279,7 +279,7 @@ pub(crate) fn capable_sources(state: &AppState, venue: &str, kind: ContractKindT
         .into_iter()
         .filter(|(_, enabled)| *enabled)
         .filter_map(|(code, _)| state.contract_sources().get(&code))
-        .filter(|source| source.kinds().contains(&kind))
+        .filter(|source| source.lists(venue, kind))
         .collect()
 }
 
@@ -1018,6 +1018,9 @@ mod tests {
         fn kinds(&self) -> &'static [ContractKindTag] {
             self.kinds
         }
+        fn lists(&self, _: &str, kind: ContractKindTag) -> bool {
+            self.kinds.contains(&kind)
+        }
         async fn list(&self, _: &str, _: ContractKindTag, _: &InstrumentRef) -> Result<Vec<ListedContract>, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
@@ -1292,6 +1295,39 @@ mod tests {
         assert_eq!(stray.calls(), 0);
 
         cleanup(&pool, u.id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn options_on_futures_with_only_ibkr_is_no_source() {
+        use gateway::connectors::ibkr_tws::contracts::IbkrContracts;
+        let pool = test_pool().await;
+        // A root of its own on XCME (so its venue derives the XCME options market) and one contract.
+        let code = format!("T{}", &Uuid::new_v4().simple().to_string()[..7]).to_uppercase();
+        sqlx::query(
+            "INSERT INTO public.future_root (code, venue, name, asset_class, currency, broker_symbol, \
+                                             broker_exchange, contract_months, roll_offset_days, roll_warn_days) \
+             VALUES ($1, 'XCME', 'Test root', 'INDEX', 'USD', $1, 'CME', 'HMUZ', 8, 3)")
+            .bind(&code).execute(&pool).await.unwrap();
+        let contract: i64 = sqlx::query_scalar(
+            "INSERT INTO public.instrument (symbol, venue, name, asset_class, instrument_class, currency, status, price_precision, price_increment) \
+             VALUES ($1 || 'H7', 'XCME', $1 || 'H7', 'INDEX', 'FUTURE', 'USD', 'ACTIVE', 2, 0.25) RETURNING id")
+            .bind(&code).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO public.instrument_derivative (instrument_id, underlying_symbol, expiry_date) VALUES ($1, $2, '2027-03-19')")
+            .bind(contract).bind(&code).execute(&pool).await.unwrap();
+        let state = crate::handlers::tests::test_app_state(pool.clone());
+        state.venue_policy().set(VenuePolicy::from_rows(&[("XCME", "IBKR_TWS", 0, true)]));
+        state.contract_sources().set(Arc::new(IbkrContracts::new(Arc::new(|| None))));
+
+        let entries = derivatives_of(&state, contract).await.unwrap().unwrap();
+        let entry = |kind: &str| entries.iter().find(|e| e.venue == "XCME" && e.kind == kind).unwrap_or_else(|| panic!("XCME {kind} entry"));
+        // IBKR lists XCME futures, but not options on them.
+        assert_eq!(entry("futures").status, ListingStatus::NotLoaded);
+        assert_eq!(entry("options").status, ListingStatus::NoSource);
+        assert!(entry("options").relay.is_none());
+
+        sqlx::query("DELETE FROM public.instrument WHERE id = $1").bind(contract).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM public.future_root WHERE code = $1").bind(&code).execute(&pool).await.unwrap();
     }
 
     #[tokio::test]

@@ -201,6 +201,14 @@ impl ContractSource for IbkrContracts {
         &[ContractKindTag::Options, ContractKindTag::Futures]
     }
 
+    /// US options on OPRA; futures on the exchanges IBKR has a code for.
+    fn lists(&self, market_venue: &str, kind: ContractKindTag) -> bool {
+        match kind {
+            ContractKindTag::Options => market_venue == US_OPTIONS,
+            ContractKindTag::Futures => from_mic(market_venue).is_some(),
+        }
+    }
+
     async fn list(&self, market_venue: &str, kind: ContractKindTag, underlying: &InstrumentRef) -> Result<Vec<ListedContract>, String> {
         match kind {
             ContractKindTag::Options => self.options(market_venue, underlying).await,
@@ -289,6 +297,18 @@ mod tests {
 
     fn instrument(symbol: &str) -> InstrumentRef {
         InstrumentRef { id: 1, symbol: symbol.into(), instrument_class: Some("SPOT".into()), asset_class: Some("INDEX".into()), venue: Some("XNYS".into()) }
+    }
+
+    #[test]
+    fn lists_us_options_and_futures_on_mapped_exchanges_only() {
+        let ibkr = IbkrContracts::new(Arc::new(|| None));
+        assert!(ibkr.lists(US_OPTIONS, ContractKindTag::Options));
+        assert!(ibkr.lists("XCME", ContractKindTag::Futures));
+        // Options on futures (the CME options market) are not listed by IBKR here.
+        assert!(!ibkr.lists("XCME", ContractKindTag::Options));
+        // No futures on the options market, nor on an exchange IBKR has no code for.
+        assert!(!ibkr.lists(US_OPTIONS, ContractKindTag::Futures));
+        assert!(!ibkr.lists("XNOWHERE", ContractKindTag::Futures));
     }
 
     #[tokio::test]
