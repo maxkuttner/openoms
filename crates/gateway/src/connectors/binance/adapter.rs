@@ -36,17 +36,26 @@ fn filter_val(filters: &[serde_json::Value], filter_type: &str, field: &str) -> 
         .and_then(|s| s.parse().ok())
 }
 
-/// Percent-encode the non-unreserved characters of a base64 string (`+`, `/`, `=`)
-/// so an Ed25519 signature is safe inside a URL query string.
+/// Percent-encode every byte except the unreserved ones (`A-Z a-z 0-9 - _ . ~`).
+/// Binance checks the signature against the encoded query, so we sign the
+/// encoded form. Symbols can be non-ASCII (`币安人生USDT`).
 fn pct_encode(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '+' => "%2B".to_string(),
-            '/' => "%2F".to_string(),
-            '=' => "%3D".to_string(),
-            other => other.to_string(),
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The query string to sign and send: each value percent-encoded.
+fn signed_query(params: &[(&str, String)], recv_window_ms: u64, timestamp_ms: i64) -> String {
+    let mut parts: Vec<String> = params.iter().map(|(k, v)| format!("{k}={}", pct_encode(v))).collect();
+    parts.push(format!("recvWindow={recv_window_ms}&timestamp={timestamp_ms}"));
+    parts.join("&")
 }
 
 /// Binance refuses a signed request that arrives later than this after its
@@ -114,9 +123,8 @@ impl BinanceAdapter {
         base64::engine::general_purpose::STANDARD.encode(sig.to_bytes())
     }
 
-    /// Send a SIGNED request: append `recvWindow` and `timestamp`, sign the query, append the
-    /// signature, attach the API-key header. Params values here (symbols, numeric
-    /// quantities, UUID client ids) contain no characters needing URL-encoding.
+    /// Send a SIGNED request: append `recvWindow` and `timestamp`, sign the encoded query,
+    /// append the signature and attach the API-key header.
     pub(crate) async fn signed(
         &self,
         method: Method,
@@ -124,17 +132,8 @@ impl BinanceAdapter {
         params: &[(&str, String)],
     ) -> Result<reqwest::Response, BrokerError> {
         let ts = chrono::Utc::now().timestamp_millis();
-        let mut query: String = params
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        if !query.is_empty() {
-            query.push('&');
-        }
-        query.push_str(&format!("recvWindow={RECV_WINDOW_MS}&timestamp={ts}"));
-        // The base64 Ed25519 signature can contain +, /, = — percent-encode it so
-        // it survives the query string intact.
+        let query = signed_query(params, RECV_WINDOW_MS, ts);
+        // The base64 signature can contain `+`, `/` and `=`, so encode it too.
         let signature = pct_encode(&self.sign(&query));
         let url = format!("{}{}?{}&signature={}", self.base_url, endpoint, query, signature);
 
@@ -762,6 +761,20 @@ impl crate::md::bars::BarSource for BinanceBars {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_non_ascii_symbol_is_signed_in_its_encoded_form() {
+        let q = super::signed_query(&[("symbol", "币安人生USDT".to_string()), ("limit", "1000".to_string())], 5000, 1);
+        assert_eq!(q, "symbol=%E5%B8%81%E5%AE%89%E4%BA%BA%E7%94%9FUSDT&limit=1000&recvWindow=5000&timestamp=1");
+    }
+
+    #[test]
+    fn ascii_values_and_the_base64_signature_encode_as_before() {
+        let q = super::signed_query(&[("symbol", "BTCUSDT".to_string()), ("quantity", "0.001".to_string())], 5000, 7);
+        assert_eq!(q, "symbol=BTCUSDT&quantity=0.001&recvWindow=5000&timestamp=7");
+        assert_eq!(super::pct_encode("a+b/c="), "a%2Bb%2Fc%3D");
+        assert_eq!(super::signed_query(&[], 5000, 7), "recvWindow=5000&timestamp=7");
+    }
 
     #[test]
     fn decimals_carry_no_float_noise_or_exponent() {
