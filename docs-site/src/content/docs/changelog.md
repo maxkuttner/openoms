@@ -5,6 +5,14 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.30.2 (2026-12-06)
+
+### Fix
+
+- **ingest**: adopt into a reported strategy's book
+- **binance**: sign the percent-encoded query
+- **jobs**: retry daily jobs while a venue is down
+
 ## v0.30.1 (2026-12-04)
 
 ## v0.30.0 (2026-12-03)
