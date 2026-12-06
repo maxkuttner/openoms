@@ -519,3 +519,20 @@ async fn legacy_position_then_older_fill_matches_canonical_rebuild() {
     assert!((canonical.1 - 250.0 / 3.0).abs() < 1e-9, "canonical {canonical:?}");
     assert_eq!(incremental, canonical);
 }
+
+/// ERO-28: a reported strategy has no principal of its own. Adopting a venue
+/// order into its book used to fail with "unexpected null" on every fill.
+#[tokio::test]
+#[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+async fn an_adopted_order_in_a_reported_strategys_book_belongs_to_the_strategy_owner() {
+    let pool = migrated_db().await;
+    let (owner, portfolio) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO principal (id, code, principal_type, status) VALUES ($1, $2, 'HUMAN', 'ACTIVE')")
+        .bind(owner).bind(format!("own-{owner}")).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO portfolio (id, code, name, status) VALUES ($1, 'RPT', 'p', 'ACTIVE')")
+        .bind(portfolio).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO strategy (code, name, portfolio_id, owner_principal_id, mode) VALUES ('rep', 'rep', $1, $2, 'REPORTED')")
+        .bind(portfolio).bind(owner).execute(&pool).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(super::adopt::owner(&mut conn, portfolio).await.unwrap(), Some(owner));
+}

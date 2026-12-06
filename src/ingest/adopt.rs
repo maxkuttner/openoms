@@ -80,10 +80,11 @@ pub(super) fn observe(
 
 /// Who an adopted order belongs to: the book's strategy, else someone who may
 /// trade the book, else the first administrator.
+/// A reported strategy has no principal of its own, so its owner is used.
 pub(super) async fn owner(conn: &mut PgConnection, portfolio_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT id FROM ( \
-            SELECT principal_id AS id, 1 AS rank, now() AS at FROM strategy WHERE portfolio_id = $1 \
+            SELECT COALESCE(principal_id, owner_principal_id) AS id, 1 AS rank, now() AS at FROM strategy WHERE portfolio_id = $1 \
             UNION ALL SELECT principal_id, 2, created_at FROM principal_portfolio_grant \
                 WHERE portfolio_id = $1 AND can_trade \
             UNION ALL SELECT principal_id, 3, granted_at FROM principal_admin \
