@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 pub mod api;
 pub mod eod_sweep;
+pub mod schedule;
 pub mod universe;
 
 /// Newest log lines kept per job; older ones are dropped as new ones arrive,

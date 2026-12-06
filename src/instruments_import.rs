@@ -372,31 +372,19 @@ async fn refresh(pool: &PgPool, client: &dyn TwsClient) -> Result<RefreshReport,
     Ok(RefreshReport { updated, untradeable })
 }
 
-/// Hour (UTC) the refresh runs each day.
-const REFRESH_HOUR_UTC: u32 = 6;
-
-/// The next 06:00 UTC strictly after `now`.
-fn next_refresh_after(now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
-    let today = now.date_naive().and_hms_opt(REFRESH_HOUR_UTC, 0, 0).expect("valid time").and_utc();
-    if today > now {
-        today
-    } else {
-        today + chrono::Duration::days(1)
-    }
-}
-
-/// Daily 06:00 UTC refresh. Silent when no IBKR_TWS session is live at the time.
+/// Daily 06:00 UTC refresh. When no IBKR_TWS session is live, try again
+/// every 10 minutes for up to 2 hours, then wait for the next day.
 pub async fn run_nightly(pool: PgPool) {
+    use crate::jobs::schedule::{at, daily, Outcome, Retry};
     let Some(broker) = Broker::of("IBKR_TWS") else { return };
     let code = connection_code(&broker.environment());
-    loop {
-        let now = chrono::Utc::now();
-        let wait = (next_refresh_after(now) - now).to_std().unwrap_or_default();
-        tokio::time::sleep(wait).await;
-        let Some(client) = live_client(&code) else { continue };
+    daily("IBKR instrument refresh", at(6, 0), Retry::minutes(10, 120), |_| async {
+        let Some(client) = live_client(&code) else { return Outcome::NotReady("no live IBKR_TWS session".into()) };
         let report = refresh_ibkr_instruments(&pool, client.as_ref()).await;
         tracing::info!(updated = report.updated, untradeable = report.untradeable, "IBKR instrument refresh done");
-    }
+        Outcome::Done
+    })
+    .await;
 }
 
 // ── CLI ──────────────────────────────────────────────────────────────────────
@@ -557,15 +545,6 @@ mod tests {
     fn contract_view_carries_the_mic() {
         assert_eq!(Contract::from(&contract(2, "IBIS")).mic.as_deref(), Some("XETR"));
         assert_eq!(Contract::from(&contract(3, "MOON")).mic, None);
-    }
-
-    #[test]
-    fn refresh_runs_at_0600_utc() {
-        use chrono::TimeZone;
-        let at = |d, h, m| chrono::Utc.with_ymd_and_hms(2026, 11, d, h, m, 0).unwrap();
-        assert_eq!(next_refresh_after(at(10, 5, 59)), at(10, 6, 0));
-        assert_eq!(next_refresh_after(at(10, 6, 0)), at(11, 6, 0));
-        assert_eq!(next_refresh_after(at(10, 23, 0)), at(11, 6, 0));
     }
 
     /// Answers `contract_details` from a map; a missing conId is "no result",

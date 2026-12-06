@@ -72,6 +72,8 @@ pub struct SweepReport {
     pub failed: u32,
     /// Accounts or scopes the venue refused, as text.
     pub errors: Vec<String>,
+    /// The venue could not be reached (a network error), so the sweep may be incomplete.
+    pub venue_down: bool,
 }
 
 impl SweepReport {
@@ -79,6 +81,7 @@ impl SweepReport {
     pub fn merge(mut self, other: SweepReport) -> SweepReport {
         self.obtained_from = self.obtained_from.max(other.obtained_from);
         self.booked += other.booked;
+        self.venue_down |= other.venue_down;
         self.duplicates += other.duplicates;
         self.breaks += other.breaks;
         self.failed += other.failed;
@@ -648,7 +651,7 @@ impl Reconciler {
             Some(max) => requested_from.max(now - max),
             None => requested_from,
         };
-        let mut report = SweepReport { requested_from, obtained_from, booked: 0, duplicates: 0, breaks: 0, failed: 0, errors: vec![] };
+        let mut report = SweepReport { requested_from, obtained_from, booked: 0, duplicates: 0, breaks: 0, failed: 0, errors: vec![], venue_down: false };
         let accounts = match self.accounts().await {
             Ok(a) => a,
             Err(e) => {
@@ -677,6 +680,7 @@ impl Reconciler {
                     let page = match self.source.fills_since(&account_ref, &scope, from.as_ref(), obtained_from).await {
                         Ok(p) => p,
                         Err(e) => {
+                            report.venue_down |= matches!(e, gateway::adapter::BrokerError::Network(_));
                             report.errors.push(format!("{account_ref} {scope}: {e}"));
                             break;
                         }

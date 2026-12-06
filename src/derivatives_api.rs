@@ -27,7 +27,7 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use chrono::NaiveDate;
 use dataprovider::InstrumentRef;
 use gateway::md::contracts::{ContractKindTag, ContractSource};
 use gateway::md::products::products;
@@ -815,12 +815,6 @@ pub async fn get_futures(
 // Daily refresh
 // ---------------------------------------------------------------------------
 
-/// The next 02:00 UTC strictly after `now`.
-fn next_refresh(now: DateTime<Utc>) -> DateTime<Utc> {
-    let today = Utc.from_utc_datetime(&now.date_naive().and_hms_opt(REFRESH_AT.0, REFRESH_AT.1, 0).unwrap());
-    if today > now { today } else { today + chrono::Duration::days(1) }
-}
-
 /// A listing row as the refresh reads it: (underlying_id, future_root, venue, kind).
 type ListingRow = (Option<i64>, Option<String>, String, String);
 
@@ -907,11 +901,12 @@ async fn refresh_once(state: &AppState) {
 
 /// Background task: refresh viewed and held listings daily at 02:00 UTC, forever.
 pub async fn run_daily_refresh(state: AppState) {
-    loop {
-        let wait = (next_refresh(Utc::now()) - Utc::now()).to_std().unwrap_or_default();
-        tokio::time::sleep(wait).await;
+    use crate::jobs::schedule::{at, daily, Outcome, Retry};
+    daily("contract refresh", at(REFRESH_AT.0, REFRESH_AT.1), Retry::NONE, |_| async {
         refresh_once(&state).await;
-    }
+        Outcome::Done
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -1417,14 +1412,6 @@ mod tests {
 
         cleanup(&pool, recent.id).await;
         cleanup(&pool, stale.id).await;
-    }
-
-    #[test]
-    fn refresh_runs_at_0200_utc() {
-        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
-        assert_eq!(next_refresh(at("2026-12-03T01:59:00Z")), at("2026-12-03T02:00:00Z"));
-        assert_eq!(next_refresh(at("2026-12-03T02:00:00Z")), at("2026-12-04T02:00:00Z"));
-        assert_eq!(next_refresh(at("2026-12-03T23:00:00Z")), at("2026-12-04T02:00:00Z"));
     }
 
     async fn opra_market(pool: &PgPool) -> DerivativeMarket {

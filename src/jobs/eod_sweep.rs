@@ -3,21 +3,26 @@
 //!
 //! The sweep never moves the intraday cursors (see `ReconcilerHandle::sweep`).
 //! Each run is recorded as a `system` job of kind `eod_sweep`, subject the
-//! connection, its [`SweepReport`] as the result. A connection without a live
-//! reconciler is skipped; the job looks it up per run (`reconciler::live`)
-//! rather than holding a handle.
+//! connection, its [`SweepReport`] as the result.
+//! A connection that is not ready (no live reconciler, or its venue is down)
+//! is tried again later, see [`RETRY`].
 
 use std::str::FromStr;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::Duration;
 use sqlx::PgPool;
 use tracing::{error, info, warn};
 
+use super::schedule::{at, daily, with_retry, Outcome, Retry};
 use super::{record_outcome, JobKind};
 use crate::reconciler::SweepReport;
 
 /// UTC time of day the sweep runs.
 const RUN_AT: (u32, u32) = (0, 15);
+
+/// A venue that is down at sweep time (an IBKR nightly restart, for example)
+/// gets a new try every 10 minutes for up to 2 hours.
+const RETRY: Retry = Retry::minutes(10, 120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lookback {
@@ -58,14 +63,15 @@ impl FromStr for Lookback {
     }
 }
 
-/// The next 00:15 UTC strictly after `now`.
-fn next_run(now: DateTime<Utc>) -> DateTime<Utc> {
-    let today = Utc.from_utc_datetime(&now.date_naive().and_hms_opt(RUN_AT.0, RUN_AT.1, 0).unwrap());
-    if today > now { today } else { today + Duration::days(1) }
+/// Sweep one connection now and record the job. `None` when it has no live reconciler.
+pub async fn run_connection(pool: &PgPool, connection: &str, lookback: Lookback) -> Option<SweepReport> {
+    let report = sweep(connection, lookback).await?;
+    record(pool, connection, &report).await;
+    Some(report)
 }
 
-/// Sweep one connection now, as one report. `None` when it has no live reconciler.
-pub async fn run_connection(pool: &PgPool, connection: &str, lookback: Lookback) -> Option<SweepReport> {
+/// Sweep one connection. `None` when it has no live reconciler.
+async fn sweep(connection: &str, lookback: Lookback) -> Option<SweepReport> {
     let handles = crate::reconciler::live_all(connection);
     let mut report: Option<SweepReport> = None;
     for handle in handles {
@@ -78,9 +84,14 @@ pub async fn run_connection(pool: &PgPool, connection: &str, lookback: Lookback)
     }
     let report = report?;
     info!(connection, ?report, "eod sweep");
-    match serde_json::to_value(&report) {
+    Some(report)
+}
+
+/// Record a sweep as a `system` job: failed when [`failure`] says so.
+async fn record(pool: &PgPool, connection: &str, report: &SweepReport) {
+    match serde_json::to_value(report) {
         Ok(result) => {
-            let error = failure(&report);
+            let error = failure(report);
             if let Some(err) = &error {
                 warn!(connection, error = %err, "eod sweep failed");
             }
@@ -90,7 +101,26 @@ pub async fn run_connection(pool: &PgPool, connection: &str, lookback: Lookback)
         }
         Err(e) => error!(connection, error = %e, "eod sweep report not serializable"),
     }
-    Some(report)
+}
+
+/// One scheduled attempt for one connection.
+/// The venue is not ready when it has no live reconciler, or when it was
+/// unreachable and nothing was booked. Then the attempt records nothing,
+/// unless it is the last one.
+async fn attempt(pool: &PgPool, connection: &str, lookback: Lookback, last: bool) -> Outcome {
+    let Some(report) = sweep(connection, lookback).await else {
+        return if last { Outcome::Done } else { Outcome::NotReady("no live reconciler".into()) };
+    };
+    if !last && venue_was_down(&report) {
+        return Outcome::NotReady(report.errors.join("; "));
+    }
+    record(pool, connection, &report).await;
+    Outcome::Done
+}
+
+/// The venue was unreachable and the sweep did nothing, so a later try may do better.
+fn venue_was_down(report: &SweepReport) -> bool {
+    report.venue_down && report.booked == 0 && report.failed == 0
 }
 
 /// A sweep that booked nothing and hit failures or errors failed; its error is
@@ -107,8 +137,9 @@ pub(crate) fn failure(report: &SweepReport) -> Option<String> {
     })
 }
 
-/// Sweep every active connection that has a reconciler.
-pub async fn run_once(pool: &PgPool) {
+/// Sweep every active connection. Each connection retries on its own,
+/// so one venue that is down does not delay the others.
+pub async fn run_once(pool: &PgPool, retry: Retry) {
     let rows: Vec<(String, String)> = match sqlx::query_as("SELECT code, eod_lookback FROM broker_connection WHERE status = 'ACTIVE' ORDER BY code")
         .fetch_all(pool)
         .await
@@ -119,28 +150,31 @@ pub async fn run_once(pool: &PgPool) {
             return;
         }
     };
+    let mut sweeps = Vec::new();
     for (code, lookback) in rows {
         match lookback.parse::<Lookback>() {
-            Ok(l) => {
-                run_connection(pool, &code, l).await;
-            }
+            Ok(lookback) => sweeps.push(async move {
+                with_retry("eod sweep", retry, |a| attempt(pool, &code, lookback, a.last)).await;
+            }),
             Err(e) => warn!(connection = %code, error = %e, "eod sweep skipped"),
         }
     }
+    futures_util::future::join_all(sweeps).await;
 }
 
 /// Background task: sweep daily at 00:15 UTC, forever.
 pub async fn run(pool: PgPool) {
-    loop {
-        let wait = (next_run(Utc::now()) - Utc::now()).to_std().unwrap_or_default();
-        tokio::time::sleep(wait).await;
-        run_once(&pool).await;
-    }
+    daily("eod sweep", at(RUN_AT.0, RUN_AT.1), Retry::NONE, |_| async {
+        run_once(&pool, RETRY).await;
+        Outcome::Done
+    })
+    .await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{TimeZone, Utc};
 
     #[test]
     fn eod_sweep_lookback_parses_all_six_values() {
@@ -155,7 +189,7 @@ mod tests {
     #[test]
     fn a_sweep_with_only_failures_is_a_failed_job_with_its_errors() {
         let at = Utc.with_ymd_and_hms(2026, 11, 18, 0, 15, 0).unwrap();
-        let mut r = SweepReport { requested_from: at, obtained_from: at, booked: 0, duplicates: 3, breaks: 0, failed: 1, errors: vec!["a BTCUSDT: fill x: boom".into()] };
+        let mut r = SweepReport { requested_from: at, obtained_from: at, booked: 0, duplicates: 3, breaks: 0, failed: 1, errors: vec!["a BTCUSDT: fill x: boom".into()], venue_down: false };
         assert_eq!(failure(&r).as_deref(), Some("a BTCUSDT: fill x: boom"));
         r.errors.clear();
         assert_eq!(failure(&r).as_deref(), Some("1 fills failed to ingest"));
@@ -168,10 +202,17 @@ mod tests {
     }
 
     #[test]
-    fn eod_sweep_runs_at_0015_utc() {
-        let t = |h, m| Utc.with_ymd_and_hms(2026, 11, 18, h, m, 0).unwrap();
-        assert_eq!(next_run(t(0, 10)), t(0, 15));
-        assert_eq!(next_run(t(0, 15)), t(0, 15) + Duration::days(1));
-        assert_eq!(next_run(t(13, 0)), t(0, 15) + Duration::days(1));
+    fn only_an_unreachable_venue_with_nothing_done_is_retried() {
+        let at = Utc.with_ymd_and_hms(2026, 12, 4, 0, 15, 0).unwrap();
+        let mut r = SweepReport { requested_from: at, obtained_from: at, booked: 0, duplicates: 0, breaks: 0, failed: 0, errors: vec!["0 : network error: IBKR gateway reconnecting; retry".into()], venue_down: true };
+        assert!(venue_was_down(&r));
+        r.booked = 1;
+        assert!(!venue_was_down(&r), "booked something: record it");
+        r.booked = 0;
+        r.failed = 1;
+        assert!(!venue_was_down(&r), "a booking error is not a venue outage");
+        r.failed = 0;
+        r.venue_down = false;
+        assert!(!venue_was_down(&r), "a refusal is not retried");
     }
 }
