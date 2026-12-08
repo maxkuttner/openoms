@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  ADMIN_GROUP, ADMIN_TABS, ACCOUNT_PAGES, MAIN_PAGES, TRADE_GROUP, adminRouteAllowed, adminTabFor, commandItems, legacyRedirect, pageFor, sidebarFor,
+  ADMIN_GROUP, ADMIN_TABS, ACCOUNT_PAGES, MAIN_PAGES, TRADE_GROUP, adminRouteAllowed, adminTabFor, commandItems, legacyRedirect, mainPages, pageFor, sidebarFor,
 } from "./nav.ts";
 
 test("trade group is Trade entry, Strategies, API", () =>
@@ -29,11 +29,11 @@ test("account pages are settings only; /access is the refused-sign-in landing, n
   assert.deepEqual(ACCOUNT_PAGES.map((p) => p.path), ["/settings"]);
   assert.ok(commandItems(true).every((p) => p.path !== "/access"));
 });
-test("admin tabs group the twelve admin pages", () => {
+test("admin tabs group the thirteen admin pages", () => {
   assert.deepEqual(ADMIN_TABS.map((t) => t.title), ["Organisation", "Trading", "Connectivity", "Reconciliation", "Security"]);
-  assert.equal(ADMIN_TABS.flatMap((t) => t.pages).length, 12);
+  assert.equal(ADMIN_TABS.flatMap((t) => t.pages).length, 13);
   assert.deepEqual(ADMIN_TABS[0].pages.map((p) => p.title), ["Users", "Groups"]);
-  assert.deepEqual(ADMIN_TABS[1].pages.map((p) => p.title), ["Portfolios", "Strategies", "Risk limits", "Instruments", "Currencies", "API"]);
+  assert.deepEqual(ADMIN_TABS[1].pages.map((p) => p.title), ["Portfolios", "Strategies", "Risk limits", "Compliance", "Instruments", "Currencies", "API"]);
   assert.deepEqual(ADMIN_TABS[3].pages.map((p) => p.path), ["/admin/breaks"]);
 });
 test("tab lookup", () => {
@@ -51,7 +51,7 @@ test("non-admin may not open admin routes", () => {
 });
 test("command menu hides admin pages from non-admins", () => {
   assert.ok(commandItems(false).every((p) => !p.path.startsWith("/admin")));
-  assert.equal(commandItems(true).filter((p) => p.path.startsWith("/admin")).length, 12);
+  assert.equal(commandItems(true).filter((p) => p.path.startsWith("/admin")).length, 13);
   assert.ok(commandItems(false).some((p) => p.path === "/settings"));
 });
 test("pageFor names the page a path belongs to", () => {
@@ -61,4 +61,19 @@ test("pageFor names the page a path belongs to", () => {
   assert.equal(pageFor("/admin/broker-connections")?.title, "Broker connections");
   assert.equal(pageFor("/admin/users/")?.title, "Users");
   assert.equal(pageFor("/nowhere"), null);
+});
+test("only_admins_see_the_compliance_nav_entry", () => {
+  assert.ok(commandItems(true).some((p) => p.path === "/admin/compliance"));
+  assert.ok(commandItems(false).every((p) => p.path !== "/admin/compliance"));
+  assert.equal(adminRouteAllowed("/admin/compliance", false), false);
+  assert.equal(adminTabFor("/admin/compliance")?.id, "setup");
+});
+
+test("approvals is listed only for approvers", () => {
+  assert.ok(!sidebarFor(false).pages.some((p) => p.path === "/approvals"));
+  assert.deepEqual(sidebarFor(false, true).pages.map((p) => p.path), ["/portfolios", "/orders", "/approvals", "/jobs", "/events"]);
+  assert.ok(!commandItems(true).some((p) => p.path === "/approvals"));
+  assert.ok(commandItems(false, true).some((p) => p.path === "/approvals"));
+  assert.equal(pageFor("/approvals")?.title, "Approvals");
+  assert.equal(mainPages(false), MAIN_PAGES);
 });

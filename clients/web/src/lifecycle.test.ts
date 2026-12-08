@@ -35,3 +35,10 @@ test("the status picker offers only what the table accepts", () => {
   assert.deepEqual(statusOptions("brokerConnection").map((o) => o.value), ["ACTIVE", "DISABLED"]);
   assert.deepEqual(statusOptions("principal").map((o) => o.value), ["ACTIVE", "DISABLED"]);
 });
+
+test("pending_approval_shows_as_open_and_cancelable", async () => {
+  const { filterOrders, TERMINAL } = await import("./orders.ts");
+  const held = [{ order_id: "o1", status: "pending_approval", instrument_symbol: "X", client_order_id: "c" }];
+  assert.equal(filterOrders(held, "open", "").length, 1);
+  assert.equal(TERMINAL.has("pending_approval"), false);
+});

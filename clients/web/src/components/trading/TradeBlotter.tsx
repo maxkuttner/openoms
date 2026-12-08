@@ -18,6 +18,7 @@ import { fmtLocal, placedCell, tradeTimeCell } from "../../tradeTimes";
 import { formatFees } from "../../fees";
 import { TERMINAL, filterOrders, type StatusFilter } from "../../orders";
 import type { BlotterRow } from "../../api/types";
+import type { PendingOrder } from "../../approvals";
 import { hasGrant } from "../../accessGrants";
 import { useSession } from "../../shell/session";
 import type { GrantedPortfolio } from "../../access";
@@ -159,6 +160,17 @@ export function TradeBlotter({
     }
   }
 
+  // The hold reason comes from the approvals queue. It lists only portfolios where
+  // the user may approve; other users see the plain badge.
+  const anyHeld = (orders.data ?? []).some((o) => o.status === "pending_approval");
+  const held = useQuery<PendingOrder[]>({
+    queryKey: ["/approvals"],
+    queryFn: () => api.get<PendingOrder[]>("/approvals"),
+    enabled: anyHeld,
+    refetchInterval: live ? false : 5000,
+  });
+  const holdReason = new Map((held.data ?? []).map((h) => [h.order_id, h.reason]));
+
   // No client-side filtering or sorting: the server returns the page already
   // ordered (trade time desc, nulls last, then booked desc).
   const rows = filterOrders(orders.data ?? [], statusFilter, query);
@@ -264,6 +276,12 @@ export function TradeBlotter({
                       </div>
                     </TableCell>
                     <TableCell>{isCancelling ? <Pill>cancelling…</Pill> : <OrderStatus status={o.status} />}
+                      {o.status === "pending_approval" && (
+                        <Tooltip>
+                          <TooltipTrigger asChild><span><Pill className="mt-0.5" tone="warn">awaiting approval</Pill></span></TooltipTrigger>
+                          <TooltipContent>{holdReason.get(o.order_id) ?? "Held for approval. The order timeline shows why."}</TooltipContent>
+                        </Tooltip>
+                      )}
                       {o.cancel_reason && <div className="max-w-48 truncate text-xs text-muted-foreground" title={o.cancel_reason}>{o.cancel_reason}</div>}
                     </TableCell>
                     <TableCell className={numeric}>{o.original_qty}</TableCell>

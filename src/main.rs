@@ -13,6 +13,8 @@ mod portfolio_risk;
 mod risk_api;
 mod risk_kill;
 mod risk_watch;
+mod approvals;
+mod compliance_api;
 mod positions;
 mod fees;
 mod ingest;
@@ -100,6 +102,7 @@ mod stops;
 
 mod market_data;
 mod order_entry;
+mod compliance;
 mod strategies;
 mod mark_router;
 mod feeds;
@@ -225,6 +228,14 @@ mod first_run_tests;
         risk_api::status,
         limits_api::list_portfolio_limits,
         limits_api::put_portfolio_limit,
+        compliance_api::list_restricted,
+        compliance_api::put_restricted,
+        compliance_api::delete_restricted,
+        compliance_api::get_portfolio,
+        compliance_api::put_portfolio,
+        compliance_api::list_approvals,
+        compliance_api::approve,
+        compliance_api::reject,
         auth_api::login,
         auth_api::callback,
         auth_api::logout,
@@ -265,6 +276,10 @@ mod first_run_tests;
         risk_kill::KillReport, risk_api::KillBody, risk_api::ScopeBody, risk_api::ResumeBody, risk_api::RiskStatus,
         risk_api::PortfolioStateRow, risk_api::HaltedPrincipal, risk_api::RiskEventRow,
         limits_api::PortfolioLimits, limits_api::PutPortfolioLimits,
+        compliance_api::Restricted, compliance_api::PutRestricted, compliance_api::RestrictedMode,
+        compliance_api::RuleKind, compliance_api::RuleBody, compliance_api::ApprovalBody,
+        compliance_api::PortfolioCompliance, compliance_api::PutPortfolioCompliance, compliance_api::RejectBody,
+        approvals::ApprovalOutcome, approvals::PendingOrder,
         admin::InstrumentSummary, admin::FeedConnectionSummary,
         venue_sources_api::VenueSources, venue_sources_api::VenueProduct, venue_sources_api::ContractMarket, venue_sources_api::PlanInfo, venue_sources_api::SourceStatus, venue_sources_api::SourceKind,
         venue_sources_api::SaveVenueSources, venue_sources_api::SourceCheck, venue_sources_api::CheckedListing,
@@ -297,6 +312,7 @@ mod first_run_tests;
         (name = "market", description = "Market data: chart bars"),
         (name = "admin", description = "Admin management of principals, portfolios, accounts, broker connections, and keys"),
         (name = "risk", description = "Kill switch, resume and portfolio risk limits"),
+        (name = "compliance", description = "Restricted list, portfolio rules, approval settings and the approvals queue"),
         (name = "auth", description = "OIDC login and the signed-in principal"),
     )
 )]
@@ -1029,6 +1045,7 @@ fn build_app(
         .route("/futures/roll-targets", get(futures::api::list_roll_targets))
         .route("/alerts", get(alerts::list_alerts))
         .route("/alerts/:id/ack", post(alerts::ack_alert))
+        .merge(compliance_api::approver_routes())
         .layer(middleware::from_fn_with_state(state.clone(), auth::auth_middleware));
     
     // 2) Register admin routes: a named admin's session, or the legacy shared
@@ -1172,6 +1189,7 @@ fn build_app(
         .route("/admin/strategies/:code/handover", post(strategies::admin::handover))
         .route("/admin/strategies/:code/flatten", post(strategies::admin::flatten_strategy))
         .route("/admin/instruments", get(admin::list_instruments))
+        .merge(compliance_api::admin_routes())
         .merge(instruments_import::routes())
         .route("/admin/futures/sync", post(futures::sync::sync_now))
         .merge(venue_sources_api::routes())
@@ -1679,6 +1697,8 @@ async fn serve() {
     tokio::spawn(expiry::run(state.pool().clone()));
     // Trips a portfolio's state when its day loss reaches the limit.
     tokio::spawn(risk_watch::supervise(state.clone(), state.event_bus().risk_poke().clone()));
+    // Cancels held orders that nobody decided on in time.
+    tokio::spawn(approvals::supervise(state.clone()));
     tokio::spawn(stop_watch::supervise(state.clone(), state.event_bus().stop_poke().clone()));
     // Cancels siblings at venues and sends released bracket exits, after the fill that asked for them.
     tokio::spawn(contingency::supervise(state.clone()));

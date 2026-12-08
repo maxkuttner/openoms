@@ -32,6 +32,8 @@ export type Me = SessionInfo & {
   code: string;
   display_name: string | null;
   portfolios: GrantedPortfolio[];
+  /** True when the user may approve held orders on some portfolio. */
+  can_approve?: boolean;
   /** Effective access grant keys; admins get them all. */
   grants?: string[];
 };

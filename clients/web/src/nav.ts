@@ -25,6 +25,9 @@ export const MAIN_PAGES: Page[] = [
   { id: "events", title: "Events", path: "/events" },
 ];
 
+/** Listed only for principals who may approve somewhere. */
+export const APPROVALS_PAGE: Page = { id: "approvals", title: "Approvals", path: "/approvals" };
+
 export const ACCOUNT_PAGES: Page[] = [
   { id: "settings", title: "Settings", path: "/settings" },
 ];
@@ -40,6 +43,7 @@ export const ADMIN_TABS: AdminTab[] = [
       admin("portfolios", "Portfolios"),
       admin("strategies", "Strategies"),
       admin("risk-limits", "Risk limits"),
+      admin("compliance", "Compliance"),
       admin("instruments", "Instruments"),
       admin("currencies", "Currencies"),
       admin("api", "API"),
@@ -57,8 +61,14 @@ export const ADMIN_GROUP: NavGroup = {
   pages: ADMIN_TABS.map((t) => ({ id: t.id, title: t.title, path: t.pages[0].path })),
 };
 
-export function sidebarFor(isAdmin: boolean): { groups: NavGroup[]; pages: Page[] } {
-  return { groups: isAdmin ? [TRADE_GROUP, ADMIN_GROUP] : [TRADE_GROUP], pages: MAIN_PAGES };
+export function mainPages(canApprove: boolean): Page[] {
+  if (!canApprove) return MAIN_PAGES;
+  const i = MAIN_PAGES.findIndex((p) => p.id === "orders") + 1;
+  return [...MAIN_PAGES.slice(0, i), APPROVALS_PAGE, ...MAIN_PAGES.slice(i)];
+}
+
+export function sidebarFor(isAdmin: boolean, canApprove = false): { groups: NavGroup[]; pages: Page[] } {
+  return { groups: isAdmin ? [TRADE_GROUP, ADMIN_GROUP] : [TRADE_GROUP], pages: mainPages(canApprove) };
 }
 
 const LEGACY: Record<string, string> = { "/positions": "/portfolios", "/reported": "/strategies", "/admin/blotter": "/orders" };
@@ -79,14 +89,14 @@ export function adminRouteAllowed(path: string, isAdmin: boolean): boolean {
   return isAdmin || !isAdminPath(path);
 }
 
-export function commandItems(isAdmin: boolean): Page[] {
-  const pages = [...TRADE_GROUP.pages, ...MAIN_PAGES, ...ACCOUNT_PAGES];
+export function commandItems(isAdmin: boolean, canApprove = false): Page[] {
+  const pages = [...TRADE_GROUP.pages, ...mainPages(canApprove), ...ACCOUNT_PAGES];
   return isAdmin ? [...pages, ...ADMIN_TABS.flatMap((t) => t.pages)] : pages;
 }
 
 /** The page a router path belongs to (for the top bar title), or null. */
 export function pageFor(path: string): Page | null {
   const p = path.length > 1 ? path.replace(/\/+$/, "") : path;
-  const all = [...TRADE_GROUP.pages, ...MAIN_PAGES, ...ACCOUNT_PAGES, ...ADMIN_TABS.flatMap((t) => t.pages)];
+  const all = [...TRADE_GROUP.pages, ...MAIN_PAGES, APPROVALS_PAGE, ...ACCOUNT_PAGES, ...ADMIN_TABS.flatMap((t) => t.pages)];
   return all.find((pg) => pg.path === p) ?? all.find((pg) => pg.path !== "/" && p.startsWith(pg.path + "/")) ?? null;
 }

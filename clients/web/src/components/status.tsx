@@ -27,6 +27,7 @@ export const ORDER_STATUS_TONE: Record<string, Tone> = {
   routed: "info",
   submitted: "muted",
   armed: "warn",
+  pending_approval: "warn",
   canceled: "warn",
   rejected: "sell",
   expired: "warn",

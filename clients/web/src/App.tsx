@@ -12,6 +12,7 @@ import { PortfoliosPage as TradingPortfoliosPage } from "./pages/trading/Portfol
 import { StrategiesPage as ReportedStrategiesPage } from "./pages/trading/Strategies";
 import { ApiKeysPage } from "./pages/trading/Api";
 import { OrdersPage } from "./pages/trading/Orders";
+import { ApprovalsPage } from "./pages/trading/Approvals";
 import { JobsPage } from "./pages/Jobs";
 import { EventsPage } from "./pages/Events";
 import { AccessPage } from "./pages/trading/Access";
@@ -22,6 +23,7 @@ import { ApiPage } from "./pages/admin/Api";
 import { PortfoliosPage } from "./pages/admin/Portfolios";
 import { StrategiesPage } from "./pages/admin/Strategies";
 import { RiskLimitsPage } from "./pages/admin/RiskLimits";
+import { CompliancePage } from "./pages/admin/Compliance";
 import { InstrumentsPage } from "./pages/admin/Instruments";
 import { CurrenciesPage } from "./pages/admin/Currencies";
 import { BrokerConnectionsPage } from "./pages/admin/BrokerConnections";
@@ -36,6 +38,11 @@ function Trade() {
 function Orders() {
   const { me } = useSession();
   return <OrdersPage me={me} />;
+}
+
+function Approvals() {
+  const { me } = useSession();
+  return <ApprovalsPage me={me} />;
 }
 
 function Portfolios() {
@@ -55,6 +62,7 @@ export function App() {
         <Route path="api" element={<ApiKeysPage />} />
         <Route path="portfolios" element={<Portfolios />} />
         <Route path="orders" element={<Orders />} />
+        <Route path="approvals" element={<Approvals />} />
         <Route path="jobs" element={<JobsPage />} />
         <Route path="events" element={<EventsPage />} />
         <Route path="positions" element={<Navigate to={legacyRedirect("/positions")!} replace />} />
@@ -69,6 +77,7 @@ export function App() {
           <Route path="portfolios" element={<PortfoliosPage />} />
           <Route path="strategies" element={<StrategiesPage />} />
           <Route path="risk-limits" element={<RiskLimitsPage />} />
+          <Route path="compliance" element={<CompliancePage />} />
           <Route path="instruments" element={<InstrumentsPage />} />
           <Route path="currencies" element={<CurrenciesPage />} />
           <Route path="broker-connections" element={<BrokerConnectionsPage />} />

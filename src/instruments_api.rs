@@ -139,7 +139,7 @@ mod tests {
     /// admin endpoint's contract: only ACTIVE rows, and a clamped limit.
     ///
     /// Run with: cargo test -- --ignored
-    /// Requires: a live Postgres reachable via the usual POSTGRES_* config.
+    /// Requires: a live Postgres reachable through OMS_TEST_DATABASE_URL (a disposable database).
     #[tokio::test]
     #[ignore = "needs a live Postgres; run with --ignored"]
     async fn only_active_instruments_are_returned() {

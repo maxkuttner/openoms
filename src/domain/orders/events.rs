@@ -25,6 +25,10 @@ pub enum OrderEventType {
     StopMoved,
     StopTriggered,
     LegReleased,
+    ComplianceChecked,
+    ApprovalRequested,
+    ApprovalGranted,
+    ApprovalRejected,
 }
 
 impl OrderEventType {
@@ -48,6 +52,10 @@ impl OrderEventType {
             Self::StopMoved => "stop_moved",
             Self::StopTriggered => "stop_triggered",
             Self::LegReleased => "leg_released",
+            Self::ComplianceChecked => "compliance_checked",
+            Self::ApprovalRequested => "approval_requested",
+            Self::ApprovalGranted => "approval_granted",
+            Self::ApprovalRejected => "approval_rejected",
         }
     }
 }
@@ -96,6 +104,24 @@ pub enum OrderEventPayload {
     LegReleased {
         quantity: f64,
         hold: bool,
+    },
+    /// The pre-trade compliance rules that applied to the order, and what they decided.
+    /// `decision` is `pass`, or `hold: <reason>` when the order waits for approval.
+    ComplianceChecked {
+        decision: String,
+        rules: Vec<String>,
+    },
+    /// The order waits for a second person until `expires_at`.
+    ApprovalRequested {
+        reason: String,
+        expires_at: DateTime<Utc>,
+    },
+    ApprovalGranted {
+        approver: String,
+    },
+    ApprovalRejected {
+        approver: String,
+        reason: String,
     },
     OrderRejected {
         reason: String,

@@ -1458,6 +1458,68 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn long_only_does_not_count_the_other_exit_of_a_bracket() {
+        let w = world("CT18").await;
+        let mut rx = w.state.event_bus().subscribe_contingency();
+        let (entry, tp, sl) = bracket(&w, limit(&w, serde_json::json!({}))).await;
+        sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind, value) VALUES ($1, 'LONG_ONLY', NULL)")
+            .bind(w.pf)
+            .execute(w.state.pool())
+            .await
+            .unwrap();
+        fill(&w, entry, 1.0).await;
+        run_work(&w, &mut rx).await;
+        // Both exits are alternatives, so neither is refused.
+        assert_eq!((status(&w, tp).await.as_str(), status(&w, sl).await.as_str()), ("routed", "armed"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_bracket_entry_over_the_threshold_is_blocked() {
+        let w = world("CT20").await;
+        sqlx::query("INSERT INTO portfolio_approval (portfolio_id, threshold_notional) VALUES ($1, 50)")
+            .bind(w.pf)
+            .execute(w.state.pool())
+            .await
+            .unwrap();
+        let mut body = limit(&w, serde_json::json!({}));
+        body["contingency"] = serde_json::json!({ "kind": "bracket", "take_profit": 110.0, "stop_loss": 90.0 });
+        let req: SubmitOrderRequest = serde_json::from_value(body).unwrap();
+        let e = submit(&w.state, &w.me, req, Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("compliance_blocked"), "{}", e.message);
+        let held: i64 = sqlx::query_scalar("SELECT count(*) FROM order_state WHERE status = 'pending_approval'")
+            .fetch_one(w.state.pool())
+            .await
+            .unwrap();
+        assert_eq!(held, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_released_exit_reaches_the_compliance_gate() {
+        let w = world("CT19").await;
+        let mut rx = w.state.event_bus().subscribe_contingency();
+        let (entry, tp, _) = bracket(&w, limit(&w, serde_json::json!({}))).await;
+        // An unrelated working sell still counts under long only.
+        place(&w, limit(&w, serde_json::json!({ "side": "sell", "limit_price": 120.0 }))).await;
+        sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind, value) VALUES ($1, 'LONG_ONLY', NULL)")
+            .bind(w.pf)
+            .execute(w.state.pool())
+            .await
+            .unwrap();
+        fill(&w, entry, 1.0).await;
+        run_work(&w, &mut rx).await;
+        let reason: String = sqlx::query_scalar("SELECT payload_json->'payload'->>'reason' FROM order_event WHERE order_id = $1 AND event_type = 'order_canceled'")
+            .bind(tp)
+            .fetch_one(w.state.pool())
+            .await
+            .unwrap();
+        assert!(reason.starts_with("compliance:rule:long_only"), "{reason}");
+        assert_eq!(status(&w, tp).await, "canceled");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
     async fn entry_canceled_flat_cancels_children() {
         let w = world("CT9").await;
         let (entry, tp, sl) = bracket(&w, limit(&w, serde_json::json!({}))).await;

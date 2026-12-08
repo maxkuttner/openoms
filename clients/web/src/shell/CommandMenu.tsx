@@ -17,11 +17,13 @@ export function CommandMenu({
   open,
   setOpen,
   admin,
+  canApprove = false,
   onSignOut,
 }: {
   open: boolean;
   setOpen: (open: boolean | ((o: boolean) => boolean)) => void;
   admin: boolean;
+  canApprove?: boolean;
   onSignOut: () => void;
 }) {
   const navigate = useNavigate();
@@ -37,7 +39,7 @@ export function CommandMenu({
     return () => window.removeEventListener("keydown", onKey);
   }, [setOpen]);
 
-  const items = commandItems(admin);
+  const items = commandItems(admin, canApprove);
   const adminIds = new Set(
     ADMIN_TABS.flatMap((t) => t.pages.map((p) => p.path)),
   );

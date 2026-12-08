@@ -118,6 +118,48 @@ impl OrderAggregate {
                     status_after: OrderStatus::Armed,
                 }])
             }
+            OrderCommand::HoldForApproval(cmd) => {
+                let state = invariants::require_existing_order(&self.state)?;
+                Ok(vec![OrderDomainEvent {
+                    event_id: metadata.event_id,
+                    event_type: OrderEventType::ApprovalRequested,
+                    order_id: cmd.order_id,
+                    timestamp: metadata.timestamp,
+                    actor: metadata.actor,
+                    occurred_at: metadata.occurred_at,
+                    payload: OrderEventPayload::ApprovalRequested { reason: cmd.reason, expires_at: cmd.expires_at },
+                    version: state.version + 1,
+                    status_after: OrderStatus::PendingApproval,
+                }])
+            }
+            OrderCommand::ApproveOrder(cmd) => {
+                let state = invariants::require_existing_order(&self.state)?;
+                Ok(vec![OrderDomainEvent {
+                    event_id: metadata.event_id,
+                    event_type: OrderEventType::ApprovalGranted,
+                    order_id: cmd.order_id,
+                    timestamp: metadata.timestamp,
+                    actor: metadata.actor,
+                    occurred_at: metadata.occurred_at,
+                    payload: OrderEventPayload::ApprovalGranted { approver: cmd.approver },
+                    version: state.version + 1,
+                    status_after: OrderStatus::Submitted,
+                }])
+            }
+            OrderCommand::RejectApproval(cmd) => {
+                let state = invariants::require_existing_order(&self.state)?;
+                Ok(vec![OrderDomainEvent {
+                    event_id: metadata.event_id,
+                    event_type: OrderEventType::ApprovalRejected,
+                    order_id: cmd.order_id,
+                    timestamp: metadata.timestamp,
+                    actor: metadata.actor,
+                    occurred_at: metadata.occurred_at,
+                    payload: OrderEventPayload::ApprovalRejected { approver: cmd.approver, reason: cmd.reason },
+                    version: state.version + 1,
+                    status_after: OrderStatus::PendingApproval,
+                }])
+            }
             OrderCommand::MoveStop(cmd) => {
                 let state = invariants::require_existing_order(&self.state)?;
                 Ok(vec![OrderDomainEvent {
@@ -684,7 +726,16 @@ impl OrderAggregate {
                 state.resume_to_status = None;
                 state.version = event.version;
             }
-            OrderEventPayload::OrderFeeCharged { .. } => {
+            OrderEventPayload::ApprovalRequested { .. }
+            | OrderEventPayload::ApprovalGranted { .. }
+            | OrderEventPayload::ApprovalRejected { .. } => {
+                let state = self.state.as_mut().ok_or_else(|| {
+                    CommandRejection::new(RejectionCode::OrderNotFound, "cannot apply approval event before submit")
+                })?;
+                state.status = event.status_after;
+                state.version = event.version;
+            }
+            OrderEventPayload::OrderFeeCharged { .. } | OrderEventPayload::ComplianceChecked { .. } => {
                 let state = self.state.as_mut().ok_or_else(|| {
                     CommandRejection::new(
                         RejectionCode::OrderNotFound,
@@ -1597,4 +1648,59 @@ mod tests {
         assert_eq!(aggregate.state.unwrap().status, OrderStatus::Submitted);
     }
 
+
+    fn held_aggregate() -> OrderAggregate {
+        use crate::domain::orders::commands::HoldForApproval;
+        let mut aggregate = submitted_aggregate();
+        let expires_at = Utc::now();
+        let events = aggregate
+            .decide(
+                OrderCommand::HoldForApproval(HoldForApproval { order_id: "o-1".into(), reason: "above threshold".into(), expires_at }),
+                metadata("e-h"),
+            )
+            .unwrap();
+        assert_eq!(events[0].payload, OrderEventPayload::ApprovalRequested { reason: "above threshold".into(), expires_at });
+        aggregate.apply(&events[0]).unwrap();
+        aggregate
+    }
+
+    #[test]
+    fn hold_moves_submitted_to_pending_approval() {
+        let state = held_aggregate().state.unwrap();
+        assert_eq!((state.status, state.version), (OrderStatus::PendingApproval, 2));
+    }
+
+    #[test]
+    fn approve_moves_pending_to_submitted() {
+        use crate::domain::orders::commands::ApproveOrder;
+        let mut aggregate = held_aggregate();
+        let events = aggregate
+            .decide(OrderCommand::ApproveOrder(ApproveOrder { order_id: "o-1".into(), approver: "b".into() }), metadata("e-a"))
+            .unwrap();
+        assert_eq!(events[0].payload, OrderEventPayload::ApprovalGranted { approver: "b".into() });
+        aggregate.apply(&events[0]).unwrap();
+        let state = aggregate.state.unwrap();
+        assert_eq!((state.status, state.version), (OrderStatus::Submitted, 3));
+    }
+
+    #[test]
+    fn a_rejected_approval_keeps_the_order_pending_until_it_is_canceled() {
+        use crate::domain::orders::commands::RejectApproval;
+        let mut aggregate = held_aggregate();
+        let events = aggregate
+            .decide(
+                OrderCommand::RejectApproval(RejectApproval { order_id: "o-1".into(), approver: "b".into(), reason: "no".into() }),
+                metadata("e-r"),
+            )
+            .unwrap();
+        aggregate.apply(&events[0]).unwrap();
+        let state = aggregate.state.unwrap();
+        assert_eq!((state.status, state.version), (OrderStatus::PendingApproval, 3));
+    }
+
+    #[test]
+    fn a_pending_order_can_be_canceled() {
+        let events = held_aggregate().decide(OrderCommand::CancelOrder(t().cancel(None)), metadata("e-c")).unwrap();
+        assert_eq!(events[0].status_after, OrderStatus::Canceled);
+    }
 }

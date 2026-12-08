@@ -19,6 +19,7 @@ pub enum Permission {
     OrdersCreate,
     OrdersCancelOwn,
     OrdersCancelAny,
+    OrdersApprove,
     PositionsView,
     LimitsView,
     LimitsManage,
@@ -37,6 +38,7 @@ impl Permission {
             Permission::OrdersCreate => "orders.create",
             Permission::OrdersCancelOwn => "orders.cancel_own",
             Permission::OrdersCancelAny => "orders.cancel_any",
+            Permission::OrdersApprove => "orders.approve",
             Permission::PositionsView => "positions.view",
             Permission::LimitsView => "limits.view",
             Permission::LimitsManage => "limits.manage",
@@ -317,6 +319,7 @@ mod tests {
         assert_eq!(Permission::OrdersCreate.as_str(), "orders.create");
         assert_eq!(Permission::OrdersCancelOwn.as_str(), "orders.cancel_own");
         assert_eq!(Permission::OrdersCancelAny.as_str(), "orders.cancel_any");
+        assert_eq!(Permission::OrdersApprove.as_str(), "orders.approve");
         assert_eq!(Permission::PositionsView.as_str(), "positions.view");
         assert_eq!(Permission::LimitsView.as_str(), "limits.view");
         assert_eq!(Permission::LimitsManage.as_str(), "limits.manage");
@@ -635,5 +638,18 @@ mod grant_tests {
         group_keys(&pool, g, &[GrantKey::CancelAny]).await;
         let Json(out) = crate::auth_api::me(State(st.clone()), Extension(signed_in(me))).await.unwrap();
         assert_eq!(out.grants, vec!["orders", "cancel_any", "api_keys"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn me_says_whether_the_caller_may_approve() {
+        let pool = migrated_db().await;
+        let st = state(pool.clone());
+        let (viewer, pm, pf) = (person(&pool).await, person(&pool).await, portfolio(&pool).await);
+        group(&st, "viewers", &[viewer], &[(pf, Access::View)]).await;
+        group(&st, "pms", &[pm], &[(pf, Access::Manage)]).await;
+        let Json(v) = crate::auth_api::me(State(st.clone()), Extension(signed_in(viewer))).await.unwrap();
+        let Json(p) = crate::auth_api::me(State(st.clone()), Extension(signed_in(pm))).await.unwrap();
+        assert_eq!((v.can_approve, p.can_approve), (false, true));
     }
 }

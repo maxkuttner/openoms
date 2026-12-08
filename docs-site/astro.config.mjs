@@ -41,7 +41,7 @@ export default defineConfig({
           items: ["configuration/reference", "configuration/file-locations", "configuration/login"],
         },
         { label: "Concepts", items: ["concepts/architecture", "concepts/market-data", "concepts/fees", "concepts/reconciliation"] },
-        { label: "Trade", items: ["trade/order-entry", "trade/stop-orders", "trade/strategies", "trade/risk-and-kill", "trade/api"] },
+        { label: "Trade", items: ["trade/order-entry", "trade/stop-orders", "trade/strategies", "trade/risk-and-kill", "trade/compliance", "trade/api"] },
         {
           label: "Integrations",
           items: [

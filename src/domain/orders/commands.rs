@@ -144,6 +144,9 @@ pub enum OrderCommand {
     MoveStop(MoveStop),
     TriggerStop(TriggerStop),
     ReleaseLeg(ReleaseLeg),
+    HoldForApproval(HoldForApproval),
+    ApproveOrder(ApproveOrder),
+    RejectApproval(RejectApproval),
 }
 
 /// A trailing stop ratchets: its new stop price and the best price behind it.
@@ -168,6 +171,29 @@ pub struct ReleaseLeg {
     pub order_id: String,
     pub quantity: f64,
     pub hold: bool,
+}
+
+/// A submitted order waits for a second person.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HoldForApproval {
+    pub order_id: String,
+    pub reason: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The second person lets the held order go on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApproveOrder {
+    pub order_id: String,
+    pub approver: String,
+}
+
+/// The second person refuses the held order. The caller then cancels it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RejectApproval {
+    pub order_id: String,
+    pub approver: String,
+    pub reason: String,
 }
 
 /// The OMS takes a submitted synthetic stop into its own hold.

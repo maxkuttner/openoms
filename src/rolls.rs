@@ -133,6 +133,8 @@ struct Leg {
     symbol: String,
     status: String,
     class: String,
+    asset_class: String,
+    currency: String,
     root: Option<String>,
     expiry: Option<NaiveDate>,
     contract_size: f64,
@@ -140,7 +142,7 @@ struct Leg {
 
 async fn leg(pool: &PgPool, id: i64) -> Result<Leg, ApiError> {
     let row = sqlx::query(
-        "SELECT i.id, i.symbol, i.status, i.instrument_class, d.underlying_symbol, d.expiry_date, \
+        "SELECT i.id, i.symbol, i.status, i.instrument_class, i.asset_class, i.currency, d.underlying_symbol, d.expiry_date, \
                 i.contract_size::float8 AS contract_size \
          FROM instrument i LEFT JOIN instrument_derivative d ON d.instrument_id = i.id WHERE i.id = $1",
     )
@@ -154,6 +156,8 @@ async fn leg(pool: &PgPool, id: i64) -> Result<Leg, ApiError> {
         symbol: row.get("symbol"),
         status: row.get("status"),
         class: row.get("instrument_class"),
+        asset_class: row.get::<Option<String>, _>("asset_class").unwrap_or_default(),
+        currency: row.get("currency"),
         root: row.get("underlying_symbol"),
         expiry: row.get("expiry_date"),
         contract_size: row.get("contract_size"),
@@ -332,7 +336,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     let (net_now, closing): (f64, f64) = sqlx::query_as(
         "SELECT COALESCE((SELECT net_qty::float8 FROM position WHERE portfolio_id = $1 AND instrument_id = $2), 0)::float8, \
                 COALESCE((SELECT SUM(leaves_qty)::float8 FROM order_state WHERE portfolio_id = $1 AND instrument_id = $2 \
-                          AND side = $3 AND NOT release_on_fill AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed')), 0)::float8",
+                          AND side = $3 AND NOT release_on_fill AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval')), 0)::float8",
     )
     .bind(pf)
     .bind(from.id.to_string())
@@ -348,6 +352,8 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         )));
     }
     let mut refused: Option<(usize, RiskRejection)> = None;
+    // The compliance rules that applied to each leg.
+    let mut checked_legs: Vec<Vec<String>> = vec![Vec::new(); child_cmds.len()];
     if crate::portfolio_risk::principal_halted(&mut tx, auth.principal_id)
         .await
         .map_err(|e| internal("failed to check the halt", e))?
@@ -356,8 +362,35 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     }
     for (i, cmd) in child_cmds.iter().enumerate().filter(|_| refused.is_none()) {
         let l = legs[i].0;
-        match RiskEngine::new(PgRiskDataProvider::with_marks(&mut tx, state.marks().clone())).check_submit_at(pf, cmd, l.contract_size, leg_price(state, l.id)).await {
-            Ok(()) => {}
+        let price = leg_price(state, l.id);
+        let risk = RiskEngine::new(PgRiskDataProvider::with_marks(&mut tx, state.marks().clone())).check_submit_at(pf, cmd, l.contract_size, price).await;
+        // Compliance runs last, as in the order gate. A roll leg is grouped, so it is blocked, never held.
+        let verdict = match risk {
+            Ok(()) => {
+                let ctx = crate::compliance::Ctx {
+                    phase: crate::compliance::Phase::Placement,
+                    instrument_class: l.class.clone(),
+                    asset_class: l.asset_class.clone(),
+                    price,
+                    contract_size: l.contract_size,
+                    quote_currency: l.currency.clone(),
+                    flatten: false,
+                    strategy: false,
+                    grouped: true,
+                    exclude_order: None,
+                };
+                order_entry::compliance_gate(&mut tx, auth, pf, cmd, &ctx).await
+            }
+            Err(e) => Err(e),
+        };
+        match verdict {
+            Ok(order_entry::Verdict::Pass { checked }) => checked_legs[i] = checked,
+            // A roll leg is grouped, so the gate blocks it and never holds it.
+            // This arm cannot be reached. It refuses the roll if that ever changes.
+            Ok(order_entry::Verdict::Hold { reason }) => {
+                refused = Some((i, order_entry::compliance_blocked("approval_unavailable", &reason)));
+                break;
+            }
             Err(RiskCheckError::Rejected(r)) => {
                 refused = Some((i, r));
                 break;
@@ -368,25 +401,25 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     let store = OrderEventStore::new(pool.clone());
     let conn_code = route.broker_connection_code.as_str();
     // (order id, parent, command, reject reason when refused)
-    let mut orders = vec![(parent_id, None, parent_cmd, None)];
+    let mut orders = vec![(parent_id, None, parent_cmd, None, Vec::new())];
     for (j, cmd) in child_cmds.into_iter().enumerate() {
-        orders.push((child_ids[j], Some(parent_id), cmd, None));
+        orders.push((child_ids[j], Some(parent_id), cmd, None, std::mem::take(&mut checked_legs[j])));
     }
     if let Some((i, rejection)) = &refused {
         // Release the risk locks, then keep all three refusals on record.
         drop(tx);
         tx = pool.begin().await.map_err(|e| internal("failed to start transaction", e))?;
-        let why = format!("{}: {}", rejection.code, rejection.message);
+        let why = order_entry::refusal_reason(rejection);
         let leg_why = format!("roll refused: leg {} {why}", legs[*i].0.symbol);
         for (k, o) in orders.iter_mut().enumerate() {
             o.3 = Some(if k == i + 1 { why.clone() } else { leg_why.clone() });
         }
     }
     let mut stored = Vec::with_capacity(3);
-    for (id, parent, cmd, rejected) in orders {
+    for (id, parent, cmd, rejected, checked) in orders {
         let (s, events) = match rejected {
             Some(reason) => order_entry::rejected_order(auth, id, cmd, reason)?,
-            None => order_entry::submitted_order(auth, cmd)?,
+            None => order_entry::submitted_checked(auth, cmd, checked)?,
         };
         order_entry::insert_order_state(&mut tx, id, &s, auth.principal_id, conn_code, &Origin::Api, &None, order_entry::Link { parent, ..Default::default() }).await?;
         stored.push((id, events));
@@ -704,6 +737,64 @@ mod tests {
             .unwrap();
         assert!(w.bag.sent.lock().unwrap().is_empty(), "nothing reaches the broker");
         assert_eq!(rejected, vec!["rejected"; 3]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_roll_leg_reaches_the_compliance_gate() {
+        let w = world(4.0, false).await;
+        // The far leg opens new exposure. The near leg only closes.
+        sqlx::query("INSERT INTO restricted_instrument (instrument_id, mode) VALUES ($1, 'BLOCK')")
+            .bind(w.far)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let err = submit_roll(&w.state, &w.me, roll(&w, 4.0)).await.err().unwrap();
+        assert!(err.message.contains("compliance_blocked"), "{}", err.message);
+        let reasons: Vec<String> = sqlx::query_scalar(
+            "SELECT payload_json->'payload'->>'reason' FROM order_event WHERE event_type = 'order_rejected' \
+             AND order_id IN (SELECT order_id FROM order_state WHERE portfolio_id = $1)",
+        )
+        .bind(w.pf)
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+        assert!(reasons.iter().any(|r| r.starts_with("compliance:restricted:block")), "{reasons:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_roll_leg_records_the_rules_that_applied() {
+        let w = world(4.0, false).await;
+        sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind, value) VALUES ($1, 'NO_ASSET_CLASS', 'FX')")
+            .bind(w.pf)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let ids = submit_roll(&w.state, &w.me, roll(&w, 4.0)).await.unwrap();
+        let kinds = |id: Uuid| {
+            let pool = w.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT event_type FROM order_event WHERE order_id = $1 ORDER BY version")
+                    .bind(id)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        // The near leg only closes, so no rule applied to it. The far leg opens exposure.
+        assert!(!kinds(ids.child_order_ids[0]).await.contains(&"compliance_checked".to_string()));
+        let far = kinds(ids.child_order_ids[1]).await;
+        assert_eq!(&far[..2], ["order_submitted", "compliance_checked"], "{far:?}");
+        let version: i64 = sqlx::query_scalar("SELECT version FROM order_state WHERE order_id = $1").bind(ids.child_order_ids[1]).fetch_one(&w.pool).await.unwrap();
+        assert_eq!(version, far.len() as i64);
+        // The parent has no rule of its own.
+        let parent_kinds: Vec<String> = sqlx::query_scalar("SELECT event_type FROM order_event WHERE order_id = $1")
+            .bind(ids.parent_order_id)
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+        assert!(!parent_kinds.contains(&"compliance_checked".to_string()));
     }
 
     #[tokio::test]

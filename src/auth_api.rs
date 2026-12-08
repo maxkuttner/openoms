@@ -521,6 +521,8 @@ pub struct MeResponse {
     pub code: String,
     pub display_name: Option<String>,
     pub portfolios: Vec<GrantedPortfolio>,
+    /// True when the caller may approve held orders on at least one portfolio.
+    pub can_approve: bool,
     /// How this session signed in (`local`, `oidc`, …): decides which step
     /// a 403 `mfa_required` asks for.
     pub auth_method: &'static str,
@@ -612,6 +614,10 @@ pub async fn me(
         .into_iter()
         .map(|k| k.as_str().to_string())
         .collect();
+    let can_approve = !crate::authz::visible_portfolios(state.pool(), auth.principal_id, crate::authz::Permission::OrdersApprove)
+        .await
+        .map_err(|err| db_error("check approve permission", err))?
+        .is_empty();
     let local = auth.auth_method == crate::auth::AuthMethod::Local;
     let (totp_enrolled, must_change_password) = (totp_enrolled && local, must_change_password && local);
 
@@ -620,6 +626,7 @@ pub async fn me(
         code: auth.principal_code,
         display_name,
         portfolios,
+        can_approve,
         auth_method: auth.auth_method.as_str(),
         role,
         must_change_password,

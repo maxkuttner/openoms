@@ -747,8 +747,8 @@ mod tests {
     /// key no longer opens what was just rewrapped.
     ///
     /// Run with: cargo test -- --ignored
-    /// Requires: a live, migrated Postgres reachable via the usual POSTGRES_*
-    /// config — same connection pattern as
+    /// Requires: a live, migrated Postgres reachable through
+    /// OMS_TEST_DATABASE_URL (a disposable database) — same connection pattern as
     /// `setup::database::migrate::tests::applying_twice_is_a_no_op`.
     #[tokio::test]
     #[ignore = "needs a live Postgres; run with --ignored"]
@@ -792,7 +792,7 @@ mod tests {
             "refusing to run credential_store_round_trips_through_save_load_and_rotate: \
              the target database already has stored credentials. This test rotates the \
              ENTIRE credential store under a throwaway all-zero key, which is only safe on \
-             a disposable database. Point POSTGRES_*/.env at a throwaway Postgres instance \
+             a disposable database. Set OMS_TEST_DATABASE_URL to a disposable Postgres database \
              to run this test."
         );
 

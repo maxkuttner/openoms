@@ -147,3 +147,36 @@ fn only_the_market_data_gateway_sends_quotes() {
         }
     }
 }
+
+/// Compliance runs only in the risk gate: the rules are called from `src/compliance.rs`
+/// and that module from `src/order_entry.rs`.
+#[test]
+fn only_risk_gate_calls_compliance_evaluate() {
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = env!("CARGO_MANIFEST_DIR");
+    let mut files = Vec::new();
+    rust_files(&std::path::Path::new(root).join("src"), &mut files);
+    rust_files(&std::path::Path::new(root).join("crates"), &mut files);
+    for path in files {
+        let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Test modules at the end of a file may name them. Only code before them counts.
+        let code = text.split("#[cfg(test)]").next().unwrap();
+        if rel == "src/boundary_tests.rs" {
+            continue;
+        }
+        let allowed_evaluate = rel == "src/compliance.rs" || rel == "crates/risk/src/compliance.rs";
+        assert!(allowed_evaluate || !code.contains("compliance::evaluate"), "{rel} calls compliance::evaluate");
+        let allowed_decide = rel == "src/order_entry.rs" || rel == "src/compliance.rs";
+        assert!(allowed_decide || !code.contains("compliance::decide"), "{rel} calls compliance::decide");
+    }
+}
