@@ -40,15 +40,21 @@ pub fn flatten_order(net_qty: f64, mid: f64, band_pct: f64) -> (OrderSide, f64, 
 /// Cancel each order as `who`. `check_grants` false is for the kill switch,
 /// which cancels orders its actor holds no cancel grant for.
 /// A child cancel of an algo parent that failed goes in the failures.
+/// `asked` holds the orders that got a cancel already (the kill lists twice): they are skipped,
+/// and the orders and algo children cancelled here are added.
 pub(crate) async fn cancel_each(
     state: &AppState,
     who: &AuthContext,
     ids: Vec<Uuid>,
     reason: &str,
     check_grants: bool,
+    asked: &mut std::collections::HashSet<Uuid>,
 ) -> (usize, Vec<String>) {
     let (mut cancelled, mut failures) = (0, Vec::new());
     for order_id in ids {
+        if asked.contains(&order_id) {
+            continue;
+        }
         let reason = Some(reason.to_string());
         let done = if check_grants {
             order_entry::cancel_with_warnings(state, who, order_id, reason).await
@@ -58,6 +64,8 @@ pub(crate) async fn cancel_each(
         match done {
             Ok(done) => {
                 cancelled += 1;
+                asked.insert(order_id);
+                asked.extend(done.children);
                 failures.extend(done.warnings);
             }
             Err(e) => failures.push(format!("{order_id}: {}", e.message)),
@@ -96,7 +104,7 @@ pub async fn cancel_open(state: &AppState, strategy: &Strategy, keep_flatten: bo
             return report;
         }
     };
-    let (cancelled, failures) = cancel_each(state, &auth(strategy), open, reason, true).await;
+    let (cancelled, failures) = cancel_each(state, &auth(strategy), open, reason, true, &mut Default::default()).await;
     report.cancelled = cancelled;
     report.cancel_failures.extend(failures);
     info!(strategy = %strategy.code, cancelled = report.cancelled, failures = report.cancel_failures.len(), %reason, "strategy: open orders cancelled");

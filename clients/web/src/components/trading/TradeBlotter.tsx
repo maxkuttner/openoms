@@ -198,11 +198,16 @@ export function TradeBlotter({
   async function cancel(orderId: string, algoParent = false) {
     setCancelling((s) => new Set(s).add(orderId));
     try {
-      await api.post("/orders/cancel", { order_id: orderId });
+      const answer = await api.post<{ warnings?: string[] } | undefined>("/orders/cancel", { order_id: orderId });
       // Either 202 or 204: in both cases the row keeps polling until the
       // order's own status changes. We never render "cancelled" on our own
       // authority.
-      toast(algoParent ? "Cancel sent. The child orders are canceled too." : "Cancel sent");
+      const warnings = answer?.warnings ?? [];
+      if (warnings.length > 0) {
+        toast.error("Parent canceled. Some child orders could not be canceled.", { description: warnings.join("\n") });
+      } else {
+        toast(algoParent ? "Cancel sent. The child orders are canceled too." : "Cancel sent");
+      }
     } catch (err) {
       setCancelling((s) => {
         const n = new Set(s);

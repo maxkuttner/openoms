@@ -4,9 +4,6 @@ ALTER TABLE order_state DROP CONSTRAINT IF EXISTS order_state_contingency_check;
 ALTER TABLE order_state
   ADD CONSTRAINT order_state_contingency_check CHECK (contingency IN ('bracket', 'oco', 'algo'));
 
--- When a venue cancel was last requested for an algo child. A kill does not ask twice.
-ALTER TABLE order_state ADD COLUMN IF NOT EXISTS cancel_requested_at TIMESTAMPTZ;
-
 CREATE TABLE algo_order (
     order_id        UUID PRIMARY KEY REFERENCES order_state(order_id),
     kind            TEXT NOT NULL CHECK (kind IN ('twap', 'vwap', 'pov')),

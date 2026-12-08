@@ -16,13 +16,12 @@ pub(crate) struct Children {
 }
 
 /// Cancels the open children of an algo parent: at the venue when a child is routed, locally when not.
-/// An order without an `algo_order` row has none. A child that is closed already is skipped, and so is one with a venue cancel asked for in the last minute.
+/// An order without an `algo_order` row has none. A child that is closed already is skipped.
 pub(crate) async fn cancel_children(state: &AppState, auth: &AuthContext, parent: Uuid, reason: &str) -> Children {
     let mut done = Children::default();
     let kids: Result<Vec<Uuid>, _> = sqlx::query_scalar(
         "SELECT order_id FROM order_state WHERE parent_order_id = $1 AND contingency = 'algo' \
          AND EXISTS (SELECT 1 FROM algo_order WHERE order_id = $1) \
-         AND (cancel_requested_at IS NULL OR cancel_requested_at < now() - interval '1 minute') \
          AND status NOT IN ('filled', 'canceled', 'rejected', 'expired') ORDER BY order_id",
     )
     .bind(parent)
@@ -160,10 +159,10 @@ mod tests {
         // One cancel per routed child.
         assert_eq!(venue(&w), 2 + 100, "{:?}", report.cancel_failures);
         assert_eq!(status(&w, a).await, "routed");
-        // A second kill sends no second request for the child.
+        // A second kill asks again: the venue has not confirmed.
         let again = kill(&w.state, &actor(&w, false), KillScope::Own, false).await.unwrap();
         assert!(again.cancel_failures.is_empty());
-        assert_eq!((venue(&w), status(&w, w.parent).await.as_str()), (2 + 100, "canceled"));
+        assert_eq!((venue(&w), status(&w, w.parent).await.as_str()), (2 + 200, "canceled"));
     }
 
     #[tokio::test]
@@ -201,10 +200,12 @@ mod tests {
         let report = kill(&w.state, &actor(&w, false), KillScope::Own, false).await.unwrap();
         // The Own kill lists twice; the second pass sends nothing.
         assert_eq!((venue(&w), report.cancel_failures.len()), (1 + 100, 0), "{:?}", report.cancel_failures);
-        // The venue confirms; a second kill finds nothing.
+        // A second kill asks again. The venue confirms, and a third kill finds nothing.
+        kill(&w.state, &actor(&w, false), KillScope::Own, false).await.unwrap();
+        assert_eq!(venue(&w), 1 + 200);
         sqlx::query("UPDATE order_state SET status = 'canceled' WHERE order_id = $1").bind(child).execute(w.state.pool()).await.unwrap();
         kill(&w.state, &actor(&w, false), KillScope::Own, false).await.unwrap();
-        assert_eq!(venue(&w), 1 + 100);
+        assert_eq!(venue(&w), 1 + 200);
     }
 
     #[tokio::test]
@@ -241,5 +242,19 @@ mod tests {
         w2.state.swap_registry(gateway::adapter::BrokerRegistry::new());
         let report = kill(&w2.state, &actor(&w2, false), KillScope::Own, false).await.unwrap();
         assert!(!report.cancel_failures.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_rejected_cancel_is_sent_again_by_the_next_kill() {
+        let (w, _) = orphan("AX13", "canceled").await;
+        w.state.swap_registry(gateway::adapter::BrokerRegistry::new());
+        let report = kill(&w.state, &actor(&w, false), KillScope::Own, false).await.unwrap();
+        assert!(!report.cancel_failures.is_empty());
+        let mut good = gateway::adapter::BrokerRegistry::new();
+        good.register("BYBIT", "PAPER", w.venue.clone());
+        w.state.swap_registry(good);
+        kill(&w.state, &actor(&w, false), KillScope::Own, false).await.unwrap();
+        assert_eq!(venue(&w), 1 + 100);
     }
 }

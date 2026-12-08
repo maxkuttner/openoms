@@ -8,7 +8,7 @@ with your portfolio access; revoke it there at any time.
 
 Send it as `Authorization: Bearer <key>`:
 
-- `POST /orders/submit`, `POST /orders/cancel`: place and cancel.
+- `POST /orders/submit`, `POST /orders/cancel`: place and cancel. A cancel of an algo parent can answer `202` with `{"warnings": [...]}` when a child could not be cancelled; the parent is cancelled.
 - `GET /orders`, `GET /orders/{id}/events`: orders and their history.
 - Add an `allocation` field to `POST /orders/submit` to place a [block order](/trade/allocations/).
 - Add an `algo` field to `POST /orders/submit` to place an [execution algorithm](/trade/algos/) (TWAP, VWAP or POV). `GET /orders` and the order detail then return an `algo` block with the state, progress, average price, arrival price and slippage in bps.

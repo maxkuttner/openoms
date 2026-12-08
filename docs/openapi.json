@@ -4569,8 +4569,8 @@
           "required": true
         },
         "responses": {
-          "200": {
-            "description": "Algo parent cancelled; some children could not be cancelled",
+          "202": {
+            "description": "Cancel requested at the broker. For an algo parent whose children could not all be cancelled, a body lists them",
             "content": {
               "application/json": {
                 "schema": {

@@ -156,14 +156,16 @@ Then the rest is unfilled.
 - A cancel on the **parent** cancels its open children and stops the schedule.
   The fills that the children already have stay booked and stay in the parent.
 - A cancel on **one child** cancels only that child. The algo goes on and sends the next slice.
-- A child that cannot be cancelled is reported as a **warning** in the answer.
+- The cancel of the parent stands even when a child cannot be cancelled. The answer is then `202` with a body
+  `{"warnings": [...]}`, one line per child. Without warnings the answer is the same as for any order.
 
 ## Kill
 
 A [kill](/trade/risk-and-kill/) covers the algo parents and the **orphaned children**
 (a child whose parent is already over). The kill cancels the schedule and the working children.
 The kill halts the portfolio, so no new child can start after it.
-A child that cannot be cancelled shows in the kill report.
+A child that cannot be cancelled shows in `cancel_failures` of the kill report.
+A second kill sends the cancel again for a child that the venue has not confirmed.
 
 ## Alerts
 

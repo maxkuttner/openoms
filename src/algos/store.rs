@@ -252,6 +252,7 @@ pub async fn refuse_slice(conn: &mut PgConnection, order_id: Uuid, seq: i32, rea
 }
 
 /// The next free slice number, from 1.
+#[cfg(test)]
 pub async fn next_seq(conn: &mut PgConnection, order_id: Uuid) -> Result<i32, sqlx::Error> {
     sqlx::query_scalar("SELECT COALESCE(max(seq), 0) + 1 FROM algo_slice WHERE order_id = $1")
         .bind(order_id)

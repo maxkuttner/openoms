@@ -464,7 +464,7 @@ pub struct CancelWarnings {
     request_body = CancelOrder,
     responses(
         (status = 204, description = "Cancel accepted"),
-        (status = 200, description = "Algo parent cancelled; some children could not be cancelled", body = CancelWarnings),
+        (status = 202, description = "Cancel requested at the broker. For an algo parent whose children could not all be cancelled, a body lists them", body = CancelWarnings),
         (status = 400, description = "Invalid UUID"),
         (status = 404, description = "Order not found"),
         (status = 409, description = "Order state version mismatch"),
@@ -485,9 +485,9 @@ pub async fn orders_cancel(
         crate::order_entry::CancelOutcome::Requested => StatusCode::ACCEPTED,
         crate::order_entry::CancelOutcome::Canceled => StatusCode::NO_CONTENT,
     };
-    // Child cancels of an algo parent that failed: the parent's cancel stands, so the answer is a 200 with the list.
+    // Child cancels of an algo parent that failed: the parent's cancel stands. 202 with the list.
     if !done.warnings.is_empty() {
-        return Ok((StatusCode::OK, Json(CancelWarnings { warnings: done.warnings })).into_response());
+        return Ok((StatusCode::ACCEPTED, Json(CancelWarnings { warnings: done.warnings })).into_response());
     }
     Ok(Response::builder()
         .status(status)

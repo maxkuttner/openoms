@@ -864,12 +864,17 @@ const INPUT_KEYS: &str = "SELECT os.instrument_id, os.portfolio_id FROM order_st
 /// Repeated runs give the same result, because positions are derived data.
 /// It costs one query when there is nothing to do.
 pub async fn rebuild_missing(pool: &PgPool) -> Result<usize, sqlx::Error> {
+    rebuild_missing_scoped(pool, None).await
+}
+
+/// [`rebuild_missing`] limited to one portfolio (`Some`). A test uses it so that other tests cannot move it.
+pub async fn rebuild_missing_scoped(pool: &PgPool, portfolio: Option<Uuid>) -> Result<usize, sqlx::Error> {
     let missing: Vec<(String, Uuid)> = sqlx::query_as(&format!(
         "SELECT k.instrument_id, k.portfolio_id FROM ({INPUT_KEYS}) k(instrument_id, portfolio_id) \
          WHERE NOT EXISTS (SELECT 1 FROM position p \
                             WHERE p.portfolio_id = k.portfolio_id AND p.instrument_id = k.instrument_id)"
     ))
-    .bind(None::<Uuid>)
+    .bind(portfolio)
     .fetch_all(pool)
     .await?;
     for (instrument_id, portfolio_id) in &missing {
@@ -1717,10 +1722,10 @@ mod tests {
             let before = pos(&pool, b.portfolio, &b.instrument).await;
             // As the instrument-merge migration leaves it: fills, no position row.
             sqlx::query("DELETE FROM position WHERE portfolio_id = $1").bind(b.portfolio).execute(&pool).await.unwrap();
-            let rebuilt = rebuild_missing(&pool).await;
+            let rebuilt = rebuild_missing_scoped(&pool, Some(b.portfolio)).await;
             let after = pos(&pool, b.portfolio, &b.instrument).await;
             // Idempotent: the row exists now, so a second pass leaves it alone.
-            let again = rebuild_missing(&pool).await;
+            let again = rebuild_missing_scoped(&pool, Some(b.portfolio)).await;
             let after_again = pos(&pool, b.portfolio, &b.instrument).await;
             drop_book(&pool, &b).await;
             assert!(rebuilt.unwrap() >= 1);

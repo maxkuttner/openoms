@@ -52,6 +52,9 @@ pub struct KillReport {
     pub flatten_failures: Vec<String>,
     pub halted_portfolios: Vec<Uuid>,
     pub halted_principal: Option<Uuid>,
+    /// Orders that got a cancel in this kill. A later pass of the same kill skips them.
+    #[serde(skip)]
+    pub(crate) asked: std::collections::HashSet<Uuid>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,7 +177,7 @@ async fn open_for_flatten(state: &AppState, actor: &Actor, portfolio_id: Uuid, s
 /// Open orders to cancel: the person's (Own) or those of the portfolios,
 /// and the blocks that have one of the portfolios as a child.
 /// An algo child is left out while its parent is open: the parent's cancel asks the venue for it.
-/// An orphan (the parent is closed) is listed, unless a venue cancel was asked for in the last minute.
+/// An orphan (the parent is closed) is listed.
 /// Legs of a roll are left out (a bracket or OCO leg is not a roll leg): cancelling the parent cancels its open legs
 /// (order_entry::cancel_checked, local path; a venue-routed roll is one order).
 async fn open_orders(state: &AppState, owner: Option<Uuid>, portfolios: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
@@ -183,8 +186,7 @@ async fn open_orders(state: &AppState, owner: Option<Uuid>, portfolios: &[Uuid])
             sqlx::query_scalar(&format!(
                 "SELECT order_id FROM order_state WHERE principal_id = $1 AND status IN {OPEN} AND (parent_order_id IS NULL OR contingency IS NOT NULL) \
                  AND (contingency IS DISTINCT FROM 'algo' \
-                      OR (NOT EXISTS (SELECT 1 FROM order_state p WHERE p.order_id = order_state.parent_order_id AND p.status IN {OPEN}) \
-                          AND (cancel_requested_at IS NULL OR cancel_requested_at < now() - interval '1 minute')))"
+                      OR (NOT EXISTS (SELECT 1 FROM order_state p WHERE p.order_id = order_state.parent_order_id AND p.status IN {OPEN})))"
             ))
             .bind(principal)
             .fetch_all(state.pool())
@@ -195,8 +197,7 @@ async fn open_orders(state: &AppState, owner: Option<Uuid>, portfolios: &[Uuid])
             sqlx::query_scalar(&format!(
                 "SELECT order_id FROM order_state WHERE status IN {OPEN} AND (parent_order_id IS NULL OR contingency IS NOT NULL) \
                  AND (contingency IS DISTINCT FROM 'algo' \
-                      OR (NOT EXISTS (SELECT 1 FROM order_state p WHERE p.order_id = order_state.parent_order_id AND p.status IN {OPEN}) \
-                          AND (cancel_requested_at IS NULL OR cancel_requested_at < now() - interval '1 minute'))) \
+                      OR (NOT EXISTS (SELECT 1 FROM order_state p WHERE p.order_id = order_state.parent_order_id AND p.status IN {OPEN}))) \
                  AND (portfolio_id = ANY($1) OR order_id IN (SELECT order_id FROM allocation_plan_leg WHERE portfolio_id = ANY($1)))"
             ))
             .bind(portfolios)
@@ -210,7 +211,7 @@ async fn open_orders(state: &AppState, owner: Option<Uuid>, portfolios: &[Uuid])
 async fn cancel_open(state: &AppState, who: &AuthContext, owner: Option<Uuid>, portfolios: &[Uuid], report: &mut KillReport) {
     match open_orders(state, owner, portfolios).await {
         Ok(ids) => {
-            let (cancelled, failures) = control::cancel_each(state, who, ids, "kill switch", false).await;
+            let (cancelled, failures) = control::cancel_each(state, who, ids, "kill switch", false, &mut report.asked).await;
             report.cancelled += cancelled as u32;
             report.cancel_failures.extend(failures);
         }

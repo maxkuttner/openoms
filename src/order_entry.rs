@@ -2349,13 +2349,6 @@ pub(crate) async fn cancel_one(app_state: &AppState, auth: &AuthContext, order_i
             message: format!("broker rejected cancel: {err}"),
         })?;
 
-        // Noted in the transaction that holds the row, then committed.
-        sqlx::query("UPDATE order_state SET cancel_requested_at = now() WHERE order_id = $1")
-            .bind(order_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| crate::handlers::internal("failed to note the cancel request", e))?;
-        tx.commit().await.map_err(|e| crate::handlers::internal("failed to commit transaction", e))?;
         info!(order_id = %order_id, external_order_id = %ext, "cancel requested at broker; awaiting confirmation");
         return Ok(CancelOutcome::Requested);
     }

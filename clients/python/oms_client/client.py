@@ -41,6 +41,12 @@ from .models import (
 DEFAULT_TIMEOUT = 30.0
 
 
+class CancelResult(str):
+    """``"pending"`` or ``"canceled"``, with the child cancel warnings of an algo parent."""
+
+    warnings: List[str] = []
+
+
 class OMS:
     """A trading-token client.
 
@@ -202,19 +208,29 @@ class OMS:
             ),
         )
 
-    def cancel(self, order_id: str, reason: Optional[str] = None) -> str:
+    def cancel(self, order_id: str, reason: Optional[str] = None) -> "CancelResult":
         """Cancel an order. Needs `can_trade`.
 
         Returns ``"canceled"`` when the OMS cancelled it outright (it had not reached a
         broker), or ``"pending"`` when the cancel was forwarded to the broker and will
         be confirmed asynchronously by the execution stream. On ``"pending"`` the order
         is not yet cancelled — poll `order()` to see it land.
+
+        The result is that string. When an algo parent was cancelled but some children
+        could not be, its ``warnings`` attribute lists them (empty otherwise).
         """
         body: Dict[str, Any] = {"order_id": order_id}
         if reason is not None:
             body["reason"] = reason
         resp = self._request("POST", "/orders/cancel", json=body)
-        return "pending" if resp.status_code == 202 else "canceled"
+        result = CancelResult("pending" if resp.status_code == 202 else "canceled")
+        try:
+            body = resp.json() if resp.status_code == 202 else None
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            result.warnings = list(body.get("warnings") or [])
+        return result
 
     def wait_for(
         self,

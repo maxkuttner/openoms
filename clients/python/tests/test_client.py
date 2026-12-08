@@ -165,6 +165,13 @@ def test_cancel_202_is_pending_not_done():
     assert oms.cancel("oid") == "pending"
 
 
+def test_cancel_202_with_warnings():
+    oms, _ = client(FakeResponse(202, {"warnings": ["c1: venue down"]}))
+    result = oms.cancel("oid")
+    assert result == "pending" and result.warnings == ["c1: venue down"]
+    assert client(FakeResponse(202))[0].cancel("oid").warnings == []
+
+
 def test_cancel_204_is_final():
     oms, _ = client(FakeResponse(204))
     assert oms.cancel("oid") == "canceled"
