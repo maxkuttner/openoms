@@ -266,7 +266,8 @@ pub async fn allocation_report(
         .map_err(|e| internal("failed to build report", e))?
         .ok_or_else(forbidden)?;
     if csv {
-        Ok(crate::csv::response(&format!("allocation-{order_id}.csv"), report::to_csv(&report)))
+        let e = crate::csv::Export { kind: "allocation_report", portfolio_id: None, from: None, to: None, rows: report.legs.len() };
+        crate::csv::download(state.pool(), &auth.principal_code, e, &format!("allocation-{order_id}.csv"), report::to_csv(&report)).await
     } else {
         Ok(Json(report).into_response())
     }

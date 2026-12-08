@@ -737,6 +737,15 @@ async fn report_shows_only_viewable_children_as_json_and_csv() {
     assert!(body.contains(&format!("authz-alloc-{seen},50,5,100,500,,\n")), "{body}");
     assert!(!body.contains(&hidden.to_string()), "{body}");
     assert_eq!(report_call(&pool, &viewer, order_id, Some("xml")).await, Err(StatusCode::BAD_REQUEST));
+    // the one CSV download is audited, the JSON read is not
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_event WHERE actor = $1 AND action = 'export.download' AND detail->>'kind' = 'allocation_report' AND (detail->>'rows')::int = 1",
+    )
+    .bind(&viewer.principal_code)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
 }
 
 async fn blocks_call(pool: &PgPool, auth: &AuthContext, limit: Option<i64>, offset: Option<i64>) -> Vec<Uuid> {
@@ -1026,7 +1035,7 @@ fn statement_request(
 ) -> impl std::future::Future<Output = Result<(), (StatusCode, String)>> {
     let state = test_app_state(pool.clone());
     let auth = who.clone();
-    let q = crate::statements::api::StatementQuery { date: date.map(str::to_string) };
+    let q = crate::statements::api::StatementQuery { date: date.map(str::to_string), format: None, section: None };
     async move {
         crate::statements::api::get_statement(State(state), Extension(auth), Path(portfolio), Query(q))
             .await
@@ -1245,6 +1254,12 @@ mod tca {
         let (_, body) = summary(&pool, &viewer, "portfolio", Some("csv"), (None, None)).await.unwrap();
         assert_eq!(body.lines().next(), Some("group,currency,orders,measured_arrival,measured_vwap,arrival_bps,vwap_bps"));
         assert_eq!(body.lines().count(), 2);
+        let kinds: Vec<String> = sqlx::query_scalar("SELECT detail->>'kind' FROM audit_event WHERE actor = $1 AND action = 'export.download' ORDER BY id")
+            .bind(&viewer.principal_code)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kinds, ["tca_orders", "tca_portfolio"]);
     }
 
     #[tokio::test]
@@ -1259,5 +1274,172 @@ mod tca {
         assert_eq!(summary(&pool, &u, "order", None, (Some("2026-02-01"), Some("2026-01-01"))).await, bad);
         // 366 days is the most
         assert!(summary(&pool, &u, "order", None, (Some("2026-01-01"), Some("2026-12-31"))).await.is_ok());
+    }
+}
+
+// --- CSV exports ----------------------------------------------------------
+
+mod exports {
+    use super::*;
+    use crate::positions::tests::db::{book, drop_book, fill, t};
+    use crate::statements::api::{export_fees, export_trades, get_statement, ExportQuery, StatementQuery};
+    use axum::response::Response;
+
+    type Out = Result<Response, (StatusCode, String)>;
+
+    async fn statement(pool: &PgPool, who: &AuthContext, pf: Uuid, date: &str, format: Option<&str>, section: Option<&str>) -> Out {
+        let q = StatementQuery { date: Some(date.into()), format: format.map(Into::into), section: section.map(Into::into) };
+        get_statement(State(test_app_state(pool.clone())), Extension(who.clone()), Path(pf), Query(q))
+            .await
+            .map_err(|e| (e.status, e.message))
+    }
+
+    async fn range(pool: &PgPool, who: &AuthContext, pf: Uuid, kind: &str, from: &str, to: &str, format: Option<&str>) -> Out {
+        let q = ExportQuery { from: Some(from.into()), to: Some(to.into()), format: format.map(Into::into) };
+        let (state, auth) = (State(test_app_state(pool.clone())), Extension(who.clone()));
+        let r = if kind == "trades" { export_trades(state, auth, Path(pf), Query(q)).await } else { export_fees(state, auth, Path(pf), Query(q)).await };
+        r.map_err(|e| (e.status, e.message))
+    }
+
+    async fn body(r: Response) -> String {
+        String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
+    }
+
+    async fn audit_rows(pool: &PgPool, actor: &str) -> Vec<serde_json::Value> {
+        sqlx::query_scalar("SELECT detail FROM audit_event WHERE actor = $1 AND action = 'export.download' ORDER BY id")
+            .bind(actor)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn every_download_writes_an_audit_row() {
+        let pool = test_pool().await;
+        let b = book(&pool).await;
+        let me = user(&pool, "trader", "HUMAN").await;
+        grant(&pool, me.principal_id, b.portfolio, false).await;
+        fill(&pool, &b, crate::domain::orders::state::OrderSide::Buy, "au1", 3.0, 123.0, t(100)).await;
+        fill(&pool, &b, crate::domain::orders::state::OrderSide::Buy, "au2", 1.0, 124.0, t(200)).await;
+
+        let r = range(&pool, &me, b.portfolio, "trades", "2026-11-01", "2026-11-01", Some("csv")).await.unwrap();
+        assert_eq!(r.headers()["content-type"], "text/csv; charset=utf-8");
+        let csv_body = body(r).await;
+        assert!(csv_body.contains("au1"));
+        // an empty range is audited too
+        range(&pool, &me, b.portfolio, "fees", "2026-11-05", "2026-11-06", Some("csv")).await.unwrap();
+        statement(&pool, &me, b.portfolio, "2026-11-01", Some("csv"), Some("trades")).await.unwrap();
+
+        let rows = audit_rows(&pool, &me.principal_code).await;
+        let (t1, t2, t3) = (&rows[0], &rows[1], &rows[2]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!((t1["kind"].as_str(), t1["rows"].as_i64()), (Some("trades"), Some(2)));
+        assert_eq!((t2["kind"].as_str(), t2["rows"].as_i64()), (Some("fees"), Some(0)));
+        assert_eq!((t3["kind"].as_str(), t3["rows"].as_i64()), (Some("statement_trades"), Some(2)));
+        assert_eq!(t1["portfolio_id"], b.portfolio.to_string());
+        assert_eq!((t1["from"].as_str(), t1["to"].as_str()), (Some("2026-11-01"), Some("2026-11-01")));
+        // the target column is empty and the data is not in the row
+        let target: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_event WHERE actor = $1 AND target_principal_id IS NOT NULL")
+            .bind(&me.principal_code)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(target, 0);
+        let all = serde_json::to_string(&rows).unwrap();
+        assert!(!all.contains("au1") && !all.contains("123"));
+        sqlx::query("DELETE FROM principal_portfolio_grant WHERE portfolio_id = $1").bind(b.portfolio).execute(&pool).await.unwrap();
+        drop_book(&pool, &b).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn a_json_read_writes_none() {
+        let pool = test_pool().await;
+        let me = user(&pool, "trader", "HUMAN").await;
+        let (_, pf) = order(&pool, me.principal_id).await;
+        grant(&pool, me.principal_id, pf, false).await;
+        for kind in ["trades", "fees"] {
+            range(&pool, &me, pf, kind, "2026-11-01", "2026-11-02", None).await.unwrap();
+            range(&pool, &me, pf, kind, "2026-11-01", "2026-11-02", Some("json")).await.unwrap();
+        }
+        statement(&pool, &me, pf, "2026-11-01", None, None).await.unwrap();
+        assert!(audit_rows(&pool, &me.principal_code).await.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn csv_needs_the_same_grant_as_json() {
+        let pool = test_pool().await;
+        let owner = user(&pool, "trader", "HUMAN").await;
+        let (_, pf) = order(&pool, owner.principal_id).await;
+        let stranger = user(&pool, "trader", "HUMAN").await;
+        let status = |r: Out| r.err().map(|e| e.0);
+        for f in [None, Some("csv")] {
+            assert_eq!(status(range(&pool, &stranger, pf, "trades", "2026-11-01", "2026-11-02", f).await), Some(StatusCode::FORBIDDEN));
+            assert_eq!(status(range(&pool, &stranger, pf, "fees", "2026-11-01", "2026-11-02", f).await), Some(StatusCode::FORBIDDEN));
+            let s = f.map(|_| "trades");
+            assert_eq!(status(statement(&pool, &stranger, pf, "2026-11-01", f, s).await), Some(StatusCode::FORBIDDEN));
+        }
+        // an unknown portfolio looks the same
+        let r = range(&pool, &stranger, Uuid::new_v4(), "trades", "2026-11-01", "2026-11-02", Some("csv")).await;
+        assert_eq!(status(r), Some(StatusCode::FORBIDDEN));
+        assert!(audit_rows(&pool, &stranger.principal_code).await.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn a_section_is_required_for_csv() {
+        let pool = test_pool().await;
+        let me = user(&pool, "trader", "HUMAN").await;
+        let (_, pf) = order(&pool, me.principal_id).await;
+        grant(&pool, me.principal_id, pf, false).await;
+        for sec in [None, Some("all"), Some("")] {
+            let r = statement(&pool, &me, pf, "2026-11-01", Some("csv"), sec).await;
+            assert_eq!(r.err().map(|e| e.0), Some(StatusCode::BAD_REQUEST), "{sec:?}");
+        }
+        let r = statement(&pool, &me, pf, "2026-11-01", Some("xml"), None).await;
+        assert_eq!(r.err().map(|e| e.0), Some(StatusCode::BAD_REQUEST));
+        for sec in ["summary", "positions", "trades", "fees"] {
+            assert!(statement(&pool, &me, pf, "2026-11-01", Some("csv"), Some(sec)).await.is_ok(), "{sec}");
+        }
+        assert_eq!(audit_rows(&pool, &me.principal_code).await.len(), 4);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn a_range_over_366_days_is_400() {
+        let pool = test_pool().await;
+        let me = user(&pool, "trader", "HUMAN").await;
+        let (_, pf) = order(&pool, me.principal_id).await;
+        grant(&pool, me.principal_id, pf, false).await;
+        let bad = Some(StatusCode::BAD_REQUEST);
+        let status = |r: Out| r.err().map(|e| e.0);
+        assert_eq!(status(range(&pool, &me, pf, "trades", "2026-01-01", "2027-01-02", Some("csv")).await), bad);
+        assert_eq!(status(range(&pool, &me, pf, "fees", "2026-02-01", "2026-01-01", None).await), bad);
+        assert_eq!(status(range(&pool, &me, pf, "fees", "garbage", "2026-01-01", None).await), bad);
+        assert_eq!(status(range(&pool, &me, pf, "fees", "2026-01-01", "2026-01-02", Some("xml")).await), bad);
+        // 366 days is the most
+        assert!(range(&pool, &me, pf, "trades", "2026-01-01", "2026-12-31", None).await.is_ok());
+        assert!(audit_rows(&pool, &me.principal_code).await.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn the_filename_is_safe() {
+        let pool = test_pool().await;
+        let me = user(&pool, "trader", "HUMAN").await;
+        let (id, pf) = order(&pool, me.principal_id).await;
+        grant(&pool, me.principal_id, pf, false).await;
+        let _ = id;
+        let code = format!("a\"b/../{}", Uuid::new_v4().simple());
+        sqlx::query("UPDATE portfolio SET code = $2 WHERE id = $1").bind(pf).bind(&code).execute(&pool).await.unwrap();
+        let r = statement(&pool, &me, pf, "2026-11-01", Some("csv"), Some("summary")).await.unwrap();
+        let d = r.headers()["content-disposition"].to_str().unwrap().to_string();
+        assert!(d.starts_with("attachment; filename=\"statement-a_b_.._"), "{d}");
+        assert!(d.ends_with("-2026-11-01-summary.csv\""), "{d}");
+        assert_eq!(d.matches('"').count(), 2);
+        let r = range(&pool, &me, pf, "trades", "2026-11-01", "2026-11-02", Some("csv")).await.unwrap();
+        assert_eq!(r.headers()["content-disposition"].to_str().unwrap().matches('"').count(), 2);
     }
 }

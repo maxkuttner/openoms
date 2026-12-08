@@ -5220,6 +5220,174 @@
         ]
       }
     },
+    "/portfolios/{id}/exports/fees": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Fees of a portfolio over a range of days",
+        "description": "The fees with a time in the range, one row each.\nCSV adds one `TOTAL` row per currency and writes an audit row.",
+        "operationId": "export_fees",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Portfolio ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "First UTC day, `YYYY-MM-DD`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Last UTC day, included",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`json` (default) or `csv`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The fees, or `text/csv` with `format=csv`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Fee"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or bad date, from after to, over 366 days, or bad format"
+          },
+          "403": {
+            "description": "No view grant for principal/portfolio, or unknown portfolio"
+          },
+          "422": {
+            "description": "More than 50000 rows: narrow the range"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/portfolios/{id}/exports/trades": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Trades of a portfolio over a range of days",
+        "description": "The fills, allocation transfers and reported fills with a time in the range, one row each.\nCSV adds one `TOTAL` row per currency and writes an audit row.",
+        "operationId": "export_trades",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Portfolio ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "First UTC day, `YYYY-MM-DD`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Last UTC day, included",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`json` (default) or `csv`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The trades, or `text/csv` with `format=csv`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Trade"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or bad date, from after to, over 366 days, or bad format"
+          },
+          "403": {
+            "description": "No view grant for principal/portfolio, or unknown portfolio"
+          },
+          "422": {
+            "description": "More than 50000 rows: narrow the range"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/portfolios/{id}/positions": {
       "get": {
         "tags": [
@@ -5295,11 +5463,31 @@
               "type": "string",
               "nullable": true
             }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`json` (default) or `csv`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "section",
+            "in": "query",
+            "description": "With `format=csv`: `summary`, `positions`, `trades` or `fees`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "OK",
+            "description": "The statement, or one section as `text/csv` with `format=csv`",
             "content": {
               "application/json": {
                 "schema": {
@@ -5309,7 +5497,7 @@
             }
           },
           "400": {
-            "description": "Missing or bad date"
+            "description": "Missing or bad date, bad format, or no section with format=csv"
           },
           "403": {
             "description": "No view grant for principal/portfolio, or unknown portfolio"

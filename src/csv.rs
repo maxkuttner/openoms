@@ -5,7 +5,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+use chrono::NaiveDate;
+use sqlx::PgPool;
+use uuid::Uuid;
+
 use crate::allocations::split::{from_units, to_units};
+use crate::handlers::{internal, ApiError};
 
 /// A number with at most 8 decimals and no float noise.
 pub fn num(x: f64) -> String {
@@ -48,6 +53,30 @@ pub fn response(filename: &str, body: String) -> Response {
         (header::CONTENT_DISPOSITION, disposition),
     ];
     (headers, body).into_response()
+}
+
+/// What one export says about itself in the audit row. It never holds the data.
+pub struct Export<'a> {
+    pub kind: &'a str,
+    pub portfolio_id: Option<Uuid>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub rows: usize,
+}
+
+/// Writes the audit row of an export, then returns the CSV download.
+/// If the audit write fails, the download fails too.
+pub async fn download(pool: &PgPool, actor: &str, e: Export<'_>, filename: &str, body: String) -> Result<Response, ApiError> {
+    let detail = serde_json::json!({
+        "portfolio_id": e.portfolio_id, "kind": e.kind, "from": e.from, "to": e.to, "rows": e.rows,
+    });
+    sqlx::query("INSERT INTO audit_event (actor, action, target_principal_id, detail) VALUES ($1, 'export.download', NULL, $2)")
+        .bind(actor)
+        .bind(detail)
+        .execute(pool)
+        .await
+        .map_err(|err| internal("failed to write the audit row", err))?;
+    Ok(response(filename, body))
 }
 
 #[cfg(test)]

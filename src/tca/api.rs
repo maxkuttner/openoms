@@ -142,7 +142,11 @@ pub async fn get_tca(
         .await
         .map_err(fail)?;
         too_many(rows.len())?;
-        return Ok(if csv_out { csv::response("tca-orders.csv", orders_csv(&rows)) } else { Json(rows).into_response() });
+        if !csv_out {
+            return Ok(Json(rows).into_response());
+        }
+        let e = csv::Export { kind: "tca_orders", portfolio_id: q.portfolio_id, from: Some(from), to: Some(to), rows: rows.len() };
+        return csv::download(pool, &auth.principal_code, e, "tca-orders.csv", orders_csv(&rows)).await;
     }
 
     let key = if group == Group::Strategy { "s.code".to_string() } else { "p.code".to_string() };
@@ -164,7 +168,12 @@ pub async fn get_tca(
         .map(|r| (r.get("grp"), r.get("currency"), r.get("notional"), r.get("slippage_arrival_bps"), r.get("slippage_vwap_bps")))
         .collect();
     let summary = measure::aggregate(&input);
-    Ok(if csv_out { csv::response("tca-summary.csv", summary_csv(&summary)) } else { Json(summary).into_response() })
+    if !csv_out {
+        return Ok(Json(summary).into_response());
+    }
+    let kind = if group == Group::Strategy { "tca_strategy" } else { "tca_portfolio" };
+    let e = csv::Export { kind, portfolio_id: q.portfolio_id, from: Some(from), to: Some(to), rows: summary.len() };
+    csv::download(pool, &auth.principal_code, e, "tca-summary.csv", summary_csv(&summary)).await
 }
 
 fn too_many(n: usize) -> Result<(), ApiError> {

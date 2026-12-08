@@ -134,9 +134,9 @@ fn unrealized(h: &Held, class: InstrumentClass, contract_size: f64, px: Option<f
     px.map(|p| positions::value(class, h.net_qty, h.avg_cost, contract_size, p).unrealized_pnl)
 }
 
-struct Info {
-    symbol: String,
-    currency: String,
+pub(super) struct Info {
+    pub(super) symbol: String,
+    pub(super) currency: String,
     class: InstrumentClass,
     contract_size: f64,
 }
@@ -171,8 +171,8 @@ pub async fn build(
     let close = prefixes.pop().expect("two prefixes");
     let open = prefixes.pop().expect("two prefixes");
 
-    let mut trades = load_trades(&mut tx, portfolio_id, from, to).await?;
-    let mut fees = load_fees(&mut tx, portfolio_id, from, to).await?;
+    let mut trades = load_trades(&mut tx, portfolio_id, from, to, MAX_ROWS).await?;
+    let mut fees = load_fees(&mut tx, portfolio_id, from, to, MAX_ROWS).await?;
 
     // Every instrument held at either end, traded that day, or with a realized change.
     let realized = |m: &HashMap<String, Held>, id: &str| m.get(id).unwrap_or(&FLAT).realized_pnl;
@@ -296,11 +296,12 @@ fn summary_slot_mut<'a>(m: &'a mut BTreeMap<String, CurrencySummary>, ccy: &str)
 }
 
 /// Fills, allocation transfers and reported fills of the portfolio in `[from, to)`.
-async fn load_trades(
+pub(super) async fn load_trades(
     conn: &mut PgConnection,
     portfolio_id: Uuid,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
+    max: usize,
 ) -> Result<Vec<Trade>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT * FROM ( \
@@ -333,10 +334,10 @@ async fn load_trades(
     .bind(portfolio_id)
     .bind(from)
     .bind(to)
-    .bind(MAX_ROWS as i64 + 1)
+    .bind(max as i64 + 1)
     .fetch_all(&mut *conn)
     .await?;
-    if rows.len() > MAX_ROWS {
+    if rows.len() > max {
         return Err(sqlx::Error::Protocol(TOO_MANY_ROWS.into()));
     }
     Ok(rows
@@ -362,11 +363,12 @@ async fn load_trades(
 /// An order fee takes the time the replay gives it: its fill's trade time, else its event time.
 /// A share is timed by `created_at` and a reported fee by the trade time of its fill.
 /// A share is signed like its effect on the portfolio: + for the receiver, - for the giver.
-async fn load_fees(
+pub(super) async fn load_fees(
     conn: &mut PgConnection,
     portfolio_id: Uuid,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
+    max: usize,
 ) -> Result<Vec<Fee>, sqlx::Error> {
     let fill_time = positions::fill_time_sql("o.order_id", "o.execution_id");
     let rows = sqlx::query(&format!(
@@ -396,10 +398,10 @@ async fn load_fees(
     .bind(portfolio_id)
     .bind(from)
     .bind(to)
-    .bind(MAX_ROWS as i64 + 1)
+    .bind(max as i64 + 1)
     .fetch_all(&mut *conn)
     .await?;
-    if rows.len() > MAX_ROWS {
+    if rows.len() > max {
         return Err(sqlx::Error::Protocol(TOO_MANY_ROWS.into()));
     }
     Ok(rows
@@ -422,7 +424,7 @@ async fn load_fees(
         .collect())
 }
 
-async fn load_info(conn: &mut PgConnection, ids: &[i64]) -> Result<HashMap<i64, Info>, sqlx::Error> {
+pub(super) async fn load_info(conn: &mut PgConnection, ids: &[i64]) -> Result<HashMap<i64, Info>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT id, symbol, COALESCE(currency, 'XXX') AS currency, COALESCE(instrument_class, '') AS class, \
                 COALESCE(contract_size, 1)::float8 AS contract_size \

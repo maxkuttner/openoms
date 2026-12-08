@@ -150,6 +150,8 @@ mod first_run_tests;
         handlers::get_portfolio_positions,
         handlers::get_portfolio_totals,
         statements::api::get_statement,
+        statements::api::export_trades,
+        statements::api::export_fees,
         handlers::get_portfolio_venues,
         allocations::api::create_allocations,
         allocations::api::list_allocations,
@@ -1038,6 +1040,8 @@ fn build_app(
         .route("/portfolios/:id/positions", get(handlers::get_portfolio_positions))
         .route("/portfolios/:id/totals", get(handlers::get_portfolio_totals))
         .route("/portfolios/:id/statement", get(statements::api::get_statement))
+        .route("/portfolios/:id/exports/trades", get(statements::api::export_trades))
+        .route("/portfolios/:id/exports/fees", get(statements::api::export_fees))
         .route("/portfolios/:id/venues", get(handlers::get_portfolio_venues))
         .route("/portfolios/:id/limits", get(limits_api::list_limits))
         .route(
