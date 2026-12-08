@@ -54,6 +54,7 @@ test("algoErrors_match_the_server_rules", () => {
   // fewer than 2 slices: 1 min window, 60 s slice
   assert.match(algoErrors(form({ end: at(1) }), NOW)[0], /at least 2 slices/);
   assert.deepEqual(algoErrors(form({ end: at(2) }), NOW), []);
+  assert.match(algoErrors(form({ sliceSecs: "30.5" }), NOW)[0], /whole seconds/);
   // POV percent in (0, 50]
   assert.match(algoErrors(form({ kind: "pov" }), NOW)[0], /Enter a participation/);
   assert.match(algoErrors(form({ kind: "pov", percent: "0" }), NOW)[0], /above 0 and at most 50/);

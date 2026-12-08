@@ -496,6 +496,7 @@ export function OrderTicket({
 
       {!algoActive && <AdvancedOrder venue={venue} orderType={orderType} value={adv} onChange={setAdv} onOrderType={setOrderType} />}
       {problem && <p className="text-xs text-muted-foreground">{problem}</p>}
+      {algoAllowed && canAllocate && <p className="text-xs text-muted-foreground">Algo and Allocate can't be combined.</p>}
       {algoAllowed && <AlgoSection value={algo} onChange={setAlgo} errors={algoProblems} />}
       {canAllocate && !algoActive && (
         <AllocationPlan portfolios={children} quantity={quantity} value={plan} onChange={setPlan} />

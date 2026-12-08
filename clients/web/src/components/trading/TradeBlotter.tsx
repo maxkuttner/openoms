@@ -71,7 +71,7 @@ function AlgoStatus({ row }: { row: BlotterRow }) {
 function AlgoDetail({ row }: { row: BlotterRow }) {
   const a = row.algo!;
   const items: [string, string][] = [
-    ["Kind", a.kind.toUpperCase() + (a.participation ? ` · ${a.participation * 100} %` : "")],
+    ["Kind", a.kind.toUpperCase() + (a.participation ? ` · ${+(a.participation * 100).toPrecision(6)} %` : "")],
     ["State", a.state],
     ["Window", `${fmtLocal(a.start_at)} to ${fmtLocal(a.end_at)}`],
     ["Slice interval", durationLabel(a.slice_secs)],
@@ -315,7 +315,7 @@ export function TradeBlotter({
             size="xs"
             variant="destructive"
             disabled={!canCancel}
-            title={algo ? "Cancels the child orders too" : undefined}
+            title={algo ? "Cancels the child orders too" : slice ? "Cancels this slice only; the algo keeps going" : undefined}
             onClick={(e) => {
               e.stopPropagation();
               cancel(o.order_id, !!algo);

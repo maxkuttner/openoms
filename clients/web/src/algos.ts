@@ -64,7 +64,8 @@ export function algoErrors(f: AlgoForm, now: number): string[] {
     else if (window > MAX_WINDOW_HOURS * 3600) out.push(`The window must be at most ${MAX_WINDOW_HOURS} hours.`);
     else if (Number.isFinite(slice) && slice >= MIN_SLICE_SECS && window / 2 < slice) out.push("The window must hold at least 2 slices.");
   }
-  if (!Number.isFinite(slice) || slice < MIN_SLICE_SECS) out.push(`The slice interval must be at least ${MIN_SLICE_SECS} seconds.`);
+  if (Number.isFinite(slice) && !Number.isInteger(slice)) out.push("The slice interval must be whole seconds.");
+  else if (!Number.isFinite(slice) || slice < MIN_SLICE_SECS) out.push(`The slice interval must be at least ${MIN_SLICE_SECS} seconds.`);
   const p = Number(f.percent);
   if (f.kind === "pov") {
     if (f.percent.trim() === "") out.push("Enter a participation percent.");
@@ -108,7 +109,7 @@ export type QuickEnd = "15m" | "1h" | "eod";
 export const QUICK_ENDS: { value: QuickEnd; label: string }[] = [
   { value: "15m", label: "15 m" },
   { value: "1h", label: "1 h" },
-  { value: "eod", label: "End of day" },
+  { value: "eod", label: "End of day (local)" },
 ];
 
 /** The end time for a quick pick, counted from the start (or now). End of day is 23:59 local. */
