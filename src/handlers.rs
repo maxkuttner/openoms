@@ -1627,14 +1627,14 @@ pub(crate) mod tests {
         assert_eq!(v, Some(env!("CARGO_PKG_VERSION")));
     }
 
-    /// User text echoed into an error (e.g. a symbol) may start with '{';
-    /// it must never be labelled JSON just because of that.
     #[test]
     fn venue_lists_its_native_order_types() {
         assert_eq!(native_order_types("BINANCE"), ["market", "limit"]);
         assert!(native_order_types("NO_SUCH_BROKER").is_empty());
     }
 
+    /// User text echoed into an error (e.g. a symbol) may start with '{';
+    /// it must never be labelled JSON just because of that.
     #[test]
     fn a_plain_message_starting_with_a_brace_is_not_json() {
         let r = ApiError { status: StatusCode::UNPROCESSABLE_ENTITY, message: r#"{"x":1} is not tradeable on V"#.into() }

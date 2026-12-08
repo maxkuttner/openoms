@@ -227,7 +227,7 @@ pub async fn check(
         limits,
         state,
         valuation: risk::Valuation {
-            order_price: mid,
+            order_price: crate::risk_engine::order_price(cmd, mid),
             position_price: mid,
             reference_price: mid,
         },
@@ -326,6 +326,47 @@ mod tests {
         match run(pool.clone(), s.clone(), cmd).await {
             Err(RiskCheckError::Rejected(r)) => assert_eq!(r.code, "trading_halted"),
             other => panic!("expected trading_halted, got {other:?}"),
+        }
+        crate::strategies::test_support::drop_strategy(&pool, &code).await;
+    }
+
+    /// A buy stop far above the mark is valued at its stop price, not the mark.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_strategy_stop_is_valued_at_its_stop_price() {
+        use crate::domain::orders::state::{OrderType, TimeInForce};
+        use crate::risk_engine::RiskCheckError;
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = crate::strategies::test_support::state(pool.clone());
+        let code = crate::strategies::test_support::seed_strategy(&pool).await;
+        state.strategies().reload(&pool).await.unwrap();
+        let mut s = state.strategies().by_code(&code).unwrap();
+        s.limits.max_order_notional = Some(500.0);
+        let marks = MarkStore::new();
+        marks.set(7, 99.0, 101.0, None, "TEST", false);
+        let mark = marks.get(7);
+        let cmd = crate::domain::orders::commands::SubmitOrder {
+            order_id: Uuid::new_v4().to_string(),
+            client_order_id: "c-1".into(),
+            portfolio_id: s.portfolio_id.to_string(),
+            account_id: Uuid::new_v4().to_string(),
+            instrument_id: "7".into(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Stop,
+            time_in_force: TimeInForce::Day,
+            limit_price: None,
+            stop_price: Some(200.0),
+            quantity: 3.0,
+            parent_order_id: None,
+            spread_price: false,
+        };
+        // 3 x mark 100 = 300 passes; 3 x stop 200 = 600 breaches the 500 cap.
+        let mut tx = pool.begin().await.unwrap();
+        let r = check(&mut tx, &s, &cmd, "USD", risk::VenueRules::default(), mark, 1.0, &marks).await;
+        tx.rollback().await.unwrap();
+        match r {
+            Err(RiskCheckError::Rejected(r)) => assert_eq!(r.code, "max_order_notional"),
+            other => panic!("expected max_order_notional, got {other:?}"),
         }
         crate::strategies::test_support::drop_strategy(&pool, &code).await;
     }

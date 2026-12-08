@@ -784,14 +784,18 @@ pub enum Placement {
 /// Stop: Native, else Synthetic once the synthetic path lands (Refused until then).
 /// An unknown connector lists no native types.
 pub fn placement(broker_code: &str, order_type: OrderType) -> Placement {
+    let native = gateway::connectors::by_code(broker_code).map_or(&[][..], |c| c.manifest().native_order_types);
+    placement_in(native, order_type)
+}
+
+fn placement_in(native: &[gateway::runtime::OrderType], order_type: OrderType) -> Placement {
     use gateway::runtime::OrderType as Venue;
     let wanted = match order_type {
         OrderType::Market | OrderType::Limit => return Placement::Native,
         OrderType::Stop => Venue::Stop,
         OrderType::StopLimit => Venue::StopLimit,
     };
-    let native = gateway::connectors::by_code(broker_code).is_some_and(|c| c.manifest().native_order_types.contains(&wanted));
-    if native {
+    if native.contains(&wanted) {
         Placement::Native
     } else {
         Placement::Refused
@@ -1019,9 +1023,10 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
 
     connector_trades(&broker_code, &instrument_class)?;
     if placement(&broker_code, cmd.order_type) == Placement::Refused {
+        let kind = if cmd.order_type == OrderType::StopLimit { "stop-limit" } else { "stop" };
         return Err(ApiError {
             status: StatusCode::UNPROCESSABLE_ENTITY,
-            message: format!("{broker_code} does not hold stop orders"),
+            message: format!("{broker_code} does not hold {kind} orders"),
         });
     }
 
@@ -1549,6 +1554,15 @@ pub(crate) mod tests {
         // Binance lists only market and limit today; a stop needs a connector that lists it.
         assert_eq!(placement("BINANCE", OrderType::Limit), Placement::Native);
         assert_eq!(placement("BINANCE", OrderType::Market), Placement::Native);
+    }
+
+    #[test]
+    fn placement_is_native_when_the_venue_lists_the_stop() {
+        use gateway::runtime::OrderType as Venue;
+        let stops = [Venue::Market, Venue::Limit, Venue::Stop];
+        assert_eq!(placement_in(&stops, OrderType::Stop), Placement::Native);
+        assert_eq!(placement_in(&stops, OrderType::StopLimit), Placement::Refused);
+        assert_eq!(placement_in(&[Venue::StopLimit], OrderType::StopLimit), Placement::Native);
     }
 
     #[test]
@@ -2113,7 +2127,7 @@ pub(crate) mod tests {
             }))
             .unwrap();
             let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
-            assert_eq!((e.status, e.message.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "BINANCE does not hold stop orders"));
+            assert_eq!((e.status, e.message.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, format!("BINANCE does not hold {} orders", order_type.replace('_', "-")).as_str()));
         }
         assert!(g_order_conn(&pool, pf).await.is_empty());
         let events: i64 = sqlx::query_scalar("SELECT count(*) FROM order_event")

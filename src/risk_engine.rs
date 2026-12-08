@@ -162,7 +162,10 @@ pub async fn check_portfolio_limits<P: RiskDataProvider>(
 }
 
 /// The price that values an order: its limit, else its stop, else the mark.
-fn order_price(cmd: &SubmitOrder, mark: Option<f64>) -> Option<f64> {
+/// A stop is valued at its stop price, a stop-limit at its limit price.
+/// The price band checks limit prices only, so a stop price is never banded
+/// and a protective stop far from the market is allowed.
+pub(crate) fn order_price(cmd: &SubmitOrder, mark: Option<f64>) -> Option<f64> {
     cmd.limit_price.or(cmd.stop_price).or(mark)
 }
 

@@ -187,6 +187,9 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     if req.time_in_force != TimeInForce::Day {
         return Err(unprocessable("a roll is a day order (time_in_force=day)".into()));
     }
+    if matches!(req.order_type, OrderType::Stop | OrderType::StopLimit) {
+        return Err(unprocessable("a roll cannot be a stop order".into()));
+    }
     crate::domain::orders::invariants::validate_priced_submit(req.qty, req.order_type, req.limit_price, None, true)
         .map_err(map_rejection_to_api_error)?;
     // A strategy's portfolio is traded by its strategy only (and a reported
@@ -816,6 +819,18 @@ mod tests {
         let parents: Vec<Option<Uuid>> = rows.iter().filter(|r| r.order_id != ids.parent_order_id).map(|r| r.parent_order_id).collect();
         assert_eq!(parents, vec![Some(ids.parent_order_id); 2]);
         assert!(rows.iter().any(|r| r.order_id == ids.parent_order_id && r.parent_order_id.is_none()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_stop_roll_is_refused_and_writes_nothing() {
+        let w = world(5.0, false).await;
+        for order_type in [OrderType::Stop, OrderType::StopLimit] {
+            let req = RollRequest { order_type, ..roll(&w, 1.0) };
+            let e = submit_roll(&w.state, &w.me, req).await.unwrap_err();
+            assert_eq!((e.status, e.message.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "a roll cannot be a stop order"));
+        }
+        assert_eq!(order_count(&w.pool, w.pf).await, 0);
     }
 
     #[tokio::test]
