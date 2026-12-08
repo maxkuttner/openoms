@@ -5,6 +5,33 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.34.0 (2026-12-08)
+
+### Feat
+
+- **web**: allocate option in the ticket, block rows and the allocation report
+- **allocations**: allocation report as JSON and CSV
+- **allocations**: a kill on a child cancels its open blocks
+- **allocations**: block orders with a plan, each child checked at placement
+- **allocations**: allocate terminal blocks once at the final average price
+- **allocations**: plan tables and store (migration 0094)
+- **allocations**: exact split rules for block orders
+
+### Fix
+
+- **allocations**: test-scoped sweeps, late-fill loop resilience
+- **web**: block flag on blotter rows, csv via the api client
+- **allocations**: report query params, booked status, csv download
+- **allocations**: one lock order for block gates, child checks in the audit
+- **allocations**: atomic failure alert, flag late fills
+- **allocations**: staging sign check, authz before lock, no self-targets
+- **allocations**: plan store guards and indexes
+- **allocations**: fail closed on overflow, exact unit conversion
+
+### Refactor
+
+- **allocations**: one booking path, terminal-only manual allocation
+
 ## v0.33.0 (2026-12-08)
 
 ### Feat
