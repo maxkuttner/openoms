@@ -1143,6 +1143,9 @@ mod tca {
         assert_eq!(order_call(&pool, &stranger, Uuid::new_v4()).await, Err(StatusCode::FORBIDDEN));
         let pending = order_call(&pool, &owner, order_id).await.unwrap();
         assert_eq!(pending["status"], "pending");
+        sqlx::query("UPDATE order_state SET status = 'canceled' WHERE order_id = $1").bind(order_id).execute(&pool).await.unwrap();
+        let never = order_call(&pool, &owner, order_id).await.unwrap();
+        assert_eq!((never["status"].as_str(), never["reason"].as_str()), (Some("not_measured"), Some("no fills")));
         stored(&pool, order_id, "AAA", "USD", Some(12.5)).await;
         let done = order_call(&pool, &owner, order_id).await.unwrap();
         assert_eq!((done["symbol"].as_str(), done["slippage_arrival_bps"].as_f64()), (Some("AAA"), Some(12.5)));
@@ -1195,9 +1198,9 @@ mod tca {
         grant(&pool, viewer.principal_id, with_pf, false).await;
         grant(&pool, viewer.principal_id, without_pf, false).await;
         let rows = json(&pool, &viewer, "strategy").await;
-        let by: std::collections::BTreeMap<_, _> = rows.iter().map(|r| (r["group"].as_str().unwrap().to_string(), r["arrival_bps"].as_f64())).collect();
-        assert_eq!(by.get(&code), Some(&Some(10.0)));
-        assert_eq!(by.get("(none)"), Some(&Some(30.0)));
+        let by: std::collections::BTreeMap<_, _> = rows.iter().map(|r| (r["group"].as_str().map(String::from), r["arrival_bps"].as_f64())).collect();
+        assert_eq!(by.get(&Some(code)), Some(&Some(10.0)));
+        assert_eq!(by.get(&None), Some(&Some(30.0)));
         assert_eq!(by.len(), 2);
     }
 

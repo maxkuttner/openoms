@@ -3,6 +3,7 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sqlx::{FromRow, PgPool, Row};
+use tracing::warn;
 use uuid::Uuid;
 
 use super::{measure, vwap};
@@ -10,6 +11,8 @@ use crate::domain::orders::state::OrderSide;
 
 /// A fill must be this old before its order is measured, so the last minute bar is built.
 pub const BAR_DELAY: Duration = Duration::minutes(3);
+
+const NO_INSTRUMENT: &str = "instrument not found";
 
 /// The end of the order's fills. An algo parent ends with its last child fill.
 const WINDOW_END: &str = "COALESCE(CASE WHEN ao.order_id IS NOT NULL \
@@ -56,6 +59,28 @@ pub async fn get(pool: &PgPool, order_id: Uuid) -> Result<Option<OrderTca>, sqlx
     sqlx::query_as(&format!("{SELECT_TCA} WHERE t.order_id = $1")).bind(order_id).fetch_optional(pool).await
 }
 
+/// Why an order without a row will never get one, or None while it may still be measured.
+pub async fn unmeasured_reason(pool: &PgPool, order_id: Uuid) -> Result<Option<&'static str>, sqlx::Error> {
+    let (algo_child, terminal, filled, algo_parent, fill_event): (bool, bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT os.contingency IS NOT DISTINCT FROM 'algo', os.status IN ('filled', 'canceled', 'expired', 'rejected'), os.cum_qty > 0, \
+                EXISTS (SELECT 1 FROM algo_order ao WHERE ao.order_id = os.order_id), \
+                EXISTS (SELECT 1 FROM order_event e WHERE e.order_id = os.order_id AND e.event_type IN ('order_partially_filled', 'order_filled')) \
+           FROM order_state os WHERE os.order_id = $1",
+    )
+    .bind(order_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(if algo_child {
+        Some("algo child orders are measured with their parent")
+    } else if terminal && !filled {
+        Some("no fills")
+    } else if filled && !algo_parent && !fill_event {
+        Some("no fills on the order itself")
+    } else {
+        None
+    })
+}
+
 /// Orders ready to measure, oldest first. `only` limits the scan to those orders (tests).
 pub async fn due(pool: &PgPool, now: DateTime<Utc>, limit: i64, only: Option<&[Uuid]>) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(&format!(
@@ -85,7 +110,7 @@ pub async fn compute_one(pool: &PgPool, order_id: Uuid, _now: DateTime<Utc>) -> 
                 COALESCE(os.arrival_at, ao.arrival_at, os.created_at) AS started, ao.start_at, \
                 {WINDOW_END} AS ended, i.contract_size::float8 AS contract_size, i.currency \
            FROM order_state os LEFT JOIN algo_order ao ON ao.order_id = os.order_id \
-           JOIN instrument i ON i.id::text = os.instrument_id \
+           LEFT JOIN instrument i ON i.id::text = os.instrument_id \
           WHERE os.order_id = $1 AND os.cum_qty > 0 AND os.avg_px IS NOT NULL"
     ))
     .bind(order_id)
@@ -100,10 +125,24 @@ pub async fn compute_one(pool: &PgPool, order_id: Uuid, _now: DateTime<Utc>) -> 
     if let Some(start_at) = r.get::<Option<DateTime<Utc>>, _>("start_at") {
         started = started.max(start_at);
     }
-    let market = vwap::market(pool, r.get("listing"), started, ended).await?;
+    // An order with no instrument row is stored with a reason, so it leaves the due list.
+    let listing: Option<i64> = r.get("listing");
+    let market = match listing {
+        Some(id) => vwap::market(pool, id, started, ended).await?,
+        None => {
+            warn!(%order_id, "tca: instrument not found; storing the order as not measured");
+            Err(NO_INSTRUMENT.to_string())
+        }
+    };
+    let contract_size = r.get::<Option<f64>, _>("contract_size").unwrap_or(1.0);
+    let currency = r.get::<Option<String>, _>("currency").unwrap_or_else(|| "n/a".to_string());
     let vwap_px = market.as_ref().ok().map(|v| v.px);
     let bars = market.as_ref().map(|v| v.bars).unwrap_or(0);
-    let m = measure::measure(side, avg_px, arrival_px, market.map(|v| v.px));
+    let mut m = measure::measure(side, avg_px, arrival_px, market.map(|v| v.px));
+    if listing.is_none() {
+        m.arrival_reason = Some(NO_INSTRUMENT.to_string());
+        m.slippage_arrival_bps = None;
+    }
     let done = sqlx::query(
         "INSERT INTO order_tca (order_id, portfolio_id, instrument_id, side, filled_qty, avg_px, notional, currency, \
                 arrival_px, arrival_at, vwap_px, vwap_from, vwap_to, vwap_bars, slippage_arrival_bps, slippage_vwap_bps, \
@@ -117,8 +156,8 @@ pub async fn compute_one(pool: &PgPool, order_id: Uuid, _now: DateTime<Utc>) -> 
     .bind(r.get::<String, _>("side"))
     .bind(qty)
     .bind(avg_px)
-    .bind(avg_px * qty * r.get::<f64, _>("contract_size"))
-    .bind(r.get::<String, _>("currency"))
+    .bind(avg_px * qty * contract_size)
+    .bind(currency)
     .bind(arrival_px)
     .bind(r.get::<Option<DateTime<Utc>>, _>("arrival_at"))
     .bind(vwap_px)
@@ -240,7 +279,7 @@ mod tests {
         run_only(&pool, s.ready(), Some(&s.only())).await.unwrap();
         let r = stored(&pool, s.order).await.unwrap();
         assert_eq!(r.slippage_arrival_bps, None);
-        assert_eq!(r.arrival_reason.as_deref(), Some("no fresh price at acceptance"));
+        assert_eq!(r.arrival_reason.as_deref(), Some("no arrival price recorded"));
         assert!(r.slippage_vwap_bps.is_some());
     }
 
@@ -355,6 +394,39 @@ mod tests {
         let r = stored(&pool, s.order).await.unwrap();
         assert_eq!((r.vwap_px, r.vwap_bars), (Some(100.5), 5));
         assert!(r.slippage_vwap_bps.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn an_order_with_a_missing_instrument_is_stored_with_a_reason_and_blocks_nothing() {
+        let pool = dev_pool().await;
+        let bad = filled(&pool, Some(100.0), false).await;
+        sqlx::query("UPDATE order_state SET instrument_id = '999999999' WHERE order_id = $1").bind(bad.order).execute(&pool).await.unwrap();
+        let next = filled(&pool, Some(100.0), true).await;
+        let both = [bad.order, next.order];
+        assert_eq!(run_only(&pool, bad.ready(), Some(&both)).await.unwrap(), 2);
+        let r = stored(&pool, bad.order).await.unwrap();
+        assert_eq!((r.arrival_reason.as_deref(), r.vwap_reason.as_deref()), (Some("instrument not found"), Some("instrument not found")));
+        assert_eq!((r.slippage_arrival_bps, r.slippage_vwap_bps), (None, None));
+        assert!(stored(&pool, next.order).await.unwrap().slippage_vwap_bps.is_some());
+        assert!(due(&pool, bad.ready(), 10, Some(&both)).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn unmeasured_reason_tells_never_from_not_yet() {
+        let pool = dev_pool().await;
+        let working = seed(&pool, None, false, false).await;
+        sqlx::query("UPDATE order_state SET status = 'working', cum_qty = 0 WHERE order_id = $1").bind(working.order).execute(&pool).await.unwrap();
+        assert_eq!(unmeasured_reason(&pool, working.order).await.unwrap(), None);
+        sqlx::query("UPDATE order_state SET status = 'canceled' WHERE order_id = $1").bind(working.order).execute(&pool).await.unwrap();
+        assert_eq!(unmeasured_reason(&pool, working.order).await.unwrap(), Some("no fills"));
+        let roll = seed(&pool, None, false, false).await;
+        assert_eq!(unmeasured_reason(&pool, roll.order).await.unwrap(), Some("no fills on the order itself"));
+        let plain = filled(&pool, None, false).await;
+        assert_eq!(unmeasured_reason(&pool, plain.order).await.unwrap(), None);
+        sqlx::query("UPDATE order_state SET contingency = 'algo' WHERE order_id = $1").bind(plain.order).execute(&pool).await.unwrap();
+        assert!(unmeasured_reason(&pool, plain.order).await.unwrap().unwrap().contains("algo child"));
     }
 
     /// The one test that sweeps without a filter. It checks only its own rows.

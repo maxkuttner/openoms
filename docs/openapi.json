@@ -4995,7 +4995,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The stored result, or `{\"status\":\"pending\"}` while it is not measured",
+            "description": "The stored result, or `{\"status\":\"pending\"}` while it is not measured, or `not_measured` with a `reason` when it never will be",
             "content": {
               "application/json": {
                 "schema": {
@@ -7291,13 +7291,14 @@
         "type": "object",
         "required": [
           "at",
-          "order_id",
           "instrument_id",
           "symbol",
           "amount",
           "currency",
           "effect",
-          "fee_id"
+          "fee_id",
+          "source",
+          "moves_pnl"
         ],
         "properties": {
           "amount": {
@@ -7322,9 +7323,19 @@
           "instrument_id": {
             "type": "string"
           },
+          "moves_pnl": {
+            "type": "boolean",
+            "description": "False for an `other` fee: it is shown but it does not change quantity or realized P&L."
+          },
           "order_id": {
             "type": "string",
-            "format": "uuid"
+            "format": "uuid",
+            "description": "`None` for a reported fill.",
+            "nullable": true
+          },
+          "source": {
+            "type": "string",
+            "description": "`order`, `allocation_in`, `allocation_out` or `reported`.\nAn allocation fee share moves a quote fee between two portfolios: `in` is +, `out` is -."
           },
           "symbol": {
             "type": "string"
@@ -7880,6 +7891,10 @@
           "open_close_date": {
             "type": "string",
             "format": "date",
+            "nullable": true
+          },
+          "open_close_kind": {
+            "type": "string",
             "nullable": true
           },
           "open_close_px": {
@@ -8555,9 +8570,13 @@
           "status"
         ],
         "properties": {
+          "reason": {
+            "type": "string",
+            "nullable": true
+          },
           "status": {
             "type": "string",
-            "description": "Always `pending`"
+            "description": "`pending` (not measured yet) or `not_measured` (never will be)"
           }
         }
       },
@@ -10283,7 +10302,6 @@
       "TcaRow": {
         "type": "object",
         "required": [
-          "group",
           "currency",
           "orders",
           "measured_arrival",
@@ -10299,7 +10317,9 @@
             "type": "string"
           },
           "group": {
-            "type": "string"
+            "type": "string",
+            "description": "`None` for a portfolio without a strategy",
+            "nullable": true
           },
           "measured_arrival": {
             "type": "integer",

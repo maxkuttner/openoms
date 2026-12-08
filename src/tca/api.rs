@@ -24,7 +24,6 @@ use crate::handlers::{internal, ApiError};
 const MAX_ROWS: i64 = 20_000;
 const MAX_DAYS: i64 = 366;
 const DEFAULT_DAYS: i64 = 30;
-const NO_STRATEGY: &str = "(none)";
 
 fn bad(message: &str) -> ApiError {
     ApiError { status: StatusCode::BAD_REQUEST, message: message.to_string() }
@@ -32,8 +31,9 @@ fn bad(message: &str) -> ApiError {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct Pending {
-    /// Always `pending`
+    /// `pending` (not measured yet) or `not_measured` (never will be)
     pub status: String,
+    pub reason: Option<String>,
 }
 
 /// TCA of one order
@@ -41,7 +41,7 @@ pub struct Pending {
     get, path = "/orders/{id}/tca", tag = "orders",
     params(("id" = Uuid, Path, description = "Order ID")),
     responses(
-        (status = 200, description = "The stored result, or `{\"status\":\"pending\"}` while it is not measured", body = OrderTca),
+        (status = 200, description = "The stored result, or `{\"status\":\"pending\"}` while it is not measured, or `not_measured` with a `reason` when it never will be", body = OrderTca),
         (status = 403, description = "Unknown order, or no view access on it"),
     ),
     security(("basic_auth" = []), ("bearer_token" = []))
@@ -54,7 +54,14 @@ pub async fn get_order_tca(
     require_view(&state, &auth, order_id).await?;
     match store::get(state.pool(), order_id).await.map_err(|e| internal("failed to load tca", e))? {
         Some(row) => Ok(Json(row).into_response()),
-        None => Ok(Json(Pending { status: "pending".into() }).into_response()),
+        None => {
+            let reason = store::unmeasured_reason(state.pool(), order_id).await.map_err(|e| internal("failed to load tca", e))?;
+            let (status, reason) = match reason {
+                Some(r) => ("not_measured", Some(r.to_string())),
+                None => ("pending", None),
+            };
+            Ok(Json(Pending { status: status.into(), reason }).into_response())
+        }
     }
 }
 
@@ -138,7 +145,7 @@ pub async fn get_tca(
         return Ok(if csv_out { csv::response("tca-orders.csv", orders_csv(&rows)) } else { Json(rows).into_response() });
     }
 
-    let key = if group == Group::Strategy { format!("COALESCE(s.code, '{NO_STRATEGY}')") } else { "p.code".to_string() };
+    let key = if group == Group::Strategy { "s.code".to_string() } else { "p.code".to_string() };
     let rows = sqlx::query(&format!(
         "SELECT {key} AS grp, t.currency, t.notional::float8 AS notional, t.slippage_arrival_bps, t.slippage_vwap_bps \
            FROM order_tca t JOIN portfolio p ON p.id = t.portfolio_id LEFT JOIN strategy s ON s.portfolio_id = t.portfolio_id \
@@ -176,7 +183,7 @@ fn summary_csv(rows: &[TcaRow]) -> String {
     let mut out = csv::line(&head.map(String::from));
     for r in rows {
         out += &csv::line(&[
-            csv::text(&r.group),
+            csv::text(r.group.as_deref().unwrap_or("")),
             csv::text(&r.currency),
             r.orders.to_string(),
             r.measured_arrival.to_string(),

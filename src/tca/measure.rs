@@ -8,7 +8,7 @@ use crate::domain::orders::state::OrderSide;
 /// A VWAP needs this share of the window minutes with a stored volume.
 pub const VWAP_MIN_COVERAGE_PCT: i64 = 80;
 
-const NO_ARRIVAL: &str = "no fresh price at acceptance";
+const NO_ARRIVAL: &str = "no arrival price recorded";
 const BAD_PRICE: &str = "no valid price";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,7 +42,8 @@ pub fn measure(side: OrderSide, avg_px: f64, arrival_px: Option<f64>, vwap: Resu
 #[derive(Debug, Clone, PartialEq, serde::Serialize, utoipa::ToSchema)]
 #[schema(as = TcaRow)]
 pub struct Row {
-    pub group: String,
+    /// `None` for a portfolio without a strategy
+    pub group: Option<String>,
     pub currency: String,
     pub orders: i64,
     pub measured_arrival: i64,
@@ -85,17 +86,17 @@ struct Group {
 
 /// Mean slippage per (group, currency), weighted by notional. Currencies stay apart.
 /// Input per order: (group, currency, notional, arrival bps, vwap bps).
-pub fn aggregate(rows: &[(String, String, f64, Option<f64>, Option<f64>)]) -> Vec<Row> {
-    let mut map: BTreeMap<(&str, &str), Group> = BTreeMap::new();
+pub fn aggregate(rows: &[(Option<String>, String, f64, Option<f64>, Option<f64>)]) -> Vec<Row> {
+    let mut map: BTreeMap<(Option<&str>, &str), Group> = BTreeMap::new();
     for (group, currency, notional, arrival, vwap) in rows {
-        let g = map.entry((group, currency)).or_default();
+        let g = map.entry((group.as_deref(), currency)).or_default();
         g.orders += 1;
         g.arrival.add(*arrival, *notional);
         g.vwap.add(*vwap, *notional);
     }
     map.into_iter()
         .map(|((group, currency), g)| Row {
-            group: group.to_string(),
+            group: group.map(String::from),
             currency: currency.to_string(),
             orders: g.orders,
             measured_arrival: g.arrival.count,
@@ -110,8 +111,8 @@ pub fn aggregate(rows: &[(String, String, f64, Option<f64>, Option<f64>)]) -> Ve
 mod tests {
     use super::*;
 
-    fn row(g: &str, c: &str, n: f64, a: Option<f64>, v: Option<f64>) -> (String, String, f64, Option<f64>, Option<f64>) {
-        (g.into(), c.into(), n, a, v)
+    fn row(g: &str, c: &str, n: f64, a: Option<f64>, v: Option<f64>) -> (Option<String>, String, f64, Option<f64>, Option<f64>) {
+        (Some(g.into()), c.into(), n, a, v)
     }
 
     #[test]
@@ -128,7 +129,7 @@ mod tests {
     fn no_arrival_price_gives_a_reason_not_a_number() {
         let m = measure(OrderSide::Buy, 100.0, None, Ok(100.0));
         assert_eq!(m.slippage_arrival_bps, None);
-        assert_eq!(m.arrival_reason.as_deref(), Some("no fresh price at acceptance"));
+        assert_eq!(m.arrival_reason.as_deref(), Some("no arrival price recorded"));
         assert_eq!(m.vwap_reason, None);
     }
 
@@ -180,7 +181,7 @@ mod tests {
     #[test]
     fn aggregate_keeps_currencies_apart() {
         let r = aggregate(&[row("A", "USD", 100.0, Some(10.0), None), row("A", "EUR", 100.0, Some(30.0), None), row("0", "USD", 1.0, None, None)]);
-        let keys: Vec<_> = r.iter().map(|x| (x.group.as_str(), x.currency.as_str())).collect();
+        let keys: Vec<_> = r.iter().map(|x| (x.group.as_deref().unwrap(), x.currency.as_str())).collect();
         assert_eq!(keys, vec![("0", "USD"), ("A", "EUR"), ("A", "USD")]);
         assert_eq!(r[1].arrival_bps, Some(30.0));
         assert_eq!(r[2].arrival_bps, Some(10.0));
