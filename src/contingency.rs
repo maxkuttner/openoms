@@ -146,7 +146,7 @@ pub(crate) async fn lock_group(
 }
 
 /// The other legs of the group of `filled`. Each open one is cancelled here when the OMS holds it,
-/// else marked for a venue cancel. Rows are locked in order id order.
+/// else marked for a venue cancel. A group the venue holds is not cancelled here: the venue does it. Rows are locked in order id order.
 /// A leg that has filled already is a double fill: it is alerted.
 pub(crate) async fn cancel_siblings_in(
     tx: &mut sqlx::PgConnection,
@@ -154,8 +154,8 @@ pub(crate) async fn cancel_siblings_in(
     out: &mut Followup,
 ) -> Result<(), Failure> {
     let id = Uuid::parse_str(&filled.order_id)?;
-    let (parent, kind): (Option<Uuid>, Option<String>) =
-        sqlx::query_as("SELECT parent_order_id, contingency FROM order_state WHERE order_id = $1")
+    let (parent, kind, native): (Option<Uuid>, Option<String>, bool) =
+        sqlx::query_as("SELECT parent_order_id, contingency, native_group FROM order_state WHERE order_id = $1")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
@@ -185,7 +185,8 @@ pub(crate) async fn cancel_siblings_in(
                 payload: serde_json::json!({ "order_id": id, "other_order_id": sibling_id }),
             });
         }
-        if sibling.status.is_terminal() {
+        // The venue holds the group and cancels the sibling itself. Its report closes the row.
+        if sibling.status.is_terminal() || native {
             continue;
         }
         if row.get::<Option<String>, _>("external_order_id").is_some() {
@@ -385,7 +386,7 @@ pub async fn supervise(state: AppState) {
 pub async fn sweep(state: &AppState) {
     let orphans: Vec<Uuid> = sqlx::query_scalar(&format!(
         "SELECT o.order_id FROM order_state o \
-         WHERE o.contingency IS NOT NULL AND NOT o.release_on_fill AND o.status NOT IN {TERMINAL} AND EXISTS ( \
+         WHERE o.contingency IS NOT NULL AND NOT o.release_on_fill AND NOT o.native_group AND o.status NOT IN {TERMINAL} AND EXISTS ( \
            SELECT 1 FROM order_state x WHERE x.contingency = o.contingency AND x.order_id <> o.order_id AND x.cum_qty > 0 AND ( \
              (o.contingency = 'bracket' AND x.parent_order_id = o.parent_order_id) \
              OR (o.contingency = 'oco' AND (x.order_id = o.parent_order_id OR x.parent_order_id = o.order_id)))) \
@@ -412,12 +413,13 @@ pub async fn sweep(state: &AppState) {
 }
 
 /// The open partner of an OCO leg: the anchor of a second order, the second of an anchor.
+/// With whether the venue holds the pair.
 pub(crate) async fn oco_partners(
     pool: &sqlx::PgPool,
     order_id: Uuid,
-) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(&format!(
-        "SELECT order_id FROM order_state WHERE contingency = 'oco' AND order_id <> $1 AND status NOT IN {TERMINAL} \
+) -> Result<Vec<(Uuid, bool)>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT order_id, native_group FROM order_state WHERE contingency = 'oco' AND order_id <> $1 AND status NOT IN {TERMINAL} \
          AND (order_id = (SELECT parent_order_id FROM order_state WHERE order_id = $1) OR parent_order_id = $1)"
     ))
     .bind(order_id)
@@ -489,6 +491,8 @@ pub(crate) fn bracket_exits(
 
 /// Stores the two held exit legs of a bracket in the entry's transaction.
 /// `stop_placement` is where the venue holds the stop-loss. Returns the new events to publish after the commit.
+/// `native`: the venue holds the legs. They are stored `submitted`, to be sent with the entry as a group.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_exits(
     tx: &mut sqlx::PgConnection,
     auth: &AuthContext,
@@ -497,6 +501,7 @@ pub(crate) async fn insert_exits(
     origin: &Origin,
     exits: &Exits,
     stop_placement: Placement,
+    native: bool,
 ) -> Result<Vec<(Uuid, Vec<NewOrderEvent>, AppendResult)>, ApiError> {
     if stop_placement == Placement::Refused {
         return Err(ApiError {
@@ -540,40 +545,45 @@ pub(crate) async fn insert_exits(
             spread_price: false,
         };
         let (submitted, mut events) = submitted_order(auth, cmd)?;
-        // The OMS holds the leg from the start.
-        let mut aggregate = OrderAggregate::from_state(submitted);
-        let metadata = EventMetadata {
-            event_id: Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            actor: crate::handlers::actor_for(auth),
-            occurred_at: None,
-        };
-        let armed = aggregate
-            .decide(
-                OrderCommand::ArmOrder(ArmOrder {
-                    order_id: leg_id.to_string(),
-                }),
-                metadata,
-            )
-            .map_err(map_rejection_to_api_error)?;
-        for e in &armed {
+        let state = if native {
+            submitted
+        } else {
+            // The OMS holds the leg from the start.
+            let mut aggregate = OrderAggregate::from_state(submitted);
+            let metadata = EventMetadata {
+                event_id: Uuid::new_v4().to_string(),
+                timestamp: chrono::Utc::now(),
+                actor: crate::handlers::actor_for(auth),
+                occurred_at: None,
+            };
+            let armed = aggregate
+                .decide(
+                    OrderCommand::ArmOrder(ArmOrder {
+                        order_id: leg_id.to_string(),
+                    }),
+                    metadata,
+                )
+                .map_err(map_rejection_to_api_error)?;
+            for e in &armed {
+                aggregate
+                    .apply(e)
+                    .map_err(|e| internal("failed to apply domain event", e))?;
+            }
+            events.extend(
+                armed
+                    .iter()
+                    .map(domain_event_to_new_event)
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
             aggregate
-                .apply(e)
-                .map_err(|e| internal("failed to apply domain event", e))?;
-        }
-        events.extend(
-            armed
-                .iter()
-                .map(domain_event_to_new_event)
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-        let state = aggregate
-            .state
-            .ok_or_else(|| internal("missing state after arm", "no state"))?;
+                .state
+                .ok_or_else(|| internal("missing state after arm", "no state"))?
+        };
         let link = Link {
             parent: Some(entry_id),
             contingency: Some(BRACKET),
             release_on_fill: true,
+            native,
         };
         insert_order_state(
             tx,
@@ -615,15 +625,11 @@ pub(crate) async fn submit_contingent(
             stop_limit,
         } => {
             let exits = bracket_exits(&req, take_profit, stop_loss, stop_limit)?;
-            crate::order_entry::submit_linked(
-                state,
-                auth,
-                req,
-                origin,
-                Link::default(),
-                Some(exits),
-            )
-            .await
+            let link = Link {
+                native: true,
+                ..Link::default()
+            };
+            crate::order_entry::submit_linked(state, auth, req, origin, link, Some(exits)).await
         }
         ContingencyRequest::Oco { other } => {
             let other = *other;
@@ -645,6 +651,9 @@ pub(crate) async fn submit_contingent(
                     "both orders of an OCO pair must trade the same instrument",
                 ));
             }
+            let second = Uuid::parse_str(&other.order_id).map_err(|_| bad("order_id must be a UUID"))?;
+            // A venue that holds the pair gets both orders in one call, once the second is stored.
+            let native = oco_pair_fits(&req, &other);
             let anchor = crate::order_entry::submit_linked(
                 state,
                 auth,
@@ -652,17 +661,27 @@ pub(crate) async fn submit_contingent(
                 origin.clone(),
                 Link {
                     contingency: Some(OCO),
+                    native,
                     ..Default::default()
                 },
                 None,
             )
             .await?;
+            let held: bool = sqlx::query_scalar("SELECT native_group FROM order_state WHERE order_id = $1")
+                .bind(anchor)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| internal("failed to load the first order of the pair", e))?;
             let link = Link {
                 parent: Some(anchor),
                 contingency: Some(OCO),
                 release_on_fill: false,
+                native: held,
             };
-            match crate::order_entry::submit_linked(state, auth, other, origin, link, None).await {
+            let stored = crate::order_entry::submit_linked(state, auth, other, origin, link, None).await;
+            match stored {
+                // The group is sent now. If the venue refuses it, every order is rejected there.
+                Ok(_) if held => send_pair(state, auth, anchor, second).await.map(|_| anchor),
                 Ok(_) => Ok(anchor),
                 Err(e) => {
                     // A pair with one leg is not what was asked for.
@@ -678,6 +697,155 @@ pub(crate) async fn submit_contingent(
             }
         }
     }
+}
+
+/// A pair that a venue can hold as one OCO: one limit and one stop or stop-limit, the same side and size.
+fn oco_pair_fits(a: &SubmitOrderRequest, b: &SubmitOrderRequest) -> bool {
+    use OrderType::{Limit, Stop, StopLimit};
+    let one_of_each = matches!(
+        (a.order_type, b.order_type),
+        (Limit, Stop | StopLimit) | (Stop | StopLimit, Limit)
+    );
+    one_of_each && a.side == b.side && a.quantity == b.quantity
+}
+
+/// The first order of a pair was held for a native send. Sends the pair as one if the second is held too
+/// and both are on one account. Else each held order goes out alone, as a pair the OMS links.
+async fn send_pair(
+    state: &AppState,
+    auth: &AuthContext,
+    anchor: Uuid,
+    second: Uuid,
+) -> Result<(), ApiError> {
+    let rows: Vec<(Uuid, bool, String, Uuid)> = sqlx::query_as(
+        "SELECT order_id, native_group, broker_connection_code, account_id FROM order_state \
+         WHERE order_id = ANY($1) ORDER BY array_position($1, order_id)",
+    )
+    .bind([anchor, second])
+    .fetch_all(state.pool())
+    .await
+    .map_err(|e| internal("failed to load the pair", e))?;
+    let both_held = rows.iter().all(|r| r.1);
+    if both_held && rows[0].2 == rows[1].2 && rows[0].3 == rows[1].3 {
+        return send_native(state, auth, &[anchor, second]).await;
+    }
+    for (id, held, ..) in rows {
+        if held {
+            send_alone(state, auth, id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// What a stored order needs to go to its venue.
+struct Stored {
+    req: gateway::adapter::BrokerOrderRequest,
+    broker_code: String,
+    environment: String,
+}
+
+async fn stored_request(pool: &sqlx::PgPool, order_id: Uuid) -> Result<Stored, ApiError> {
+    let row = sqlx::query(
+        "SELECT o.side, o.order_type, o.time_in_force, o.limit_price::float8 AS limit_price, \
+                o.stop_price::float8 AS stop_price, o.original_qty::float8 AS qty, a.external_account_ref, \
+                c.broker_code, c.environment, bi.broker_symbol, bi.native_id \
+         FROM order_state o \
+         JOIN account a ON a.id = o.account_id \
+         JOIN broker_connection c ON c.code = o.broker_connection_code \
+         JOIN broker_instrument bi ON bi.instrument_id = o.instrument_id::bigint AND bi.broker_code = c.broker_code \
+         WHERE o.order_id = $1",
+    )
+    .bind(order_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| internal("failed to load the order", e))?
+    .ok_or_else(|| internal("the order has no venue mapping", order_id))?;
+    Ok(Stored {
+        req: gateway::adapter::BrokerOrderRequest {
+            order_id: order_id.to_string(),
+            symbol: row.get("broker_symbol"),
+            native_id: row.get("native_id"),
+            quantity: row.get("qty"),
+            side: row.get("side"),
+            order_type: row.get("order_type"),
+            time_in_force: row.get("time_in_force"),
+            limit_price: row.get("limit_price"),
+            stop_price: row.get("stop_price"),
+            external_account_ref: row.get("external_account_ref"),
+            legs: vec![],
+        },
+        broker_code: row.get("broker_code"),
+        environment: row.get("environment"),
+    })
+}
+
+/// Sends a held member of a native group as a single order, as the OMS-linked path does.
+async fn send_alone(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Result<(), ApiError> {
+    sqlx::query("UPDATE order_state SET native_group = false WHERE order_id = $1")
+        .bind(order_id)
+        .execute(state.pool())
+        .await
+        .map_err(|e| internal("failed to release the order", e))?;
+    let s = stored_request(state.pool(), order_id).await?;
+    match crate::order_entry::route_stored(state, auth, order_id, &s.broker_code, &s.environment, &s.req, &s.req.symbol).await? {
+        crate::order_entry::Routing::Taken(..) => Ok(()),
+        crate::order_entry::Routing::Rejected(e) | crate::order_entry::Routing::Unknown(e) => Err(e),
+    }
+}
+
+/// Sends stored orders to their venue as one group: a bracket (entry, take-profit, stop-loss) or an OCO pair.
+/// The venue takes all of it or none. On a refusal every order is rejected. On an answer that
+/// does not settle it, the orders stay `submitted` for recon. On success each order is routed
+/// under its own venue id, and a fill on it books to its row.
+pub(crate) async fn send_native(
+    state: &AppState,
+    auth: &AuthContext,
+    ids: &[Uuid],
+) -> Result<(), ApiError> {
+    use crate::order_entry::{book_reject, route_failure, RouteFailure};
+    let mut stored = Vec::with_capacity(ids.len());
+    for id in ids {
+        stored.push(stored_request(state.pool(), *id).await?);
+    }
+    let kind = if ids.len() == 3 { gateway::runtime::Contingency::Bracket } else { gateway::runtime::Contingency::Oco };
+    let (broker_code, environment) = (stored[0].broker_code.clone(), stored[0].environment.clone());
+    let reject_all = |why: String| async move {
+        for id in ids {
+            book_reject(state, *id, why.clone()).await;
+        }
+    };
+    let Some(adapter) = state.registry().get(&broker_code, &environment) else {
+        let why = format!("no adapter configured for {broker_code}/{environment}");
+        reject_all(why.clone()).await;
+        return Err(ApiError { status: axum::http::StatusCode::SERVICE_UNAVAILABLE, message: why });
+    };
+    let group = gateway::adapter::BrokerGroup { kind, orders: stored.into_iter().map(|s| s.req).collect() };
+    let answers = match adapter.submit_group(&group).await {
+        Ok(answers) if answers.len() == ids.len() => answers,
+        Ok(_) => {
+            return Err(ApiError {
+                status: axum::http::StatusCode::BAD_GATEWAY,
+                message: format!("{broker_code} answered the group with the wrong number of orders"),
+            })
+        }
+        Err(err) => {
+            return Err(match route_failure(&err) {
+                RouteFailure::Rejected(why) => {
+                    reject_all(why.clone()).await;
+                    ApiError { status: axum::http::StatusCode::BAD_GATEWAY, message: format!("broker rejected the group: {why}") }
+                }
+                RouteFailure::Unknown => ApiError {
+                    status: axum::http::StatusCode::BAD_GATEWAY,
+                    message: format!("failed to send the group to {broker_code}: {err}"),
+                },
+            })
+        }
+    };
+    let actor = crate::handlers::actor_for(auth);
+    for (id, answer) in ids.iter().zip(answers) {
+        crate::order_entry::persist_routed(state.pool(), state.event_bus(), *id, &broker_code, &answer.external_order_id, &actor).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -696,6 +864,9 @@ mod tests {
     struct Venue {
         sent: AtomicUsize,
         canceled: AtomicUsize,
+        /// Groups sent natively, and whether the venue refuses them.
+        groups: AtomicUsize,
+        refuse_groups: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -708,6 +879,22 @@ mod tests {
             Ok(BrokerOrderResponse {
                 external_order_id: format!("v-{n}"),
             })
+        }
+        async fn submit_group(
+            &self,
+            group: &gateway::adapter::BrokerGroup,
+        ) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+            self.groups.fetch_add(1, SeqCst);
+            if self.refuse_groups.load(SeqCst) {
+                return Err(BrokerError::BrokerRejected("group refused".into()));
+            }
+            Ok(group
+                .orders
+                .iter()
+                .map(|_| BrokerOrderResponse {
+                    external_order_id: format!("g-{}", Uuid::new_v4()),
+                })
+                .collect())
         }
         async fn cancel_order(&self, _: &str, _: &str) -> Result<(), BrokerError> {
             self.canceled.fetch_add(1, SeqCst);
@@ -736,6 +923,59 @@ mod tests {
             inst,
             venue,
         }
+    }
+
+    /// A world on another venue, with a running order engine (a reject is booked by it).
+    async fn world_on(broker: &str, suffix: &str) -> World {
+        use crate::order_entry::tests::{g_connection, g_defaults, g_instrument, g_list, g_trader, grant_venues};
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let (engine, engine_rx) = gateway::contract::EngineHandle::new();
+        tokio::spawn(crate::order_engine::run(engine_rx, pool.clone(), crate::event_bus::EventBus::new()));
+        let state = crate::strategies::test_support::state_with_engine(pool.clone(), engine);
+        let pf = crate::groups_api::tests::portfolio(&pool).await;
+        let me = g_trader(&pool, pf).await;
+        let inst = g_instrument(&pool, suffix).await;
+        let conn = g_connection(&pool, broker).await;
+        g_list(&pool, inst, broker).await;
+        grant_venues(&pool, pf, &[&conn]).await;
+        g_defaults(&pool, &[crate::access_grants::GrantKey::Orders]).await;
+        let venue = Arc::new(Venue::default());
+        let mut registry = gateway::adapter::BrokerRegistry::new();
+        registry.register(broker, "PAPER", venue.clone());
+        state.swap_registry(registry);
+        World { state, me, pf, inst, venue }
+    }
+
+    /// A buy stop-limit: triggers at 110, limit 111.
+    fn stop_limit(w: &World, extra: serde_json::Value) -> serde_json::Value {
+        let mut body = limit(
+            w,
+            serde_json::json!({ "order_type": "stop_limit", "stop_price": 110.0, "limit_price": 111.0 }),
+        );
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    }
+
+    async fn native_flags(w: &World, ids: &[Uuid]) -> Vec<(String, bool, bool, bool)> {
+        sqlx::query_as(
+            "SELECT status, external_order_id IS NOT NULL, native_group, release_on_fill FROM order_state \
+             WHERE order_id = ANY($1) ORDER BY array_position($1, order_id)",
+        )
+        .bind(ids)
+        .fetch_all(w.state.pool())
+        .await
+        .unwrap()
+    }
+
+    async fn settled(w: &World, ids: &[Uuid], want: &str) {
+        for _ in 0..100 {
+            let all = native_flags(w, ids).await;
+            if all.iter().all(|r| r.0 == want) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("not all {want}: {:?}", native_flags(w, ids).await);
     }
 
     /// A buy limit order at 100. `extra` overrides fields.
@@ -1403,5 +1643,148 @@ mod tests {
         assert!(bracket_exits(&req("buy", None), 110.0, 90.0, Some(91.0)).is_err());
         assert!(bracket_exits(&req("buy", None), 110.0, 90.0, Some(89.0)).is_ok());
         assert!(bracket_exits(&req("buy", None), 110.0, -1.0, None).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn native_oco_leg_fill_does_not_double_cancel() {
+        let w = world_on("BINANCE", "NA1").await;
+        let mut rx = w.state.event_bus().subscribe_contingency();
+        let (anchor, second) = pair(&w, limit(&w, serde_json::json!({})), stop_limit(&w, serde_json::json!({}))).await;
+        // One group call, no single orders. Both rows are routed and flagged native.
+        assert_eq!((w.venue.groups.load(SeqCst), submits(&w)), (1, 0));
+        assert_eq!(
+            native_flags(&w, &[anchor, second]).await,
+            vec![("routed".to_string(), true, true, false); 2]
+        );
+        fill(&w, anchor, 1.0).await;
+        // The venue holds the group: the OMS asks for no cancel and leaves the sibling to the venue.
+        run_work(&w, &mut rx).await;
+        assert_eq!((cancels(&w), status(&w, second).await.as_str()), (0, "routed"));
+        // The venue's own cancel of the sibling applies once.
+        venue_closes(&w, second).await;
+        let _ = venue_closes_again(&w, second).await;
+        assert_eq!(status(&w, second).await, "canceled");
+        let closes: i64 = sqlx::query_scalar("SELECT count(*) FROM order_event WHERE order_id = $1 AND event_type = 'order_canceled'")
+            .bind(second)
+            .fetch_one(w.state.pool())
+            .await
+            .unwrap();
+        assert_eq!((closes, cancels(&w)), (1, 0));
+    }
+
+    async fn venue_closes_again(w: &World, id: Uuid) -> bool {
+        let report = ExecutionReport::Canceled { reason: None, venue: None };
+        process_execution_report(w.state.pool(), id, report, "test", Some(w.state.event_bus())).await.is_ok()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn native_oco_books_both_fills_and_alerts() {
+        let w = world_on("BINANCE", "NA2").await;
+        let (anchor, second) = pair(&w, limit(&w, serde_json::json!({})), stop_limit(&w, serde_json::json!({}))).await;
+        fill(&w, anchor, 1.0).await;
+        fill(&w, second, 1.0).await;
+        assert_eq!((status(&w, anchor).await.as_str(), status(&w, second).await.as_str()), ("filled", "filled"));
+        assert_eq!((alerts_of(&w, "OCO_DOUBLE_FILL").await, cancels(&w)), (1, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn native_bracket_legs_are_routed_rows_and_the_oms_cancels_nothing() {
+        let w = world_on("ALPACA", "NA3").await;
+        let mut rx = w.state.event_bus().subscribe_contingency();
+        let mut entry = limit(&w, serde_json::json!({}));
+        entry["contingency"] = serde_json::json!({ "kind": "bracket", "take_profit": 110.0, "stop_loss": 90.0 });
+        let id = place(&w, entry).await;
+        let legs: Vec<Uuid> = sqlx::query_scalar("SELECT order_id FROM order_state WHERE parent_order_id = $1 ORDER BY client_order_id DESC")
+            .bind(id)
+            .fetch_all(w.state.pool())
+            .await
+            .unwrap();
+        let (tp, sl) = (legs[0], legs[1]);
+        assert_eq!((w.venue.groups.load(SeqCst), submits(&w)), (1, 0));
+        // Exit legs are routed, not armed. They wait for the entry in the venue.
+        assert_eq!(
+            native_flags(&w, &[id, tp, sl]).await,
+            vec![
+                ("routed".to_string(), true, true, false),
+                ("routed".to_string(), true, true, true),
+                ("routed".to_string(), true, true, true)
+            ]
+        );
+        // The entry fill releases nothing here, and a take-profit fill cancels nothing here.
+        fill(&w, id, 1.0).await;
+        fill(&w, tp, 1.0).await;
+        run_work(&w, &mut rx).await;
+        assert_eq!((submits(&w), cancels(&w), status(&w, sl).await.as_str()), (0, 0, "routed"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn venue_that_rejects_a_group_rejects_every_leg() {
+        let w = world_on("ALPACA", "NA4").await;
+        w.venue.refuse_groups.store(true, SeqCst);
+        let mut entry = limit(&w, serde_json::json!({}));
+        entry["contingency"] = serde_json::json!({ "kind": "bracket", "take_profit": 110.0, "stop_loss": 90.0 });
+        let entry_id = entry["order_id"].as_str().unwrap().parse::<Uuid>().unwrap();
+        let req: SubmitOrderRequest = serde_json::from_value(entry).unwrap();
+        let e = submit(&w.state, &w.me, req, Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, axum::http::StatusCode::BAD_GATEWAY, "{}", e.message);
+        let mut ids: Vec<Uuid> = sqlx::query_scalar("SELECT order_id FROM order_state WHERE parent_order_id = $1")
+            .bind(entry_id)
+            .fetch_all(w.state.pool())
+            .await
+            .unwrap();
+        ids.push(entry_id);
+        assert_eq!(ids.len(), 3);
+        settled(&w, &ids, "rejected").await;
+
+        // An OCO pair the same way.
+        let w = world_on("BINANCE", "NA5").await;
+        w.venue.refuse_groups.store(true, SeqCst);
+        let mut first = limit(&w, serde_json::json!({}));
+        let second = stop_limit(&w, serde_json::json!({}));
+        let (a, b) = (first["order_id"].as_str().unwrap().parse::<Uuid>().unwrap(), second["order_id"].as_str().unwrap().parse::<Uuid>().unwrap());
+        first["contingency"] = serde_json::json!({ "kind": "oco", "other": second });
+        let req: SubmitOrderRequest = serde_json::from_value(first).unwrap();
+        assert!(submit(&w.state, &w.me, req, Origin::Api).await.is_err());
+        settled(&w, &[a, b], "rejected").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_venue_without_native_oco_falls_back_to_linked() {
+        // Bybit holds no groups: two single orders, no group call.
+        let w = world_on("BYBIT", "NA6").await;
+        let (a, b) = pair(&w, limit(&w, serde_json::json!({})), stop_limit_as_limit(&w)).await;
+        assert_eq!((w.venue.groups.load(SeqCst), submits(&w)), (0, 2));
+        assert_eq!(native_flags(&w, &[a, b]).await, vec![("routed".to_string(), true, false, false); 2]);
+
+        // Binance holds an OCO but no bracket: the bracket stays linked, its exits held by the OMS.
+        let w = world_on("BINANCE", "NA7").await;
+        let (entry, tp, sl) = bracket(&w, limit(&w, serde_json::json!({}))).await;
+        assert_eq!((w.venue.groups.load(SeqCst), submits(&w)), (0, 1));
+        let flags = native_flags(&w, &[entry, tp, sl]).await;
+        assert_eq!(flags.iter().map(|f| (f.0.as_str(), f.2)).collect::<Vec<_>>(), vec![("routed", false), ("armed", false), ("armed", false)]);
+
+        // A pair the venue cannot hold (a plain stop is held by the OMS on Binance) is linked too.
+        let (a, b) = pair(&w, limit(&w, serde_json::json!({})), stop(&w, serde_json::json!({ "side": "buy", "stop_price": 120.0 }))).await;
+        assert_eq!((w.venue.groups.load(SeqCst), status(&w, a).await.as_str(), status(&w, b).await.as_str()), (0, "routed", "armed"));
+        assert!(!native_flags(&w, &[a, b]).await.iter().any(|f| f.2));
+    }
+
+    fn stop_limit_as_limit(w: &World) -> serde_json::Value {
+        limit(w, serde_json::json!({ "limit_price": 99.0 }))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn cancel_of_one_native_leg_asks_the_venue_for_both() {
+        let w = world_on("BINANCE", "NA8").await;
+        let (anchor, second) = pair(&w, limit(&w, serde_json::json!({})), stop_limit(&w, serde_json::json!({}))).await;
+        cancel_checked(&w.state, &w.me, anchor, None).await.unwrap();
+        assert_eq!(cancels(&w), 2);
+        let _ = second;
     }
 }

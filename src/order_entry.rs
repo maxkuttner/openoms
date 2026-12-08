@@ -306,6 +306,9 @@ pub(crate) struct Link {
     pub contingency: Option<&'static str>,
     /// A bracket exit leg that waits for its entry.
     pub release_on_fill: bool,
+    /// Held natively by the venue. A member sent with its group, not on its own.
+    /// As a request: the caller allows it. The order keeps it only if the venue holds the group.
+    pub native: bool,
 }
 
 /// Insert an order's state row (status and quantities as `s` has them).
@@ -352,12 +355,13 @@ pub(crate) async fn insert_order_state(
             trail_ref,
             armed_at,
             contingency,
-            release_on_fill
+            release_on_fill,
+            native_group
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
             -- a strategy's order answers to its responsible user; anyone else's to themselves
             COALESCE((SELECT owner_principal_id FROM strategy WHERE principal_id = $3 LIMIT 1), $3),
-            $22, $23, $24, $25, $26, $27, $28, $29
+            $22, $23, $24, $25, $26, $27, $28, $29, $30
         )
         "#
     )
@@ -390,6 +394,7 @@ pub(crate) async fn insert_order_state(
     .bind(s.armed_at)
     .bind(link.contingency)
     .bind(link.release_on_fill)
+    .bind(link.native)
     .execute(&mut *conn)
     .await
     .map_err(|err| ApiError {
@@ -956,6 +961,11 @@ pub(crate) async fn submit_linked(
     submit_inner(state, auth, req, origin, true, link, exits).await
 }
 
+/// Whether the venue holds this kind of group itself.
+fn holds_group(broker_code: &str, kind: gateway::runtime::Contingency) -> bool {
+    gateway::connectors::by_code(broker_code).is_some_and(|c| c.manifest().native_contingencies.contains(&kind))
+}
+
 /// A flatten order of the kill switch. The kill scope authorizes it, so the
 /// MFA and trade-grant checks are skipped. The risk gate still runs.
 pub(crate) async fn submit_kill_flatten(state: &AppState, auth: &AuthContext, req: SubmitOrderRequest) -> Result<Uuid, ApiError> {
@@ -1182,6 +1192,19 @@ async fn submit_inner(
         });
     }
     let exit_stop_placement = exits.as_ref().map(|x| placement(&broker_code, x.stop_type()));
+    // A group goes natively if the venue holds that kind, and holds each of its orders.
+    let natively = link.native
+        && placed == Placement::Native
+        && match (&exits, link.contingency) {
+            (Some(_), _) => {
+                holds_group(&broker_code, gateway::runtime::Contingency::Bracket)
+                    && matches!(cmd.order_type, OrderType::Market | OrderType::Limit)
+                    && exit_stop_placement == Some(Placement::Native)
+            }
+            (None, Some(crate::contingency::OCO)) => holds_group(&broker_code, gateway::runtime::Contingency::Oco),
+            _ => false,
+        };
+    let link = Link { native: natively, ..link };
     let synthetic = placed == Placement::Synthetic;
     if synthetic && cmd.time_in_force != TimeInForce::Gtc {
         return Err(ApiError {
@@ -1401,7 +1424,7 @@ async fn submit_inner(
     // The exit legs of a bracket are stored with the entry, so a fast fill finds them.
     let exit_legs = match (&exits, exit_stop_placement) {
         (Some(exits), Some(stop_placement)) => {
-            crate::contingency::insert_exits(&mut tx, auth, &state_after_submit, &broker_connection_code, &origin, exits, stop_placement).await?
+            crate::contingency::insert_exits(&mut tx, auth, &state_after_submit, &broker_connection_code, &origin, exits, stop_placement, natively).await?
         }
         _ => Vec::new(),
     };
@@ -1438,6 +1461,14 @@ async fn submit_inner(
 
     if synthetic {
         info!(order_id = %order_id, "synthetic stop armed");
+        return Ok(order_id);
+    }
+    if natively {
+        // A bracket goes out now, with its exit legs. An OCO pair goes out when its second order is stored.
+        if exits.is_some() {
+            let group: Vec<Uuid> = std::iter::once(order_id).chain(exit_legs.iter().map(|l| l.0)).collect();
+            crate::contingency::send_native(state, auth, &group).await?;
+        }
         return Ok(order_id);
     }
 
@@ -1810,11 +1841,13 @@ pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, ord
     let partners = crate::contingency::oco_partners(app_state.pool(), order_id)
         .await
         .map_err(|e| crate::handlers::internal("failed to load the OCO partner", e))?;
-    for partner in partners {
+    for (partner, native) in partners {
         match cancel_one(app_state, auth, partner, reason.clone()).await {
             Ok(_) => {}
             // Closed meanwhile (an anchor's cancel closes its second order): done.
             Err(e) if e.status == StatusCode::UNPROCESSABLE_ENTITY => {}
+            // A venue that holds the group may have cancelled the partner with this leg.
+            Err(e) if native => warn!(order_id = %partner, error = %e.message, "partner cancel of a native group failed"),
             Err(e) => return Err(e),
         }
     }
@@ -2300,13 +2333,13 @@ pub(crate) mod tests {
         code
     }
 
-    async fn g_instrument(pool: &sqlx::PgPool, suffix: &str) -> i64 {
+    pub(crate) async fn g_instrument(pool: &sqlx::PgPool, suffix: &str) -> i64 {
         sqlx::query("INSERT INTO venue (code, name) VALUES ('CRYPTO', 'c') ON CONFLICT DO NOTHING").execute(pool).await.unwrap();
         sqlx::query("INSERT INTO currency (code, name) VALUES ('USDT', 'tether') ON CONFLICT DO NOTHING").execute(pool).await.unwrap();
         crate::handlers::tests::seed_instrument(pool, suffix).await
     }
 
-    async fn g_list(pool: &sqlx::PgPool, instrument: i64, broker: &str) {
+    pub(crate) async fn g_list(pool: &sqlx::PgPool, instrument: i64, broker: &str) {
         sqlx::query("INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, is_tradeable) VALUES ($1, $2, 'GT', true)")
             .bind(instrument).bind(broker).execute(pool).await.unwrap();
     }
