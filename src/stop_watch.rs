@@ -122,10 +122,18 @@ async fn look(
         }
         Decision::Fire { at } => {
             let outcome = trigger_stop(state, order_id, at).await?;
+            if outcome == TriggerOutcome::Unavailable {
+                if crate::risk_watch::log_due(order_id, "venue_down") {
+                    warn!(%order_id, "stop watch: no venue adapter; the stop stays armed");
+                }
+                return Ok(false);
+            }
             info!(%order_id, ?outcome, "stop watch: stop fired");
             Ok(matches!(
                 outcome,
-                TriggerOutcome::Routed(_) | TriggerOutcome::Canceled { .. }
+                TriggerOutcome::Routed(_)
+                    | TriggerOutcome::Canceled { .. }
+                    | TriggerOutcome::Unsettled
             ))
         }
     }
@@ -568,5 +576,104 @@ mod tests {
             .set_at(w.inst, 90.0, 91.0, Utc::now() - Span::seconds(10));
         assert_eq!(pass(&w.state, Utc::now()).await.unwrap(), 0);
         assert_eq!((status(&w, id).await.as_str(), sent(&w)), ("armed", 0));
+    }
+
+    /// A venue whose answer is lost on the way back.
+    struct LostAnswer;
+
+    #[async_trait::async_trait]
+    impl gateway::adapter::BrokerAdapter for LostAnswer {
+        async fn submit_order(
+            &self,
+            _: &gateway::adapter::BrokerOrderRequest,
+        ) -> Result<gateway::adapter::BrokerOrderResponse, gateway::adapter::BrokerError> {
+            Err(gateway::adapter::BrokerError::Network(
+                "connection reset".into(),
+            ))
+        }
+        async fn cancel_order(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<(), gateway::adapter::BrokerError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_stop_stays_armed_while_the_venue_has_no_adapter() {
+        let w = world("SW14").await;
+        let id = arm(&w, 1.0).await;
+        w.state
+            .swap_registry(gateway::adapter::BrokerRegistry::new());
+        assert_eq!(
+            trigger_stop(&w.state, id, 90.0).await.unwrap(),
+            TriggerOutcome::Unavailable
+        );
+        w.state.marks().set_at(w.inst, 95.0, 96.0, Utc::now());
+        assert_eq!(pass(&w.state, Utc::now()).await.unwrap(), 0);
+        assert_eq!((status(&w, id).await.as_str(), sent(&w)), ("armed", 0));
+        let kinds: i64 = sqlx::query_scalar("SELECT count(*) FROM order_event WHERE order_id = $1 AND event_type = 'stop_triggered'")
+            .bind(id)
+            .fetch_one(w.state.pool())
+            .await
+            .unwrap();
+        assert_eq!(kinds, 0);
+        // The venue comes back: the next pass sends it.
+        let mut registry = gateway::adapter::BrokerRegistry::new();
+        registry.register("BYBIT", "PAPER", w.venue.clone());
+        w.state.swap_registry(registry);
+        assert_eq!(pass(&w.state, Utc::now()).await.unwrap(), 1);
+        assert_eq!((status(&w, id).await.as_str(), sent(&w)), ("routed", 1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn an_unconfirmed_send_stays_submitted_and_raises_one_alert() {
+        let w = world("SW15").await;
+        let id = arm(&w, 1.0).await;
+        let mut registry = gateway::adapter::BrokerRegistry::new();
+        registry.register("BYBIT", "PAPER", Arc::new(LostAnswer));
+        w.state.swap_registry(registry);
+        assert_eq!(
+            trigger_stop(&w.state, id, 90.0).await.unwrap(),
+            TriggerOutcome::Unsettled
+        );
+        assert_eq!(status(&w, id).await, "submitted");
+        let alerts: Vec<(String, String)> = sqlx::query_as("SELECT kind, dedupe_key FROM alert")
+            .fetch_all(w.state.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            alerts,
+            [("STOP_NOT_SENT".to_string(), format!("stop_not_sent:{id}"))]
+        );
+        // A second look finds nothing armed and raises nothing.
+        assert_eq!(
+            trigger_stop(&w.state, id, 90.0).await.unwrap(),
+            TriggerOutcome::AlreadyDone
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_stop_with_no_tradeable_mapping_is_canceled_with_a_reason() {
+        let w = world("SW16").await;
+        let id = arm(&w, 1.0).await;
+        sqlx::query("UPDATE broker_instrument SET is_tradeable = false WHERE instrument_id = $1")
+            .bind(w.inst)
+            .execute(w.state.pool())
+            .await
+            .unwrap();
+        let outcome = trigger_stop(&w.state, id, 90.0).await.unwrap();
+        let TriggerOutcome::Canceled { reason } = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert!(reason.contains("no tradeable mapping"), "{reason}");
+        assert_eq!(
+            (status(&w, id).await.as_str(), w.venue.0.load(SeqCst)),
+            ("canceled", 0)
+        );
     }
 }

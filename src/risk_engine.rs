@@ -268,17 +268,25 @@ impl<P: RiskDataProvider> RiskEngine<P> {
 pub struct PgRiskDataProvider<'c> {
     conn: &'c mut PgConnection,
     marks: MarkStore,
+    /// An order that the exposure reads skip (a stop that is being triggered).
+    exclude_order: Option<Uuid>,
 }
 
 impl<'c> PgRiskDataProvider<'c> {
     /// No marks: every position counts as unpriced.
     pub fn new(conn: &'c mut PgConnection) -> Self {
-        Self { conn, marks: MarkStore::new() }
+        Self { conn, marks: MarkStore::new(), exclude_order: None }
     }
 
     /// Price positions from `marks` (the latest mark, mid or last).
     pub fn with_marks(conn: &'c mut PgConnection, marks: MarkStore) -> Self {
-        Self { conn, marks }
+        Self { conn, marks, exclude_order: None }
+    }
+
+    /// Leave this order out of working exposure and the open-order count.
+    pub fn excluding(mut self, order_id: Option<Uuid>) -> Self {
+        self.exclude_order = order_id;
+        self
     }
 }
 
@@ -333,10 +341,12 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                 COALESCE(SUM(CASE WHEN side = 'sell' THEN leaves_qty ELSE 0 END), 0)::double precision AS working_sell_qty \
              FROM order_state \
              WHERE portfolio_id = $1 AND instrument_id = $2 \
-               AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed')",
+               AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
+               AND ($3::uuid IS NULL OR order_id <> $3)",
         )
         .bind(scope.portfolio_id)
         .bind(scope.instrument_id)
+        .bind(self.exclude_order)
         .fetch_one(&mut *self.conn)
         .await?;
 
@@ -379,6 +389,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                        COUNT(*) AS orders \
                 FROM order_state \
                 WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
+                  AND ($3::uuid IS NULL OR order_id <> $3) \
                 GROUP BY instrument_id), \
              k AS ( \
                 SELECT instrument_id FROM position WHERE portfolio_id = $1 AND net_qty <> 0 \
@@ -397,6 +408,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
         )
         .bind(portfolio_id)
         .bind(instrument_id)
+        .bind(self.exclude_order)
         .fetch_all(&mut *self.conn)
         .await?;
         let base: Option<String> =

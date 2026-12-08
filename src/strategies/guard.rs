@@ -187,10 +187,11 @@ pub async fn check(
     mark: Option<Mark>,
     contract_size: f64,
     marks: &MarkStore,
+    exclude_order: Option<uuid::Uuid>,
 ) -> Result<(), crate::risk_engine::RiskCheckError> {
     use crate::risk_engine::RiskCheckError;
     let scope = RiskScope { portfolio_id: strategy.portfolio_id, instrument_id: &cmd.instrument_id };
-    let mut provider = PgRiskDataProvider::with_marks(tx, marks.clone());
+    let mut provider = PgRiskDataProvider::with_marks(tx, marks.clone()).excluding(exclude_order);
     let portfolio = provider.portfolio_risk(strategy.portfolio_id).await?;
     // Lock order: the portfolio lock, then the risk_limits row (a roll does the same).
     if crate::risk_engine::has_order_limits(&portfolio.limits) {
@@ -319,7 +320,7 @@ mod tests {
         };
         let run = |pool: sqlx::PgPool, s: Strategy, cmd: crate::domain::orders::commands::SubmitOrder| async move {
             let mut tx = pool.begin().await.unwrap();
-            check(&mut tx, &s, &cmd, "USD", risk::VenueRules::default(), None, 1.0, &MarkStore::new()).await
+            check(&mut tx, &s, &cmd, "USD", risk::VenueRules::default(), None, 1.0, &MarkStore::new(), None).await
         };
         assert!(run(pool.clone(), s.clone(), cmd.clone()).await.is_ok());
         let mut conn = pool.acquire().await.unwrap();
@@ -366,7 +367,7 @@ mod tests {
         };
         // 3 x mark 100 = 300 passes; 3 x stop 200 = 600 breaches the 500 cap.
         let mut tx = pool.begin().await.unwrap();
-        let r = check(&mut tx, &s, &cmd, "USD", risk::VenueRules::default(), mark, 1.0, &marks).await;
+        let r = check(&mut tx, &s, &cmd, "USD", risk::VenueRules::default(), mark, 1.0, &marks, None).await;
         tx.rollback().await.unwrap();
         match r {
             Err(RiskCheckError::Rejected(r)) => assert_eq!(r.code, "max_order_notional"),

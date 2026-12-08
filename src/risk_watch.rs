@@ -60,7 +60,7 @@ pub async fn supervise(state: AppState, poke: Poke) {
 
 /// True at most once a minute for each portfolio and kind. Keeps a repeating
 /// fault from filling the log.
-fn log_due(portfolio_id: Uuid, kind: &'static str) -> bool {
+pub(crate) fn log_due(portfolio_id: Uuid, kind: &'static str) -> bool {
     static LAST: OnceLock<Mutex<HashMap<(Uuid, &'static str), Instant>>> = OnceLock::new();
     let mut last = LAST.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();

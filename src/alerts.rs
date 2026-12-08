@@ -22,6 +22,7 @@ use crate::handlers::ApiError;
 
 pub const ROLL_DUE: &str = "ROLL_DUE";
 pub const DAILY_LOSS: &str = "DAILY_LOSS";
+pub const STOP_NOT_SENT: &str = "STOP_NOT_SENT";
 
 /// Where a raised alert is announced. Set once at boot; unset (tests, CLI), raising
 /// still writes the row and the Kafka bridge still publishes it.
