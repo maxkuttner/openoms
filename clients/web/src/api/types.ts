@@ -497,3 +497,143 @@ export type RiskStatusData = {
   /** Scopes the server lets this caller kill. */
   kill_scopes: KillScope[];
 };
+
+/** One order's stored TCA (OrderTca in docs/openapi.json). */
+export type OrderTca = {
+  order_id: string;
+  portfolio_id: string;
+  portfolio_code: string;
+  strategy_code?: string | null;
+  symbol: string;
+  side: string;
+  filled_qty: number;
+  avg_px: number;
+  notional: number;
+  currency: string;
+  arrival_px?: number | null;
+  arrival_at?: string | null;
+  vwap_px?: number | null;
+  vwap_from: string;
+  vwap_to: string;
+  vwap_bars: number;
+  /** Positive means the order paid more than the benchmark. */
+  slippage_arrival_bps?: number | null;
+  slippage_vwap_bps?: number | null;
+  arrival_reason?: string | null;
+  vwap_reason?: string | null;
+  computed_at: string;
+};
+
+/** GET /orders/{id}/tca when there is no stored row. */
+export type TcaPending = { status: "pending" | "not_measured"; reason?: string | null };
+
+/** One line of the TCA summary (TcaRow in docs/openapi.json). */
+export type TcaRow = {
+  group?: string | null;
+  currency: string;
+  orders: number;
+  measured_arrival: number;
+  measured_vwap: number;
+  arrival_bps?: number | null;
+  vwap_bps?: number | null;
+};
+
+/** One instrument of a statement. A value with no stored close is null and `no_price_reason` says why. */
+export type StatementLine = {
+  instrument_id: string;
+  symbol: string;
+  currency: string;
+  open_qty: number;
+  open_avg_cost: number;
+  open_close_px?: number | null;
+  open_close_date?: string | null;
+  open_close_kind?: string | null;
+  close_qty: number;
+  close_avg_cost: number;
+  close_px?: number | null;
+  close_date?: string | null;
+  close_kind?: string | null;
+  realized_pnl_day: number;
+  unrealized_open?: number | null;
+  unrealized_close?: number | null;
+  total_pnl?: number | null;
+  no_price_reason?: string | null;
+};
+
+export type StatementSummary = {
+  currency: string;
+  realized_pnl_day: number;
+  total_pnl?: number | null;
+  unpriced_lines: number;
+  /** [fee currency, amount] pairs. */
+  fees: [string, number][];
+};
+
+export type StatementTrade = {
+  at: string;
+  symbol: string;
+  side: string;
+  qty: number;
+  price: number;
+  currency: string;
+  source: string;
+  venue?: string | null;
+  order_id?: string | null;
+};
+
+export type StatementFee = {
+  at: string;
+  symbol: string;
+  amount: number;
+  currency: string;
+  effect: string;
+  source: string;
+  moves_pnl: boolean;
+};
+
+export type Statement = {
+  portfolio_id: string;
+  portfolio_code: string;
+  date: string;
+  from: string;
+  to: string;
+  generated_at: string;
+  summary: StatementSummary[];
+  positions: StatementLine[];
+  trades: StatementTrade[];
+  fees: StatementFee[];
+};
+
+/** A drop copy session (DropCopyRow in docs/openapi.json). */
+export type DropCopyRow = {
+  code: string;
+  sender_comp_id: string;
+  target_comp_id: string;
+  allowed_addresses: string[];
+  /** Null: every portfolio. */
+  portfolio_ids?: string[] | null;
+  enabled: boolean;
+  /** A logon is open now. */
+  connected: boolean;
+  /** Reports waiting to be sent. */
+  queued: number;
+  oldest_queued_at?: string | null;
+};
+
+export type CreateDropCopy = {
+  code: string;
+  sender_comp_id: string;
+  target_comp_id: string;
+  allowed_addresses?: string[];
+  portfolio_ids?: string[];
+};
+
+export type UpdateDropCopy = {
+  allowed_addresses?: string[];
+  enabled?: boolean;
+  /** Omit to keep; null for every portfolio. */
+  portfolio_ids?: string[] | null;
+};
+
+export type DropCopyCreated = { session: DropCopyRow; password: string; sessions_logged_out: number };
+export type DropCopyChanged = { session?: DropCopyRow | null; sessions_logged_out: number };

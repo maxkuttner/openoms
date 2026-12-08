@@ -22,6 +22,8 @@ export const MAIN_PAGES: Page[] = [
   { id: "portfolios", title: "Portfolios", path: "/portfolios" },
   { id: "orders", title: "Orders", path: "/orders" },
   { id: "allocations", title: "Allocations", path: "/allocations" },
+  { id: "tca", title: "Execution quality", path: "/tca" },
+  { id: "statements", title: "Statements", path: "/statements" },
   { id: "jobs", title: "Jobs", path: "/jobs" },
   { id: "events", title: "Events", path: "/events" },
 ];
@@ -50,7 +52,7 @@ export const ADMIN_TABS: AdminTab[] = [
       admin("api", "API"),
     ],
   },
-  { id: "connectivity", title: "Connectivity", pages: [admin("broker-connections", "Broker connections"), admin("data-feeds", "Data feeds")] },
+  { id: "connectivity", title: "Connectivity", pages: [admin("broker-connections", "Broker connections"), admin("data-feeds", "Data feeds"), admin("drop-copy", "Drop copy")] },
   { id: "monitoring", title: "Reconciliation", pages: [admin("breaks", "Breaks")] },
   { id: "security", title: "Security", pages: [admin("sign-in", "Sign-in")] },
 ];

@@ -13,6 +13,8 @@ import { StrategiesPage as ReportedStrategiesPage } from "./pages/trading/Strate
 import { ApiKeysPage } from "./pages/trading/Api";
 import { OrdersPage } from "./pages/trading/Orders";
 import { AllocationsPage } from "./pages/trading/Allocations";
+import { TcaPage } from "./pages/trading/Tca";
+import { StatementsPage } from "./pages/trading/Statements";
 import { ApprovalsPage } from "./pages/trading/Approvals";
 import { JobsPage } from "./pages/Jobs";
 import { EventsPage } from "./pages/Events";
@@ -30,6 +32,7 @@ import { CurrenciesPage } from "./pages/admin/Currencies";
 import { BrokerConnectionsPage } from "./pages/admin/BrokerConnections";
 import { DataFeedsPage } from "./pages/admin/DataFeeds";
 import { BreaksPage } from "./pages/admin/Breaks";
+import { DropCopyPage } from "./pages/admin/DropCopy";
 
 function Trade() {
   const { me } = useSession();
@@ -64,6 +67,8 @@ export function App() {
         <Route path="portfolios" element={<Portfolios />} />
         <Route path="orders" element={<Orders />} />
         <Route path="allocations" element={<AllocationsPage />} />
+        <Route path="tca" element={<TcaPage />} />
+        <Route path="statements" element={<StatementsPage />} />
         <Route path="approvals" element={<Approvals />} />
         <Route path="jobs" element={<JobsPage />} />
         <Route path="events" element={<EventsPage />} />
@@ -85,6 +90,7 @@ export function App() {
           <Route path="broker-connections" element={<BrokerConnectionsPage />} />
           <Route path="data-feeds" element={<DataFeedsPage />} />
           <Route path="breaks" element={<BreaksPage />} />
+          <Route path="drop-copy" element={<DropCopyPage />} />
           <Route path="*" element={<Navigate to="users" replace />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
