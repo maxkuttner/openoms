@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Extension, Path, Query, State},
-    http::{header, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
@@ -266,12 +266,7 @@ pub async fn allocation_report(
         .map_err(|e| internal("failed to build report", e))?
         .ok_or_else(forbidden)?;
     if csv {
-        let disposition = format!("attachment; filename=\"allocation-{order_id}.csv\"");
-        let headers = [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
-            (header::CONTENT_DISPOSITION, disposition),
-        ];
-        Ok((headers, report::to_csv(&report)).into_response())
+        Ok(crate::csv::response(&format!("allocation-{order_id}.csv"), report::to_csv(&report)))
     } else {
         Ok(Json(report).into_response())
     }

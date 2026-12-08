@@ -30,6 +30,7 @@ mod auth_api;
 mod accounts;
 mod algos;
 mod allocations;
+mod csv;
 mod users_api;
 mod groups_api;
 mod portfolio_access_api;
