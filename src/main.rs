@@ -94,6 +94,7 @@ mod bars;
 mod live_bars;
 mod market_stream;
 mod pricing;
+mod stops;
 
 mod market_data;
 mod order_entry;
