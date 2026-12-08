@@ -5,6 +5,33 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.35.0 (2026-12-08)
+
+### Feat
+
+- **web**: algo section in the ticket and parent rows with children in the blotter
+- **algos**: cancel and kill stop the schedule and the working children
+- **algos**: supervised scheduler that works a parent over its window
+- **algos**: parent progress, average price and slippage
+- **algos**: place each slice once as a gated child order
+- **algos**: algo parent orders, gated for the full size at placement
+- **algos**: volume curve and market volume from stored bars
+- **algos**: algo order and slice tables (migration 0095)
+- **algos**: pure schedule maths for TWAP, VWAP and POV
+
+### Fix
+
+- **algos**: re-send cancels on kill, keep cancel status codes, show warnings
+- **algos**: kill cancels orphaned children, report child cancel failures
+- **web**: whole-second slices, clearer algo hints
+- **algos**: cancel children of a filled parent, capped final child
+- **algos**: lock the algo parent first, guard done on cancel
+- **algos**: resend unrouted children, refusals from order state
+- **algos**: fresh arrival price, reset on approval, count orphaned children
+- **algos**: built bars for pov, skip partial sessions, weekend-safe volume check
+- **algos**: slice child id unique, store guards
+- **algos**: vwap curve across sessions, visible fallbacks
+
 ## v0.34.0 (2026-12-08)
 
 ### Feat
