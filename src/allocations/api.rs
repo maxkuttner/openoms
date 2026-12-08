@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::apply::{apply, load_block, ApplyError};
 use super::plan::load_plan;
-use super::report::{self, Report};
+use super::report;
 use super::split::{in_range, to_units};
 use crate::app_state::AppState;
 use crate::auth::AuthContext;
@@ -149,9 +149,9 @@ pub async fn create_allocations(
         ApplyError::NotTerminal => err409("the order is not finished"),
         ApplyError::NothingFilled => err422("order has no filled quantity to allocate"),
         ApplyError::NoPrice => err422("order has no fill price"),
-        ApplyError::Over { .. } => err422("over-allocation: would exceed the filled quantity"),
+        ApplyError::Over => err422("over-allocation: would exceed the filled quantity"),
         ApplyError::BadPart => err422("invalid split"),
-        ApplyError::ShortStaging { .. } => err422("the block portfolio holds less than the split"),
+        ApplyError::ShortStaging => err422("the block portfolio holds less than the split"),
         ApplyError::Db(e) => internal("failed to allocate", e),
     })?;
     tx.commit().await.map_err(|e| internal("commit", e))?;

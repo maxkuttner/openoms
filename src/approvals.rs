@@ -473,8 +473,6 @@ mod tests {
     use std::sync::atomic::Ordering::SeqCst;
     use std::sync::Arc;
 
-    const IGNORE: &str = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL";
-
     struct W {
         state: AppState,
         me: AuthContext,

@@ -1303,7 +1303,6 @@ async fn submit_inner(
     if let Some(grants) = &grants {
         let facts = crate::grants::OrderFacts {
             connection: broker_connection_code.clone(),
-            broker_code: broker_code.clone(),
             instrument_class: Some(instrument_class.clone()),
             at: chrono::Utc::now(),
         };

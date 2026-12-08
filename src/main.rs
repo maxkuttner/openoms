@@ -2,7 +2,6 @@ mod event_store;
 mod order_events;
 mod domain;
 mod handlers;
-mod models;
 mod app_state;
 mod auth;
 mod admin;
@@ -1959,7 +1958,7 @@ mod tests {
     #[test]
     fn init_takes_the_guided_setup_flags() {
         use clap::Parser;
-        use crate::{setup, Cli, Command, ConfigCmd};
+        use crate::{setup, Cli, Command};
         let cli = Cli::try_parse_from([
             "oms", "init", "--non-interactive", "--postgres", "docker",
             "--bind", "localhost:4000",
@@ -1981,7 +1980,7 @@ mod tests {
     #[test]
     fn config_path_is_a_command() {
         use clap::Parser;
-        use crate::{setup, Cli, Command, ConfigCmd};
+        use crate::{Cli, Command, ConfigCmd};
         let cli = Cli::try_parse_from(["oms", "config", "path"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Config(ConfigCmd::Path))));
     }

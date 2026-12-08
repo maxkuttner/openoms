@@ -36,9 +36,9 @@ pub(crate) enum ApplyError {
     NothingFilled,
     NoPrice,
     /// The new parts are more than the quantity not yet allocated.
-    Over { left: f64 },
+    Over,
     /// The staging position holds less than the new parts.
-    ShortStaging { have: f64 },
+    ShortStaging,
     /// A part is not a finite quantity, rounds to zero units, or targets the block portfolio.
     BadPart,
     Db(sqlx::Error),
@@ -112,7 +112,7 @@ pub(crate) async fn apply(
     let new: i128 = units.iter().sum();
     let left = to_units(block.cum_qty) - already;
     if new > left {
-        return Err(ApplyError::Over { left: from_units(left.max(0)) });
+        return Err(ApplyError::Over);
     }
 
     let staging: Option<f64> =
@@ -128,7 +128,7 @@ pub(crate) async fn apply(
     };
     let have = held.max(0.0);
     if to_units(have) < new {
-        return Err(ApplyError::ShortStaging { have });
+        return Err(ApplyError::ShortStaging);
     }
 
     let mut created = Vec::with_capacity(parts.len());
@@ -278,7 +278,7 @@ mod tests {
             .await
             .unwrap();
         clean(&pool, &s).await;
-        assert!(matches!(again, Err(ApplyError::Over { left }) if (left - 4.0).abs() < 1e-9), "{again:?}");
+        assert!(matches!(again, Err(ApplyError::Over)), "{again:?}");
         assert_eq!(rows, 1);
     }
 
@@ -292,7 +292,7 @@ mod tests {
         let again = run(&pool, &s, &parts).await;
         let kid = net(&pool, s.kids[0], &s.instrument).await.0;
         clean(&pool, &s).await;
-        assert!(matches!(again, Err(ApplyError::Over { .. })));
+        assert!(matches!(again, Err(ApplyError::Over)));
         assert!((kid - 6.0).abs() < 1e-9);
     }
 
@@ -308,7 +308,7 @@ mod tests {
             .await
             .unwrap();
         clean(&pool, &s).await;
-        assert!(matches!(out, Err(ApplyError::ShortStaging { have }) if (have - 3.0).abs() < 1e-9), "{out:?}");
+        assert!(matches!(out, Err(ApplyError::ShortStaging)), "{out:?}");
         assert_eq!(rows, 0);
     }
 
@@ -372,7 +372,7 @@ mod tests {
         let ok = run(&pool, &a, &[(a.kids[0], 4.0)]).await;
         sqlx::query("DELETE FROM order_state WHERE order_id = $1").bind(b).execute(&pool).await.unwrap();
         clean(&pool, &a).await;
-        assert!(matches!(over, Err(ApplyError::Over { .. })), "{over:?}");
+        assert!(matches!(over, Err(ApplyError::Over)), "{over:?}");
         assert!(ok.is_ok());
     }
 

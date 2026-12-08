@@ -259,7 +259,7 @@ mod tests {
         let Json(auto) = get_data_plan(State(st.clone()), Path("ALPACA-T".into())).await.unwrap();
         assert_eq!(auto.resolved[0].evidence, None, "under auto the evidence is the line itself");
 
-        put_data_plan(State(st.clone()), Path("ALPACA-T".into()), Json(SetDataPlan { plan: "basic".into() })).await.unwrap();
+        let _ = put_data_plan(State(st.clone()), Path("ALPACA-T".into()), Json(SetDataPlan { plan: "basic".into() })).await.unwrap();
         let Json(v) = get_data_plan(State(st.clone()), Path("ALPACA-T".into())).await.unwrap();
         let xnas = v.resolved.iter().find(|r| r.venue == "XNAS").unwrap();
         assert_eq!((xnas.level.as_str(), xnas.source.as_str()), ("other_market", "manual"));

@@ -7,6 +7,7 @@ command -> check domain invariant -> valid? or not? -> emit event or reject comm
 use super::errors::{CommandRejection, RejectionCode};
 use super::state::{OrderAggregateState, OrderType};
 
+#[cfg(test)]
 pub fn validate_submit(
     quantity: f64,
     order_type: OrderType,

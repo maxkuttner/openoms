@@ -10,8 +10,6 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct OrderEventRecord {
-    pub global_position: i64,
-    pub order_id: Uuid,
     pub version: i64,
     pub event_id: String,
     pub event_type: String,
@@ -39,8 +37,6 @@ pub struct NewOrderEvent {
 
 #[derive(Debug, Clone)]
 pub struct AppendResult {
-    pub last_version: i64,
-    pub appended: usize,
     // the log's global position of each appended event, in event order
     pub global_positions: Vec<i64>,
 }
@@ -106,8 +102,6 @@ impl OrderEventStore {
         let mut events = Vec::with_capacity(rows.len());
         for row in rows {
             events.push(OrderEventRecord {
-                global_position: row.get::<i64, _>("global_position"),
-                order_id: row.get::<Uuid, _>("order_id"),
                 version: row.get::<i64, _>("version"),
                 event_id: row.get::<String, _>("event_id"),
                 event_type: row.get::<String, _>("event_type"),
@@ -126,6 +120,7 @@ impl OrderEventStore {
     
 
     // append an order event
+    #[cfg(test)]
     pub async fn append_events(
         &self,
         order_id: Uuid,
@@ -133,11 +128,7 @@ impl OrderEventStore {
         events: &[NewOrderEvent],
     ) -> Result<AppendResult, EventStoreError> {
         if events.is_empty() {
-            return Ok(AppendResult {
-                last_version: expected_version,
-                appended: 0,
-                global_positions: Vec::new(),
-            });
+            return Ok(AppendResult { global_positions: Vec::new() });
         }
 
         let mut tx = self.pool.begin().await?;
@@ -166,11 +157,7 @@ impl OrderEventStore {
         events: &[NewOrderEvent],
     ) -> Result<AppendResult, EventStoreError> {
         if events.is_empty() {
-            return Ok(AppendResult {
-                last_version: expected_version,
-                appended: 0,
-                global_positions: Vec::new(),
-            });
+            return Ok(AppendResult { global_positions: Vec::new() });
         }
 
         Self::lock_order_stream(tx, order_id).await?;
@@ -227,11 +214,7 @@ impl OrderEventStore {
             global_positions.push(global_position);
         }
 
-        Ok(AppendResult {
-            last_version: expected_version + events.len() as i64,
-            appended: events.len(),
-            global_positions,
-        })
+        Ok(AppendResult { global_positions })
     }
 
     // function to lock all records with given order_id
@@ -378,11 +361,8 @@ mod tests {
             .await
             .expect("append");
 
-        let stream = store.load_stream(order_id).await.expect("load stream");
         crate::kafka_outbox::ack(&store.pool, &r.global_positions).await.expect("clear outbox");
         assert_eq!(r.global_positions.len(), 2);
         assert!(r.global_positions[0] < r.global_positions[1]);
-        let loaded: Vec<i64> = stream.iter().map(|e| e.global_position).collect();
-        assert_eq!(r.global_positions, loaded);
     }
 }

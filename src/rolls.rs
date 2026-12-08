@@ -248,7 +248,6 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     let route = order_entry::account_route(&pool, account_id).await?;
     let facts = crate::grants::OrderFacts {
         connection: route.broker_connection_code.clone(),
-        broker_code: route.broker_code.clone(),
         instrument_class: Some("FUTURE".into()),
         at: chrono::Utc::now(),
     };

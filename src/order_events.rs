@@ -359,8 +359,6 @@ mod tests {
         // Exactly what `handlers::domain_event_to_new_event` persists: the whole
         // domain event serialized into `payload_json`.
         OrderEventRecord {
-            global_position: 7,
-            order_id: Uuid::nil(),
             version: event.version,
             event_id: event.event_id.clone(),
             event_type: event.event_type.as_str().to_string(),
@@ -448,8 +446,6 @@ mod tests {
     #[test]
     fn a_payload_that_no_longer_parses_still_yields_a_row() {
         let record = OrderEventRecord {
-            global_position: 8,
-            order_id: Uuid::nil(),
             version: 2,
             event_id: "e-2".to_string(),
             event_type: "order_teleported".to_string(),

@@ -21,8 +21,10 @@ use gateway::md::MdHandle;
 
 use crate::domain::orders::commands::SubmitOrder;
 use crate::domain::orders::risk::{
-    check_trading_state, evaluate, Exposure, RiskLimits, RiskRejection,
+    check_trading_state, evaluate, RiskLimits, RiskRejection,
 };
+#[cfg(test)]
+use crate::domain::orders::risk::Exposure;
 use crate::domain::orders::state::OrderSide;
 use crate::marks::{Mark, MarkStore};
 use crate::risk_engine::{check_portfolio_limits, PgRiskDataProvider, RiskDataProvider, RiskScope};
@@ -65,6 +67,7 @@ pub fn may_trade(strategy: &Strategy, principal_id: Uuid) -> Result<(), RiskReje
     }
 }
 
+#[cfg(test)]
 pub fn check_state(
     strategy: &Strategy,
     side: OrderSide,
@@ -92,6 +95,7 @@ pub fn effective_limits(strategy: &Strategy, override_row: Option<RiskLimits>, q
 }
 
 /// A limit price more than `band_pct` percent from `mid` is rejected.
+#[cfg(test)]
 pub fn check_price_band(limit_price: Option<f64>, mid: f64, band_pct: f64) -> Result<(), RiskRejection> {
     crate::domain::orders::risk::check_price_band(limit_price, mid, band_pct)
 }

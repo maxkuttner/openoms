@@ -603,7 +603,7 @@ mod grant_tests {
         let e = crate::reported::strategy::create(State(st.clone()), Extension(signed_in(me)), body()).await.unwrap_err();
         assert_eq!((e.status, e.message.as_str()), (StatusCode::FORBIDDEN, "not granted: strategies"));
         defaults(&pool, &[GrantKey::Strategies]).await;
-        crate::reported::strategy::create(State(st.clone()), Extension(signed_in(me)), body()).await.unwrap();
+        let _ = crate::reported::strategy::create(State(st.clone()), Extension(signed_in(me)), body()).await.unwrap();
         let path = || axum::extract::Path("rs".to_string());
         let e = crate::reported::strategy::rotate_token(State(st.clone()), Extension(signed_in(me)), path()).await.unwrap_err();
         assert_eq!(e.message, "not granted: strategy_tokens");
@@ -624,7 +624,7 @@ mod grant_tests {
         let e = crate::users_api::create_own_key(State(st.clone()), Extension(signed_in(me)), body()).await.unwrap_err();
         assert_eq!((e.status, e.message.as_str()), (StatusCode::FORBIDDEN, "not granted: api_keys"));
         defaults(&pool, &[GrantKey::ApiKeys]).await;
-        crate::users_api::create_own_key(State(st.clone()), Extension(signed_in(me)), body()).await.unwrap();
+        let _ = crate::users_api::create_own_key(State(st.clone()), Extension(signed_in(me)), body()).await.unwrap();
     }
 
     #[tokio::test]

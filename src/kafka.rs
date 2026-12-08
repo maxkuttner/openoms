@@ -1,7 +1,6 @@
 use std::env;
 
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::error::KafkaError;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::util::Timeout;
@@ -17,7 +16,6 @@ pub struct KafkaConfig {
     pub fills_topic: String,
     pub positions_topic: String,
     pub alerts_topic: String,
-    pub projector_group_id: String,
 }
 
 impl KafkaConfig {
@@ -47,10 +45,6 @@ impl KafkaConfig {
             unwrap_or_else(|_| "rust-oms".to_string());
         info!("KAFKA_CLIENT_ID: {}", client_id);
 
-        let projector_group_id = env::var("KAFKA_PROJECTOR_GROUP_ID")
-            .unwrap_or_else(|_| "position-projector-v1".to_string());
-        info!("KAFKA_PROJECTOR_GROUP_ID: {}", projector_group_id);
-
         Ok(Self {
             brokers,
             client_id,
@@ -58,7 +52,6 @@ impl KafkaConfig {
             fills_topic,
             positions_topic,
             alerts_topic,
-            projector_group_id,
         })
     }
 
@@ -71,31 +64,8 @@ impl KafkaConfig {
         }
     }
 
-    fn base_client_config(&self, client_id: &str) -> ClientConfig {
-        let mut config = ClientConfig::new();
-        config
-            .set("bootstrap.servers", &self.brokers)
-            .set("client.id", client_id)
-            .set("broker.address.family", "v4");
-        config
-    }
-
     pub fn create_producer_client(&self) -> Result<KafkaClient, KafkaError> {
         KafkaClient::new(self)
-    }
-    
-    // return a projector
-    pub fn create_projector_consumer(&self) -> Result<StreamConsumer, KafkaError> {
-        let consumer_client_id = format!("{}-projector", self.client_id);
-        let consumer: StreamConsumer = self
-            .base_client_config(&consumer_client_id)
-            .set("group.id", &self.projector_group_id)
-            .set("enable.auto.commit", "false")
-            .set("auto.offset.reset", "latest")
-            .create()?;
-
-        consumer.subscribe(&[&self.orders_topic])?;
-        Ok(consumer)
     }
 }
 

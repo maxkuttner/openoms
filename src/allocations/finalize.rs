@@ -21,7 +21,7 @@ const TICK: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum Outcome {
-    Done { rows: usize },
+    Done,
     NothingToDo,
     NotTerminal,
     Failed(String),
@@ -51,7 +51,7 @@ pub async fn finalize(pool: &PgPool, bus: &EventBus, order_id: Uuid) -> Result<O
             if !targets.is_empty() {
                 publish_transfer(bus, block.portfolio_id, &targets, &block.instrument_id);
             }
-            Ok(Outcome::Done { rows: created.len() })
+            Ok(Outcome::Done)
         }
         Err(ApplyError::Db(e)) => Err(e),
         Err(e) => {
@@ -209,7 +209,7 @@ pub async fn sweep_only(pool: &PgPool, bus: &EventBus, only: Option<&[Uuid]>) ->
     let mut touched = 0;
     for order_id in pending {
         match finalize(pool, bus, order_id).await {
-            Ok(Outcome::Done { .. }) => touched += 1,
+            Ok(Outcome::Done) => touched += 1,
             Ok(Outcome::Failed(reason)) => {
                 error!(%order_id, %reason, "allocation failed");
                 touched += 1;
@@ -538,7 +538,7 @@ mod tests {
         let r = rows(&pool, &s).await;
         let st = status(&pool, &s).await;
         clean(&pool, &s).await;
-        assert!(matches!(out, Outcome::Done { rows: 0 } | Outcome::NothingToDo), "{out:?}");
+        assert!(matches!(out, Outcome::Done | Outcome::NothingToDo), "{out:?}");
         assert_eq!(st.0, "done");
         assert!(r.is_empty());
     }

@@ -47,7 +47,6 @@ fn spec(kind: &str) -> KindSpec {
 /// The facts about an order that grants are checked against.
 pub struct OrderFacts {
     pub connection: String,
-    pub broker_code: String,
     // Not read by `Venue`; reserved for instrument-class and hours kinds.
     #[allow(dead_code)]
     pub instrument_class: Option<String>,
@@ -102,7 +101,6 @@ mod tests {
     fn facts(conn: &str) -> OrderFacts {
         OrderFacts {
             connection: conn.into(),
-            broker_code: "ALPACA".into(),
             instrument_class: None,
             at: Utc::now(),
         }

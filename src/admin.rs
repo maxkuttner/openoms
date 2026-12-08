@@ -2287,9 +2287,9 @@ mod tests {
         let a = make_portfolio(&pool, ctx.clone(), &format!("ha-{}", Uuid::new_v4().simple())).await;
         let b = make_portfolio(&pool, ctx.clone(), &format!("hb-{}", Uuid::new_v4().simple())).await;
         let body = UpdatePortfolio { code: None, name: Some("renamed".into()), status: Some("CLOSED".into()), base_currency: None, default_account_id: None };
-        update_portfolio(State(st.clone()), Extension(ctx.clone()), Path(a), Json(body)).await.unwrap();
+        let _ = update_portfolio(State(st.clone()), Extension(ctx.clone()), Path(a), Json(body)).await.unwrap();
         let noop = UpdatePortfolio { code: None, name: Some("renamed".into()), status: None, base_currency: None, default_account_id: None };
-        update_portfolio(State(st.clone()), Extension(ctx.clone()), Path(a), Json(noop)).await.unwrap();
+        let _ = update_portfolio(State(st.clone()), Extension(ctx.clone()), Path(a), Json(noop)).await.unwrap();
         let h = portfolio_history(State(st.clone()), Path(a)).await.unwrap().0;
         let actions: Vec<_> = h.iter().map(|e| e.action.as_str()).collect();
         assert_eq!(actions, ["portfolio.updated", "group.created", "portfolio.created"]);
