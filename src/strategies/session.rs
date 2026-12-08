@@ -5,7 +5,7 @@
 //! calls on the one order path, and answers with reports. Execution reports
 //! for its orders follow from the order lane.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use sqlx::{PgPool, Row};
@@ -26,6 +26,7 @@ use crate::domain::orders::state::{OrderSide, OrderType, TimeInForce};
 use crate::handlers::SubmitOrderRequest;
 use crate::order_entry::{self, Origin};
 
+use crate::dropcopy::store::{self as dropcopy_store, DropCopyLogon};
 use super::{verify_fix_password, RegistrySnapshot, Strategy};
 
 pub fn session_key(s: &Strategy) -> SessionKey {
@@ -53,9 +54,27 @@ pub fn logon_decision(strategy: Option<&Strategy>, password: Option<&str>, live:
     Ok(())
 }
 
+/// Whether a drop copy session may log on. It runs the checks a strategy
+/// does that apply to it: known pair, enabled, password, one live session.
+/// The address list is checked by the acceptor.
+pub fn drop_copy_decision(session: Option<&DropCopyLogon>, password: Option<&str>, live: bool) -> Result<(), String> {
+    let d = session.ok_or("unknown CompIDs")?;
+    if !password.is_some_and(|p| verify_fix_password(p, &d.password_hash)) {
+        return Err("wrong password".into());
+    }
+    if !d.enabled {
+        return Err("drop copy is disabled".into());
+    }
+    if live {
+        return Err("a session is already logged on".into());
+    }
+    Ok(())
+}
+
 /// The acceptor's logon check, from the registry snapshot.
 struct StrategyLogon {
     strategies: RegistrySnapshot,
+    drop_copy_live: Arc<Mutex<HashMap<SessionKey, String>>>,
     live: Arc<Mutex<BTreeSet<String>>>,
     pool: PgPool,
     /// QuickFIX calls back on its own thread; writes go through the runtime.
@@ -65,6 +84,16 @@ struct StrategyLogon {
 impl LogonCheck for StrategyLogon {
     fn check(&self, key: &SessionKey, password: Option<&str>) -> Result<(), String> {
         let strategy = self.strategies.by_comp_ids(&key.sender_comp_id, &key.target_comp_id);
+        let drop_copies = self.strategies.drop_copies();
+        let drop_copy = drop_copies.iter().find(|d| d.key() == *key);
+        if drop_copy.is_some() {
+            // One pair for two roles is refused, whichever side asks.
+            if strategy.is_some() {
+                return Err("CompIDs belong to a strategy and a drop copy".into());
+            }
+            let live = self.drop_copy_live.lock().unwrap().contains_key(key);
+            return drop_copy_decision(drop_copy, password, live);
+        }
         let live = strategy.as_ref().is_some_and(|s| self.live.lock().unwrap().contains(&s.code));
         let decision = logon_decision(strategy.as_ref(), password, live);
         if let Some(s) = strategy {
@@ -116,12 +145,14 @@ impl InFlight {
 pub struct FixSessions {
     acceptor: Arc<Mutex<Option<AcceptorHandle>>>,
     live: Arc<Mutex<BTreeSet<String>>>,
+    /// Each live drop copy session and its code.
+    drop_copy_live: Arc<Mutex<HashMap<SessionKey, String>>>,
     settings: Arc<Mutex<Option<FixAcceptorSettings>>>,
     reporting: Arc<std::sync::atomic::AtomicBool>,
-    delivery: Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    delivery: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Each live session and the strategy it logged on as: later events on it
     /// resolve here even if the registry changed or dropped the strategy since.
-    sessions: Arc<Mutex<std::collections::HashMap<SessionKey, Strategy>>>,
+    sessions: Arc<Mutex<HashMap<SessionKey, Strategy>>>,
     inflight: InFlight,
 }
 
@@ -130,22 +161,40 @@ impl FixSessions {
         self.live.lock().unwrap().contains(code)
     }
 
-    /// Start the acceptor with a session per registered strategy. A no-op
-    /// when `settings` is `None`.
+    /// Whether the drop copy session `code` is logged on.
+    pub fn is_drop_copy_live(&self, code: &str) -> bool {
+        self.drop_copy_live.lock().unwrap().values().any(|c| c == code)
+    }
+
+    /// The codes of the drop copy sessions logged on now.
+    pub fn live_drop_copies(&self) -> Vec<String> {
+        self.drop_copy_live.lock().unwrap().values().cloned().collect()
+    }
+
+    /// Start the acceptor with a session per registered strategy and per
+    /// enabled drop copy. A no-op when `settings` is `None`.
     pub fn start(&self, state: &AppState, settings: Option<FixAcceptorSettings>) -> Result<(), String> {
         *self.settings.lock().unwrap() = settings.clone();
         let Some(settings) = settings else {
             info!("FIX acceptor: not configured");
             return Ok(());
         };
-        let sessions = state
+        let mut sessions = state
             .strategies()
             .all()
             .iter()
             .map(|s| (session_key(s), s.allowed_addresses.clone()))
             .collect::<Vec<_>>();
+        for d in state.strategies().drop_copies().iter().filter(|d| d.enabled) {
+            // A pair used by both roles gets one session, and no logon.
+            if sessions.iter().any(|(k, _)| *k == d.key()) {
+                warn!(code = %d.code, "FIX acceptor: drop copy shares CompIDs with a strategy; not started");
+                continue;
+            }
+            sessions.push((d.key(), d.allowed_addresses.clone()));
+        }
         if sessions.is_empty() {
-            info!("FIX acceptor: no strategy registered; restart it once one is");
+            info!("FIX acceptor: no strategy or drop copy registered; restart it once one is");
             return Ok(());
         }
         let cfg = AcceptorConfig {
@@ -156,6 +205,7 @@ impl FixSessions {
         };
         let logon = StrategyLogon {
             strategies: state.strategies().clone(),
+            drop_copy_live: self.drop_copy_live.clone(),
             live: self.live.clone(),
             pool: state.pool().clone(),
             runtime: tokio::runtime::Handle::current(),
@@ -165,6 +215,7 @@ impl FixSessions {
         tokio::spawn(run(state.clone(), inbound));
         if !self.reporting.swap(true, std::sync::atomic::Ordering::SeqCst) {
             tokio::spawn(report_loop(state.clone()));
+            tokio::spawn(crate::dropcopy::send::report_loop(state.clone()));
         }
         Ok(())
     }
@@ -177,6 +228,12 @@ impl FixSessions {
         let settings = self.settings.lock().unwrap().clone();
         self.start(state, settings)?;
         Ok(logged_out)
+    }
+
+    /// Stop the acceptor; returns how many sessions were logged out.
+    #[cfg(test)]
+    pub fn stop(&self) -> usize {
+        self.acceptor.lock().unwrap().take().map(AcceptorHandle::stop).unwrap_or(0)
     }
 
     /// Whether the report went to the session.
@@ -205,8 +262,20 @@ impl FixSessions {
         }
     }
 
-    fn delivery_lock(&self, code: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn delivery_lock(&self, code: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.delivery.lock().unwrap().entry(code.to_string()).or_default().clone()
+    }
+
+    pub(crate) fn drop_copy_logged_on(&self, key: &SessionKey, code: &str) {
+        self.drop_copy_live.lock().unwrap().insert(key.clone(), code.to_string());
+    }
+
+    fn drop_copy_logged_out(&self, key: &SessionKey) -> Option<String> {
+        self.drop_copy_live.lock().unwrap().remove(key)
+    }
+
+    fn drop_copy_code(&self, key: &SessionKey) -> Option<String> {
+        self.drop_copy_live.lock().unwrap().get(key).cloned()
     }
 
     fn logged_on(&self, key: &SessionKey, strategy: &Strategy) {
@@ -236,7 +305,27 @@ async fn run(state: AppState, mut inbound: mpsc::UnboundedReceiver<(SessionKey, 
         let sessions = state.fix_sessions().clone();
         match event {
             Inbound::LoggedOn => {
-                let Some(strategy) = state.strategies().by_comp_ids(&key.sender_comp_id, &key.target_comp_id) else {
+                let strategy = state.strategies().by_comp_ids(&key.sender_comp_id, &key.target_comp_id);
+                let drop_copy = match dropcopy_store::get_by_comp_ids(state.pool(), &key.sender_comp_id, &key.target_comp_id).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        error!(session = ?key, error = %e, "FIX: could not read the drop copy session; logging it out");
+                        sessions.logout(&key, "drop copy lookup failed");
+                        continue;
+                    }
+                };
+                if let Some(d) = drop_copy {
+                    if strategy.is_some() || !d.enabled {
+                        warn!(session = ?key, "FIX: drop copy logon on shared or disabled CompIDs; logging it out");
+                        sessions.logout(&key, "drop copy not usable");
+                        continue;
+                    }
+                    sessions.drop_copy_logged_on(&key, &d.code);
+                    let state = state.clone();
+                    tokio::spawn(async move { crate::dropcopy::send::replay(&state, &d.code).await });
+                    continue;
+                }
+                let Some(strategy) = strategy else {
                     warn!(session = ?key, "FIX: logon on a session no strategy owns; logging it out");
                     sessions.logout(&key, "no strategy");
                     continue;
@@ -246,6 +335,9 @@ async fn run(state: AppState, mut inbound: mpsc::UnboundedReceiver<(SessionKey, 
                 tokio::spawn(async move { replay(&state, &strategy).await });
             }
             Inbound::LoggedOut => {
+                if sessions.drop_copy_logged_out(&key).is_some() {
+                    continue;
+                }
                 // A refused logon never had a session: nothing to cancel.
                 if let Some(strategy) = sessions.logged_out(&key) {
                     let state = state.clone();
@@ -253,6 +345,17 @@ async fn run(state: AppState, mut inbound: mpsc::UnboundedReceiver<(SessionKey, 
                 }
             }
             Inbound::Request(request) => {
+                // A drop copy receives; it never orders.
+                if sessions.drop_copy_code(&key).is_some() {
+                    let ref_msg_type = match request {
+                        ClientRequest::NewOrder { .. } => "D",
+                        ClientRequest::Cancel { .. } => "F",
+                        ClientRequest::Status { .. } => "H",
+                        ClientRequest::SecurityList { .. } => "x",
+                    };
+                    let _ = sessions.send(&key, ClientReport::BusinessReject { ref_msg_type: ref_msg_type.into(), text: "drop copy accepts no orders".into() });
+                    continue;
+                }
                 let Some(strategy) = sessions.strategy_of(&key, state.strategies()) else {
                     warn!(session = ?key, "FIX: request on a session that is not logged on");
                     continue;
@@ -656,6 +759,48 @@ mod tests {
         assert_eq!(logon_decision(Some(&s), Some("pw"), false).unwrap_err(), "strategy is halted");
     }
 
+    fn drop_copy(enabled: bool) -> DropCopyLogon {
+        DropCopyLogon {
+            code: "dc".into(),
+            sender_comp_id: "S".into(),
+            target_comp_id: "OMS".into(),
+            password_hash: hash_fix_password("pw"),
+            allowed_addresses: vec![],
+            enabled,
+        }
+    }
+
+    #[test]
+    fn a_drop_copy_logon_checks_the_pair_the_password_and_one_session() {
+        let d = drop_copy(true);
+        assert_eq!(drop_copy_decision(None, Some("pw"), false).unwrap_err(), "unknown CompIDs");
+        assert_eq!(drop_copy_decision(Some(&d), Some("nope"), false).unwrap_err(), "wrong password");
+        assert_eq!(drop_copy_decision(Some(&d), None, false).unwrap_err(), "wrong password");
+        assert!(drop_copy_decision(Some(&d), Some("pw"), false).is_ok());
+        assert_eq!(drop_copy_decision(Some(&d), Some("pw"), true).unwrap_err(), "a session is already logged on");
+        assert_eq!(drop_copy_decision(Some(&drop_copy(false)), Some("pw"), false).unwrap_err(), "drop copy is disabled");
+    }
+
+    /// A pair that a strategy and a drop copy both hold is refused for both.
+    #[tokio::test]
+    async fn an_ambiguous_pair_is_refused() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/never_connects").unwrap();
+        let strategies = RegistrySnapshot::default();
+        let mut s = sample("s", "S", "OMS");
+        s.fix_password_hash = Some(hash_fix_password("pw"));
+        strategies.replace(vec![s]);
+        strategies.replace_drop_copies(vec![drop_copy(true)]);
+        let check = StrategyLogon {
+            strategies,
+            drop_copy_live: Default::default(),
+            live: Default::default(),
+            pool,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let key = SessionKey { sender_comp_id: "S".into(), target_comp_id: "OMS".into() };
+        assert_eq!(check.check(&key, Some("pw")).unwrap_err(), "CompIDs belong to a strategy and a drop copy");
+    }
+
     #[test]
     fn a_stored_reject_is_reported_from_the_queue_only() {
         assert!(!needs_sync_reject(true));
@@ -775,6 +920,8 @@ mod tests {
         // order_event is append-only: the event stays.
         sqlx::query("DELETE FROM order_state WHERE order_id = $1").bind(order_id).execute(&pool).await.unwrap();
         test_support::drop_strategy(&pool, &code).await;
+        sqlx::query("DELETE FROM account WHERE id = $1").bind(account).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM broker_connection WHERE code = $1").bind(&connection).execute(&pool).await.unwrap();
     }
 
     /// Against the shared dev DB (read-only): the FIX Security List and the

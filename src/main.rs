@@ -241,6 +241,7 @@ mod first_run_tests;
         dropcopy::api::create,
         dropcopy::api::update,
         dropcopy::api::remove,
+        dropcopy::api::replay,
         risk_api::kill,
         risk_api::resume,
         risk_api::status,
@@ -325,7 +326,7 @@ mod first_run_tests;
         strategies::admin::StrategyRow, strategies::admin::Responsible, strategies::admin::Handover, strategies::admin::CreateStrategy, strategies::admin::UpdateStrategy,
         strategies::admin::ConnectionEntry, strategies::admin::NewPassword, strategies::admin::AcceptorRestarted,
         strategies::admin::TradeableInstrument, strategies::control::ControlReport,
-        dropcopy::api::DropCopyRow, dropcopy::api::CreateDropCopy, dropcopy::api::UpdateDropCopy, dropcopy::api::DropCopyCreated, dropcopy::api::DropCopyChanged,
+        dropcopy::api::DropCopyRow, dropcopy::api::CreateDropCopy, dropcopy::api::UpdateDropCopy, dropcopy::api::DropCopyCreated, dropcopy::api::DropCopyChanged, dropcopy::api::ReplayRange, dropcopy::api::Replayed,
     )),
     modifiers(&SecurityAddon, &MfaAddon),
     tags(

@@ -113,3 +113,5 @@ tempfile = "3"
 rsa = "0.9"
 # Test-only: paused clock, so src/live_updates.rs can test its heartbeat without waiting.
 tokio = { version = "1", features = ["test-util"] }
+# Test-only: a FIX initiator that plays the drop copy downstream (src/dropcopy/test_support.rs).
+quickfix = { version = "0.2", features = ["build-with-ssl"] }

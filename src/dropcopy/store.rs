@@ -21,10 +21,25 @@ pub struct DropCopy {
     pub enabled: bool,
 }
 
-// Used by the acceptor once it serves drop copy sessions.
-#[allow(dead_code)]
 pub fn session_key(d: &DropCopy) -> SessionKey {
     SessionKey { sender_comp_id: d.sender_comp_id.clone(), target_comp_id: d.target_comp_id.clone() }
+}
+
+/// A session as the logon check needs it. The hash is read nowhere else.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct DropCopyLogon {
+    pub code: String,
+    pub sender_comp_id: String,
+    pub target_comp_id: String,
+    pub password_hash: String,
+    pub allowed_addresses: Vec<String>,
+    pub enabled: bool,
+}
+
+impl DropCopyLogon {
+    pub fn key(&self) -> SessionKey {
+        SessionKey { sender_comp_id: self.sender_comp_id.clone(), target_comp_id: self.target_comp_id.clone() }
+    }
 }
 
 #[derive(Debug)]
@@ -47,7 +62,17 @@ pub async fn list(pool: &PgPool) -> Result<Vec<DropCopy>, sqlx::Error> {
     sqlx::query_as(&format!("{SELECT} ORDER BY code")).fetch_all(pool).await
 }
 
-#[allow(dead_code)]
+pub async fn get(pool: &PgPool, code: &str) -> Result<Option<DropCopy>, sqlx::Error> {
+    sqlx::query_as(&format!("{SELECT} WHERE code = $1")).bind(code).fetch_optional(pool).await
+}
+
+/// Every session with its hash, for the logon snapshot.
+pub async fn logons(pool: &PgPool) -> Result<Vec<DropCopyLogon>, sqlx::Error> {
+    sqlx::query_as("SELECT code, sender_comp_id, target_comp_id, password_hash, allowed_addresses, enabled FROM drop_copy ORDER BY code")
+        .fetch_all(pool)
+        .await
+}
+
 pub async fn get_by_comp_ids(pool: &PgPool, sender: &str, target: &str) -> Result<Option<DropCopy>, sqlx::Error> {
     sqlx::query_as(&format!("{SELECT} WHERE sender_comp_id = $1 AND target_comp_id = $2"))
         .bind(sender)
@@ -164,6 +189,59 @@ pub async fn backlog(pool: &PgPool) -> Result<HashMap<String, (i64, Option<DateT
         .fetch_all(pool)
         .await?;
     Ok(rows.iter().map(|r| (r.get("drop_copy_code"), (r.get("queued"), r.get("oldest")))).collect())
+}
+
+/// Most rows one replay request may queue.
+pub const MAX_REQUEUE: i64 = 100_000;
+
+#[derive(Debug)]
+pub enum RequeueError {
+    NotFound,
+    Disabled,
+    /// More than the cap match; nothing was queued.
+    TooMany(i64),
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for RequeueError {
+    fn from(e: sqlx::Error) -> Self {
+        RequeueError::Db(e)
+    }
+}
+
+/// Put every execution event of the session's portfolios with a trade time in
+/// `[from, to)` back in the queue. A row already queued stays as it is.
+/// Returns how many rows were added.
+pub async fn requeue(pool: &PgPool, code: &str, from: DateTime<Utc>, to: DateTime<Utc>, cap: i64) -> Result<i64, RequeueError> {
+    let session = get(pool, code).await?.ok_or(RequeueError::NotFound)?;
+    if !session.enabled {
+        return Err(RequeueError::Disabled);
+    }
+    const MATCHING: &str = "FROM order_event e JOIN order_state o ON o.order_id = e.order_id \
+        WHERE e.event_type IN ('order_routed', 'order_partially_filled', 'order_filled', 'order_canceled', 'order_rejected', 'order_expired') \
+          AND ($1::uuid[] IS NULL OR o.portfolio_id = ANY($1)) \
+          AND COALESCE(e.occurred_at, e.created_at AT TIME ZONE 'UTC') >= $2 \
+          AND COALESCE(e.occurred_at, e.created_at AT TIME ZONE 'UTC') < $3";
+    let found: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM (SELECT 1 {MATCHING} LIMIT $4) t"))
+        .bind(&session.portfolio_ids)
+        .bind(from)
+        .bind(to)
+        .bind(cap + 1)
+        .fetch_one(pool)
+        .await?;
+    if found > cap {
+        return Err(RequeueError::TooMany(cap));
+    }
+    let done = sqlx::query(&format!(
+        "INSERT INTO drop_copy_queue (drop_copy_code, global_position) SELECT $4, e.global_position {MATCHING} ON CONFLICT DO NOTHING"
+    ))
+    .bind(&session.portfolio_ids)
+    .bind(from)
+    .bind(to)
+    .bind(code)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() as i64)
 }
 
 pub async fn clear_queue(conn: &mut PgConnection, code: &str) -> Result<(), sqlx::Error> {

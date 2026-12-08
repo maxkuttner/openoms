@@ -18,6 +18,7 @@ pub fn admin_routes() -> Router<AppState> {
     Router::new()
         .route("/admin/drop-copy", get(list).post(create))
         .route("/admin/drop-copy/:code", axum::routing::patch(update).delete(remove))
+        .route("/admin/drop-copy/:code/replay", axum::routing::post(replay))
 }
 
 fn bad(message: impl Into<String>) -> ApiError {
@@ -40,7 +41,7 @@ pub struct DropCopyRow {
     pub oldest_queued_at: Option<DateTime<Utc>>,
 }
 
-fn row(d: DropCopy, backlog: &std::collections::HashMap<String, (i64, Option<DateTime<Utc>>)>) -> DropCopyRow {
+fn row(d: DropCopy, backlog: &std::collections::HashMap<String, (i64, Option<DateTime<Utc>>)>, connected: bool) -> DropCopyRow {
     let (queued, oldest_queued_at) = backlog.get(&d.code).copied().unwrap_or((0, None));
     DropCopyRow {
         code: d.code,
@@ -49,7 +50,7 @@ fn row(d: DropCopy, backlog: &std::collections::HashMap<String, (i64, Option<Dat
         allowed_addresses: d.allowed_addresses,
         portfolio_ids: d.portfolio_ids,
         enabled: d.enabled,
-        connected: false, // Set once the acceptor serves drop copy sessions.
+        connected,
         queued,
         oldest_queued_at,
     }
@@ -142,6 +143,7 @@ fn new_password() -> String {
 
 /// Restart the acceptor so it serves the sessions as stored now.
 async fn restart(state: &AppState) -> Result<usize, ApiError> {
+    state.strategies().reload(state.pool()).await.map_err(|e| internal("failed to reload the sessions", e))?;
     let s = state.clone();
     tokio::task::spawn_blocking(move || s.fix_sessions().restart(&s))
         .await
@@ -149,9 +151,15 @@ async fn restart(state: &AppState) -> Result<usize, ApiError> {
         .map_err(|e| ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("FIX acceptor did not start: {e}") })
 }
 
-async fn rows(state: &AppState, sessions: Vec<DropCopy>) -> Result<Vec<DropCopyRow>, ApiError> {
+pub(crate) async fn rows(state: &AppState, sessions: Vec<DropCopy>) -> Result<Vec<DropCopyRow>, ApiError> {
     let backlog = store::backlog(state.pool()).await.map_err(|e| internal("failed to read the backlog", e))?;
-    Ok(sessions.into_iter().map(|d| row(d, &backlog)).collect())
+    Ok(sessions
+        .into_iter()
+        .map(|d| {
+            let connected = state.fix_sessions().is_drop_copy_live(&d.code);
+            row(d, &backlog, connected)
+        })
+        .collect())
 }
 
 /// Drop copy sessions with their backlog
@@ -251,6 +259,55 @@ pub async fn remove(State(state): State<AppState>, Path(code): Path<String>) -> 
     }
     let sessions_logged_out = restart(&state).await?;
     Ok(Json(DropCopyChanged { session: None, sessions_logged_out }))
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayRange {
+    /// Trade time, included.
+    pub from: DateTime<Utc>,
+    /// Trade time, excluded.
+    pub to: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct Replayed {
+    /// Rows put in the queue. A row that was queued already is not counted.
+    pub queued: i64,
+}
+
+/// Queue the executions of a time range again
+///
+/// Puts every execution event with a trade time in `[from, to)` back in the
+/// session's queue and sends them if it is logged on. The downstream
+/// de-duplicates on `ExecID`.
+#[utoipa::path(
+    post, path = "/admin/drop-copy/{code}/replay", tag = "admin",
+    params(("code" = String, Path, description = "Session code")),
+    request_body = ReplayRange,
+    responses(
+        (status = 200, description = "Queued", body = Replayed),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "The session is disabled"),
+        (status = 422, description = "More than 100000 rows match"),
+    ),
+    security(("bearer_token" = []))
+)]
+pub async fn replay(State(state): State<AppState>, Path(code): Path<String>, Json(p): Json<ReplayRange>) -> Result<Json<Replayed>, ApiError> {
+    use store::RequeueError;
+    if p.to <= p.from {
+        return Err(bad("to must be after from"));
+    }
+    info!(%code, from = %p.from, to = %p.to, "admin replay drop copy range");
+    let queued = store::requeue(state.pool(), &code, p.from, p.to, store::MAX_REQUEUE).await.map_err(|e| match e {
+        RequeueError::NotFound => ApiError { status: StatusCode::NOT_FOUND, message: "drop copy session not found".into() },
+        RequeueError::Disabled => ApiError { status: StatusCode::CONFLICT, message: "the session is disabled".into() },
+        RequeueError::TooMany(cap) => ApiError { status: StatusCode::UNPROCESSABLE_ENTITY, message: format!("more than {cap} rows match; use a shorter range") },
+        RequeueError::Db(e) => internal("failed to queue the range", e),
+    })?;
+    let s = state.clone();
+    tokio::spawn(async move { super::send::replay(&s, &code).await });
+    Ok(Json(Replayed { queued }))
 }
 
 #[cfg(test)]
@@ -361,7 +418,10 @@ mod tests {
         assert!(v.to_string().contains("mfa_required"), "{v}");
 
         let admin = session_for(&pool, true, true).await;
-        let (s, v) = call(&app, &state, &admin, "POST", "/admin/drop-copy", body(&code)).await;
+        // One portfolio, so other tests' orders do not land in this queue.
+        let mut mine = body(&code);
+        mine["portfolio_ids"] = serde_json::json!([portfolio(&pool).await]);
+        let (s, v) = call(&app, &state, &admin, "POST", "/admin/drop-copy", mine).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
         assert_eq!(v["password"].as_str().unwrap().len(), 32);
         assert_eq!(v["session"]["queued"], 0);
@@ -376,6 +436,39 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         let (s, _) = call(&app, &state, &admin, "DELETE", &format!("/admin/drop-copy/{code}"), serde_json::Value::Null).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a throwaway Postgres"]
+    async fn the_replay_route_queues_a_range_once() {
+        use crate::dropcopy::test_support::{event, order, queued, session};
+        let pool = dev_pool().await;
+        let state = web_state(pool.clone());
+        let app = app(&state);
+        let admin = session_for(&pool, true, true).await;
+        let p = portfolio(&pool).await;
+        let d = session(&pool, &[p], &[]).await;
+        let o = order(&pool, p, "API").await;
+        event(&pool, o, 1, "order_routed", serde_json::json!({})).await;
+        sqlx::query("DELETE FROM drop_copy_queue WHERE drop_copy_code = $1").bind(&d.code).execute(&pool).await.unwrap();
+        let path = format!("/admin/drop-copy/{}/replay", d.code);
+        let range = serde_json::json!({
+            "from": (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339(),
+            "to": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        });
+        let (s, v) = call(&app, &state, &admin, "POST", &path, range.clone()).await;
+        assert_eq!((s, &v["queued"]), (StatusCode::OK, &serde_json::json!(1)), "{v}");
+        let (_, v) = call(&app, &state, &admin, "POST", &path, range.clone()).await;
+        assert_eq!(v["queued"], 0);
+        assert_eq!(queued(&pool, &d.code).await.len(), 1);
+        let backwards = serde_json::json!({ "from": range["to"], "to": range["from"] });
+        assert_eq!(call(&app, &state, &admin, "POST", &path, backwards).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, &state, &admin, "POST", "/admin/drop-copy/nope/replay", range.clone()).await.0, StatusCode::NOT_FOUND);
+        let no_mfa = session_for(&pool, true, false).await;
+        assert_eq!(call(&app, &state, &no_mfa, "POST", &path, range.clone()).await.0, StatusCode::FORBIDDEN);
+        sqlx::query("UPDATE drop_copy SET enabled = false WHERE code = $1").bind(&d.code).execute(&pool).await.unwrap();
+        assert_eq!(call(&app, &state, &admin, "POST", &path, range).await.0, StatusCode::CONFLICT);
+        store::delete(&pool, &d.code).await.unwrap();
     }
 
     #[tokio::test]

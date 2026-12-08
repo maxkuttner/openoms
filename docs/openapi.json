@@ -1255,6 +1255,66 @@
         ]
       }
     },
+    "/admin/drop-copy/{code}/replay": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Queue the executions of a time range again",
+        "description": "Puts every execution event with a trade time in `[from, to)` back in the\nsession's queue and sends them if it is logged on. The downstream\nde-duplicates on `ExecID`.",
+        "operationId": "replay",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Session code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplayRange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Replayed"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "The session is disabled"
+          },
+          "422": {
+            "description": "More than 100000 rows match"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/admin/feed-connections": {
       "get": {
         "tags": [
@@ -9668,6 +9728,39 @@
           },
           "product": {
             "type": "string"
+          }
+        }
+      },
+      "ReplayRange": {
+        "type": "object",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Trade time, included."
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Trade time, excluded."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Replayed": {
+        "type": "object",
+        "required": [
+          "queued"
+        ],
+        "properties": {
+          "queued": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows put in the queue. A row that was queued already is not counted."
           }
         }
       },
