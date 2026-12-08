@@ -1095,25 +1095,38 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
     // Its state may have changed since then, for example by a Kill.
     // The lock serializes its submits and its session-end cancels.
     // A portfolio that the snapshot missed still belongs to the strategy.
-    let risk = match strategies::by_portfolio(&mut tx, portfolio_id).await {
-        Ok(Some(locked)) => {
-            let gates = (|| {
-                if strategy.is_none() {
-                    return Err(RiskRejection {
-                        code: "strategy_registry".into(),
-                        message: "the strategy registry is not loaded; retry".into(),
-                    });
-                }
-                guard::may_trade(&locked, auth.principal_id)?;
-                guard::session_gate(&origin, state.fix_sessions().is_live(&locked.code))
-            })();
-            match gates {
-                Ok(()) => guard::check(&mut tx, &locked, &cmd, &quote_currency, rules, mark, contract_size).await,
-                Err(rejection) => Err(RiskCheckError::Rejected(rejection)),
-            }
-        }
-        Ok(None) => RiskEngine::new(PgRiskDataProvider::new(&mut *tx)).check_submit(portfolio_id, &cmd, contract_size).await,
+    // A halted person sends nothing. A strategy's halt is its own state, so skip it.
+    let halted = if strategy.is_some() {
+        Ok(false)
+    } else {
+        crate::portfolio_risk::principal_halted(&mut tx, auth.principal_id).await
+    };
+    let risk = match halted {
+        Ok(true) => Err(RiskCheckError::Rejected(RiskRejection {
+            code: "principal_halted".into(),
+            message: "you are halted: resume first".into(),
+        })),
         Err(e) => Err(RiskCheckError::Data(e)),
+        Ok(false) => match strategies::by_portfolio(&mut tx, portfolio_id).await {
+            Ok(Some(locked)) => {
+                let gates = (|| {
+                    if strategy.is_none() {
+                        return Err(RiskRejection {
+                            code: "strategy_registry".into(),
+                            message: "the strategy registry is not loaded; retry".into(),
+                        });
+                    }
+                    guard::may_trade(&locked, auth.principal_id)?;
+                    guard::session_gate(&origin, state.fix_sessions().is_live(&locked.code))
+                })();
+                match gates {
+                    Ok(()) => guard::check(&mut tx, &locked, &cmd, &quote_currency, rules, mark, contract_size, state.marks()).await,
+                    Err(rejection) => Err(RiskCheckError::Rejected(rejection)),
+                }
+            }
+            Ok(None) => RiskEngine::new(PgRiskDataProvider::with_marks(&mut *tx, state.marks().clone())).check_submit(portfolio_id, &cmd, contract_size).await,
+            Err(e) => Err(RiskCheckError::Data(e)),
+        },
     };
     match risk {
         Ok(()) => {}
@@ -2133,5 +2146,58 @@ pub(crate) mod tests {
         let r = submit(&state, &auth, request(pf, "SSYM", &conn), Origin::Api).await;
         assert!(r.as_ref().is_err_and(|e| !e.message.contains("venue")), "{r:?}");
         assert_eq!(g_order_conn(&pool, pf).await, vec![conn]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_halted_person_cannot_submit_but_another_can() {
+        use crate::access_grants::GrantKey;
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let pf = crate::groups_api::tests::portfolio(&pool).await;
+        let (halted, other) = (g_trader(&pool, pf).await, g_trader(&pool, pf).await);
+        let inst = g_instrument(&pool, "GH").await;
+        let a = g_connection(&pool, "GTA").await;
+        g_list(&pool, inst, "GTA").await;
+        grant_venues(&pool, pf, &[&a]).await;
+        g_defaults(&pool, &[GrantKey::Orders]).await;
+        sqlx::query("INSERT INTO principal_halt (principal_id) VALUES ($1)").bind(halted.principal_id).execute(&pool).await.unwrap();
+        let e = submit(&state, &halted, g_request(pf, inst), Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("principal_halted"), "{}", e.message);
+        let r = submit(&state, &other, g_request(pf, inst), Origin::Api).await;
+        assert!(r.is_ok() || r.as_ref().is_err_and(|e| !e.message.contains("principal_halted")), "{r:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn flatten_origin_passes_reducing_portfolio() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let code = test_support::seed_strategy(&pool).await;
+        let (pf, service): (Uuid, Uuid) = sqlx::query_as("SELECT portfolio_id, principal_id FROM strategy WHERE code = $1")
+            .bind(&code).fetch_one(&pool).await.unwrap();
+        let account = test_support::seed_account(&pool, pf).await;
+        let conn: String = sqlx::query_scalar("SELECT broker_connection_code FROM account WHERE id = $1").bind(account).fetch_one(&pool).await.unwrap();
+        let inst = g_instrument(&pool, "GF").await;
+        sqlx::query("INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, is_tradeable) VALUES ($1, $2, 'FSYM', true)")
+            .bind(inst).bind(&conn).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO strategy_connection (strategy_code, broker_code, account_id) VALUES ($1, $2, $3)")
+            .bind(&code).bind(&conn).bind(account).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO position (portfolio_id, instrument_id, net_qty, avg_cost, realized_pnl) VALUES ($1, $2, 5, 1, 0)")
+            .bind(pf).bind(inst.to_string()).execute(&pool).await.unwrap();
+        state.strategies().reload(&pool).await.unwrap();
+        state.marks().set(inst, 0.9, 1.1, None, "TEST", false);
+        let mut conn_tx = pool.acquire().await.unwrap();
+        crate::portfolio_risk::set_state(&mut conn_tx, pf, crate::domain::orders::risk::TradingState::Reducing, Some("manual")).await.unwrap();
+        drop(conn_tx);
+        let auth = AuthContext::machine(service, "svc".into());
+
+        let mut sell = request(pf, "FSYM", &conn);
+        sell.side = crate::domain::orders::state::OrderSide::Sell;
+        let r = submit(&state, &auth, sell, Origin::Flatten).await;
+        assert!(r.as_ref().is_ok() || r.as_ref().is_err_and(|e| !e.message.contains("trading_")), "{r:?}");
+
+        let e = submit(&state, &auth, request(pf, "FSYM", &conn), Origin::Flatten).await.unwrap_err();
+        assert!(e.message.contains("trading_reducing"), "{}", e.message);
     }
 }

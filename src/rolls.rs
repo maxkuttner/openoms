@@ -342,9 +342,15 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         )));
     }
     let mut refused: Option<(usize, RiskRejection)> = None;
-    for (i, cmd) in child_cmds.iter().enumerate() {
+    if crate::portfolio_risk::principal_halted(&mut tx, auth.principal_id)
+        .await
+        .map_err(|e| internal("failed to check the halt", e))?
+    {
+        refused = Some((0, RiskRejection { code: "principal_halted".into(), message: "you are halted: resume first".into() }));
+    }
+    for (i, cmd) in child_cmds.iter().enumerate().filter(|_| refused.is_none()) {
         let l = legs[i].0;
-        match RiskEngine::new(PgRiskDataProvider::new(&mut tx)).check_submit_at(pf, cmd, l.contract_size, leg_price(state, l.id)).await {
+        match RiskEngine::new(PgRiskDataProvider::with_marks(&mut tx, state.marks().clone())).check_submit_at(pf, cmd, l.contract_size, leg_price(state, l.id)).await {
             Ok(()) => {}
             Err(RiskCheckError::Rejected(r)) => {
                 refused = Some((i, r));

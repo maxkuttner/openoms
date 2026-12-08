@@ -9,6 +9,7 @@ mod admin;
 mod instruments_api;
 mod instruments_import;
 mod risk_engine;
+mod portfolio_risk;
 mod positions;
 mod fees;
 mod ingest;

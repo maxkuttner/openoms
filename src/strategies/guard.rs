@@ -21,11 +21,11 @@ use gateway::md::MdHandle;
 
 use crate::domain::orders::commands::SubmitOrder;
 use crate::domain::orders::risk::{
-    check_trading_state, evaluate, Exposure, RiskLimits, RiskRejection, TradingState,
+    check_trading_state, evaluate, Exposure, RiskLimits, RiskRejection,
 };
 use crate::domain::orders::state::OrderSide;
 use crate::marks::{Mark, MarkStore};
-use crate::risk_engine::{PgRiskDataProvider, RiskDataProvider, RiskScope};
+use crate::risk_engine::{check_portfolio_limits, PgRiskDataProvider, RiskDataProvider, RiskScope};
 
 use super::Strategy;
 
@@ -118,10 +118,6 @@ fn admission_mark(mark: Option<Mark>, band_exempt: bool) -> Result<Option<Mark>,
     }
 }
 
-fn strictest(a: TradingState, b: TradingState) -> TradingState {
-    a.strictest(b)
-}
-
 #[derive(Debug)]
 pub enum MarkLookup {
     Live(Mark),
@@ -190,21 +186,28 @@ pub async fn check(
     rules: risk::VenueRules,
     mark: Option<Mark>,
     contract_size: f64,
+    marks: &MarkStore,
 ) -> Result<(), crate::risk_engine::RiskCheckError> {
     use crate::risk_engine::RiskCheckError;
     let scope = RiskScope { portfolio_id: strategy.portfolio_id, instrument_id: &cmd.instrument_id };
-    let mut provider = PgRiskDataProvider::new(tx);
+    let mut provider = PgRiskDataProvider::with_marks(tx, marks.clone());
+    let portfolio = provider.portfolio_risk(strategy.portfolio_id).await?;
     let row = provider.risk_config(&scope).await?;
     let exposure = provider.exposure(&scope).await?;
 
+    // The strictest of instrument, strategy and portfolio state wins.
     let state = row
         .as_ref()
-        .map_or(strategy.state, |r| strictest(strategy.state, r.trading_state));
+        .map_or(strategy.state, |r| r.trading_state.strictest(strategy.state))
+        .strictest(portfolio.state);
     let limits = effective_limits(strategy, row.map(|r| r.limits), quote_currency, rules)
         .map_err(RiskCheckError::Rejected)?;
 
     let mark = admission_mark(mark, rules.band_exempt).map_err(RiskCheckError::Rejected)?;
     let mid = mark.map(|m| m.mid());
+
+    check_trading_state(state, cmd.side, cmd.quantity, &exposure).map_err(RiskCheckError::Rejected)?;
+    check_portfolio_limits(&mut provider, strategy.portfolio_id, cmd, contract_size, mid, &portfolio, &exposure).await?;
 
     let input = risk::RiskInput {
         order: risk::OrderInput {
@@ -280,6 +283,46 @@ mod tests {
         assert_eq!(e.code, "no_reference_price");
         assert!(admission_mark(Some(fresh), false).unwrap().is_some());
         assert!(admission_mark(None, false).unwrap().is_none());
+    }
+
+    /// The strictest state wins, and the portfolio's counts.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn strategy_order_in_halted_portfolio_is_refused() {
+        use crate::risk_engine::RiskCheckError;
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = crate::strategies::test_support::state(pool.clone());
+        let code = crate::strategies::test_support::seed_strategy(&pool).await;
+        state.strategies().reload(&pool).await.unwrap();
+        let s = state.strategies().by_code(&code).unwrap();
+        assert_eq!(s.state, TradingState::Active);
+        let cmd = crate::domain::orders::commands::SubmitOrder {
+            order_id: Uuid::new_v4().to_string(),
+            client_order_id: "c-1".into(),
+            portfolio_id: s.portfolio_id.to_string(),
+            account_id: Uuid::new_v4().to_string(),
+            instrument_id: "1".into(),
+            side: OrderSide::Buy,
+            order_type: crate::domain::orders::state::OrderType::Limit,
+            time_in_force: crate::domain::orders::state::TimeInForce::Day,
+            limit_price: Some(10.0),
+            quantity: 1.0,
+            parent_order_id: None,
+            spread_price: false,
+        };
+        let run = |pool: sqlx::PgPool, s: Strategy, cmd: crate::domain::orders::commands::SubmitOrder| async move {
+            let mut tx = pool.begin().await.unwrap();
+            check(&mut tx, &s, &cmd, "USD", risk::VenueRules::default(), None, 1.0, &MarkStore::new()).await
+        };
+        assert!(run(pool.clone(), s.clone(), cmd.clone()).await.is_ok());
+        let mut conn = pool.acquire().await.unwrap();
+        crate::portfolio_risk::set_state(&mut conn, s.portfolio_id, TradingState::Halted, Some("manual")).await.unwrap();
+        drop(conn);
+        match run(pool.clone(), s.clone(), cmd).await {
+            Err(RiskCheckError::Rejected(r)) => assert_eq!(r.code, "trading_halted"),
+            other => panic!("expected trading_halted, got {other:?}"),
+        }
+        crate::strategies::test_support::drop_strategy(&pool, &code).await;
     }
 
     #[test]
