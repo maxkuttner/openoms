@@ -69,7 +69,7 @@ impl OrderAggregate {
 
         match command {
             OrderCommand::SubmitOrder(cmd) => {
-                invariants::validate_priced_submit(cmd.quantity, cmd.order_type, cmd.limit_price, cmd.spread_price)?;
+                invariants::validate_priced_submit(cmd.quantity, cmd.order_type, cmd.limit_price, cmd.stop_price, cmd.spread_price)?;
 
                 Ok(vec![OrderDomainEvent {
                     event_id: metadata.event_id,
@@ -87,6 +87,7 @@ impl OrderAggregate {
                         order_type: cmd.order_type,
                         time_in_force: cmd.time_in_force,
                         limit_price: cmd.limit_price,
+                        stop_price: cmd.stop_price,
                         quantity: cmd.quantity,
                         parent_order_id: cmd.parent_order_id,
                     },
@@ -424,6 +425,7 @@ impl OrderAggregate {
                 order_type,
                 time_in_force,
                 limit_price,
+                stop_price,
                 quantity,
                 ..
             } => {
@@ -437,6 +439,7 @@ impl OrderAggregate {
                     order_type: *order_type,
                     time_in_force: *time_in_force,
                     limit_price: *limit_price,
+                    stop_price: *stop_price,
                     original_qty: *quantity,
                     leaves_qty: *quantity,
                     cum_qty: 0.0,
@@ -469,6 +472,7 @@ impl OrderAggregate {
                     order_type: *order_type,
                     time_in_force: *time_in_force,
                     limit_price: *limit_price,
+                    stop_price: None,
                     original_qty: *quantity,
                     leaves_qty: *quantity,
                     cum_qty: 0.0,
@@ -1155,6 +1159,7 @@ mod tests {
                     order_type: OrderType::Limit,
                     time_in_force: TimeInForce::Day,
                     limit_price: Some(100.0),
+                    stop_price: None,
                     quantity: 10.0,
                     parent_order_id: None,
                     spread_price: false,

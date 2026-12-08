@@ -703,6 +703,7 @@ mod tests {
             order_type: order_type.into(),
             time_in_force: tif.into(),
             limit_price,
+            stop_price: None,
             external_account_ref: String::new(),
             legs: vec![],
         }

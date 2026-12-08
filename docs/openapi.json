@@ -5250,6 +5250,12 @@
           "status": {
             "type": "string"
           },
+          "stop_price": {
+            "type": "number",
+            "format": "double",
+            "description": "The order's trigger price; None unless it is a stop or stop-limit order.",
+            "nullable": true
+          },
           "trade_time": {
             "type": "string",
             "format": "date-time",
@@ -6887,6 +6893,12 @@
           "status": {
             "$ref": "#/components/schemas/OrderStatus"
           },
+          "stop_price": {
+            "type": "number",
+            "format": "double",
+            "description": "Trigger price of a stop or stop-limit order. None for market and limit.",
+            "nullable": true
+          },
           "time_in_force": {
             "$ref": "#/components/schemas/TimeInForce"
           },
@@ -7050,7 +7062,9 @@
         "type": "string",
         "enum": [
           "market",
-          "limit"
+          "limit",
+          "stop",
+          "stop_limit"
         ]
       },
       "PlanEvidence": {
@@ -8261,7 +8275,7 @@
           "limit_price": {
             "type": "number",
             "format": "double",
-            "description": "Required for `limit` orders; omit for `market`.",
+            "description": "Required for `limit` and `stop_limit` orders; omit for `market` and `stop`.",
             "example": null,
             "nullable": true
           },
@@ -8285,6 +8299,13 @@
           },
           "side": {
             "$ref": "#/components/schemas/OrderSide"
+          },
+          "stop_price": {
+            "type": "number",
+            "format": "double",
+            "description": "Trigger price. Required for `stop` and `stop_limit` orders; omit otherwise.",
+            "example": null,
+            "nullable": true
           },
           "symbol": {
             "type": "string",

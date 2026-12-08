@@ -329,6 +329,7 @@ pub(crate) mod tests {
             order_type: order_type.to_string(),
             time_in_force: "gtc".to_string(),
             limit_price: limit,
+            stop_price: None,
             external_account_ref: "acct".to_string(),
             legs: vec![],
         }

@@ -310,6 +310,7 @@ mod tests {
             order_type: crate::domain::orders::state::OrderType::Limit,
             time_in_force: crate::domain::orders::state::TimeInForce::Day,
             limit_price: Some(10.0),
+            stop_price: None,
             quantity: 1.0,
             parent_order_id: None,
             spread_price: false,

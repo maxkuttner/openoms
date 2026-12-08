@@ -359,6 +359,7 @@ async fn handle(state: &AppState, strategy: &Strategy, request: ClientRequest) -
                     Tif::Ioc => TimeInForce::Ioc,
                 },
                 limit_price: price,
+                stop_price: None,
                 quantity: qty,
             };
             match order_entry::submit(state, &auth(strategy), req, Origin::Fix { cl_ord_id: cl_ord_id.clone() }).await {

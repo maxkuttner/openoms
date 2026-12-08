@@ -82,11 +82,16 @@ pub struct Manifest {
     /// The `instrument.instrument_class` values that this connector can trade.
     /// Order entry refuses any other.
     pub instrument_classes: &'static [&'static str],
+    /// The order types the venue holds itself. The OMS never simulates one the venue lacks.
+    pub native_order_types: &'static [crate::runtime::OrderType],
     /// A save-time check of the whole credential for the connection's environment.
     /// It goes beyond each field's type. On error it returns the field to flag and the reason.
     /// Most connectors use [`no_validation`].
     pub validate: fn(&BrokerCredentials, &str) -> Result<(), (&'static str, String)>,
 }
+
+/// Native order types of a venue with market and limit orders only.
+pub const MARKET_LIMIT: &[crate::runtime::OrderType] = &[crate::runtime::OrderType::Market, crate::runtime::OrderType::Limit];
 
 /// A [`Manifest::validate`] for a connector whose fields need no cross-check.
 pub fn no_validation(_: &BrokerCredentials, _: &str) -> Result<(), (&'static str, String)> {

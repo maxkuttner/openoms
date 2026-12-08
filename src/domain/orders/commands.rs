@@ -14,6 +14,9 @@ pub struct SubmitOrder {
     pub order_type: OrderType,
     pub time_in_force: TimeInForce,
     pub limit_price: Option<f64>,
+    /// Trigger price of a stop or stop-limit order.
+    #[serde(default)]
+    pub stop_price: Option<f64>,
     pub quantity: f64,
     /// The roll (or other multi-leg) order this one is a leg of.
     #[serde(default)]

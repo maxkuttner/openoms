@@ -46,6 +46,7 @@ impl OrderTestData {
             order_type,
             time_in_force,
             limit_price,
+            stop_price: None,
             quantity,
             parent_order_id: None,
             spread_price: false,

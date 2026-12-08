@@ -36,6 +36,8 @@ pub enum Side {
 pub enum OrderType {
     Limit,
     Market,
+    Stop,
+    StopLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +236,8 @@ pub struct OrderIntent {
     pub quantity: f64,
     pub order_type: OrderType,
     pub limit_price: Option<f64>,
+    /// Trigger price of a stop or stop-limit order.
+    pub stop_price: Option<f64>,
     pub time_in_force: TimeInForce,
 }
 

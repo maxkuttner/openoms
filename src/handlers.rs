@@ -139,9 +139,12 @@ pub struct SubmitOrderRequest {
     pub side: OrderSide,
     pub order_type: OrderType,
     pub time_in_force: TimeInForce,
-    /// Required for `limit` orders; omit for `market`.
+    /// Required for `limit` and `stop_limit` orders; omit for `market` and `stop`.
     #[schema(example = json!(null))]
     pub limit_price: Option<f64>,
+    /// Trigger price. Required for `stop` and `stop_limit` orders; omit otherwise.
+    #[schema(example = json!(null))]
+    pub stop_price: Option<f64>,
     #[schema(example = 1.0)]
     pub quantity: f64,
 }
@@ -161,6 +164,7 @@ impl SubmitOrderRequest {
             order_type: self.order_type,
             time_in_force: self.time_in_force,
             limit_price: self.limit_price,
+            stop_price: self.stop_price,
             quantity: self.quantity,
             parent_order_id: None,
             spread_price: false,
@@ -445,6 +449,7 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
             os.order_id, os.client_order_id, os.portfolio_id, os.account_id, os.instrument_id,
             os.side, os.order_type, os.time_in_force,
             os.limit_price::double precision AS limit_price,
+            os.stop_price::double precision AS stop_price,
             os.original_qty::double precision AS original_qty,
             os.leaves_qty::double precision AS leaves_qty,
             os.cum_qty::double precision AS cum_qty,
@@ -478,6 +483,7 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
         order_type: parse_order_type(row.get("order_type"))?,
         time_in_force: parse_time_in_force(row.get("time_in_force"))?,
         limit_price: row.get("limit_price"),
+        stop_price: row.get("stop_price"),
         original_qty: row.get("original_qty"),
         leaves_qty: row.get("leaves_qty"),
         cum_qty: row.get("cum_qty"),
@@ -1102,6 +1108,8 @@ pub struct BlotterRow {
     pub avg_px: Option<f64>,
     /// The order's limit price; None for market orders.
     pub limit_price: Option<f64>,
+    /// The order's trigger price; None unless it is a stop or stop-limit order.
+    pub stop_price: Option<f64>,
     /// Same instant as `booked_at`; kept for existing clients.
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -1156,6 +1164,7 @@ async fn load_blotter(
                 os.cum_qty::double precision      AS cum_qty, \
                 os.avg_px::double precision       AS avg_px, \
                 os.limit_price::double precision  AS limit_price, \
+                os.stop_price::double precision   AS stop_price, \
                 os.created_at, os.updated_at, os.parent_order_id, {TIMES_SELECT} \
          FROM (SELECT * FROM order_state os WHERE TRUE",
     ));
@@ -1232,6 +1241,7 @@ async fn load_blotter(
             cum_qty: r.get("cum_qty"),
             avg_px: r.get("avg_px"),
             limit_price: r.get("limit_price"),
+            stop_price: r.get("stop_price"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
             placed_at: r.get("placed_at"),
@@ -1309,6 +1319,8 @@ pub(crate) fn parse_order_type(value: String) -> Result<OrderType, ApiError> {
     match value.as_str() {
         "market" => Ok(OrderType::Market),
         "limit" => Ok(OrderType::Limit),
+        "stop" => Ok(OrderType::Stop),
+        "stop_limit" => Ok(OrderType::StopLimit),
         _ => Err(ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("invalid order_state order_type: {}", value),
@@ -1862,6 +1874,7 @@ pub(crate) mod tests {
             order_type: OrderType::Market,
             time_in_force: TimeInForce::Day,
             limit_price: None,
+            stop_price: None,
             quantity: 1.0,
         };
 
@@ -1997,6 +2010,7 @@ pub(crate) mod tests {
             order_type: OrderType::Market,
             time_in_force: TimeInForce::Day,
             limit_price: None,
+            stop_price: None,
             quantity: 1.0,
         };
 
@@ -2092,6 +2106,7 @@ pub(crate) mod tests {
             order_type: OrderType::Market,
             time_in_force: TimeInForce::Day,
             limit_price: None,
+            stop_price: None,
             quantity: 1.0,
         };
 

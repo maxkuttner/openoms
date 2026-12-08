@@ -19,9 +19,11 @@ pub struct BrokerOrderRequest {
     pub native_id: Option<String>,
     pub quantity: f64,
     pub side: String,       // "buy" | "sell"
-    pub order_type: String, // "market" | "limit"
+    pub order_type: String, // "market" | "limit" | "stop" | "stop_limit"
     pub time_in_force: String,
     pub limit_price: Option<f64>,
+    /// Trigger price of a stop or stop-limit order.
+    pub stop_price: Option<f64>,
     /// The broker's account id (`account.external_account_ref`).
     pub external_account_ref: String,
     /// The legs of a multi-leg (combo) order. Empty for a single-instrument order.

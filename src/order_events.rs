@@ -98,13 +98,17 @@ pub fn summarize(event: &OrderDomainEvent) -> String {
             order_type,
             time_in_force,
             limit_price,
+            stop_price,
             quantity,
             ..
         } => {
-            let price = match limit_price {
+            let mut price = match limit_price {
                 Some(px) => format!("{} {px}", order_type.as_str()),
                 None => order_type.as_str().to_string(),
             };
+            if let Some(stop) = stop_price {
+                price = format!("{price} stop {stop}");
+            }
             format!(
                 "submitted {} {quantity} {instrument_id} {price} ({})",
                 side.as_str(),
@@ -603,6 +607,7 @@ mod tests {
                 order_type: OrderType::Limit,
                 time_in_force: TimeInForce::Day,
                 limit_price: Some(190.02),
+                stop_price: None,
                 quantity: 100.0,
                 parent_order_id: None,
             },
@@ -611,6 +616,29 @@ mod tests {
         );
 
         assert_eq!(summarize(&e), "submitted buy 100 AAPL@XNAS limit 190.02 (day)");
+    }
+
+    #[test]
+    fn a_stop_submission_names_the_stop_price() {
+        let e = event(
+            OrderEventPayload::OrderSubmitted {
+                client_order_id: "c-1".to_string(),
+                portfolio_id: "p-1".to_string(),
+                account_id: "a-1".to_string(),
+                instrument_id: "AAPL@XNAS".to_string(),
+                side: OrderSide::Sell,
+                order_type: OrderType::Stop,
+                time_in_force: TimeInForce::Day,
+                limit_price: None,
+                stop_price: Some(180.5),
+                quantity: 10.0,
+                parent_order_id: None,
+            },
+            OrderEventType::OrderSubmitted,
+            OrderStatus::Submitted,
+        );
+
+        assert_eq!(summarize(&e), "submitted sell 10 AAPL@XNAS stop stop 180.5 (day)");
     }
 
     #[test]
@@ -625,6 +653,7 @@ mod tests {
                 order_type: OrderType::Market,
                 time_in_force: TimeInForce::Ioc,
                 limit_price: None,
+                stop_price: None,
                 quantity: 0.5,
                 parent_order_id: None,
             },

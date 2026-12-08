@@ -122,6 +122,7 @@ fn submit_request(portfolio: Uuid, instrument: i64) -> (Uuid, SubmitOrderRequest
         order_type: OrderType::Market,
         time_in_force: TimeInForce::Day,
         limit_price: None,
+        stop_price: None,
         quantity: 1.0,
     };
     (order_id, req)

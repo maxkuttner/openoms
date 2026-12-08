@@ -187,7 +187,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     if req.time_in_force != TimeInForce::Day {
         return Err(unprocessable("a roll is a day order (time_in_force=day)".into()));
     }
-    crate::domain::orders::invariants::validate_priced_submit(req.qty, req.order_type, req.limit_price, true)
+    crate::domain::orders::invariants::validate_priced_submit(req.qty, req.order_type, req.limit_price, None, true)
         .map_err(map_rejection_to_api_error)?;
     // A strategy's portfolio is traded by its strategy only (and a reported
     // one not through the OMS at all).
@@ -298,6 +298,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         order_type,
         time_in_force: req.time_in_force,
         limit_price,
+        stop_price: None,
         quantity: req.qty,
         parent_order_id: parent.map(|p| p.to_string()),
         // only the parent is priced, as a net spread price
@@ -416,6 +417,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         order_type: req.order_type.as_str().to_string(),
         time_in_force: req.time_in_force.as_str().to_string(),
         limit_price: req.limit_price,
+        stop_price: None,
         external_account_ref: route.external_account_ref.clone(),
         legs: broker_legs,
     };

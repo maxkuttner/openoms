@@ -575,6 +575,7 @@ mod tests {
             order_type: "market".into(),
             time_in_force: "day".into(),
             limit_price: None,
+            stop_price: None,
             external_account_ref: "acc".into(),
             legs: vec![crate::adapter::BrokerLeg { native_id: "1".into(), side: "sell".into(), ratio: 1 }],
         };

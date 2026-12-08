@@ -21,6 +21,8 @@ impl OrderSide {
 pub enum OrderType {
     Market,
     Limit,
+    Stop,
+    StopLimit,
 }
 
 impl OrderType {
@@ -28,6 +30,8 @@ impl OrderType {
         match self {
             Self::Market => "market",
             Self::Limit => "limit",
+            Self::Stop => "stop",
+            Self::StopLimit => "stop_limit",
         }
     }
 }
@@ -100,6 +104,9 @@ pub struct OrderAggregateState {
     pub order_type: OrderType,
     pub time_in_force: TimeInForce,
     pub limit_price: Option<f64>,
+    /// Trigger price of a stop or stop-limit order. None for market and limit.
+    #[serde(default)]
+    pub stop_price: Option<f64>,
     pub original_qty: f64,
     pub leaves_qty: f64,
     pub cum_qty: f64,

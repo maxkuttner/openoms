@@ -323,6 +323,7 @@ pub(crate) async fn insert_order_state(
             order_type,
             time_in_force,
             limit_price,
+            stop_price,
             original_qty,
             leaves_qty,
             cum_qty,
@@ -336,10 +337,10 @@ pub(crate) async fn insert_order_state(
             responsible_principal_id,
             parent_order_id
         ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
             -- a strategy's order answers to its responsible user; anyone else's to themselves
             COALESCE((SELECT owner_principal_id FROM strategy WHERE principal_id = $3 LIMIT 1), $3),
-            $21
+            $22
         )
         "#
     )
@@ -353,6 +354,7 @@ pub(crate) async fn insert_order_state(
     .bind(s.order_type.as_str())
     .bind(s.time_in_force.as_str())
     .bind(s.limit_price)
+    .bind(s.stop_price)
     .bind(s.original_qty)
     .bind(s.leaves_qty)
     .bind(s.cum_qty)
@@ -488,6 +490,7 @@ pub async fn persist_leg_routed(
 pub(crate) const STATE_COLUMNS: &str = "order_id, client_order_id, portfolio_id, account_id, instrument_id, \
      side, order_type, time_in_force, \
      limit_price::double precision AS limit_price, \
+     stop_price::double precision AS stop_price, \
      original_qty::double precision AS original_qty, \
      leaves_qty::double precision AS leaves_qty, \
      cum_qty::double precision AS cum_qty, \
@@ -506,6 +509,7 @@ pub(crate) fn state_from_row(row: &sqlx::postgres::PgRow) -> Result<OrderAggrega
         order_type: parse_order_type(row.get::<String, _>("order_type"))?,
         time_in_force: parse_time_in_force(row.get::<String, _>("time_in_force"))?,
         limit_price: row.get::<Option<f64>, _>("limit_price"),
+        stop_price: row.get::<Option<f64>, _>("stop_price"),
         original_qty: row.get::<f64, _>("original_qty"),
         leaves_qty: row.get::<f64, _>("leaves_qty"),
         cum_qty: row.get::<f64, _>("cum_qty"),
@@ -1231,6 +1235,7 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
         order_type: state_after_submit.order_type.as_str().to_string(),
         time_in_force: state_after_submit.time_in_force.as_str().to_string(),
         limit_price: state_after_submit.limit_price,
+        stop_price: state_after_submit.stop_price,
         external_account_ref,
         legs: vec![],
     };
@@ -1274,6 +1279,7 @@ pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, ord
             order_type,
             time_in_force,
             limit_price::double precision AS limit_price,
+            stop_price::double precision AS stop_price,
             original_qty::double precision AS original_qty,
             leaves_qty::double precision AS leaves_qty,
             cum_qty::double precision AS cum_qty,
@@ -1499,6 +1505,59 @@ async fn cancel_locally(
 pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// Against a disposable DB: a stop row keeps its stop price, a limit row has none.
+    #[tokio::test]
+    #[ignore]
+    async fn stop_price_round_trips_through_order_state() {
+        use crate::domain::orders::state::{OrderSide, OrderStatus, OrderType, TimeInForce};
+        let pool = test_support::dev_pool().await;
+        let code = test_support::seed_strategy(&pool).await;
+        let (portfolio, principal): (Uuid, Uuid) = sqlx::query_as("SELECT portfolio_id, principal_id FROM strategy WHERE code = $1")
+            .bind(&code)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let account = test_support::seed_account(&pool, portfolio).await;
+        let connection: String =
+            sqlx::query_scalar("SELECT broker_connection_code FROM account WHERE id = $1").bind(account).fetch_one(&pool).await.unwrap();
+        let mut states = vec![];
+        for (order_type, limit, stop) in [(OrderType::Stop, None, Some(95.5)), (OrderType::Limit, Some(100.0), None)] {
+            let id = Uuid::new_v4();
+            let state = OrderAggregateState {
+                order_id: id.to_string(),
+                client_order_id: "stop-test".into(),
+                portfolio_id: portfolio.to_string(),
+                account_id: account.to_string(),
+                instrument_id: "1".into(),
+                side: OrderSide::Sell,
+                order_type,
+                time_in_force: TimeInForce::Gtc,
+                limit_price: limit,
+                stop_price: stop,
+                original_qty: 1.0,
+                leaves_qty: 1.0,
+                cum_qty: 0.0,
+                avg_px: None,
+                status: OrderStatus::Submitted,
+                resume_to_status: None,
+                version: 1,
+                observed: false,
+            };
+            let id = Uuid::parse_str(&state.order_id).unwrap();
+            let mut conn = pool.acquire().await.unwrap();
+            insert_order_state(&mut conn, id, &state, principal, &connection, &Origin::Api, &None, None).await.unwrap();
+            let row = sqlx::query(&format!("SELECT {STATE_COLUMNS} FROM order_state WHERE order_id = $1")).bind(id).fetch_one(&pool).await.unwrap();
+            states.push((state, state_from_row(&row).unwrap()));
+        }
+        test_support::drop_orders(&pool, &code).await;
+        test_support::drop_strategy(&pool, &code).await;
+        assert_eq!(states[0].1.stop_price, Some(95.5));
+        assert_eq!(states[0].1.order_type, OrderType::Stop);
+        assert_eq!(states[1].1.stop_price, None);
+        assert_eq!(states[0].0, states[0].1);
+        assert_eq!(states[1].0, states[1].1);
+    }
 
     #[test]
     fn venue_rules_come_from_the_connector_code_not_the_connection_code() {

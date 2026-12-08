@@ -630,6 +630,7 @@ pub(crate) mod tests {
             order_type: "limit".into(),
             time_in_force: "day".into(),
             limit_price: Some(190.5),
+            stop_price: None,
             external_account_ref: "DU123".into(),
             legs: vec![],
         }

@@ -232,6 +232,7 @@ pub(crate) async fn flatten_positions(state: &AppState, plan: &FlattenPlan<'_>) 
             order_type: OrderType::Limit,
             time_in_force: TimeInForce::Gtc,
             limit_price: Some(limit),
+            stop_price: None,
             quantity,
         };
         let sent_order = if plan.kill {
