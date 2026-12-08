@@ -8,7 +8,9 @@ ALTER TABLE portfolio
     ADD CONSTRAINT portfolio_trading_state_check
         CHECK (trading_state IN ('ACTIVE', 'REDUCING', 'HALTED')),
     ADD CONSTRAINT portfolio_state_scope_check
-        CHECK (state_scope IS NULL OR state_scope IN ('limit', 'manual', 'pm', 'admin'));
+        CHECK (state_scope IS NULL OR state_scope IN ('limit', 'manual', 'pm', 'admin')),
+    ADD CONSTRAINT portfolio_active_has_no_scope_check
+        CHECK (trading_state <> 'ACTIVE' OR state_scope IS NULL);
 
 -- Money limits are in the portfolio base currency. NULL means not set.
 CREATE TABLE portfolio_limit (
@@ -16,7 +18,7 @@ CREATE TABLE portfolio_limit (
     max_daily_loss     NUMERIC,
     max_gross_exposure NUMERIC,
     max_net_exposure   NUMERIC,
-    max_open_orders    NUMERIC,
+    max_open_orders    INTEGER,
     breach_action      TEXT NOT NULL DEFAULT 'REDUCING',
     loss_waived_on     DATE,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -35,6 +37,7 @@ CREATE TABLE principal_halt (
     halted_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- No foreign keys on purpose: the log must outlive the rows it names.
 CREATE TABLE risk_event (
     id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
