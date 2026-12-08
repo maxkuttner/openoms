@@ -3041,6 +3041,34 @@ pub(crate) mod tests {
 
         assert!(result.is_empty());
     }
+
+    /// A synthetic stop that the trigger refused shows its cancel reason and
+    /// `synthetic = true` in the blotter. Needs OMS_RELOAD_TEST_DATABASE_URL.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_canceled_synthetic_stop_shows_its_reason_in_the_blotter() {
+        use crate::order_entry::tests::{stop_request, synthetic_world};
+        use crate::order_entry::{submit, trigger_stop, Origin, TriggerOutcome};
+
+        let (state, me, pf, inst, _venue) = synthetic_world("BLOTSTOP").await;
+        let mut req = stop_request(pf, inst, serde_json::json!({}));
+        req.client_order_id = "blot-stop".to_string();
+        let id = Uuid::parse_str(&req.order_id).unwrap();
+        submit(&state, &me, req, Origin::Api).await.unwrap();
+        crate::risk_kill::tighten(&state, pf, risk::TradingState::Halted, "pm").await.unwrap();
+        let TriggerOutcome::Canceled { reason } = trigger_stop(&state, id, 90.0).await.unwrap() else {
+            panic!("the halted portfolio must refuse the trigger");
+        };
+
+        let rows = load_blotter(&state, &no_filter(Some("blot-stop".to_string())), BlotterScope::All)
+            .await
+            .expect("blotter");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "canceled");
+        assert!(rows[0].synthetic, "the row keeps its synthetic flag");
+        assert_eq!(rows[0].cancel_reason.as_deref(), Some(reason.as_str()));
+        assert!(reason.starts_with("stop not sent:"), "{reason}");
+    }
 }
 
 
