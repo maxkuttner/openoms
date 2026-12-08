@@ -136,7 +136,12 @@ pub async fn running(pool: &PgPool) -> Result<Vec<Algo>, sqlx::Error> {
 }
 
 /// Move an algo out of `pending_approval` or `running`. Returns whether a row changed.
+/// `pending_approval` is only set at insert, so it is refused as a target.
+/// `reason` is overwritten: `None` clears it.
 pub async fn set_state(conn: &mut PgConnection, order_id: Uuid, state: State, reason: Option<&str>) -> Result<bool, sqlx::Error> {
+    if state == State::PendingApproval {
+        return Ok(false);
+    }
     let done = sqlx::query(
         "UPDATE algo_order SET state = $2, reason = $3 WHERE order_id = $1 AND state IN ('pending_approval', 'running')",
     )
@@ -396,6 +401,37 @@ mod tests {
         assert_eq!((got.state, got.reason), (State::Done, None));
         assert!(!set_state(&mut conn, Uuid::new_v4(), State::Done, None).await.unwrap());
         assert!(!running(&pool).await.unwrap().iter().any(|r| r.order_id == s.order));
+        drop(conn);
+        drop_seed(&pool, &s).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn store_guards() {
+        let pool = t::dev_pool().await;
+        let s = seed(&pool).await;
+        let mut conn = pool.acquire().await.unwrap();
+        let mut capped = algo(s.order, Kind::Twap);
+        capped.price_cap = Some(0.0);
+        assert!(insert(&mut conn, &capped).await.is_err());
+        insert(&mut conn, &algo(s.order, Kind::Twap)).await.unwrap();
+        let due = Utc::now();
+        assert!(claim_slice(&mut conn, s.order, 0, due, 1.0, None).await.is_err());
+        assert!(claim_slice(&mut conn, s.order, 1, due, 0.0, None).await.is_err());
+        assert!(claim_slice(&mut conn, s.order, 1, due, 1.0, Some(0.0)).await.is_err());
+        // Two slices cannot share a child id.
+        let id = claim_slice(&mut conn, s.order, 1, due, 1.0, None).await.unwrap().unwrap();
+        let dup = sqlx::query("INSERT INTO algo_slice (order_id, seq, due_at, qty, child_order_id) VALUES ($1, 2, now(), 1, $2)")
+            .bind(s.order)
+            .bind(id)
+            .execute(&mut *conn)
+            .await;
+        assert!(dup.is_err());
+        let null = sqlx::query("INSERT INTO algo_slice (order_id, seq, due_at, qty) VALUES ($1, 3, now(), 1)").bind(s.order).execute(&mut *conn).await;
+        assert!(null.is_err());
+        // pending_approval is never a target.
+        assert!(!set_state(&mut conn, s.order, State::PendingApproval, None).await.unwrap());
+        assert_eq!(load(&mut conn, s.order).await.unwrap().unwrap().state, State::Running);
         drop(conn);
         drop_seed(&pool, &s).await;
     }
