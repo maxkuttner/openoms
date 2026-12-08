@@ -370,7 +370,7 @@ const CANONICAL_ORDER: &str = "trade_at, execution_id COLLATE \"C\", is_fee, glo
 
 /// Trade time of the fill `exec` (an execution id expression) on order `order`.
 /// NULL when that fill is not booked.
-fn fill_time_sql(order: &str, exec: &str) -> String {
+pub(crate) fn fill_time_sql(order: &str, exec: &str) -> String {
     format!(
         "(SELECT COALESCE(f.occurred_at, f.created_at) FROM order_event f \
           WHERE f.order_id = {order} AND f.event_type IN ('order_partially_filled', 'order_filled') \
@@ -565,6 +565,37 @@ fn replay(rows: &[sqlx::postgres::PgRow]) -> HashMap<(Uuid, String), Replayed> {
         entry.math = Some(step(entry.math.unwrap_or(PositionMath::FLAT)));
     }
     acc
+}
+
+/// One position at a point in time, as the replay holds it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Held {
+    pub net_qty: f64,
+    pub avg_cost: f64,
+    pub realized_pnl: f64,
+}
+
+/// The positions of one portfolio just before `cutoff`, keyed by instrument id.
+/// It runs the replay list and folds the inputs with a trade time before `cutoff`.
+/// The list is ordered by trade time first, so these inputs are a prefix of it.
+pub async fn as_of(
+    conn: &mut PgConnection,
+    portfolio_id: Uuid,
+    cutoff: DateTime<Utc>,
+) -> Result<HashMap<String, Held>, sqlx::Error> {
+    let rows = sqlx::query(&replay_sql())
+        .bind(portfolio_id)
+        .bind(None::<String>)
+        .fetch_all(&mut *conn)
+        .await?;
+    let n = rows.partition_point(|r| r.get::<DateTime<Utc>, _>("trade_at") < cutoff);
+    Ok(replay(&rows[..n])
+        .into_iter()
+        .filter_map(|((_, instrument_id), r)| {
+            let m = r.math?;
+            Some((instrument_id, Held { net_qty: m.net_qty, avg_cost: m.avg_cost, realized_pnl: m.realized_pnl }))
+        })
+        .collect())
 }
 
 /// Serializes every writer of one (portfolio, instrument) position until the transaction ends.
@@ -957,7 +988,7 @@ pub async fn rebuild_positions_scoped(pool: &PgPool, portfolio: Option<Uuid>) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::valuation::Step;
     use chrono::TimeZone;
@@ -1222,7 +1253,7 @@ mod tests {
     }
 
     /// Trade-time ordering against a live DB. Each test seeds its own portfolio.
-    mod db {
+    pub(crate) mod db {
         use super::super::*;
         use chrono::Duration;
         use crate::domain::orders::events::OrderEventType;
@@ -1234,9 +1265,9 @@ mod tests {
         const EPS: f64 = 1e-9;
 
         /// One portfolio/instrument with a buy order and a sell order on it.
-        struct Book { buy: Uuid, sell: Uuid, portfolio: Uuid, instrument: String }
+        pub(crate) struct Book { pub(crate) buy: Uuid, pub(crate) sell: Uuid, pub(crate) portfolio: Uuid, pub(crate) instrument: String }
 
-        async fn book(pool: &PgPool) -> Book {
+        pub(crate) async fn book(pool: &PgPool) -> Book {
             let (buy, portfolio, instrument) = seeded_order(pool, 0).await;
             sqlx::query("UPDATE order_state SET side = 'buy' WHERE order_id = $1").bind(buy).execute(pool).await.unwrap();
             let sell = Uuid::new_v4();
@@ -1249,7 +1280,7 @@ mod tests {
             Book { buy, sell, portfolio, instrument }
         }
 
-        async fn drop_book(pool: &PgPool, b: &Book) {
+        pub(crate) async fn drop_book(pool: &PgPool, b: &Book) {
             for sql in [
                 "DELETE FROM allocation WHERE order_id = ANY($1)",
                 "DELETE FROM kafka_outbox WHERE global_position IN (SELECT global_position FROM order_event WHERE order_id = ANY($1))",
@@ -1297,7 +1328,7 @@ mod tests {
         }
 
         /// Book one fill the way the callers do: append the event, then the position.
-        async fn fill(pool: &PgPool, b: &Book, side: OrderSide, exec: &str, qty: f64, price: f64, at: DateTime<Utc>) -> bool {
+        pub(crate) async fn fill(pool: &PgPool, b: &Book, side: OrderSide, exec: &str, qty: f64, price: f64, at: DateTime<Utc>) -> bool {
             let order = if side == OrderSide::Buy { b.buy } else { b.sell };
             let mut tx = pool.begin().await.unwrap();
             let payload = OrderEventPayload::OrderPartiallyFilled {
@@ -1310,7 +1341,7 @@ mod tests {
         }
 
         /// Book one fee on `exec`'s fill (event first, then the position).
-        async fn fee(pool: &PgPool, b: &Book, side: OrderSide, exec: &str, amount: f64, effect: FeeEffect) -> bool {
+        pub(crate) async fn fee(pool: &PgPool, b: &Book, side: OrderSide, exec: &str, amount: f64, effect: FeeEffect) -> bool {
             let order = if side == OrderSide::Buy { b.buy } else { b.sell };
             let mut tx = pool.begin().await.unwrap();
             let payload = OrderEventPayload::OrderFeeCharged {
@@ -1322,7 +1353,7 @@ mod tests {
             rebuilt
         }
 
-        async fn pos(pool: &PgPool, portfolio: Uuid, instrument: &str) -> (f64, f64, f64) {
+        pub(crate) async fn pos(pool: &PgPool, portfolio: Uuid, instrument: &str) -> (f64, f64, f64) {
             sqlx::query_as(
                 "SELECT net_qty::float8, avg_cost::float8, realized_pnl::float8 FROM position \
                  WHERE portfolio_id = $1 AND instrument_id = $2")
@@ -1336,7 +1367,7 @@ mod tests {
             assert!(ok, "{ctx}: got {got:?}, want {want:?}");
         }
 
-        fn t(secs: i64) -> DateTime<Utc> {
+        pub(crate) fn t(secs: i64) -> DateTime<Utc> {
             DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z").unwrap().with_timezone(&Utc) + Duration::seconds(secs)
         }
 
@@ -1364,7 +1395,7 @@ mod tests {
 
         /// Record an allocation of `qty` from the block to `fund` at `price` and
         /// transfer it (row first, then the positions), as create_allocations does.
-        async fn allocate(pool: &PgPool, b: &Book, fund: Uuid, qty: f64, price: f64) {
+        pub(crate) async fn allocate(pool: &PgPool, b: &Book, fund: Uuid, qty: f64, price: f64) {
             let mut tx = pool.begin().await.unwrap();
             sqlx::query(
                 "INSERT INTO allocation (order_id, from_portfolio_id, to_portfolio_id, instrument_id, qty, price) \
@@ -1375,11 +1406,20 @@ mod tests {
             tx.commit().await.unwrap();
         }
 
-        async fn new_fund(pool: &PgPool) -> Uuid {
+        /// Insert an `allocation` row at `at`. It moves no position.
+        pub(crate) async fn allocate_row_free(pool: &PgPool, b: &Book, fund: Uuid, qty: f64, price: f64, at: DateTime<Utc>) {
+            sqlx::query(
+                "INSERT INTO allocation (order_id, from_portfolio_id, to_portfolio_id, instrument_id, qty, price, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)")
+                .bind(b.buy).bind(b.portfolio).bind(fund).bind(&b.instrument).bind(qty).bind(price).bind(at)
+                .execute(pool).await.unwrap();
+        }
+
+        pub(crate) async fn new_fund(pool: &PgPool) -> Uuid {
             new_fund_with(pool, Uuid::new_v4()).await
         }
 
-        async fn new_fund_with(pool: &PgPool, fund: Uuid) -> Uuid {
+        pub(crate) async fn new_fund_with(pool: &PgPool, fund: Uuid) -> Uuid {
             sqlx::query("INSERT INTO portfolio (id, code, name, status) VALUES ($1, $2, $2, 'ACTIVE')")
                 .bind(fund).bind(format!("ZZFUND{}", fund.simple())).execute(pool).await.unwrap();
             fund
@@ -1470,7 +1510,7 @@ mod tests {
             assert!(smaller, "sorts before the last input: rebuild");
         }
 
-        async fn drop_fund(pool: &PgPool, b: &Book, fund: Uuid) {
+        pub(crate) async fn drop_fund(pool: &PgPool, b: &Book, fund: Uuid) {
             sqlx::query("DELETE FROM allocation WHERE order_id = $1").bind(b.buy).execute(pool).await.unwrap();
             sqlx::query("DELETE FROM position WHERE portfolio_id = $1").bind(fund).execute(pool).await.unwrap();
             sqlx::query("DELETE FROM kafka_position_outbox WHERE portfolio_id = $1").bind(fund).execute(pool).await.unwrap();
@@ -1549,6 +1589,73 @@ mod tests {
                 }
             }
             assert!(failures.is_empty(), "want {want:?}; {} of 120 differ, e.g. {:?}", failures.len(), failures.first());
+        }
+
+        async fn held_now(pool: &PgPool, portfolio: Uuid, at: DateTime<Utc>) -> HashMap<String, Held> {
+            let mut conn = pool.acquire().await.unwrap();
+            as_of(&mut conn, portfolio, at).await.unwrap()
+        }
+
+        fn same(h: &Held, got: (f64, f64, f64)) -> bool {
+            (h.net_qty - got.0).abs() < EPS && (h.avg_cost - got.1).abs() < EPS && (h.realized_pnl - got.2).abs() < EPS
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a live Postgres; run with --ignored"]
+        async fn as_of_now_equals_live_and_cuts_at_the_time() {
+            let pool = test_pool().await;
+            let b = book(&pool).await;
+            fill(&pool, &b, OrderSide::Buy, "a1", 2.0, 100.0, t(1)).await;
+            fill(&pool, &b, OrderSide::Sell, "a2", 1.0, 110.0, t(2)).await;
+            fee(&pool, &b, OrderSide::Buy, "a1", 0.01, FeeEffect::Base).await;
+            let live = pos(&pool, b.portfolio, &b.instrument).await;
+            let now = held_now(&pool, b.portfolio, Utc::now() + Duration::hours(1)).await;
+            let before_second = held_now(&pool, b.portfolio, t(2)).await;
+            let before_all = held_now(&pool, b.portfolio, t(1)).await;
+            drop_book(&pool, &b).await;
+            assert!(same(&now[&b.instrument], live), "now {:?} live {live:?}", now[&b.instrument]);
+            // the cut is strict: the fill at t(2) is out, the base fee of a1 is in
+            let h = before_second[&b.instrument];
+            assert!((h.net_qty - 1.99).abs() < EPS && h.realized_pnl == 0.0, "{h:?}");
+            assert!(before_all.is_empty());
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a live Postgres; run with --ignored"]
+        async fn as_of_includes_allocation_and_fee_transfers_in_time_order() {
+            let pool = test_pool().await;
+            let b = book(&pool).await;
+            let fund = new_fund(&pool).await;
+            fill(&pool, &b, OrderSide::Buy, "f1", 4.0, 100.0, t(1)).await;
+            let fee_id = Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO order_fee (order_id, fee_id, portfolio_id, instrument_id, amount, currency, effect) \
+                 VALUES ($1, $2, $3, $4, 0.5, 'USD', 'quote')")
+                .bind(b.buy).bind(&fee_id).bind(b.portfolio).bind(&b.instrument).execute(&pool).await.unwrap();
+            fee(&pool, &b, OrderSide::Buy, "f1", 0.5, FeeEffect::Quote).await;
+            allocate(&pool, &b, fund, 1.0, 100.0).await;
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query(
+                "INSERT INTO allocation_fee (order_id, fee_id, to_portfolio_id, from_portfolio_id, instrument_id, amount, currency) \
+                 VALUES ($1, $2, $3, $4, $5, 0.25, 'USD')")
+                .bind(b.buy).bind(&fee_id).bind(fund).bind(b.portfolio).bind(&b.instrument).execute(&mut *tx).await.unwrap();
+            persist_fee_transfer(&mut tx, b.portfolio, fund, &b.instrument, 0.25).await.unwrap();
+            tx.commit().await.unwrap();
+            let later = Utc::now() + Duration::hours(1);
+            let (block_live, fund_live) = (pos(&pool, b.portfolio, &b.instrument).await, pos(&pool, fund, &b.instrument).await);
+            let block = held_now(&pool, b.portfolio, later).await;
+            let fund_held = held_now(&pool, fund, later).await;
+            let block_early = held_now(&pool, b.portfolio, t(5)).await;
+            let fund_early = held_now(&pool, fund, t(5)).await;
+            sqlx::query("DELETE FROM allocation_fee WHERE order_id = $1").bind(b.buy).execute(&pool).await.unwrap();
+            drop_fund(&pool, &b, fund).await;
+            drop_book(&pool, &b).await;
+            assert!(same(&block[&b.instrument], block_live), "{:?} vs {block_live:?}", block[&b.instrument]);
+            assert!(same(&fund_held[&b.instrument], fund_live), "{:?} vs {fund_live:?}", fund_held[&b.instrument]);
+            assert!((fund_held[&b.instrument].realized_pnl + 0.25).abs() < EPS);
+            // the transfers sit at now(), after t(5)
+            assert!((block_early[&b.instrument].net_qty - 4.0).abs() < EPS);
+            assert!(fund_early.is_empty());
         }
 
         #[tokio::test]
@@ -1799,9 +1906,9 @@ mod tests {
         }
 
         /// A reported strategy (own portfolio) on the book's instrument, with one batch.
-        struct Reported { code: String, portfolio: Uuid, owner: Uuid }
+        pub(crate) struct Reported { pub(crate) code: String, pub(crate) portfolio: Uuid, pub(crate) owner: Uuid }
 
-        async fn reported(pool: &PgPool) -> Reported {
+        pub(crate) async fn reported(pool: &PgPool) -> Reported {
             let portfolio = new_fund(pool).await;
             let owner = Uuid::new_v4();
             let code = format!("ZZRPT{}", owner.simple());
@@ -1814,7 +1921,7 @@ mod tests {
             Reported { code, portfolio, owner }
         }
 
-        async fn drop_reported(pool: &PgPool, r: &Reported) {
+        pub(crate) async fn drop_reported(pool: &PgPool, r: &Reported) {
             for (sql, bind) in [
                 ("DELETE FROM strategy WHERE code = $1", r.code.clone()),
                 ("DELETE FROM principal WHERE id = $1::uuid", r.owner.to_string()),
@@ -1828,7 +1935,7 @@ mod tests {
 
         /// Insert one reported fill row (no position effect by itself).
         #[allow(clippy::too_many_arguments)]
-        async fn report(
+        pub(crate) async fn report(
             conn: &mut PgConnection, r: &Reported, instrument: &str, exec: &str, side: &str,
             qty: f64, price: f64, at: DateTime<Utc>, fee: Option<(f64, &str)>,
         ) {

@@ -30,6 +30,7 @@ mod accounts;
 mod algos;
 mod tca;
 mod allocations;
+mod statements;
 mod csv;
 mod users_api;
 mod groups_api;
@@ -147,6 +148,7 @@ mod first_run_tests;
         handlers::list_portfolios,
         handlers::get_portfolio_positions,
         handlers::get_portfolio_totals,
+        statements::api::get_statement,
         handlers::get_portfolio_venues,
         allocations::api::create_allocations,
         allocations::api::list_allocations,
@@ -263,6 +265,7 @@ mod first_run_tests;
         crate::positions::Position, crate::positions::Marked,
         bars::BarsResponse, bars::BarRow,
         crate::positions::PortfolioTotals, crate::positions::CurrencyTotals,
+        statements::build::Statement, statements::build::Line, statements::build::Trade, statements::build::Fee, statements::build::CurrencySummary,
         handlers::VenueOption,
         Allocation, CreateAllocations, AllocationSplit, BlockSummary, Report, ReportLeg, CurrencyAmount, BlotterRow, crate::fees::FeeAmount,
         order_events::OrderEventView,
@@ -1025,6 +1028,7 @@ fn build_app(
         .route("/updates", get(live_updates::ws_updates))
         .route("/portfolios/:id/positions", get(handlers::get_portfolio_positions))
         .route("/portfolios/:id/totals", get(handlers::get_portfolio_totals))
+        .route("/portfolios/:id/statement", get(statements::api::get_statement))
         .route("/portfolios/:id/venues", get(handlers::get_portfolio_venues))
         .route("/portfolios/:id/limits", get(limits_api::list_limits))
         .route(

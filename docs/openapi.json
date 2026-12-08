@@ -5054,6 +5054,67 @@
         ]
       }
     },
+    "/portfolios/{id}/statement": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Daily statement of a portfolio",
+        "description": "Trades, fees, opening and closing positions and P&L for one finished UTC day.\nIt is computed on demand from the position inputs and stored daily closes, so a late fill\nchanges the day when it is read again. A line without a stored close has no value and says why.",
+        "operationId": "get_statement",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Portfolio ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "date",
+            "in": "query",
+            "description": "A finished UTC day, `YYYY-MM-DD`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Statement"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or bad date"
+          },
+          "403": {
+            "description": "No view grant for principal/portfolio, or unknown portfolio"
+          },
+          "422": {
+            "description": "The day is not finished, or it has too many rows"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/portfolios/{id}/totals": {
       "get": {
         "tags": [
@@ -6841,6 +6902,53 @@
           }
         }
       },
+      "CurrencySummary": {
+        "type": "object",
+        "description": "One instrument currency. Nothing is added across currencies.",
+        "required": [
+          "currency",
+          "realized_pnl_day",
+          "unpriced_lines",
+          "fees"
+        ],
+        "properties": {
+          "currency": {
+            "type": "string"
+          },
+          "fees": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "allOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number",
+                    "format": "double"
+                  }
+                ]
+              }
+            },
+            "description": "Fees of this currency's instruments, summed per fee currency."
+          },
+          "realized_pnl_day": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_pnl": {
+            "type": "number",
+            "format": "double",
+            "description": "`None` while any line of this currency has no close.",
+            "nullable": true
+          },
+          "unpriced_lines": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "CurrencyTotals": {
         "type": "object",
         "description": "Totals of the positions in one currency.\nMark-dependent sums cover priced positions only. `unpriced` counts the open positions left out.",
@@ -7043,6 +7151,50 @@
             "format": "int64",
             "description": "Contracts whose UTC `expires_at` was derived or corrected from the venue\ncalendar. Non-zero on the first run after seeding a calendar, or after\ncorrecting one; zero on a steady-state run.",
             "minimum": 0
+          }
+        }
+      },
+      "Fee": {
+        "type": "object",
+        "required": [
+          "at",
+          "order_id",
+          "instrument_id",
+          "symbol",
+          "amount",
+          "currency",
+          "effect",
+          "fee_id"
+        ],
+        "properties": {
+          "amount": {
+            "type": "number",
+            "format": "double"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency of the fee. It can differ from the instrument currency."
+          },
+          "effect": {
+            "type": "string",
+            "description": "`quote`, `base` or `other`."
+          },
+          "fee_id": {
+            "type": "string"
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "order_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "symbol": {
+            "type": "string"
           }
         }
       },
@@ -7536,6 +7688,98 @@
           "halted_principal": {
             "type": "string",
             "format": "uuid",
+            "nullable": true
+          }
+        }
+      },
+      "Line": {
+        "type": "object",
+        "description": "One instrument. Money uses the instrument currency, with no FX.\nA value with no stored close is `None` and `no_price_reason` says why. It is never 0.",
+        "required": [
+          "instrument_id",
+          "symbol",
+          "currency",
+          "open_qty",
+          "open_avg_cost",
+          "close_qty",
+          "close_avg_cost",
+          "realized_pnl_day"
+        ],
+        "properties": {
+          "close_avg_cost": {
+            "type": "number",
+            "format": "double"
+          },
+          "close_date": {
+            "type": "string",
+            "format": "date",
+            "nullable": true
+          },
+          "close_kind": {
+            "type": "string",
+            "description": "`settlement`, `official_close` or `utc_close`.",
+            "nullable": true
+          },
+          "close_px": {
+            "type": "number",
+            "format": "double",
+            "description": "The close used for the closing position.",
+            "nullable": true
+          },
+          "close_qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "no_price_reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "open_avg_cost": {
+            "type": "number",
+            "format": "double"
+          },
+          "open_close_date": {
+            "type": "string",
+            "format": "date",
+            "nullable": true
+          },
+          "open_close_px": {
+            "type": "number",
+            "format": "double",
+            "description": "The close used for the opening position.",
+            "nullable": true
+          },
+          "open_qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "realized_pnl_day": {
+            "type": "number",
+            "format": "double"
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "total_pnl": {
+            "type": "number",
+            "format": "double",
+            "description": "(realized + unrealized at the end) minus (realized + unrealized at the start).",
+            "nullable": true
+          },
+          "unrealized_close": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "unrealized_open": {
+            "type": "number",
+            "format": "double",
             "nullable": true
           }
         }
@@ -9465,6 +9709,70 @@
           "different_market"
         ]
       },
+      "Statement": {
+        "type": "object",
+        "required": [
+          "portfolio_id",
+          "portfolio_code",
+          "date",
+          "from",
+          "to",
+          "generated_at",
+          "summary",
+          "positions",
+          "trades",
+          "fees"
+        ],
+        "properties": {
+          "date": {
+            "type": "string",
+            "format": "date"
+          },
+          "fees": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Fee"
+            }
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "portfolio_code": {
+            "type": "string"
+          },
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Line"
+            }
+          },
+          "summary": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CurrencySummary"
+            }
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "trades": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Trade"
+            }
+          }
+        }
+      },
       "StrategyRow": {
         "type": "object",
         "required": [
@@ -9793,6 +10101,62 @@
         "properties": {
           "otpauth_uri": {
             "type": "string"
+          }
+        }
+      },
+      "Trade": {
+        "type": "object",
+        "required": [
+          "at",
+          "instrument_id",
+          "symbol",
+          "side",
+          "qty",
+          "price",
+          "source",
+          "currency"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "execution_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "order_id": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "price": {
+            "type": "number",
+            "format": "double"
+          },
+          "qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "side": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "`fill`, `allocation_in`, `allocation_out` or `reported`."
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "venue": {
+            "type": "string",
+            "nullable": true
           }
         }
       },

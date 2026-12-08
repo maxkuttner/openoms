@@ -1017,3 +1017,63 @@ async fn manual_allocation_unknown_order_is_403_and_bad_targets_are_422() {
     assert_eq!(tiny(1e-10).await, Err(StatusCode::UNPROCESSABLE_ENTITY));
     assert_eq!(tiny(f64::INFINITY).await, Err(StatusCode::UNPROCESSABLE_ENTITY));
 }
+
+fn statement_request(
+    pool: &PgPool,
+    who: &AuthContext,
+    portfolio: Uuid,
+    date: Option<&str>,
+) -> impl std::future::Future<Output = Result<(), (StatusCode, String)>> {
+    let state = test_app_state(pool.clone());
+    let auth = who.clone();
+    let q = crate::statements::api::StatementQuery { date: date.map(str::to_string) };
+    async move {
+        crate::statements::api::get_statement(State(state), Extension(auth), Path(portfolio), Query(q))
+            .await
+            .map(|_| ())
+            .map_err(|e| (e.status, e.message))
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; run with --ignored"]
+async fn statement_needs_positions_view() {
+    let pool = test_pool().await;
+    let me = user(&pool, "trader", "HUMAN").await;
+    let nobody = user(&pool, "trader", "HUMAN").await;
+    let (_, other) = order(&pool, nobody.principal_id).await;
+    let (_, mine) = order(&pool, me.principal_id).await;
+    grant(&pool, me.principal_id, mine, false).await;
+    let date = Some("2026-11-02");
+
+    assert_eq!(statement_request(&pool, &me, mine, date).await, Ok(()));
+    // another portfolio and an unknown one give the same answer
+    let forbidden = statement_request(&pool, &me, other, date).await;
+    let unknown = statement_request(&pool, &me, Uuid::new_v4(), date).await;
+    assert_eq!(forbidden.as_ref().err().map(|e| e.0), Some(StatusCode::FORBIDDEN));
+    assert_eq!(forbidden, unknown);
+    // no grant at all
+    let stranger = user(&pool, "trader", "HUMAN").await;
+    assert_eq!(statement_request(&pool, &stranger, mine, date).await.err().map(|e| e.0), Some(StatusCode::FORBIDDEN));
+}
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; run with --ignored"]
+async fn today_and_a_bad_date_are_refused() {
+    let pool = test_pool().await;
+    let me = user(&pool, "trader", "HUMAN").await;
+    let (_, mine) = order(&pool, me.principal_id).await;
+    grant(&pool, me.principal_id, mine, false).await;
+    let today = chrono::Utc::now().date_naive();
+    let tomorrow = today + chrono::Duration::days(1);
+    let yesterday = today - chrono::Duration::days(1);
+    for d in [today, tomorrow] {
+        let r = statement_request(&pool, &me, mine, Some(&d.to_string())).await;
+        assert_eq!(r, Err((StatusCode::UNPROCESSABLE_ENTITY, "the day is not finished".to_string())), "{d}");
+    }
+    for d in [Some("garbage"), Some("2026-13-40"), None] {
+        let r = statement_request(&pool, &me, mine, d).await;
+        assert_eq!(r.err().map(|e| e.0), Some(StatusCode::BAD_REQUEST), "{d:?}");
+    }
+    assert_eq!(statement_request(&pool, &me, mine, Some(&yesterday.to_string())).await, Ok(()));
+}
