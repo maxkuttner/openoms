@@ -187,7 +187,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     if req.time_in_force != TimeInForce::Day {
         return Err(unprocessable("a roll is a day order (time_in_force=day)".into()));
     }
-    if matches!(req.order_type, OrderType::Stop | OrderType::StopLimit) {
+    if matches!(req.order_type, OrderType::Stop | OrderType::StopLimit | OrderType::TrailingStop) {
         return Err(unprocessable("a roll cannot be a stop order".into()));
     }
     crate::domain::orders::invariants::validate_priced_submit(req.qty, req.order_type, req.limit_price, None, true)
@@ -302,6 +302,8 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         time_in_force: req.time_in_force,
         limit_price,
         stop_price: None,
+        trail_amount: None,
+        trail_percent: None,
         quantity: req.qty,
         parent_order_id: parent.map(|p| p.to_string()),
         // only the parent is priced, as a net spread price
@@ -330,7 +332,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     let (net_now, closing): (f64, f64) = sqlx::query_as(
         "SELECT COALESCE((SELECT net_qty::float8 FROM position WHERE portfolio_id = $1 AND instrument_id = $2), 0)::float8, \
                 COALESCE((SELECT SUM(leaves_qty)::float8 FROM order_state WHERE portfolio_id = $1 AND instrument_id = $2 \
-                          AND side = $3 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended')), 0)::float8",
+                          AND side = $3 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed')), 0)::float8",
     )
     .bind(pf)
     .bind(from.id.to_string())

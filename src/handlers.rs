@@ -145,6 +145,14 @@ pub struct SubmitOrderRequest {
     /// Trigger price. Required for `stop` and `stop_limit` orders; omit otherwise.
     #[schema(example = json!(null))]
     pub stop_price: Option<f64>,
+    /// Trailing stop distance in price units. A `trailing_stop` takes this or `trail_percent`.
+    #[serde(default)]
+    #[schema(example = json!(null))]
+    pub trail_amount: Option<f64>,
+    /// Trailing stop distance in percent (above 0, below 100).
+    #[serde(default)]
+    #[schema(example = json!(null))]
+    pub trail_percent: Option<f64>,
     #[schema(example = 1.0)]
     pub quantity: f64,
 }
@@ -165,6 +173,8 @@ impl SubmitOrderRequest {
             time_in_force: self.time_in_force,
             limit_price: self.limit_price,
             stop_price: self.stop_price,
+            trail_amount: self.trail_amount,
+            trail_percent: self.trail_percent,
             quantity: self.quantity,
             parent_order_id: None,
             spread_price: false,
@@ -450,6 +460,9 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
             os.side, os.order_type, os.time_in_force,
             os.limit_price::double precision AS limit_price,
             os.stop_price::double precision AS stop_price,
+            os.synthetic, os.trail_amount::double precision AS trail_amount,
+            os.trail_percent::double precision AS trail_percent,
+            os.trail_ref::double precision AS trail_ref, os.armed_at,
             os.original_qty::double precision AS original_qty,
             os.leaves_qty::double precision AS leaves_qty,
             os.cum_qty::double precision AS cum_qty,
@@ -495,6 +508,11 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
             .transpose()?,
         version: row.get("version"),
         observed: row.get::<String, _>("origin") == "EXTERNAL",
+        synthetic: row.get("synthetic"),
+        trail_amount: row.get("trail_amount"),
+        trail_percent: row.get("trail_percent"),
+        trail_ref: row.get("trail_ref"),
+        armed_at: row.get("armed_at"),
     };
 
     Ok(OrderDetail { state, times: OrderTimes::from_row(&row), updated_at: row.get("updated_at"), parent_order_id: row.get("parent_order_id") })
@@ -1334,6 +1352,7 @@ pub(crate) fn parse_order_type(value: String) -> Result<OrderType, ApiError> {
         "limit" => Ok(OrderType::Limit),
         "stop" => Ok(OrderType::Stop),
         "stop_limit" => Ok(OrderType::StopLimit),
+        "trailing_stop" => Ok(OrderType::TrailingStop),
         _ => Err(ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("invalid order_state order_type: {}", value),
@@ -1366,6 +1385,7 @@ pub(crate) fn parse_order_status(value: String) -> Result<OrderStatus, ApiError>
         "canceled" => Ok(OrderStatus::Canceled),
         "expired" => Ok(OrderStatus::Expired),
         "suspended" => Ok(OrderStatus::Suspended),
+        "armed" => Ok(OrderStatus::Armed),
         _ => Err(ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("invalid order_state status: {}", value),
@@ -1894,6 +1914,8 @@ pub(crate) mod tests {
             time_in_force: TimeInForce::Day,
             limit_price: None,
             stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity: 1.0,
         };
 
@@ -2030,6 +2052,8 @@ pub(crate) mod tests {
             time_in_force: TimeInForce::Day,
             limit_price: None,
             stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity: 1.0,
         };
 
@@ -2126,6 +2150,8 @@ pub(crate) mod tests {
             time_in_force: TimeInForce::Day,
             limit_price: None,
             stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity: 1.0,
         };
 

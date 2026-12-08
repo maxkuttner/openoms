@@ -16,7 +16,7 @@ use gateway::routing::ContractRef;
 use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::domain::orders::aggregate::{EventMetadata, OrderAggregate};
-use crate::domain::orders::commands::{CancelOrder, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, SubmitOrder};
+use crate::domain::orders::commands::{ArmOrder, CancelOrder, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, SubmitOrder};
 use crate::domain::orders::state::{OrderAggregateState, OrderStatus, OrderType, TimeInForce};
 use crate::event_bus::publish_appended;
 use crate::event_store::{NewOrderEvent, OrderEventStore};
@@ -335,12 +335,17 @@ pub(crate) async fn insert_order_state(
             origin,
             fix_cl_ord_id,
             responsible_principal_id,
-            parent_order_id
+            parent_order_id,
+            synthetic,
+            trail_amount,
+            trail_percent,
+            trail_ref,
+            armed_at
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
             -- a strategy's order answers to its responsible user; anyone else's to themselves
             COALESCE((SELECT owner_principal_id FROM strategy WHERE principal_id = $3 LIMIT 1), $3),
-            $22
+            $22, $23, $24, $25, $26, $27
         )
         "#
     )
@@ -366,6 +371,11 @@ pub(crate) async fn insert_order_state(
     .bind(origin.as_str())
     .bind(fix_cl_ord_id)
     .bind(parent_order_id)
+    .bind(s.synthetic)
+    .bind(s.trail_amount)
+    .bind(s.trail_percent)
+    .bind(s.trail_ref)
+    .bind(s.armed_at)
     .execute(&mut *conn)
     .await
     .map_err(|err| ApiError {
@@ -491,6 +501,9 @@ pub(crate) const STATE_COLUMNS: &str = "order_id, client_order_id, portfolio_id,
      side, order_type, time_in_force, \
      limit_price::double precision AS limit_price, \
      stop_price::double precision AS stop_price, \
+     synthetic, trail_amount::double precision AS trail_amount, \
+     trail_percent::double precision AS trail_percent, \
+     trail_ref::double precision AS trail_ref, armed_at, \
      original_qty::double precision AS original_qty, \
      leaves_qty::double precision AS leaves_qty, \
      cum_qty::double precision AS cum_qty, \
@@ -518,6 +531,11 @@ pub(crate) fn state_from_row(row: &sqlx::postgres::PgRow) -> Result<OrderAggrega
         resume_to_status: row.get::<Option<String>, _>("resume_to_status").map(parse_order_status).transpose()?,
         version: row.get::<i64, _>("version"),
         observed: row.get::<String, _>("origin") == "EXTERNAL",
+        synthetic: row.get("synthetic"),
+        trail_amount: row.get("trail_amount"),
+        trail_percent: row.get("trail_percent"),
+        trail_ref: row.get("trail_ref"),
+        armed_at: row.get("armed_at"),
     })
 }
 
@@ -772,16 +790,14 @@ pub(crate) fn connector_trades(broker_code: &str, instrument_class: &str) -> Res
 pub enum Placement {
     /// The venue holds the order itself.
     Native,
-    /// The OMS holds the order and sends a market or limit order when it triggers.
-    // Not returned until the synthetic path exists.
-    #[allow(dead_code)]
+    /// The OMS holds the order and sends a market order when it triggers.
     Synthetic,
     /// No path can take the order.
     Refused,
 }
 
 /// Market and limit: always Native. Stop-limit: Native or Refused.
-/// Stop: Native, else Synthetic once the synthetic path lands (Refused until then).
+/// Stop: Native, else Synthetic. Trailing stop: always Synthetic.
 /// An unknown connector lists no native types.
 pub fn placement(broker_code: &str, order_type: OrderType) -> Placement {
     let native = gateway::connectors::by_code(broker_code).map_or(&[][..], |c| c.manifest().native_order_types);
@@ -794,11 +810,14 @@ fn placement_in(native: &[gateway::runtime::OrderType], order_type: OrderType) -
         OrderType::Market | OrderType::Limit => return Placement::Native,
         OrderType::Stop => Venue::Stop,
         OrderType::StopLimit => Venue::StopLimit,
+        OrderType::TrailingStop => return Placement::Synthetic,
     };
     if native.contains(&wanted) {
         Placement::Native
-    } else {
+    } else if order_type == OrderType::StopLimit {
         Placement::Refused
+    } else {
+        Placement::Synthetic
     }
 }
 
@@ -1022,11 +1041,19 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
     }
 
     connector_trades(&broker_code, &instrument_class)?;
-    if placement(&broker_code, cmd.order_type) == Placement::Refused {
+    let placed = placement(&broker_code, cmd.order_type);
+    if placed == Placement::Refused {
         let kind = if cmd.order_type == OrderType::StopLimit { "stop-limit" } else { "stop" };
         return Err(ApiError {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message: format!("{broker_code} does not hold {kind} orders"),
+        });
+    }
+    let synthetic = placed == Placement::Synthetic;
+    if synthetic && cmd.time_in_force != TimeInForce::Gtc {
+        return Err(ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "a synthetic stop must be good till canceled (time_in_force=gtc)".to_string(),
         });
     }
 
@@ -1216,7 +1243,7 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
     };
 
     // Run the state machine and decide whether the order may proceed.
-    let events = aggregate
+    let mut events = aggregate
         .decide(OrderCommand::SubmitOrder(cmd), metadata)
         .map_err(map_rejection_to_api_error)?;
 
@@ -1228,6 +1255,18 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("failed to apply domain event: {:?}", err),
         })?;
+    }
+
+    // A synthetic stop goes straight to `armed`. The OMS holds it and never routes it here.
+    if synthetic {
+        let metadata = EventMetadata { event_id: Uuid::new_v4().to_string(), timestamp: Utc::now(), actor: actor_for(auth), occurred_at: None };
+        let armed = applied
+            .decide(OrderCommand::ArmOrder(ArmOrder { order_id: order_id.to_string() }), metadata)
+            .map_err(map_rejection_to_api_error)?;
+        for event in &armed {
+            applied.apply(event).map_err(|err| crate::handlers::internal("failed to apply domain event", err))?;
+        }
+        events.extend(armed);
     }
 
 
@@ -1265,6 +1304,11 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
     })?;
 
     publish_appended(state.event_bus(), order_id, &new_events, &appended);
+
+    if synthetic {
+        info!(order_id = %order_id, "synthetic stop armed");
+        return Ok(order_id);
+    }
 
     // --- TX2: route order to broker ---
     // The pre-flight block before TX1 resolved broker_code, environment,
@@ -1323,6 +1367,9 @@ pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, ord
             time_in_force,
             limit_price::double precision AS limit_price,
             stop_price::double precision AS stop_price,
+            synthetic, trail_amount::double precision AS trail_amount,
+            trail_percent::double precision AS trail_percent,
+            trail_ref::double precision AS trail_ref, armed_at,
             original_qty::double precision AS original_qty,
             leaves_qty::double precision AS leaves_qty,
             cum_qty::double precision AS cum_qty,
@@ -1555,7 +1602,7 @@ pub(crate) mod tests {
         assert_eq!(placement("BINANCE", OrderType::Market), Placement::Native);
         // Binance spot holds the stop-limit only; IBKR TWS and Alpaca hold both stops.
         assert_eq!(placement("BINANCE", OrderType::StopLimit), Placement::Native);
-        assert_eq!(placement("BINANCE", OrderType::Stop), Placement::Refused);
+        assert_eq!(placement("BINANCE", OrderType::Stop), Placement::Synthetic);
         for broker in ["IBKR_TWS", "ALPACA"] {
             assert_eq!(placement(broker, OrderType::Stop), Placement::Native, "{broker}");
             assert_eq!(placement(broker, OrderType::StopLimit), Placement::Native, "{broker}");
@@ -1568,15 +1615,28 @@ pub(crate) mod tests {
         let stops = [Venue::Market, Venue::Limit, Venue::Stop];
         assert_eq!(placement_in(&stops, OrderType::Stop), Placement::Native);
         assert_eq!(placement_in(&stops, OrderType::StopLimit), Placement::Refused);
+        assert_eq!(placement_in(&[], OrderType::Stop), Placement::Synthetic);
         assert_eq!(placement_in(&[Venue::StopLimit], OrderType::StopLimit), Placement::Native);
     }
 
     #[test]
-    fn placement_refuses_what_no_path_can_take() {
+    fn a_stop_limit_is_native_or_refused_never_synthetic() {
         for broker in ["BYBIT", "IBKR", "NO_SUCH_BROKER"] {
             assert_eq!(placement(broker, OrderType::StopLimit), Placement::Refused);
-            // No synthetic path yet: a plain stop is refused too.
-            assert_eq!(placement(broker, OrderType::Stop), Placement::Refused);
+        }
+    }
+
+    #[test]
+    fn a_stop_the_venue_cannot_hold_is_synthetic() {
+        for broker in ["BYBIT", "IBKR", "BINANCE", "NO_SUCH_BROKER"] {
+            assert_eq!(placement(broker, OrderType::Stop), Placement::Synthetic, "{broker}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_stop_is_synthetic_everywhere() {
+        for c in gateway::connectors::all() {
+            assert_eq!(placement(c.manifest().code, OrderType::TrailingStop), Placement::Synthetic);
         }
     }
 
@@ -1619,6 +1679,11 @@ pub(crate) mod tests {
                 time_in_force: TimeInForce::Gtc,
                 limit_price: limit,
                 stop_price: stop,
+                synthetic: false,
+                trail_amount: None,
+                trail_percent: None,
+                trail_ref: None,
+                armed_at: None,
                 original_qty: 1.0,
                 leaves_qty: 1.0,
                 cum_qty: 0.0,
@@ -2118,7 +2183,8 @@ pub(crate) mod tests {
         g_list(&pool, inst, "BYBIT").await;
         grant_venues(&pool, pf, &[&conn]).await;
         g_defaults(&pool, &[crate::access_grants::GrantKey::Orders]).await;
-        for (order_type, limit) in [("stop", None), ("stop_limit", Some(95.0))] {
+        // A plain stop is synthetic here. Only the stop-limit has no path.
+        for (order_type, limit) in [("stop_limit", Some(95.0))] {
             let req: SubmitOrderRequest = serde_json::from_value(serde_json::json!({
                 "order_id": Uuid::new_v4().to_string(),
                 "client_order_id": "stop",
@@ -2141,6 +2207,165 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(events, 0);
+    }
+
+    /// A venue that counts the orders it gets.
+    #[derive(Default)]
+    struct CountingVenue(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl gateway::adapter::BrokerAdapter for CountingVenue {
+        async fn submit_order(&self, _: &BrokerOrderRequest) -> Result<gateway::adapter::BrokerOrderResponse, BrokerError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(gateway::adapter::BrokerOrderResponse { external_order_id: "v-1".into() })
+        }
+        async fn cancel_order(&self, _: &str, _: &str) -> Result<(), BrokerError> {
+            self.0.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A trader on a BYBIT portfolio (BYBIT holds no stop, so a stop there is synthetic).
+    async fn synthetic_world(suffix: &str) -> (AppState, AuthContext, Uuid, i64, Arc<CountingVenue>) {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let pf = crate::groups_api::tests::portfolio(&pool).await;
+        let me = g_trader(&pool, pf).await;
+        let inst = g_instrument(&pool, suffix).await;
+        let conn = g_connection(&pool, "BYBIT").await;
+        g_list(&pool, inst, "BYBIT").await;
+        grant_venues(&pool, pf, &[&conn]).await;
+        g_defaults(&pool, &[crate::access_grants::GrantKey::Orders]).await;
+        let venue = Arc::new(CountingVenue::default());
+        let mut registry = gateway::adapter::BrokerRegistry::new();
+        registry.register("BYBIT", "PAPER", venue.clone());
+        state.swap_registry(registry);
+        (state, me, pf, inst, venue)
+    }
+
+    fn stop_request(pf: Uuid, inst: i64, extra: serde_json::Value) -> SubmitOrderRequest {
+        let mut body = serde_json::json!({
+            "order_id": Uuid::new_v4().to_string(),
+            "client_order_id": "synthetic",
+            "portfolio_id": pf.to_string(),
+            "instrument_id": inst.to_string(),
+            "side": "sell",
+            "order_type": "stop",
+            "time_in_force": "gtc",
+            "stop_price": 100.0,
+            "quantity": 1.0,
+        });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(body).unwrap()
+    }
+
+    type StopRow = (String, bool, Option<String>, Option<chrono::DateTime<Utc>>);
+
+    async fn stop_row(pool: &sqlx::PgPool, order_id: &str) -> StopRow {
+        sqlx::query_as("SELECT status, synthetic, external_order_id, armed_at FROM order_state WHERE order_id = $1::uuid")
+            .bind(order_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn synthetic_stop_is_stored_armed_and_never_routed() {
+        let (state, me, pf, inst, venue) = synthetic_world("SYN1").await;
+        let req = stop_request(pf, inst, serde_json::json!({}));
+        let id = req.order_id.clone();
+        submit(&state, &me, req, Origin::Api).await.unwrap();
+        let (status, synthetic, external, armed_at) = stop_row(state.pool(), &id).await;
+        assert_eq!((status.as_str(), synthetic, external), ("armed", true, None));
+        assert!(armed_at.is_some());
+        assert_eq!(venue.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let kinds: Vec<String> = sqlx::query_scalar("SELECT event_type FROM order_event WHERE order_id = $1::uuid ORDER BY version")
+            .bind(&id)
+            .fetch_all(state.pool())
+            .await
+            .unwrap();
+        assert_eq!(kinds, ["order_submitted", "stop_armed"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_trailing_stop_is_stored_armed_with_its_trail() {
+        let (state, me, pf, inst, venue) = synthetic_world("SYN2").await;
+        let req = stop_request(pf, inst, serde_json::json!({"order_type": "trailing_stop", "stop_price": null, "trail_percent": 2.5}));
+        let id = req.order_id.clone();
+        submit(&state, &me, req, Origin::Api).await.unwrap();
+        let row: (String, Option<f64>, Option<f64>) =
+            sqlx::query_as("SELECT status, trail_percent::float8, trail_amount::float8 FROM order_state WHERE order_id = $1::uuid")
+                .bind(&id)
+                .fetch_one(state.pool())
+                .await
+                .unwrap();
+        assert_eq!(row, ("armed".to_string(), Some(2.5), None));
+        assert_eq!(venue.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Both distances at once: refused, nothing stored.
+        let both = stop_request(pf, inst, serde_json::json!({"order_type": "trailing_stop", "stop_price": null, "trail_percent": 2.5, "trail_amount": 1.0}));
+        let both_id = both.order_id.clone();
+        assert_eq!(submit(&state, &me, both, Origin::Api).await.unwrap_err().status, StatusCode::BAD_REQUEST);
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM order_state WHERE order_id = $1::uuid").bind(&both_id).fetch_one(state.pool()).await.unwrap();
+        assert_eq!(stored, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_synthetic_stop_needs_gtc() {
+        let (state, me, pf, inst, _) = synthetic_world("SYN3").await;
+        let req = stop_request(pf, inst, serde_json::json!({"time_in_force": "day"}));
+        let id = req.order_id.clone();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM order_state WHERE order_id = $1::uuid").bind(&id).fetch_one(state.pool()).await.unwrap();
+        assert_eq!(stored, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn synthetic_stop_runs_risk_at_placement() {
+        let (state, me, pf, inst, venue) = synthetic_world("SYN4").await;
+        crate::risk_kill::tighten(&state, pf, risk::TradingState::Halted, "pm").await.unwrap();
+        let req = stop_request(pf, inst, serde_json::json!({}));
+        let id = req.order_id.clone();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+        let (status, synthetic, ..) = stop_row(state.pool(), &id).await;
+        assert_eq!((status.as_str(), synthetic), ("rejected", false));
+        let armed: i64 = sqlx::query_scalar("SELECT count(*) FROM order_state WHERE status = 'armed'").fetch_one(state.pool()).await.unwrap();
+        assert_eq!(armed, 0);
+        assert_eq!(venue.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn an_armed_stop_counts_as_an_open_order_for_the_cap() {
+        let (state, me, pf, inst, _) = synthetic_world("SYN5").await;
+        sqlx::query("INSERT INTO portfolio_limit (portfolio_id, max_open_orders) VALUES ($1, 1)")
+            .bind(pf)
+            .execute(state.pool())
+            .await
+            .unwrap();
+        submit(&state, &me, stop_request(pf, inst, serde_json::json!({})), Origin::Api).await.unwrap();
+        let e = submit(&state, &me, stop_request(pf, inst, serde_json::json!({})), Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+        assert!(e.message.contains("open orders") || e.message.contains("max_open"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn cancel_armed_stop_is_local() {
+        let (state, me, pf, inst, venue) = synthetic_world("SYN6").await;
+        let req = stop_request(pf, inst, serde_json::json!({}));
+        let id = req.order_id.clone();
+        submit(&state, &me, req, Origin::Api).await.unwrap();
+        let outcome = cancel(&state, &me, Uuid::parse_str(&id).unwrap(), Some("changed my mind".into())).await.unwrap();
+        assert!(matches!(outcome, CancelOutcome::Canceled));
+        let (status, ..) = stop_row(state.pool(), &id).await;
+        assert_eq!(status, "canceled");
+        assert_eq!(venue.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// A venue that refuses every order, as Binance does when a stop would trigger at once.

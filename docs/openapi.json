@@ -6838,6 +6838,11 @@
           "account_id": {
             "type": "string"
           },
+          "armed_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
           "avg_px": {
             "type": "number",
             "format": "double",
@@ -6899,8 +6904,29 @@
             "description": "Trigger price of a stop or stop-limit order. None for market and limit.",
             "nullable": true
           },
+          "synthetic": {
+            "type": "boolean",
+            "description": "The OMS holds this stop (it is not at a venue)."
+          },
           "time_in_force": {
             "$ref": "#/components/schemas/TimeInForce"
+          },
+          "trail_amount": {
+            "type": "number",
+            "format": "double",
+            "description": "Trailing stop distance, in price units. At most one of amount and percent.",
+            "nullable": true
+          },
+          "trail_percent": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "trail_ref": {
+            "type": "number",
+            "format": "double",
+            "description": "Best price seen since arming. Set by the stop watcher.",
+            "nullable": true
           },
           "version": {
             "type": "integer",
@@ -7020,7 +7046,8 @@
           "rejected",
           "canceled",
           "expired",
-          "suspended"
+          "suspended",
+          "armed"
         ]
       },
       "OrderTimes": {
@@ -7064,7 +7091,8 @@
           "market",
           "limit",
           "stop",
-          "stop_limit"
+          "stop_limit",
+          "trailing_stop"
         ]
       },
       "PlanEvidence": {
@@ -8315,6 +8343,20 @@
           },
           "time_in_force": {
             "$ref": "#/components/schemas/TimeInForce"
+          },
+          "trail_amount": {
+            "type": "number",
+            "format": "double",
+            "description": "Trailing stop distance in price units. A `trailing_stop` takes this or `trail_percent`.",
+            "example": null,
+            "nullable": true
+          },
+          "trail_percent": {
+            "type": "number",
+            "format": "double",
+            "description": "Trailing stop distance in percent (above 0, below 100).",
+            "example": null,
+            "nullable": true
           },
           "venue": {
             "type": "string",

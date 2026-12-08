@@ -5,7 +5,7 @@ use super::errors::{CommandRejection, RejectionCode};
 use super::events::{OrderDomainEvent, OrderEventPayload, OrderEventType};
 use super::invariants;
 use super::lifecycle;
-use super::state::{OrderAggregateState, OrderStatus};
+use super::state::{OrderAggregateState, OrderStatus, TimeInForce};
 
 #[derive(Debug, Clone)]
 pub struct EventMetadata {
@@ -70,6 +70,7 @@ impl OrderAggregate {
         match command {
             OrderCommand::SubmitOrder(cmd) => {
                 invariants::validate_priced_submit(cmd.quantity, cmd.order_type, cmd.limit_price, cmd.stop_price, cmd.spread_price)?;
+                invariants::validate_trail(cmd.order_type, cmd.trail_amount, cmd.trail_percent)?;
 
                 Ok(vec![OrderDomainEvent {
                     event_id: metadata.event_id,
@@ -88,11 +89,33 @@ impl OrderAggregate {
                         time_in_force: cmd.time_in_force,
                         limit_price: cmd.limit_price,
                         stop_price: cmd.stop_price,
+                        trail_amount: cmd.trail_amount,
+                        trail_percent: cmd.trail_percent,
                         quantity: cmd.quantity,
                         parent_order_id: cmd.parent_order_id,
                     },
                     version: 1,
                     status_after: OrderStatus::Submitted,
+                }])
+            }
+            OrderCommand::ArmOrder(cmd) => {
+                let state = invariants::require_existing_order(&self.state)?;
+                if state.time_in_force != TimeInForce::Gtc {
+                    return Err(CommandRejection::new(
+                        RejectionCode::CommandNotAllowed,
+                        "a synthetic stop must be good till canceled",
+                    ));
+                }
+                Ok(vec![OrderDomainEvent {
+                    event_id: metadata.event_id,
+                    event_type: OrderEventType::StopArmed,
+                    order_id: cmd.order_id,
+                    timestamp: metadata.timestamp,
+                    actor: metadata.actor,
+                    occurred_at: metadata.occurred_at,
+                    payload: OrderEventPayload::StopArmed { armed_at: metadata.timestamp },
+                    version: state.version + 1,
+                    status_after: OrderStatus::Armed,
                 }])
             }
             OrderCommand::RouteOrder(cmd) => {
@@ -427,6 +450,8 @@ impl OrderAggregate {
                 time_in_force,
                 limit_price,
                 stop_price,
+                trail_amount,
+                trail_percent,
                 quantity,
                 ..
             } => {
@@ -449,6 +474,11 @@ impl OrderAggregate {
                     resume_to_status: None,
                     version: event.version,
                     observed: false,
+                    synthetic: false,
+                    trail_amount: *trail_amount,
+                    trail_percent: *trail_percent,
+                    trail_ref: None,
+                    armed_at: None,
                 });
             }
             OrderEventPayload::OrderObserved {
@@ -483,6 +513,11 @@ impl OrderAggregate {
                     resume_to_status: None,
                     version: event.version,
                     observed: true,
+                    synthetic: false,
+                    trail_amount: None,
+                    trail_percent: None,
+                    trail_ref: None,
+                    armed_at: None,
                 });
             }
             OrderEventPayload::OrderAmended {
@@ -530,6 +565,19 @@ impl OrderAggregate {
                 state.cum_qty = *cum_qty;
                 state.leaves_qty = *leaves_qty;
                 state.avg_px = Some(*avg_px);
+                state.status = event.status_after;
+                state.version = event.version;
+            }
+            OrderEventPayload::StopArmed { armed_at } => {
+                let state = self.state.as_mut().ok_or_else(|| {
+                    CommandRejection::new(
+                        RejectionCode::OrderNotFound,
+                        "cannot arm a stop before submit",
+                    )
+                })?;
+
+                state.synthetic = true;
+                state.armed_at = Some(*armed_at);
                 state.status = event.status_after;
                 state.version = event.version;
             }
@@ -1162,6 +1210,8 @@ mod tests {
                     time_in_force: TimeInForce::Day,
                     limit_price: Some(100.0),
                     stop_price: None,
+                    trail_amount: None,
+                    trail_percent: None,
                     quantity: 10.0,
                     parent_order_id: None,
                     spread_price: false,
@@ -1397,4 +1447,49 @@ mod tests {
             .unwrap();
         assert_eq!(plain[0].occurred_at, None);
     }
+
+    fn armed_aggregate(tif: TimeInForce) -> OrderAggregate {
+        let cmd = t().submit(OrderSide::Sell, OrderType::Market, tif, None, 10.0);
+        let mut aggregate = OrderAggregate::empty();
+        let events = aggregate.decide(OrderCommand::SubmitOrder(cmd), metadata("e-1")).unwrap();
+        aggregate.apply(&events[0]).unwrap();
+        let armed = aggregate.decide(OrderCommand::ArmOrder(crate::domain::orders::commands::ArmOrder { order_id: "o-1".into() }), metadata("e-2"));
+        match armed {
+            Ok(events) => aggregate.apply(&events[0]).unwrap(),
+            Err(_) => {}
+        }
+        aggregate
+    }
+
+    #[test]
+    fn arming_marks_the_stop_synthetic_and_armed() {
+        let state = armed_aggregate(TimeInForce::Gtc).state.unwrap();
+        assert_eq!((state.status, state.synthetic, state.version), (OrderStatus::Armed, true, 2));
+        assert!(state.armed_at.is_some());
+    }
+
+    #[test]
+    fn armed_order_can_be_canceled() {
+        let mut aggregate = armed_aggregate(TimeInForce::Gtc);
+        let cancel = CancelOrder { order_id: "o-1".into(), reason: Some("kill".into()) };
+        let events = aggregate.decide(OrderCommand::CancelOrder(cancel), metadata("e-3")).unwrap();
+        aggregate.apply(&events[0]).unwrap();
+        let state = aggregate.state.unwrap();
+        assert_eq!((state.status, state.leaves_qty), (OrderStatus::Canceled, 0.0));
+    }
+
+    #[test]
+    fn armed_order_ignores_fills() {
+        let aggregate = armed_aggregate(TimeInForce::Gtc);
+        let fill = OrderCommand::ReceiveExecutionReport(t().exec_fill("x-1", 10.0, 101.0, "XNYS"));
+        let err = aggregate.decide(fill, metadata("e-3")).expect_err("an armed stop is not at a venue");
+        assert_eq!(err.code, RejectionCode::CommandNotAllowed);
+    }
+
+    #[test]
+    fn synthetic_stop_must_be_gtc() {
+        let aggregate = armed_aggregate(TimeInForce::Day);
+        assert_eq!(aggregate.state.unwrap().status, OrderStatus::Submitted);
+    }
+
 }

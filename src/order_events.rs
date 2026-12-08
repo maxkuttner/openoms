@@ -99,6 +99,8 @@ pub fn summarize(event: &OrderDomainEvent) -> String {
             time_in_force,
             limit_price,
             stop_price,
+            trail_amount,
+            trail_percent,
             quantity,
             ..
         } => {
@@ -109,12 +111,19 @@ pub fn summarize(event: &OrderDomainEvent) -> String {
             if let Some(stop) = stop_price {
                 price = format!("{price} stop {stop}");
             }
+            if let Some(amount) = trail_amount {
+                price = format!("{price} trail {amount}");
+            }
+            if let Some(percent) = trail_percent {
+                price = format!("{price} trail {percent}%");
+            }
             format!(
                 "submitted {} {quantity} {instrument_id} {price} ({})",
                 side.as_str(),
                 time_in_force.as_str()
             )
         }
+        OrderEventPayload::StopArmed { .. } => "armed: held by the OMS until the stop triggers".to_string(),
         OrderEventPayload::OrderRejected { reason } => format!("rejected: {reason}"),
         OrderEventPayload::OrderRouted {
             venue,
@@ -609,6 +618,8 @@ mod tests {
                 time_in_force: TimeInForce::Day,
                 limit_price: Some(190.02),
                 stop_price: None,
+                trail_amount: None,
+                trail_percent: None,
                 quantity: 100.0,
                 parent_order_id: None,
             },
@@ -632,6 +643,8 @@ mod tests {
                 time_in_force: TimeInForce::Day,
                 limit_price: None,
                 stop_price: Some(180.5),
+                trail_amount: None,
+                trail_percent: None,
                 quantity: 10.0,
                 parent_order_id: None,
             },
@@ -640,6 +653,31 @@ mod tests {
         );
 
         assert_eq!(summarize(&e), "submitted sell 10 AAPL@XNAS stop stop 180.5 (day)");
+    }
+
+    #[test]
+    fn a_trailing_submission_names_the_trail() {
+        let e = event(
+            OrderEventPayload::OrderSubmitted {
+                client_order_id: "c-1".to_string(),
+                portfolio_id: "p-1".to_string(),
+                account_id: "a-1".to_string(),
+                instrument_id: "AAPL@XNAS".to_string(),
+                side: OrderSide::Sell,
+                order_type: OrderType::TrailingStop,
+                time_in_force: TimeInForce::Gtc,
+                limit_price: None,
+                stop_price: None,
+                trail_amount: None,
+                trail_percent: Some(5.0),
+                quantity: 10.0,
+                parent_order_id: None,
+            },
+            OrderEventType::OrderSubmitted,
+            OrderStatus::Submitted,
+        );
+
+        assert_eq!(summarize(&e), "submitted sell 10 AAPL@XNAS trailing_stop trail 5% (gtc)");
     }
 
     #[test]
@@ -655,6 +693,8 @@ mod tests {
                 time_in_force: TimeInForce::Ioc,
                 limit_price: None,
                 stop_price: None,
+                trail_amount: None,
+                trail_percent: None,
                 quantity: 0.5,
                 parent_order_id: None,
             },

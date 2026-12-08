@@ -21,6 +21,7 @@ pub enum OrderEventType {
     OrderFeeCharged,
     OrderObserved,
     OrderLegsFilled,
+    StopArmed,
 }
 
 impl OrderEventType {
@@ -40,6 +41,7 @@ impl OrderEventType {
             Self::OrderFeeCharged => "order_fee_charged",
             Self::OrderObserved => "order_observed",
             Self::OrderLegsFilled => "order_legs_filled",
+            Self::StopArmed => "stop_armed",
         }
     }
 }
@@ -59,11 +61,20 @@ pub enum OrderEventPayload {
         /// Absent on market and limit orders, so their payload is unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_price: Option<f64>,
+        /// Trailing stops only: exactly one is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trail_amount: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trail_percent: Option<f64>,
         quantity: f64,
         /// Set on a leg of a multi-leg order (a futures roll): the parent order.
         /// Absent on every ordinary order, so their payload is unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_order_id: Option<String>,
+    },
+    /// The OMS holds the stop from this moment.
+    StopArmed {
+        armed_at: DateTime<Utc>,
     },
     OrderRejected {
         reason: String,

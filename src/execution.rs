@@ -94,6 +94,9 @@ pub(crate) async fn load_state(
             side, order_type, time_in_force,
             limit_price::double precision AS limit_price,
             stop_price::double precision AS stop_price,
+            synthetic, trail_amount::double precision AS trail_amount,
+            trail_percent::double precision AS trail_percent,
+            trail_ref::double precision AS trail_ref, armed_at,
             original_qty::double precision AS original_qty,
             leaves_qty::double precision AS leaves_qty,
             cum_qty::double precision AS cum_qty,
@@ -138,6 +141,11 @@ pub(crate) async fn load_state(
         resume_to_status,
         version: row.get("version"),
         observed: row.get::<String, _>("origin") == "EXTERNAL",
+        synthetic: row.get("synthetic"),
+        trail_amount: row.get("trail_amount"),
+        trail_percent: row.get("trail_percent"),
+        trail_ref: row.get("trail_ref"),
+        armed_at: row.get("armed_at"),
     };
     Ok(Some(state))
 }

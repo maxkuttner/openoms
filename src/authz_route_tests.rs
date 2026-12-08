@@ -123,6 +123,8 @@ fn submit_request(portfolio: Uuid, instrument: i64) -> (Uuid, SubmitOrderRequest
         time_in_force: TimeInForce::Day,
         limit_price: None,
         stop_price: None,
+        trail_amount: None,
+        trail_percent: None,
         quantity: 1.0,
     };
     (order_id, req)

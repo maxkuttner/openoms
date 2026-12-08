@@ -66,6 +66,29 @@ fn validate_trigger_prices(
             bad("stop_limit orders require a positive stop_price and limit_price")
         }
         OrderType::StopLimit => Ok(()),
+        OrderType::TrailingStop if stop_price.is_some() || limit_price.is_some() => {
+            bad("trailing stops take no stop_price or limit_price")
+        }
+        OrderType::TrailingStop => Ok(()),
+    }
+}
+
+/// A trailing stop needs exactly one of amount and percent (percent below 100).
+/// No other order type takes either.
+pub fn validate_trail(
+    order_type: OrderType,
+    trail_amount: Option<f64>,
+    trail_percent: Option<f64>,
+) -> Result<(), CommandRejection> {
+    let bad = |msg: &str| Err(CommandRejection::new(RejectionCode::InvalidPrice, msg));
+    match (order_type, trail_amount, trail_percent) {
+        (OrderType::TrailingStop, Some(a), None) if a > 0.0 && a.is_finite() => Ok(()),
+        (OrderType::TrailingStop, None, Some(p)) if p > 0.0 && p < 100.0 => Ok(()),
+        (OrderType::TrailingStop, Some(_), Some(_)) => bad("a trailing stop takes trail_amount or trail_percent, not both"),
+        (OrderType::TrailingStop, None, None) => bad("a trailing stop needs trail_amount or trail_percent"),
+        (OrderType::TrailingStop, _, _) => bad("trail_amount must be positive and trail_percent between 0 and 100"),
+        (_, None, None) => Ok(()),
+        _ => bad("only trailing stops take trail_amount or trail_percent"),
     }
 }
 
@@ -131,5 +154,27 @@ mod stop_tests {
         assert!(!check(OrderType::Market, None, Some(10.0)));
         assert!(!check(OrderType::Limit, Some(9.0), Some(10.0)));
         assert!(check(OrderType::Limit, Some(9.0), None));
+    }
+
+    #[test]
+    fn trailing_needs_exactly_one_of_amount_or_percent() {
+        let t = OrderType::TrailingStop;
+        assert!(validate_trail(t, Some(2.0), None).is_ok());
+        assert!(validate_trail(t, None, Some(5.0)).is_ok());
+        assert!(validate_trail(t, None, None).is_err());
+        assert!(validate_trail(t, Some(2.0), Some(5.0)).is_err());
+        assert!(validate_trail(t, Some(0.0), None).is_err());
+        assert!(validate_trail(t, Some(f64::NAN), None).is_err());
+        assert!(validate_trail(t, None, Some(100.0)).is_err());
+        assert!(validate_trail(t, None, Some(0.0)).is_err());
+        assert!(validate_trail(OrderType::Stop, Some(2.0), None).is_err());
+        assert!(validate_trail(OrderType::Limit, None, None).is_ok());
+    }
+
+    #[test]
+    fn a_trailing_stop_takes_no_stop_or_limit_price() {
+        assert!(check(OrderType::TrailingStop, None, None));
+        assert!(!check(OrderType::TrailingStop, None, Some(10.0)));
+        assert!(!check(OrderType::TrailingStop, Some(9.0), None));
     }
 }

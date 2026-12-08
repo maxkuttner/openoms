@@ -17,6 +17,11 @@ pub struct SubmitOrder {
     /// Trigger price of a stop or stop-limit order.
     #[serde(default)]
     pub stop_price: Option<f64>,
+    /// Trailing stop distance: exactly one of amount and percent.
+    #[serde(default)]
+    pub trail_amount: Option<f64>,
+    #[serde(default)]
+    pub trail_percent: Option<f64>,
     pub quantity: f64,
     /// The roll (or other multi-leg) order this one is a leg of.
     #[serde(default)]
@@ -135,6 +140,13 @@ pub enum OrderCommand {
     ExpireOrder(ExpireOrder),
     ObserveOrder(ObserveOrder),
     RecordLegsFilled(RecordLegsFilled),
+    ArmOrder(ArmOrder),
+}
+
+/// The OMS takes a submitted synthetic stop into its own hold.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArmOrder {
+    pub order_id: String,
 }
 
 /// How far the legs of a multi-leg (parent) order have filled, in the

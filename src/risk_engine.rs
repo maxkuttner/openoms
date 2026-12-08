@@ -330,7 +330,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                 COALESCE(SUM(CASE WHEN side = 'sell' THEN leaves_qty ELSE 0 END), 0)::double precision AS working_sell_qty \
              FROM order_state \
              WHERE portfolio_id = $1 AND instrument_id = $2 \
-               AND status IN ('submitted', 'routed', 'partially_filled')",
+               AND status IN ('submitted', 'routed', 'partially_filled', 'armed')",
         )
         .bind(scope.portfolio_id)
         .bind(scope.instrument_id)
@@ -375,7 +375,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                        SUM(CASE WHEN side = 'sell' THEN leaves_qty ELSE 0 END)::float8 AS sell, \
                        COUNT(*) AS orders \
                 FROM order_state \
-                WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended') \
+                WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
                 GROUP BY instrument_id), \
              k AS ( \
                 SELECT instrument_id FROM position WHERE portfolio_id = $1 AND net_qty <> 0 \
@@ -509,6 +509,8 @@ mod tests {
             time_in_force: TimeInForce::Day,
             limit_price,
             stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity,
             parent_order_id: None,
             spread_price: false,
@@ -1112,6 +1114,8 @@ mod tests {
             time_in_force: TimeInForce::Day,
             limit_price: Some(100.0),
             stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity: 60.0,
             parent_order_id: None,
             spread_price: false,

@@ -74,7 +74,7 @@ pub async fn cancel_open(state: &AppState, strategy: &Strategy, keep_flatten: bo
         sqlx::query("SELECT 1 FROM strategy WHERE code = $1 FOR UPDATE").bind(&strategy.code).execute(&mut *tx).await?;
         let ids = sqlx::query_scalar::<_, Uuid>(
             "SELECT order_id FROM order_state WHERE portfolio_id = $1 \
-               AND status IN ('submitted', 'routed', 'partially_filled', 'suspended') \
+               AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
                AND NOT ($2 AND origin = 'FLATTEN')",
         )
         .bind(strategy.portfolio_id)
@@ -233,6 +233,8 @@ pub(crate) async fn flatten_positions(state: &AppState, plan: &FlattenPlan<'_>) 
             time_in_force: TimeInForce::Gtc,
             limit_price: Some(limit),
             stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity,
         };
         let sent_order = if plan.kill {
