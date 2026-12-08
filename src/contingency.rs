@@ -154,6 +154,14 @@ pub(crate) async fn lock_group(
     .bind(order_id)
     .execute(&mut *tx)
     .await?;
+    // An algo parent: its own row first, then its children below.
+    sqlx::query(
+        "SELECT order_id FROM order_state WHERE order_id = $1 \
+         AND EXISTS (SELECT 1 FROM order_state c WHERE c.parent_order_id = $1 AND c.contingency = 'algo') FOR UPDATE",
+    )
+    .bind(order_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "SELECT o.order_id FROM order_state o JOIN order_state me ON me.order_id = $1 \
          WHERE o.order_id = me.order_id \

@@ -1263,3 +1263,34 @@ async fn a_child_fill_locks_the_parent_before_its_child() {
     assert_eq!(state_of(&w, a).await, ("filled".to_string(), 4.0));
     assert_eq!(algo_progress(&w, p).await.1, 4.0);
 }
+
+/// A parent cancel (locks the group as `cancel_one` does) racing a child fill: both complete.
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn a_child_fill_racing_a_parent_cancel_completes() {
+    for i in 0..5 {
+        let w = world().await;
+        let p = algo_parent(&w).await;
+        let a = algo_child(&w, p, 4.0).await;
+        let pool = w.pool.clone();
+        let cancel = async move {
+            let mut tx = pool.begin().await?;
+            crate::contingency::lock_group(&mut tx, p).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(20 * i)).await;
+            sqlx::query("UPDATE order_state SET status = 'canceled' WHERE order_id = $1 OR parent_order_id = $1")
+                .bind(p).execute(&mut *tx).await?;
+            tx.commit().await
+        };
+        let VenueEvent::Fill(mut f) = fill("x1", &format!("v-{a}"), Some(&a.to_string()), 2.0) else { unreachable!() };
+        f.price = 100.0;
+        let (c, fl) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(cancel, ingest(&w.pool, &w.bus, &w.conn, VenueEvent::Fill(f), None))
+        })
+        .await
+        .expect("no deadlock");
+        c.unwrap();
+        fl.unwrap();
+        assert_eq!(state_of(&w, p).await.0, "canceled");
+        assert_eq!(algo_progress(&w, p).await.1, 2.0);
+    }
+}

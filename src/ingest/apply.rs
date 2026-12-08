@@ -751,13 +751,14 @@ async fn progress_algo_parent(
     };
     let (sum, avg_px) = crate::algos::view::progress(tx, parent).await?;
     // a sum above the order quantity (dust, an overfill) stops at the quantity
-    let cum_qty = sum.min(state.original_qty);
+    let cum_qty = sum.min(state.original_qty).max(state.cum_qty);
     let Some(avg_px) = avg_px.filter(|_| cum_qty > EPS) else { return Ok(Progress::Unchanged) };
     let same = state.avg_px.is_some_and(|a| (a - avg_px).abs() <= EPS);
     if (cum_qty - state.cum_qty).abs() <= EPS && same {
         return Ok(Progress::Unchanged);
     }
-    let done = state.original_qty - cum_qty <= EPS;
+    // a closed parent (canceled) keeps its algo state
+    let done = state.original_qty - cum_qty <= EPS && !state.status.is_terminal();
     let command = OrderCommand::RecordLegsFilled(RecordLegsFilled { order_id: parent.to_string(), cum_qty, avg_px });
     match book(tx, ctx, parent, Some(state), vec![command], None, &VenueEvent::Connected).await? {
         BookOutcome::Booked(b) => {
