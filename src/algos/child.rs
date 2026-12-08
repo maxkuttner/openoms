@@ -67,12 +67,13 @@ pub async fn place_slice(
     qty: f64,
     price: Option<f64>,
 ) -> Result<Sent, ApiError> {
-    place(state, parent, seq, due_at, qty, price, false).await
+    place(state, parent, seq, due_at, qty, price, false, None).await
 }
 
-/// Places the last slice of a window as a market child. `price` only gates the child; it is not sent.
-pub async fn place_market(state: &AppState, parent: Uuid, seq: i32, due_at: DateTime<Utc>, qty: f64, price: Option<f64>) -> Result<Sent, ApiError> {
-    place(state, parent, seq, due_at, qty, price, true).await
+/// Places the last slice of a window. With no `cap` it is a market child (`price` only gates it).
+/// With the parent's price `cap` it is a marketable limit child at the cap. The scheduler cancels it at the next pass.
+pub async fn place_market(state: &AppState, parent: Uuid, seq: i32, due_at: DateTime<Utc>, qty: f64, price: Option<f64>, cap: Option<f64>) -> Result<Sent, ApiError> {
+    place(state, parent, seq, due_at, qty, price, cap.is_none(), cap).await
 }
 
 async fn place(
@@ -83,6 +84,7 @@ async fn place(
     qty: f64,
     price: Option<f64>,
     market: bool,
+    cap: Option<f64>,
 ) -> Result<Sent, ApiError> {
     let Some(price) = price else { return Ok(Sent::Waits) };
     let pool = state.pool().clone();
@@ -160,7 +162,7 @@ async fn place(
         side: parent_state.side,
         order_type: if market { OrderType::Market } else { OrderType::Limit },
         time_in_force: TimeInForce::Gtc,
-        limit_price: (!market).then_some(price),
+        limit_price: (!market).then(|| cap.unwrap_or(price)),
         stop_price: None,
         trail_amount: None,
         trail_percent: None,

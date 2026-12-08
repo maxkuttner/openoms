@@ -36,6 +36,8 @@ const MARK_MAX_AGE_SECS: i64 = 10;
 /// POV with no volume for this long raises an alert.
 const POV_STALL_SECS: i64 = 300;
 const MAX_REFUSALS: i64 = 3;
+/// A final market child that still works after this many slice intervals is cancelled.
+const FINAL_WAIT_SLICES: i64 = 3;
 const EPS: f64 = 1e-9;
 const ACTOR: &str = "algo";
 
@@ -84,10 +86,18 @@ pub async fn pass_only(state: &AppState, now: DateTime<Utc>, only: Option<&[Uuid
     algos.retain(|a| only.map_or(true, |ids| ids.contains(&a.order_id)));
     algos.sort_by_key(|a| a.order_id);
     let mut sent = 0;
-    for algo in &algos {
-        match work(state, algo, now).await {
-            Ok(n) => sent += n,
-            Err(e) => warn!(order_id = %algo.order_id, error = %e.message, "algo scheduler: algo not handled"),
+    for algo in algos {
+        let id = algo.order_id;
+        // One task per algo: a panic is logged and the others go on.
+        match tokio::spawn({
+            let state = state.clone();
+            async move { work(&state, &algo, now).await }
+        })
+        .await
+        {
+            Ok(Ok(n)) => sent += n,
+            Ok(Err(e)) => warn!(order_id = %id, error = %e.message, "algo scheduler: algo not handled"),
+            Err(e) => error!(order_id = %id, error = %e, "algo scheduler: algo panicked; skipped"),
         }
     }
     Ok(sent)
@@ -109,6 +119,28 @@ fn clamp_volume(id: Uuid, volume: f64) -> f64 {
 
 fn forget(id: Uuid) {
     volumes().remove(&id);
+}
+
+const OPEN: &str = "status NOT IN ('filled', 'canceled', 'rejected', 'expired')";
+
+/// Cancels the open children of a parent (at the venue when they are routed).
+async fn cancel_open(state: &AppState, auth: &AuthContext, parent: Uuid, reason: &str) -> Result<(), ApiError> {
+    let kids: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT order_id FROM order_state WHERE parent_order_id = $1 AND contingency = 'algo' AND {OPEN} ORDER BY order_id"
+    ))
+    .bind(parent)
+    .fetch_all(state.pool())
+    .await
+    .map_err(|e| internal("failed to read the open children", e))?;
+    for kid in kids {
+        match cancel_one(state, auth, kid, Some(reason.to_string())).await {
+            Ok(_) => {}
+            // Closed meanwhile.
+            Err(e) if e.status == StatusCode::UNPROCESSABLE_ENTITY => {}
+            Err(e) => warn!(order_id = %parent, child = %kid, error = %e.message, "algo scheduler: child not cancelled"),
+        }
+    }
+    Ok(())
 }
 
 /// What a pass knows about one algo.
@@ -138,12 +170,16 @@ async fn work(state: &AppState, algo: &Algo, now: DateTime<Utc>) -> Result<usize
     let Some(row) = row else { return Ok(0) };
     let parent = state_from_row(&row)?;
     let end = match parent.status {
-        OrderStatus::Filled => Some(State::Done),
-        OrderStatus::Canceled | OrderStatus::Rejected | OrderStatus::Expired => Some(State::Canceled),
+        OrderStatus::Filled => Some((State::Done, "parent filled")),
+        OrderStatus::Canceled => Some((State::Canceled, "parent canceled")),
+        OrderStatus::Rejected | OrderStatus::Expired => Some((State::Canceled, "parent closed")),
         OrderStatus::Armed | OrderStatus::PartiallyFilled => None,
         _ => return Ok(0),
     };
-    if let Some(end) = end {
+    if let Some((end, why)) = end {
+        // Children still working at a venue go first; the algo state follows.
+        let auth = AuthContext::machine(sqlx::Row::get(&row, "principal_id"), ACTOR.to_string());
+        cancel_open(state, &auth, id, why).await?;
         let mut conn = pool.acquire().await.map_err(|e| internal("failed to get a connection", e))?;
         store::set_state(&mut conn, id, end, None).await.map_err(|e| internal("failed to end the algo", e))?;
         forget(id);
@@ -215,13 +251,10 @@ impl Job<'_> {
             .map_err(|e| internal("failed to read the slices", e))
     }
 
-    const OPEN: &'static str = "status NOT IN ('filled', 'canceled', 'rejected', 'expired')";
-
     /// Quantity left on the open children.
     async fn working(&self) -> Result<f64, ApiError> {
         sqlx::query_scalar(&format!(
-            "SELECT COALESCE(sum(leaves_qty), 0)::float8 FROM order_state WHERE parent_order_id = $1 AND contingency = 'algo' AND {}",
-            Self::OPEN
+            "SELECT COALESCE(sum(leaves_qty), 0)::float8 FROM order_state WHERE parent_order_id = $1 AND contingency = 'algo' AND {OPEN}"
         ))
         .bind(self.id())
         .fetch_one(self.state.pool())
@@ -229,25 +262,8 @@ impl Job<'_> {
         .map_err(|e| internal("failed to read the working children", e))
     }
 
-    /// Cancels the open children (at the venue when they are routed).
     async fn cancel_children(&self, reason: &str) -> Result<(), ApiError> {
-        let kids: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "SELECT order_id FROM order_state WHERE parent_order_id = $1 AND contingency = 'algo' AND {} ORDER BY order_id",
-            Self::OPEN
-        ))
-        .bind(self.id())
-        .fetch_all(self.state.pool())
-        .await
-        .map_err(|e| internal("failed to read the open children", e))?;
-        for kid in kids {
-            match cancel_one(self.state, &self.auth, kid, Some(reason.to_string())).await {
-                Ok(_) => {}
-                // Closed meanwhile.
-                Err(e) if e.status == StatusCode::UNPROCESSABLE_ENTITY => {}
-                Err(e) => warn!(order_id = %self.id(), child = %kid, error = %e.message, "algo scheduler: child not cancelled"),
-            }
-        }
-        Ok(())
+        cancel_open(self.state, &self.auth, self.id(), reason).await
     }
 
     async fn alert(&self, kind: &'static str, key: String, payload: serde_json::Value) -> Result<(), ApiError> {
@@ -273,7 +289,13 @@ impl Job<'_> {
 
     /// What is left of the parent is below one lot and nothing is working.
     async fn end_dust(&self) -> Result<usize, ApiError> {
-        self.stop(State::Ended, format!("algo ended with {} left, below one lot", self.parent.leaves_qty)).await
+        let (id, left) = (self.id(), self.parent.leaves_qty);
+        let reason = format!("algo ended with a rest below one lot ({left})");
+        if left > EPS {
+            let payload = serde_json::json!({ "order_id": id, "left": left, "reason": reason });
+            self.alert(alerts::ALGO_INCOMPLETE, format!("algo_dust:{id}"), payload).await?;
+        }
+        self.stop(State::Ended, reason).await
     }
 
     async fn stop_refused(&self) -> Result<usize, ApiError> {
@@ -307,7 +329,13 @@ impl Job<'_> {
         let working = self.working().await?;
         if final_sent {
             if working > EPS {
-                return Ok(0);
+                // A limit child at the cap lives for one pass. A market child may work for 3 intervals.
+                let wait = if self.algo.price_cap.is_some() { 0 } else { FINAL_WAIT_SLICES * self.algo.slice_secs };
+                let age = last.map_or(0, |(_, at)| self.now.signed_duration_since(at).num_seconds());
+                if age <= wait {
+                    return Ok(0);
+                }
+                self.cancel_children("final order did not finish").await?;
             }
         } else if self.algo.complete_at_end && self.venue_open() {
             // The venue still has to confirm the cancels.
@@ -316,7 +344,7 @@ impl Job<'_> {
             }
             if let Some(price) = self.price() {
                 let seq = last.map_or(1, |(s, _)| s + 1);
-                match place_market(self.state, self.id(), seq, self.now, self.parent.leaves_qty, Some(price)).await? {
+                match place_market(self.state, self.id(), seq, self.now, self.parent.leaves_qty, Some(price), self.algo.price_cap).await? {
                     Sent::Sent(_) => return Ok(1),
                     Sent::AlreadySent => return Ok(0),
                     Sent::Dust => return self.end_dust().await,
@@ -379,15 +407,27 @@ impl Job<'_> {
             return Ok(0);
         }
         let seq = last.map_or(1, |(s, _)| s + 1);
-        // The child of the last slice is old now. What it did not fill comes back through the target.
-        self.cancel_children("next slice is due").await?;
         if self.refused_three_times().await? {
             return self.stop_refused().await;
         }
-        let working = self.working().await?;
         let Some(target) = self.target().await? else { return Ok(0) };
-        let free = (parent.leaves_qty - working).max(0.0);
-        let mut qty = schedule::slice_qty(target, parent.cum_qty + working, free, self.lot, self.min_slice());
+        // No price: keep the children that are working. Pulling them would leave no liquidity.
+        let Some(price) = self.price() else {
+            if log_due(self.id(), "no_price") {
+                info!(order_id = %self.id(), "algo scheduler: no fresh price within the parent limit; the slice waits");
+            }
+            return Ok(0);
+        };
+        // The child of the last slice is old now. What it did not fill comes back through the target.
+        self.cancel_children("next slice is due").await?;
+        let (cum, leaves): (f64, f64) = sqlx::query_as("SELECT cum_qty::float8, leaves_qty::float8 FROM order_state WHERE order_id = $1")
+            .bind(self.id())
+            .fetch_one(self.state.pool())
+            .await
+            .map_err(|e| internal("failed to read the parent", e))?;
+        let working = self.working().await?;
+        let free = (leaves - working).max(0.0);
+        let mut qty = schedule::slice_qty(target, cum + working, free, self.lot, self.min_slice());
         if qty <= 0.0 {
             return Ok(0);
         }
@@ -402,12 +442,6 @@ impl Job<'_> {
                 return Ok(0);
             }
         }
-        let Some(price) = self.price() else {
-            if log_due(self.id(), "no_price") {
-                info!(order_id = %self.id(), "algo scheduler: no fresh price within the parent limit; the slice waits");
-            }
-            return Ok(0);
-        };
         match place_slice(self.state, self.id(), seq, self.now, qty, Some(price)).await? {
             Sent::Sent(_) => Ok(1),
             Sent::Refused(_) if self.refused_three_times().await? => self.stop_refused().await,
@@ -944,6 +978,66 @@ mod tests {
         w.state.marks().set_at(w.inst, 99.0, 101.0, now);
         assert!(pass(&w.state, now).await.unwrap() >= 1);
         assert_eq!((slices(&w).await, children(&w).await), (1, 1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_filled_parent_cancels_its_working_children_first() {
+        let w = twap("AR21").await;
+        assert_eq!(tick(&w, 60).await, 1);
+        sqlx::query("UPDATE order_state SET status = 'filled', cum_qty = 10, leaves_qty = 0 WHERE order_id = $1").bind(w.parent).execute(w.state.pool()).await.unwrap();
+        assert_eq!(tick(&w, 120).await, 0);
+        assert_eq!(w.venue(), (1, 1));
+        assert_eq!(algo_state(&w).await.0, "done");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn the_final_child_is_a_limit_at_the_parent_cap_and_lives_one_pass() {
+        let w = twap("AR22").await;
+        sqlx::query("UPDATE algo_order SET complete_at_end = true, price_cap = 101 WHERE order_id = $1").bind(w.parent).execute(w.state.pool()).await.unwrap();
+        assert_eq!(tick(&w, 601).await, 1);
+        let (kind, px): (String, Option<f64>) =
+            sqlx::query_as("SELECT order_type, limit_price::float8 FROM order_state WHERE parent_order_id = $1").bind(w.parent).fetch_one(w.state.pool()).await.unwrap();
+        assert_eq!((kind.as_str(), px), ("limit", Some(101.0)));
+        assert_eq!(w.venue(), (1, 0));
+        // The next pass cancels it and ends the algo.
+        assert_eq!(tick(&w, 606).await, 0);
+        assert_eq!((w.venue(), algo_state(&w).await.0), ((1, 1), "ended".to_string()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_stuck_final_market_child_is_cancelled_after_three_intervals() {
+        let w = twap("AR23").await;
+        sqlx::query("UPDATE algo_order SET complete_at_end = true WHERE order_id = $1").bind(w.parent).execute(w.state.pool()).await.unwrap();
+        assert_eq!(tick(&w, 601).await, 1);
+        assert_eq!(tick(&w, 700).await, 0);
+        assert_eq!((w.venue(), algo_state(&w).await.0), ((1, 0), "running".to_string()));
+        assert_eq!(tick(&w, 601 + 181).await, 0);
+        assert_eq!((w.venue(), algo_state(&w).await.0), ((1, 1), "ended".to_string()));
+        assert_eq!(alerts_of(&w, "ALGO_INCOMPLETE").await, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_due_slice_without_a_price_keeps_the_working_child() {
+        let w = twap("AR24").await;
+        assert_eq!(tick(&w, 60).await, 1);
+        w.state.marks().set_at(w.inst, 99.0, 101.0, at(120 - 30));
+        assert_eq!(pass_at(&w, at(120)).await, 0);
+        assert_eq!(w.venue(), (1, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_rest_below_one_lot_ends_the_algo_with_one_alert() {
+        let w = twap("AR25").await;
+        sqlx::query("UPDATE instrument SET lot_size = 1 WHERE id = $1").bind(w.inst).execute(w.state.pool()).await.unwrap();
+        sqlx::query("UPDATE order_state SET cum_qty = 9.7, leaves_qty = 0.3, status = 'partially_filled' WHERE order_id = $1").bind(w.parent).execute(w.state.pool()).await.unwrap();
+        assert_eq!(tick(&w, 60).await, 0);
+        assert_eq!((algo_state(&w).await.0, parent_status(&w).await), ("ended".to_string(), "canceled".to_string()));
+        assert_eq!(alerts_of(&w, "ALGO_INCOMPLETE").await, 1);
     }
 
     #[tokio::test]
