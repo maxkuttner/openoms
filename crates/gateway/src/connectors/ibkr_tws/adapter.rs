@@ -526,6 +526,7 @@ pub(crate) fn order_update(order_id: i32, st: &TwsOrderState) -> VenueOrderUpdat
     };
     VenueOrderUpdate {
         venue_order_id: venue_order_id(st.perm_id, order_id),
+        parent_venue_order_id: None,
         client_order_id: (!st.order.order_ref.is_empty()).then(|| st.order.order_ref.clone()),
         account_ref: st.order.account.clone(),
         symbol: st.symbol.clone(),
@@ -778,6 +779,15 @@ pub(crate) mod tests {
         group.orders[2].stop_price = None;
         assert!(matches!(adapter.submit_group(&group).await, Err(BrokerError::BrokerRejected(_))));
         assert!(fake.placed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_cancels_the_held_orders() {
+        let (fake, adapter) = rig();
+        // The last child fails. The entry and the first child were sent held and are taken back.
+        *fake.fail_place.lock().unwrap() = Some(102);
+        assert!(adapter.submit_group(&bracket()).await.is_err());
+        assert_eq!(*fake.cancelled.lock().unwrap(), vec![100, 101]);
     }
 
     #[tokio::test]

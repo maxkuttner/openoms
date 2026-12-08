@@ -357,6 +357,7 @@ pub(crate) fn venue_events(event: &serde_json::Value) -> Vec<VEvent> {
     let order_type = super::adapter::venue_order_type(event["o"].as_str().unwrap_or(""));
     out.push(VEvent::Order(VenueOrderUpdate {
         venue_order_id,
+        parent_venue_order_id: None,
         client_order_id,
         account_ref: String::new(),
         symbol,

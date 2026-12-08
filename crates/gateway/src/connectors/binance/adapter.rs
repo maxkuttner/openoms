@@ -639,6 +639,7 @@ pub(crate) fn parse_open_order_snapshot(body: &serde_json::Value, account_ref: &
             let order_type = venue_order_type(o["type"].as_str().unwrap_or(""));
             Some(VenueOrderUpdate {
                 venue_order_id: o["orderId"].as_i64()?.to_string(),
+                parent_venue_order_id: None,
                 client_order_id: o["clientOrderId"].as_str().filter(|c| !c.is_empty()).map(str::to_string),
                 account_ref: account_ref.to_string(),
                 symbol: o["symbol"].as_str()?.to_string(),

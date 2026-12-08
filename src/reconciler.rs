@@ -624,6 +624,7 @@ impl Reconciler {
             };
             let update = VenueOrderUpdate {
                 venue_order_id: ext,
+                parent_venue_order_id: None,
                 client_order_id: Some(id),
                 account_ref: account_ref.to_string(),
                 symbol,

@@ -399,6 +399,7 @@ pub(crate) fn order_update_from_row(d: &serde_json::Value, account_ref: &str) ->
     let order_type = d["ordType"].as_str().unwrap_or("").to_string();
     Some(VenueOrderUpdate {
         venue_order_id: d["ordId"].as_str().filter(|o| !o.is_empty())?.to_string(),
+        parent_venue_order_id: None,
         client_order_id: venue_client_id(d["clOrdId"].as_str().unwrap_or("")),
         account_ref: account_ref.to_string(),
         symbol: d["instId"].as_str().unwrap_or("").to_string(),

@@ -210,6 +210,7 @@ impl StatusReport {
         }
         Some(VenueOrderUpdate {
             venue_order_id: self.venue_order_id.clone(),
+            parent_venue_order_id: None,
             client_order_id: Some(self.client_order_id.clone()).filter(|c| !c.is_empty()),
             account_ref: self.account.clone(),
             symbol: self.symbol.clone(),
@@ -781,6 +782,7 @@ pub fn parse_standard_exec_report(msg: &Message, exec_id_tag: i32) -> Option<Par
         match &external_order_id {
             Some(venue_order_id) => out.events.push(VenueEvent::Order(VenueOrderUpdate {
                 venue_order_id: venue_order_id.clone(),
+                parent_venue_order_id: None,
                 client_order_id,
                 account_ref,
                 symbol,

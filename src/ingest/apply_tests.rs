@@ -77,6 +77,7 @@ fn fill(exec: &str, venue_order: &str, client: Option<&str>, qty: f64) -> VenueE
 fn order(venue_order: &str, qty: f64, cum: f64, status: VenueOrderStatus) -> VenueEvent {
     VenueEvent::Order(VenueOrderUpdate {
         venue_order_id: venue_order.into(),
+        parent_venue_order_id: None,
         client_order_id: None,
         account_ref: "acc".into(),
         symbol: "BTCUSDT".into(),
@@ -745,6 +746,7 @@ fn leg_fill(r: &Roll, exec: &str, symbol: &str, buy: bool, qty: f64, price: f64)
 fn bag_update(r: &Roll, cum: f64, status: VenueOrderStatus) -> VenueEvent {
     VenueEvent::Order(VenueOrderUpdate {
         venue_order_id: "P1".into(),
+        parent_venue_order_id: None,
         client_order_id: Some(r.parent.to_string()),
         account_ref: "acc".into(),
         symbol: "ES".into(),
@@ -1024,3 +1026,67 @@ async fn a_bracket_entry_fill_books_on_the_entry_and_releases_its_exit() {
     assert_eq!(exit_row, ("submitted".to_string(), false));
     assert_eq!(work.try_recv().unwrap().released, vec![exit]);
 }
+
+/// A leg of a native group that the venue took but whose id was never stored (a crash after the call).
+async fn lost_leg(w: &World, parent: Uuid, ext_of_parent: &str) -> Uuid {
+    let leg = Uuid::new_v4();
+    insert_order(w, leg, &leg.to_string(), w.instrument, "sell", None, Some(parent)).await;
+    sqlx::query("UPDATE order_state SET order_type = 'limit', limit_price = 200, status = 'submitted', contingency = 'bracket', release_on_fill = true, native_group = true WHERE order_id = $1")
+        .bind(leg)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE order_state SET native_group = true WHERE order_id = $1 AND external_order_id = $2")
+        .bind(parent)
+        .bind(ext_of_parent)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    leg
+}
+
+async fn leg_ext(w: &World, id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT external_order_id FROM order_state WHERE order_id = $1").bind(id).fetch_one(&w.pool).await.unwrap()
+}
+
+/// IBKR names a leg by its order ref, our id: the report finds the row and gives it the venue id.
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn a_native_leg_is_matched_by_its_order_ref() {
+    let w = world().await;
+    let entry = Uuid::new_v4();
+    insert_order(&w, entry, &entry.to_string(), w.instrument, "buy", Some("100"), None).await;
+    let leg = lost_leg(&w, entry, "100").await;
+    let VenueEvent::Order(mut o) = order("101", 4.0, 0.0, VenueOrderStatus::Working) else { unreachable!() };
+    o.client_order_id = Some(leg.to_string());
+    o.buy = false;
+    let d = ingest(&w.pool, &w.bus, &w.conn, VenueEvent::Order(o), None).await.unwrap().decision;
+    assert_eq!(d, Decision::Apply { order_id: leg });
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM order_state").await, 2, "nothing adopted");
+}
+
+/// Alpaca gives a leg its own client id. After a crash the row has no venue id:
+/// the report that names the parent finds the row, and it is not adopted as a foreign order.
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn an_unmatched_leg_is_matched_through_its_parent() {
+    let w = world().await;
+    let entry = Uuid::new_v4();
+    insert_order(&w, entry, &entry.to_string(), w.instrument, "buy", Some("v-top"), None).await;
+    let leg = lost_leg(&w, entry, "v-top").await;
+    let VenueEvent::Order(mut o) = order("v-leg", 4.0, 0.0, VenueOrderStatus::Working) else { unreachable!() };
+    o.client_order_id = Some(Uuid::new_v4().to_string());
+    o.parent_venue_order_id = Some("v-top".into());
+    o.buy = false;
+    let d = ingest(&w.pool, &w.bus, &w.conn, VenueEvent::Order(o.clone()), None).await.unwrap().decision;
+    assert_eq!(d, Decision::Apply { order_id: leg });
+    assert_eq!(leg_ext(&w, leg).await.as_deref(), Some("v-leg"));
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM order_state").await, 2, "nothing adopted");
+    // Without the parent it would be foreign.
+    o.venue_order_id = "v-other".into();
+    o.parent_venue_order_id = None;
+    o.client_order_id = None;
+    let d = ingest(&w.pool, &w.bus, &w.conn, VenueEvent::Order(o), None).await.unwrap().decision;
+    assert!(matches!(d, Decision::Adopt { .. }), "{d:?}");
+}
+

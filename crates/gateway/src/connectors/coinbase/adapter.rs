@@ -328,6 +328,7 @@ pub(crate) fn order_update_from_push(o: &serde_json::Value, account_ref: &str) -
     let cum = num(&o["cumulative_quantity"]).unwrap_or(0.0);
     Some(VenueOrderUpdate {
         venue_order_id: o["order_id"].as_str().filter(|i| !i.is_empty())?.to_string(),
+        parent_venue_order_id: None,
         client_order_id: client_id(&o["client_order_id"]),
         account_ref: account_ref.to_string(),
         symbol: o["product_id"].as_str().unwrap_or("").to_string(),
@@ -359,6 +360,7 @@ pub(crate) fn parse_open_order_snapshot(body: &serde_json::Value, account_ref: &
             let cum = num(&o["filled_size"]).unwrap_or(0.0);
             Some(VenueOrderUpdate {
                 venue_order_id: o["order_id"].as_str().filter(|i| !i.is_empty())?.to_string(),
+                parent_venue_order_id: None,
                 client_order_id: client_id(&o["client_order_id"]),
                 account_ref: account_ref.to_string(),
                 symbol: o["product_id"].as_str()?.to_string(),

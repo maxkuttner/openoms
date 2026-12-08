@@ -328,6 +328,7 @@ async fn children_are_not_resolved_as_missing() {
     // IBKR lists the BAG under its permId, with the parent id as order ref.
     let bag = VenueOrderUpdate {
         venue_order_id: "P1".into(),
+        parent_venue_order_id: None,
         client_order_id: Some(parent.to_string()),
         account_ref: "acc".into(),
         symbol: "ES".into(),

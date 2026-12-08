@@ -164,6 +164,7 @@ mod tests {
     fn venue_order(order_type: &str, limit_px: Option<f64>, stop_px: Option<f64>) -> VenueEvent {
         VenueEvent::Order(VenueOrderUpdate {
             venue_order_id: "v-1".into(),
+            parent_venue_order_id: None,
             client_order_id: None,
             account_ref: "acct".into(),
             symbol: "AAPL".into(),

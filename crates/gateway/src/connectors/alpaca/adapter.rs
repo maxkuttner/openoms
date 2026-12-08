@@ -607,6 +607,7 @@ pub(crate) fn parse_open_order_snapshot(orders: &serde_json::Value, account_ref:
             let order_type = venue_order_type(o["type"].as_str().unwrap_or(""));
             Some(VenueOrderUpdate {
                 venue_order_id: o["id"].as_str()?.to_string(),
+                parent_venue_order_id: o["parent_order_id"].as_str().map(str::to_string),
                 client_order_id: o["client_order_id"].as_str().filter(|c| !c.is_empty()).map(str::to_string),
                 account_ref: account_ref.to_string(),
                 symbol: o["symbol"].as_str()?.to_string(),
@@ -955,5 +956,17 @@ mod tests {
         let mut body = saved("bracket");
         body["legs"] = serde_json::json!([]);
         assert!(group_ids(&bracket_group(), &body).is_err());
+    }
+
+    #[test]
+    fn an_open_leg_names_its_parent() {
+        let body: serde_json::Value = serde_json::from_str(include_str!("testdata/open_orders_bracket_leg.json")).unwrap();
+        let got = parse_open_order_snapshot(&body, "acc");
+        let seen: Vec<_> = got.iter().map(|o| (o.venue_order_id.as_str(), o.parent_venue_order_id.as_deref(), o.order_type.as_str())).collect();
+        assert_eq!(seen, vec![
+            ("a1b2c3d4-0000-4000-8000-000000000001", None, "limit"),
+            ("a1b2c3d4-0000-4000-8000-000000000002", Some("a1b2c3d4-0000-4000-8000-000000000001"), "limit"),
+            ("a1b2c3d4-0000-4000-8000-000000000003", Some("a1b2c3d4-0000-4000-8000-000000000001"), "stop"),
+        ]);
     }
 }

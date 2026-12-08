@@ -793,6 +793,54 @@ async fn send_alone(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Res
     }
 }
 
+/// The exit legs of a native bracket skip the risk gate, so they must be reducing by construction:
+/// the opposite side of the entry, the entry's quantity, instrument, account and connection.
+/// `Ok(Err(reason))`: they are not.
+async fn check_exits(pool: &sqlx::PgPool, ids: &[Uuid]) -> Result<Result<(), String>, ApiError> {
+    let rows: Vec<(String, f64, String, Uuid, String)> = sqlx::query_as(
+        "SELECT side, original_qty::float8, instrument_id, account_id, broker_connection_code FROM order_state \
+         WHERE order_id = ANY($1) ORDER BY array_position($1, order_id)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| internal("failed to load the bracket", e))?;
+    let [entry, exits @ ..] = rows.as_slice() else {
+        return Ok(Err("the bracket has no orders".into()));
+    };
+    let bad = exits.len() != 2
+        || exits
+            .iter()
+            .any(|x| x.0 == entry.0 || x.1 != entry.1 || x.2 != entry.2 || x.3 != entry.3 || x.4 != entry.4);
+    Ok(if bad {
+        Err("a bracket exit must be the other side of the entry, with its quantity, instrument and account".into())
+    } else {
+        Ok(())
+    })
+}
+
+/// A group went to the venue and no clear answer came back. The orders stay `submitted` for recon.
+/// The operator is told once per group.
+async fn alert_unconfirmed(state: &AppState, ids: &[Uuid], why: &str) {
+    let head: Option<(Uuid, String)> = sqlx::query_as("SELECT portfolio_id, instrument_id FROM order_state WHERE order_id = $1")
+        .bind(ids[0])
+        .fetch_optional(state.pool())
+        .await
+        .ok()
+        .flatten();
+    let Some((portfolio_id, instrument_id)) = head else { return };
+    let alert = alerts::NewAlert {
+        kind: alerts::STOP_NOT_SENT,
+        portfolio_id,
+        instrument_id: instrument_id.parse().ok(),
+        dedupe_key: format!("group_not_confirmed:{}", ids[0]),
+        payload: serde_json::json!({ "order_ids": ids, "reason": format!("group not confirmed by the venue: {why}") }),
+    };
+    if let Err(e) = alerts::raise(state.pool(), alert).await {
+        tracing::error!(order_id = %ids[0], error = %e, "cannot raise the group alert");
+    }
+}
+
 /// Sends stored orders to their venue as one group: a bracket (entry, take-profit, stop-loss) or an OCO pair.
 /// The venue takes all of it or none. On a refusal every order is rejected. On an answer that
 /// does not settle it, the orders stay `submitted` for recon. On success each order is routed
@@ -803,6 +851,14 @@ pub(crate) async fn send_native(
     ids: &[Uuid],
 ) -> Result<(), ApiError> {
     use crate::order_entry::{book_reject, route_failure, RouteFailure};
+    if ids.len() == 3 {
+        if let Err(why) = check_exits(state.pool(), ids).await? {
+            for id in ids {
+                book_reject(state, *id, why.clone()).await;
+            }
+            return Err(ApiError { status: axum::http::StatusCode::UNPROCESSABLE_ENTITY, message: why });
+        }
+    }
     let mut stored = Vec::with_capacity(ids.len());
     for id in ids {
         stored.push(stored_request(state.pool(), *id).await?);
@@ -823,10 +879,11 @@ pub(crate) async fn send_native(
     let answers = match adapter.submit_group(&group).await {
         Ok(answers) if answers.len() == ids.len() => answers,
         Ok(_) => {
+            alert_unconfirmed(state, ids, "the venue answered with the wrong number of orders").await;
             return Err(ApiError {
                 status: axum::http::StatusCode::BAD_GATEWAY,
                 message: format!("{broker_code} answered the group with the wrong number of orders"),
-            })
+            });
         }
         Err(err) => {
             return Err(match route_failure(&err) {
@@ -834,10 +891,13 @@ pub(crate) async fn send_native(
                     reject_all(why.clone()).await;
                     ApiError { status: axum::http::StatusCode::BAD_GATEWAY, message: format!("broker rejected the group: {why}") }
                 }
-                RouteFailure::Unknown => ApiError {
-                    status: axum::http::StatusCode::BAD_GATEWAY,
-                    message: format!("failed to send the group to {broker_code}: {err}"),
-                },
+                RouteFailure::Unknown => {
+                    alert_unconfirmed(state, ids, &err.to_string()).await;
+                    ApiError {
+                        status: axum::http::StatusCode::BAD_GATEWAY,
+                        message: format!("failed to send the group to {broker_code}: {err}"),
+                    }
+                }
             })
         }
     };
@@ -867,6 +927,9 @@ mod tests {
         /// Groups sent natively, and whether the venue refuses them.
         groups: AtomicUsize,
         refuse_groups: std::sync::atomic::AtomicBool,
+        /// The group call fails with no clear answer, or answers with too few orders.
+        lose_groups: std::sync::atomic::AtomicBool,
+        short_groups: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -888,9 +951,14 @@ mod tests {
             if self.refuse_groups.load(SeqCst) {
                 return Err(BrokerError::BrokerRejected("group refused".into()));
             }
+            if self.lose_groups.load(SeqCst) {
+                return Err(BrokerError::Network("timed out".into()));
+            }
+            let short = usize::from(self.short_groups.load(SeqCst));
             Ok(group
                 .orders
                 .iter()
+                .skip(short)
                 .map(|_| BrokerOrderResponse {
                     external_order_id: format!("g-{}", Uuid::new_v4()),
                 })
@@ -1786,5 +1854,59 @@ mod tests {
         cancel_checked(&w.state, &w.me, anchor, None).await.unwrap();
         assert_eq!(cancels(&w), 2);
         let _ = second;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn an_unconfirmed_group_alerts_once_and_leaves_its_rows_submitted() {
+        for short in [false, true] {
+            let w = world_on("ALPACA", if short { "NA10" } else { "NA9" }).await;
+            w.venue.lose_groups.store(!short, SeqCst);
+            w.venue.short_groups.store(short, SeqCst);
+            let mut entry = limit(&w, serde_json::json!({}));
+            entry["contingency"] = serde_json::json!({ "kind": "bracket", "take_profit": 110.0, "stop_loss": 90.0 });
+            let entry_id = entry["order_id"].as_str().unwrap().parse::<Uuid>().unwrap();
+            let req: SubmitOrderRequest = serde_json::from_value(entry).unwrap();
+            let e = submit(&w.state, &w.me, req, Origin::Api).await.unwrap_err();
+            assert_eq!(e.status, axum::http::StatusCode::BAD_GATEWAY, "{}", e.message);
+            let mut ids: Vec<Uuid> = sqlx::query_scalar("SELECT order_id FROM order_state WHERE parent_order_id = $1")
+                .bind(entry_id)
+                .fetch_all(w.state.pool())
+                .await
+                .unwrap();
+            ids.insert(0, entry_id);
+            assert!(native_flags(&w, &ids).await.iter().all(|f| f.0 == "submitted" && !f.1));
+            assert_eq!(alerts_of(&w, "STOP_NOT_SENT").await, 1);
+            // The same group again raises no second alert.
+            send_native(&w.state, &w.me, &ids).await.unwrap_err();
+            assert_eq!(alerts_of(&w, "STOP_NOT_SENT").await, 1);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_native_bracket_exit_must_reduce_the_entry() {
+        let w = world_on("BINANCE", "NA11").await;
+        let (entry, tp, sl) = bracket(&w, limit(&w, serde_json::json!({}))).await;
+        for (column, value) in [("side", "'buy'"), ("original_qty", "5"), ("instrument_id", "'0'")] {
+            sqlx::query(&format!("UPDATE order_state SET {column} = {value} WHERE order_id = $1"))
+                .bind(tp)
+                .execute(w.state.pool())
+                .await
+                .unwrap();
+            let e = send_native(&w.state, &w.me, &[entry, tp, sl]).await.unwrap_err();
+            assert_eq!(e.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{column}: {}", e.message);
+            assert_eq!(w.venue.groups.load(SeqCst), 0);
+            // Put the leg back for the next column.
+            let (side, q, inst) = ("sell", 1.0, w.inst.to_string());
+            sqlx::query("UPDATE order_state SET side = $2, original_qty = $3, instrument_id = $4 WHERE order_id = $1")
+                .bind(tp)
+                .bind(side)
+                .bind(q)
+                .bind(inst)
+                .execute(w.state.pool())
+                .await
+                .unwrap();
+        }
     }
 }

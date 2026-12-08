@@ -1,0 +1,49 @@
+[
+  {
+    "id": "a1b2c3d4-0000-4000-8000-000000000001",
+    "client_order_id": "auto-0001",
+    "created_at": "2026-12-08T14:00:00.123456Z",
+    "updated_at": "2026-12-08T14:00:01.123456Z",
+    "symbol": "AAPL",
+    "qty": "5",
+    "filled_qty": "0",
+    "type": "limit",
+    "order_class": "bracket",
+    "side": "buy",
+    "time_in_force": "gtc",
+    "status": "new",
+    "limit_price": "190"
+  },
+  {
+    "id": "a1b2c3d4-0000-4000-8000-000000000002",
+    "client_order_id": "auto-0002",
+    "created_at": "2026-12-08T14:00:00.123456Z",
+    "updated_at": "2026-12-08T14:00:01.123456Z",
+    "symbol": "AAPL",
+    "qty": "5",
+    "filled_qty": "0",
+    "type": "limit",
+    "order_class": "bracket",
+    "side": "sell",
+    "time_in_force": "gtc",
+    "status": "new",
+    "limit_price": "200",
+    "parent_order_id": "a1b2c3d4-0000-4000-8000-000000000001"
+  },
+  {
+    "id": "a1b2c3d4-0000-4000-8000-000000000003",
+    "client_order_id": "auto-0003",
+    "created_at": "2026-12-08T14:00:00.123456Z",
+    "updated_at": "2026-12-08T14:00:01.123456Z",
+    "symbol": "AAPL",
+    "qty": "5",
+    "filled_qty": "0",
+    "type": "stop",
+    "order_class": "bracket",
+    "side": "sell",
+    "time_in_force": "gtc",
+    "status": "new",
+    "stop_price": "180",
+    "parent_order_id": "a1b2c3d4-0000-4000-8000-000000000001"
+  }
+]

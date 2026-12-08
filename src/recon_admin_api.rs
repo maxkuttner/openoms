@@ -824,6 +824,7 @@ mod tests {
         let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
         let update = gateway::venue_event::VenueOrderUpdate {
             venue_order_id: "v1".into(),
+            parent_venue_order_id: None,
             client_order_id: None,
             account_ref: "acc".into(),
             symbol: "BTCUSDT".into(),
@@ -979,6 +980,7 @@ mod tests {
             &w.conn,
             VenueEvent::Order(gateway::venue_event::VenueOrderUpdate {
                 venue_order_id: "v-ext".into(),
+                parent_venue_order_id: None,
                 client_order_id: None,
                 account_ref: "acc".into(),
                 symbol: "BTCUSDT".into(),

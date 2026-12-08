@@ -41,6 +41,8 @@ pub fn is_unsupported_type(order_type: &str) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VenueOrderUpdate {
     pub venue_order_id: String,
+    /// The venue's id of the order this one hangs from (a bracket leg), where its API says.
+    pub parent_venue_order_id: Option<String>,
     pub client_order_id: Option<String>,
     pub account_ref: String,
     pub symbol: String,

@@ -161,6 +161,7 @@ mod tests {
     fn order(client: Option<&str>, qty: f64) -> VenueEvent {
         VenueEvent::Order(VenueOrderUpdate {
             venue_order_id: "v1".into(),
+            parent_venue_order_id: None,
             client_order_id: client.map(str::to_string),
             account_ref: "acc".into(),
             symbol: "BTCUSDT".into(),

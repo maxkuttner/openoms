@@ -316,6 +316,13 @@ pub async fn load_lookup(
             .map(known),
         None => None,
     };
+    // A leg of a native group whose venue id was lost (a crash after the venue took the group):
+    // the report that names its parent gives it the id, so it is not adopted as a foreign order.
+    if let (VenueEvent::Order(o), None) = (event, &by_client_uuid) {
+        if let Some(parent) = &o.parent_venue_order_id {
+            attach_native_leg(conn, connection, account_id, parent, o).await?;
+        }
+    }
     let by_venue_id = sqlx::query(&format!(
         "{KNOWN_SQL} WHERE broker_connection_code = $1 AND account_id = $2 AND external_order_id = $3 \
          AND venue_trade_id IS NULL"
@@ -370,6 +377,34 @@ pub async fn load_lookup(
     .fetch_one(&mut *conn)
     .await?;
     Ok(Lookup { by_client_uuid, by_venue_id, fill_seen, open_break, unmatched_leg })
+}
+
+/// Stores the venue id on the unsent-looking leg of a native group that this report is for.
+/// The leg hangs from the order the venue calls `parent`, and has the report's side and type.
+async fn attach_native_leg(
+    conn: &mut PgConnection,
+    connection: &str,
+    account_id: Uuid,
+    parent: &str,
+    o: &VenueOrderUpdate,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE order_state SET external_order_id = $5 WHERE order_id = ( \
+           SELECT leg.order_id FROM order_state leg JOIN order_state p ON p.order_id = leg.parent_order_id \
+           WHERE p.broker_connection_code = $1 AND p.account_id = $2 AND p.external_order_id = $3 AND p.native_group \
+             AND leg.native_group AND leg.external_order_id IS NULL AND leg.status = 'submitted' \
+             AND leg.side = $4 AND leg.order_type = lower($6) \
+           ORDER BY leg.order_id LIMIT 1 FOR UPDATE OF leg)",
+    )
+    .bind(connection)
+    .bind(account_id)
+    .bind(parent)
+    .bind(if o.buy { "buy" } else { "sell" })
+    .bind(&o.venue_order_id)
+    .bind(&o.order_type)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Whether the order is the parent of leg orders (a futures roll; a bracket or OCO member is not).
@@ -1099,6 +1134,7 @@ pub fn event_from_json(v: &serde_json::Value) -> Option<VenueEvent> {
         })),
         "order" => Some(VenueEvent::Order(VenueOrderUpdate {
             venue_order_id: text("venue_order_id")?,
+            parent_venue_order_id: None,
             client_order_id: text("client_order_id"),
             account_ref: text("account_ref")?,
             symbol: text("symbol")?,

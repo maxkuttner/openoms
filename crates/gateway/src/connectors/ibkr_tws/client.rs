@@ -1233,6 +1233,8 @@ pub(crate) struct FakeTws {
     pub executions: Mutex<Vec<TwsEvent>>,
     pub placed: Mutex<Vec<TwsOrder>>,
     pub cancelled: Mutex<Vec<i32>>,
+    /// Set: placing this order id fails.
+    pub fail_place: Mutex<Option<i32>>,
     pub events_tx: broadcast::Sender<TwsEvent>,
     /// Heartbeats answered.
     pub pings: std::sync::atomic::AtomicUsize,
@@ -1276,6 +1278,7 @@ impl FakeTws {
             executions: Mutex::default(),
             placed: Mutex::default(),
             cancelled: Mutex::default(),
+            fail_place: Mutex::default(),
             events_tx: broadcast::channel(EVENT_CAPACITY).0,
             pings: Default::default(),
             ping_error: Mutex::default(),
@@ -1338,6 +1341,9 @@ impl TwsClient for FakeTws {
 
     async fn place(&self, o: &TwsOrder) -> Result<(), TwsError> {
         self.up()?;
+        if *self.fail_place.lock().unwrap() == Some(o.order_id) {
+            return Err(TwsError::Api { code: 201, message: "order rejected".into() });
+        }
         self.placed.lock().unwrap().push(o.clone());
         Ok(())
     }
