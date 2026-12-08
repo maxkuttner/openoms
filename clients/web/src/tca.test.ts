@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  benchmarkNote, bpsClass, bpsLabel, csvPath, groupLabel, groupRows, measuredCell, orderTcaView, reasonText, tcaPath,
+  benchmarkNote, tcaRangeProblem, bpsClass, bpsLabel, csvPath, groupLabel, groupRows, measuredCell, orderTcaView, reasonText, tcaPath,
 } from "./tca.ts";
 import type { OrderTca, TcaRow } from "./api/types.ts";
 
@@ -64,4 +64,12 @@ test("orderTcaView tells measured, pending and not measured", () => {
 test("benchmarkNote falls back when there is no reason", () => {
   assert.equal(benchmarkNote("no arrival price recorded"), "no arrival price recorded");
   assert.equal(benchmarkNote(null), "not measured");
+});
+test("tcaRangeProblem", () => {
+  assert.equal(tcaRangeProblem("2026-12-01", "2026-12-07"), null);
+  assert.equal(tcaRangeProblem("2026-12-01", "2026-12-01"), null);
+  assert.ok(tcaRangeProblem("2026-12-08", "2026-12-07"));
+  assert.ok(tcaRangeProblem("", "2026-12-07"));
+  assert.ok(tcaRangeProblem("2025-12-06", "2026-12-07"));
+  assert.equal(tcaRangeProblem("2025-12-07", "2026-12-07"), null);
 });

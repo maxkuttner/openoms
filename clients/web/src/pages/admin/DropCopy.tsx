@@ -6,7 +6,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "../../api/client";
-import { useApiMutation, useList } from "../../api/hooks";
+import { notifyWarn, useApiMutation, useList } from "../../api/hooks";
 import { CopyText, Notice, Spinner } from "../../components/common";
 import { ConfirmButton } from "../../components/ConfirmButton";
 import { MultiSelect, TextField } from "../../components/form";
@@ -31,7 +31,11 @@ function FormDialog({ editing, initial, portfolios, onClose, onCreated }: {
     {
       invalidate: [DROP_COPY_PATH],
       success: editing.creating ? "Session added" : "Session saved",
-      onDone: (r) => { onClose(); if (editing.creating) onCreated(r as DropCopyCreated); },
+      onDone: (r) => {
+        onClose();
+        if (editing.creating) onCreated(r as DropCopyCreated);
+        else if ((r as DropCopyChanged).sessions_logged_out > 0) notifyWarn(`${(r as DropCopyChanged).sessions_logged_out} FIX session(s) were logged out to apply the change.`);
+      },
       onError: (e) => setError(String(e instanceof Error ? e.message : e)),
     },
   );

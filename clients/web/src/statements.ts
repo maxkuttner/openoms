@@ -38,6 +38,9 @@ export function isFinished(date: string, now: Date | number): boolean {
   return !Number.isNaN(ms) && dayText(ms) === date && date <= lastFinishedDay(now);
 }
 
+/** The Load button is on for a chosen portfolio and a finished day. */
+export const canLoad = (portfolioId: string | null, date: string, now: Date | number): boolean => portfolioId !== null && isFinished(date, now);
+
 /** What is wrong with an export range, or null. */
 export function rangeProblem(from: string, to: string, now: Date | number): string | null {
   if (!isFinished(from, now) || !isFinished(to, now)) return "Pick finished UTC days for both dates.";

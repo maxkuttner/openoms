@@ -34,6 +34,14 @@ export function tcaPath(p: TcaParams): string {
   return `/tca?${q}`;
 }
 
+/** What is wrong with the date range, or null. The server allows 1 to 366 days. */
+export function tcaRangeProblem(from: string, to: string): string | null {
+  if (from === "" || to === "") return "Pick both dates.";
+  if (from > to) return "The first day must not be after the last day.";
+  if ((Date.parse(to) - Date.parse(from)) / 86_400_000 >= 366) return "The range is at most 366 days.";
+  return null;
+}
+
 export const csvPath = (p: TcaParams): string => `${tcaPath(p)}&format=csv`;
 export const orderTcaPath = (orderId: string): string => `/orders/${orderId}/tca`;
 

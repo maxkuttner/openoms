@@ -16,7 +16,7 @@ import { fmtNum } from "../../allocations";
 import { fmtLocal } from "../../tradeTimes";
 import type { OrderTca, TcaRow } from "../../api/types";
 import {
-  GROUPS, benchmarkNote, bpsClass, bpsLabel, csvPath, groupLabel, groupRows, measuredCell, reasonText, tcaPath, type TcaGroup, type TcaParams,
+  GROUPS, benchmarkNote, bpsClass, bpsLabel, csvPath, groupLabel, groupRows, measuredCell, reasonText, tcaPath, tcaRangeProblem, type TcaGroup, type TcaParams,
 } from "../../tca";
 
 const errText = (e: unknown) => (e instanceof ApiError ? `${e.status}: ${e.message}` : String(e));
@@ -88,7 +88,7 @@ function OrdersTable({ rows }: { rows: OrderTca[] }) {
         <TableBody>
           {rows.map((o) => (
             <TableRow key={o.order_id}>
-              <TableCell>{o.symbol}<div className="text-xs text-muted-foreground">{fmtLocal(o.vwap_to)}</div></TableCell>
+              <TableCell>{o.symbol}{o.strategy_code && <span className="ml-1 text-xs text-muted-foreground">{o.strategy_code}</span>}<div className="text-xs text-muted-foreground">{fmtLocal(o.vwap_to)}</div></TableCell>
               <TableCell>{o.portfolio_code}</TableCell>
               <TableCell><SideBadge side={o.side} /></TableCell>
               <TableCell className={numeric}>{fmtNum(o.filled_qty)}</TableCell>
@@ -114,7 +114,8 @@ export function TcaPage() {
   const [group, setGroup] = useState<TcaGroup>("strategy");
   const params: TcaParams = { from, to, portfolioId, group };
   const path = tcaPath(params);
-  const q = useQuery<TcaRow[] | OrderTca[]>({ queryKey: [path], queryFn: () => api.get<TcaRow[] | OrderTca[]>(path), enabled: from !== "" && to !== "" });
+  const problem = tcaRangeProblem(from, to);
+  const q = useQuery<TcaRow[] | OrderTca[]>({ queryKey: [path], queryFn: () => api.get<TcaRow[] | OrderTca[]>(path), enabled: problem === null });
   const portfolios = me.portfolios.filter((p) => p.can_view).map((p) => ({ value: p.portfolio_id, label: p.code }));
 
   return (
@@ -131,7 +132,7 @@ export function TcaPage() {
           <Select data={portfolios} value={portfolioId} onChange={setPortfolioId} clearable placeholder="All portfolios" />
         </div>
         <div className="w-60"><Segmented data={GROUPS} value={group} onChange={setGroup} /></div>
-        <Button size="xs" variant="outline" disabled={from === "" || to === ""} onClick={() => void downloadCsv(csvPath(params), `tca-${group}.csv`)}>
+        <Button size="xs" variant="outline" disabled={problem !== null} onClick={() => void downloadCsv(csvPath(params), `tca-${group}.csv`)}>
           <Download className="size-3.5" /> Download CSV
         </Button>
       </div>
@@ -139,9 +140,10 @@ export function TcaPage() {
         Slippage in bps against the arrival price and the VWAP of the order window. Positive is a cost. Orders are counted by the UTC day of their window.
         Currencies are never added together. The small count is measured orders / all orders.
       </p>
+      {problem && <Notice tone="warning">{problem}</Notice>}
       {q.isError && <Notice title="Could not load the report.">{errText(q.error)}</Notice>}
       {q.isLoading && <Spinner />}
-      {q.data && (group === "order" ? <OrdersTable rows={q.data as OrderTca[]} /> : (
+      {problem === null && q.data && (group === "order" ? <OrdersTable rows={q.data as OrderTca[]} /> : (
         (q.data as TcaRow[]).length === 0
           ? <Notice tone="info">No measured orders in this range.</Notice>
           : <SummaryTable rows={q.data as TcaRow[]} group={group} />

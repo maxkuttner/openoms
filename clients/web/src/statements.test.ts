@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  closeText, csvPath, feesText, fmtMoney, fmtOpt, isFinished, lastFinishedDay, lineNote, pnlClass, rangeCsvPath, rangeProblem, statementPath,
+  canLoad, closeText, csvPath, feesText, fmtMoney, fmtOpt, isFinished, lastFinishedDay, lineNote, pnlClass, rangeCsvPath, rangeProblem, statementPath,
 } from "./statements.ts";
 
 const at = (s: string) => new Date(s);
@@ -69,4 +69,21 @@ test("closeText, pnlClass, feesText", () => {
   assert.equal(pnlClass(null), "");
   assert.equal(feesText([["USD", 1.5], ["BNB", 0.01]]), "1.50 USD, 0.01 BNB");
   assert.equal(feesText([]), "none");
+});
+test("canLoad is off for today, a future day, no day and no portfolio", () => {
+  const now = at("2026-12-08T12:00:00Z");
+  assert.ok(canLoad("p1", "2026-12-07", now));
+  assert.ok(!canLoad("p1", "2026-12-08", now));
+  assert.ok(!canLoad("p1", "2026-12-09", now));
+  assert.ok(!canLoad("p1", "", now));
+  assert.ok(!canLoad(null, "2026-12-07", now));
+});
+test("a line with no close shows its reason and no 0.00", () => {
+  const line = { close_qty: 5, close_px: null, unrealized_close: null, total_pnl: null, no_price_reason: "no stored close for AAPL" };
+  assert.equal(lineNote(line), "no stored close for AAPL");
+  for (const v of [line.close_px, line.unrealized_close, line.total_pnl]) assert.doesNotMatch(fmtMoney(v, "USD"), /0\.00/);
+  assert.doesNotMatch(fmtOpt(line.close_px), /0/);
+});
+test("the csv path follows the open tab", () => {
+  for (const s of ["summary", "positions", "trades", "fees"] as const) assert.match(csvPath("p1", "2026-12-07", s), new RegExp(`section=${s}$`));
 });

@@ -16,7 +16,7 @@ import { useSession } from "../../shell/session";
 import { fmtLocal } from "../../tradeTimes";
 import type { Statement, StatementLine } from "../../api/types";
 import {
-  SECTIONS, closeText, csvPath, feesText, fmtMoney, fmtOpt, isFinished, lastFinishedDay, lineNote, pnlClass, rangeCsvPath, rangeProblem, statementPath,
+  SECTIONS, closeText, csvPath, feesText, fmtMoney, fmtOpt, canLoad, isFinished, lastFinishedDay, lineNote, pnlClass, rangeCsvPath, rangeProblem, statementPath,
   type RangeKind, type Section,
 } from "../../statements";
 
@@ -175,7 +175,7 @@ export function StatementsPage() {
 
   const path = loaded ? statementPath(loaded.portfolioId, loaded.date) : "";
   const q = useQuery<Statement>({ queryKey: [path], queryFn: () => api.get<Statement>(path), enabled: loaded !== null });
-  const canLoad = portfolioId !== null && isFinished(date, now);
+  const loadable = canLoad(portfolioId, date, now);
   const range = rangeProblem(from, to, now);
   const codeOf = (id: string) => portfolios.find((p) => p.portfolio_id === id)?.code ?? id;
   const exportRange = (kind: RangeKind) => void downloadCsv(rangeCsvPath(portfolioId!, kind, from, to), `${kind}-${codeOf(portfolioId!)}-${from}-${to}.csv`);
@@ -184,11 +184,11 @@ export function StatementsPage() {
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-end gap-3">
         <h2 className="mr-2 text-sm font-semibold">Statements</h2>
-        <div className="w-48"><Select data={portfolios.map((p) => ({ value: p.portfolio_id, label: p.code }))} value={portfolioId} onChange={setPortfolioId} placeholder="Portfolio" /></div>
+        <div className="w-48"><Select data={portfolios.map((p) => ({ value: p.portfolio_id, label: p.code }))} value={portfolioId} onChange={(v) => { setPortfolioId(v); setLoaded(null); }} placeholder="Portfolio" /></div>
         <label className="flex flex-col gap-1 text-xs text-muted-foreground">UTC day
-          <Input type="date" className="h-8 w-40" value={date} max={last} onChange={(e) => setDate(e.currentTarget.value)} />
+          <Input type="date" className="h-8 w-40" value={date} max={last} onChange={(e) => { setDate(e.currentTarget.value); setLoaded(null); }} />
         </label>
-        <Button size="xs" disabled={!canLoad} onClick={() => setLoaded({ portfolioId: portfolioId!, date })}>Load</Button>
+        <Button size="xs" disabled={!loadable} onClick={() => setLoaded({ portfolioId: portfolioId!, date })}>Load</Button>
       </div>
       <p className="text-xs text-muted-foreground">
         A statement covers one UTC day (00:00 to 24:00 UTC) and only a finished day. Amounts are in the instrument currency, never added across currencies.
