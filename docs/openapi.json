@@ -5313,6 +5313,48 @@
           }
         }
       },
+      "AllocationLegRequest": {
+        "type": "object",
+        "required": [
+          "portfolio_id",
+          "weight"
+        ],
+        "properties": {
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "residual": {
+            "type": "boolean",
+            "description": "This leg takes the rounding rest. Default: the first leg.",
+            "nullable": true
+          },
+          "weight": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "AllocationRequest": {
+        "type": "object",
+        "description": "How a block order is split. `fixed`: weights are quantities that add up to the order quantity.\n`percent`: weights add up to 100. `weight`: any positive numbers.",
+        "required": [
+          "mode",
+          "legs"
+        ],
+        "properties": {
+          "legs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AllocationLegRequest"
+            }
+          },
+          "mode": {
+            "type": "string",
+            "example": "percent"
+          }
+        }
+      },
       "AllocationSplit": {
         "type": "object",
         "required": [
@@ -9073,6 +9115,14 @@
             "type": "string",
             "description": "Optional account UUID; omit to use the portfolio's single granted venue.",
             "example": null,
+            "nullable": true
+          },
+          "allocation": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AllocationRequest"
+              }
+            ],
             "nullable": true
           },
           "client_order_id": {

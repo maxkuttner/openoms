@@ -159,6 +159,28 @@ pub struct SubmitOrderRequest {
     /// `oco`: this order and `other` cancel each other when one fills.
     #[serde(default)]
     pub contingency: Option<ContingencyRequest>,
+    /// Makes this order a block: its fills are split across the legs when it is done.
+    /// Market and limit orders only. The order's portfolio is the staging book.
+    #[serde(default)]
+    pub allocation: Option<AllocationRequest>,
+}
+
+/// How a block order is split. `fixed`: weights are quantities that add up to the order quantity.
+/// `percent`: weights add up to 100. `weight`: any positive numbers.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct AllocationRequest {
+    #[schema(example = "percent")]
+    pub mode: String,
+    pub legs: Vec<AllocationLegRequest>,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct AllocationLegRequest {
+    pub portfolio_id: Uuid,
+    pub weight: f64,
+    /// This leg takes the rounding rest. Default: the first leg.
+    #[serde(default)]
+    pub residual: Option<bool>,
 }
 
 /// A bracket or an OCO pair, linked by the OMS.
@@ -1735,6 +1757,7 @@ pub(crate) mod tests {
             trail_percent: None,
             quantity: 1.0,
             contingency: None,
+            allocation: None,
         };
 
         let auth = AuthContext::machine(principal_id, principal_code.clone());
@@ -1874,6 +1897,7 @@ pub(crate) mod tests {
             trail_percent: None,
             quantity: 1.0,
             contingency: None,
+            allocation: None,
         };
 
         let result = orders_submit(
@@ -1973,6 +1997,7 @@ pub(crate) mod tests {
             trail_percent: None,
             quantity: 1.0,
             contingency: None,
+            allocation: None,
         };
 
         let result = orders_submit(State(state), Extension(auth), Json(request)).await;
