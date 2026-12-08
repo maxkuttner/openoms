@@ -37,7 +37,8 @@ const ACTOR: &str = "approvals";
 const TICK: Duration = Duration::from_secs(60);
 
 /// What an approval did.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, serde::Serialize, utoipa::ToSchema)]
+#[serde(tag = "outcome", content = "detail", rename_all = "snake_case")]
 pub enum ApprovalOutcome {
     /// The order went to the venue.
     Routed(Uuid),
@@ -52,7 +53,7 @@ pub enum ApprovalOutcome {
 }
 
 /// An order that waits for a decision.
-#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct PendingOrder {
     pub order_id: Uuid,
     pub portfolio_id: Uuid,

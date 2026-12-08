@@ -266,6 +266,17 @@ pub async fn update_portfolio(
     .await
     .map_err(map_db_error)?
     .ok_or_else(|| AdminError::not_found("portfolio"))?;
+    // The row is locked, so a threshold cannot appear between this check and the update.
+    if payload.base_currency.is_some() && !crate::compliance_api::has_base(payload.base_currency.as_deref()) {
+        let has_threshold: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM portfolio_approval WHERE portfolio_id = $1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_db_error)?;
+        if has_threshold {
+            return Err(AdminError::new(StatusCode::UNPROCESSABLE_ENTITY, crate::compliance_api::NO_BASE_MESSAGE));
+        }
+    }
     let mut changes = serde_json::Map::new();
     let mut note = |field: &str, old: serde_json::Value, new: Option<serde_json::Value>| {
         if let Some(new) = new {

@@ -1967,6 +1967,105 @@
         ]
       }
     },
+    "/admin/portfolios/{id}/compliance": {
+      "get": {
+        "tags": [
+          "compliance"
+        ],
+        "summary": "The rules, approval threshold and base currency of one portfolio.",
+        "operationId": "get_portfolio_compliance",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Portfolio id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortfolioCompliance"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown portfolio"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "compliance"
+        ],
+        "summary": "Replace the rules and the approval threshold of one portfolio, in one transaction.",
+        "operationId": "put_portfolio_compliance",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Portfolio id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutPortfolioCompliance"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortfolioCompliance"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad rule, class, threshold or timeout"
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "Unknown portfolio"
+          },
+          "422": {
+            "description": "A threshold needs a base currency"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/admin/portfolios/{id}/history": {
       "get": {
         "tags": [
@@ -2001,6 +2100,127 @@
           },
           "404": {
             "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/restricted-instruments": {
+      "get": {
+        "tags": [
+          "compliance"
+        ],
+        "summary": "Every restricted instrument.",
+        "operationId": "list_restricted",
+        "responses": {
+          "200": {
+            "description": "The restricted list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Restricted"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/restricted-instruments/{instrument_id}": {
+      "put": {
+        "tags": [
+          "compliance"
+        ],
+        "summary": "Restrict one instrument, or change its entry. The groups are replaced.",
+        "operationId": "put_restricted",
+        "parameters": [
+          {
+            "name": "instrument_id",
+            "in": "path",
+            "description": "Instrument id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutRestricted"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Restricted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad mode, groups or unknown group"
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "Unknown instrument"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "compliance"
+        ],
+        "summary": "Lift the restriction on one instrument.",
+        "operationId": "delete_restricted",
+        "parameters": [
+          {
+            "name": "instrument_id",
+            "in": "path",
+            "description": "Instrument id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "Not restricted"
           }
         },
         "security": [
@@ -3026,6 +3246,133 @@
           {
             "basic_auth": []
           },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/approvals": {
+      "get": {
+        "tags": [
+          "compliance"
+        ],
+        "summary": "Held orders on the portfolios where the caller may approve. A caller who may approve",
+        "description": "nowhere gets 403.",
+        "operationId": "list_approvals",
+        "responses": {
+          "200": {
+            "description": "Orders waiting for a decision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PendingOrder"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an approver"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/approvals/{order_id}/approve": {
+      "post": {
+        "tags": [
+          "compliance"
+        ],
+        "summary": "Approve a held order. The gate runs again; the body says what happened.",
+        "operationId": "approve_order",
+        "parameters": [
+          {
+            "name": "order_id",
+            "in": "path",
+            "description": "Order id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalOutcome"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed, or your own order"
+          },
+          "503": {
+            "description": "The broker is not connected; the order stays held"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/approvals/{order_id}/reject": {
+      "post": {
+        "tags": [
+          "compliance"
+        ],
+        "summary": "Reject a held order. It is canceled with the reason.",
+        "operationId": "reject_order",
+        "parameters": [
+          {
+            "name": "order_id",
+            "in": "path",
+            "description": "Order id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RejectBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Rejected"
+          },
+          "400": {
+            "description": "Reason is empty"
+          },
+          "403": {
+            "description": "Not allowed, or your own order"
+          },
+          "409": {
+            "description": "Not waiting for approval"
+          }
+        },
+        "security": [
           {
             "bearer_token": []
           }
@@ -5019,6 +5366,139 @@
             "type": "string",
             "nullable": true
           }
+        }
+      },
+      "ApprovalBody": {
+        "type": "object",
+        "required": [
+          "threshold_notional"
+        ],
+        "properties": {
+          "expires_after_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Minutes until a held order is canceled. 1 to 10080, default 1440.",
+            "nullable": true
+          },
+          "threshold_notional": {
+            "type": "number",
+            "format": "double",
+            "description": "In the portfolio base currency. Above zero."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApprovalOutcome": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "outcome",
+              "detail"
+            ],
+            "properties": {
+              "detail": {
+                "type": "string",
+                "format": "uuid",
+                "description": "The order went to the venue."
+              },
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "routed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "outcome",
+              "detail"
+            ],
+            "properties": {
+              "detail": {
+                "type": "string",
+                "format": "uuid",
+                "description": "A synthetic stop: the OMS holds it again, now armed."
+              },
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "armed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "outcome",
+              "detail"
+            ],
+            "properties": {
+              "detail": {
+                "type": "object",
+                "description": "The gate refused the order at approval. It is canceled with this reason.",
+                "required": [
+                  "rule_id",
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "rule_id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "blocked"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "outcome",
+              "detail"
+            ],
+            "properties": {
+              "detail": {
+                "type": "string",
+                "format": "uuid",
+                "description": "The order was sent but the venue gave no clear answer. An alert is raised and recon settles it."
+              },
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "unsettled"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "not_pending"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "What an approval did.",
+        "discriminator": {
+          "propertyName": "outcome"
         }
       },
       "AuthMethods": {
@@ -7173,6 +7653,61 @@
           "trailing_stop"
         ]
       },
+      "PendingOrder": {
+        "type": "object",
+        "description": "An order that waits for a decision.",
+        "required": [
+          "order_id",
+          "portfolio_id",
+          "instrument_id",
+          "side",
+          "quantity",
+          "reason",
+          "submitted_by",
+          "requested_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "notional": {
+            "type": "number",
+            "format": "double",
+            "description": "Price x quantity x contract size. None for an order with no price.",
+            "nullable": true
+          },
+          "order_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "quantity": {
+            "type": "number",
+            "format": "double"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "requested_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "side": {
+            "type": "string"
+          },
+          "submitted_by": {
+            "type": "string"
+          }
+        }
+      },
       "PlanEvidence": {
         "type": "object",
         "description": "What detection or a feed last said about one venue.",
@@ -7283,6 +7818,37 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "PortfolioCompliance": {
+        "type": "object",
+        "required": [
+          "portfolio_id",
+          "rules"
+        ],
+        "properties": {
+          "approval": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalBody"
+              }
+            ],
+            "nullable": true
+          },
+          "base_currency": {
+            "type": "string",
+            "nullable": true
+          },
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleBody"
+            }
           }
         }
       },
@@ -7494,6 +8060,30 @@
           }
         }
       },
+      "PutPortfolioCompliance": {
+        "type": "object",
+        "description": "The whole set is replaced. `approval: null` removes the threshold.",
+        "required": [
+          "rules"
+        ],
+        "properties": {
+          "approval": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalBody"
+              }
+            ],
+            "nullable": true
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleBody"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "PutPortfolioLimits": {
         "type": "object",
         "description": "Omitted fields keep their value; `null` clears a limit. `trading_state`\nmay tighten the state (scope pm) or lift it to ACTIVE when the caller may\nresume.",
@@ -7523,6 +8113,29 @@
             "nullable": true
           },
           "trading_state": {
+            "type": "string",
+            "nullable": true
+          }
+        },
+        "additionalProperties": false
+      },
+      "PutRestricted": {
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "group_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RestrictedMode"
+          },
+          "reason": {
             "type": "string",
             "nullable": true
           }
@@ -7603,6 +8216,18 @@
             "nullable": true
           }
         }
+      },
+      "RejectBody": {
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "Relay": {
         "type": "object",
@@ -7720,6 +8345,43 @@
             "type": "string"
           }
         }
+      },
+      "Restricted": {
+        "type": "object",
+        "required": [
+          "instrument_id",
+          "mode",
+          "group_ids"
+        ],
+        "properties": {
+          "group_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Groups that may still open the instrument (ALLOW_GROUPS only)."
+          },
+          "instrument_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mode": {
+            "type": "string",
+            "description": "BLOCK or ALLOW_GROUPS."
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "RestrictedMode": {
+        "type": "string",
+        "enum": [
+          "BLOCK",
+          "ALLOW_GROUPS"
+        ]
       },
       "ResumeBody": {
         "type": "object",
@@ -8001,6 +8663,31 @@
             "type": "string"
           }
         }
+      },
+      "RuleBody": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/RuleKind"
+          },
+          "value": {
+            "type": "string",
+            "description": "An instrument class or an asset class. Not allowed for LONG_ONLY.",
+            "nullable": true
+          }
+        },
+        "additionalProperties": false
+      },
+      "RuleKind": {
+        "type": "string",
+        "enum": [
+          "NO_INSTRUMENT_CLASS",
+          "NO_ASSET_CLASS",
+          "LONG_ONLY"
+        ]
       },
       "SaveRequest": {
         "type": "object",
@@ -9072,6 +9759,10 @@
     {
       "name": "risk",
       "description": "Kill switch, resume and portfolio risk limits"
+    },
+    {
+      "name": "compliance",
+      "description": "Restricted list, portfolio rules, approval settings and the approvals queue"
     },
     {
       "name": "auth",

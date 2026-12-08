@@ -654,3 +654,111 @@ fn admin_mutation_needs_mfa() {
     assert!(gate(&Method::PUT, &admin(AuthMethod::Local, true)).is_ok());
     assert!(gate(&Method::POST, &crate::admin_bootstrap::host_context()).is_ok(), "host-cli is a machine credential");
 }
+
+async fn access(pool: &PgPool, principal: Uuid, portfolio: Uuid, level: &str) {
+    sqlx::query("INSERT INTO portfolio_person_access (portfolio_id, principal_id, access) VALUES ($1, $2, $3)")
+        .bind(portfolio)
+        .bind(principal)
+        .bind(level)
+        .execute(pool)
+        .await
+        .expect("seed access");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Postgres via OMS_TEST_DATABASE_URL"]
+async fn compliance_admin_routes_need_admin() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let pool = test_pool().await;
+    let state = crate::strategies::test_support::state(pool.clone());
+    let app = crate::compliance_api::admin_routes()
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::admin_middleware))
+        .with_state(state.clone());
+    let cookie = crate::sessions::cookie_name(&state.session_config.cookie_policy);
+    let ttl = crate::sessions::SessionTtl::default();
+    let portfolio = Uuid::new_v4();
+    let paths = [
+        ("GET", "/admin/restricted-instruments".to_string(), ""),
+        ("PUT", "/admin/restricted-instruments/1".to_string(), r#"{"mode":"BLOCK"}"#),
+        ("DELETE", "/admin/restricted-instruments/1".to_string(), ""),
+        ("GET", format!("/admin/portfolios/{portfolio}/compliance"), ""),
+        ("PUT", format!("/admin/portfolios/{portfolio}/compliance"), r#"{"rules":[],"approval":null}"#),
+    ];
+    let send = |token: String, (method, path, body): (&str, String, &str)| {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("cookie", format!("{cookie}={token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+    // Every role below admin gets 403, a pm and a viewer included.
+    for role in ["trader", "pm", "viewer"] {
+        let who = user(&pool, role, "HUMAN").await;
+        let session = crate::sessions::create_session(&pool, who.principal_id, crate::sessions::AuthMethod::Local, true, &ttl, None).await.unwrap();
+        for p in &paths {
+            let res = send(session.plaintext.clone(), (p.0, p.1.clone(), p.2)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{role} {} {}", p.0, p.1);
+        }
+    }
+    let admin = user(&pool, "trader", "HUMAN").await;
+    sqlx::query("INSERT INTO principal_admin (principal_id, granted_by) VALUES ($1, 'test')").bind(admin.principal_id).execute(&pool).await.unwrap();
+    let session = crate::sessions::create_session(&pool, admin.principal_id, crate::sessions::AuthMethod::Local, true, &ttl, None).await.unwrap();
+    let res = send(session.plaintext.clone(), (paths[0].0, paths[0].1.clone(), paths[0].2)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    // Past the guard: an unknown portfolio is 404, not 403.
+    let res = send(session.plaintext, (paths[3].0, paths[3].1.clone(), paths[3].2)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Postgres via OMS_TEST_DATABASE_URL"]
+async fn approvals_routes_need_orders_approve() {
+    use crate::compliance_api::{approve, reject, RejectBody};
+    let (state, owner, pf, inst, _venue) = crate::order_entry::tests::synthetic_world("AUTHAP").await;
+    let pool = state.pool().clone();
+    let id: Uuid = crate::order_entry::tests::held_order(&state, &owner, pf, inst).await.parse().unwrap();
+
+    let refused = |res: Result<_, crate::handlers::ApiError>| res.map(|_: ()| ()).unwrap_err().status;
+    let other = user(&pool, "pm", "HUMAN").await;
+    let (_, other_pf) = order(&pool, other.principal_id).await;
+    access(&pool, other.principal_id, other_pf, "manage").await; // approver elsewhere only
+    let trader = user(&pool, "trader", "HUMAN").await;
+    access(&pool, trader.principal_id, pf, "trade").await;
+    for who in [&other, &trader] {
+        let a = approve(State(state.clone()), Extension(who.clone()), Path(id)).await.map(|_| ());
+        assert_eq!(refused(a), StatusCode::FORBIDDEN);
+        let r = reject(State(state.clone()), Extension(who.clone()), Path(id), Json(RejectBody { reason: "x".into() })).await.map(|_| ());
+        assert_eq!(refused(r), StatusCode::FORBIDDEN);
+    }
+    // Same answer for an order that does not exist.
+    let a = approve(State(state.clone()), Extension(trader.clone()), Path(Uuid::new_v4())).await.map(|_| ());
+    assert_eq!(refused(a), StatusCode::FORBIDDEN);
+    // An approver on the portfolio passes the guard (and the order is canceled).
+    let pm = user(&pool, "pm", "HUMAN").await;
+    access(&pool, pm.principal_id, pf, "manage").await;
+    let ok = reject(State(state.clone()), Extension(pm), Path(id), Json(RejectBody { reason: "no".into() })).await.unwrap();
+    assert_eq!(ok, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Postgres via OMS_TEST_DATABASE_URL"]
+async fn viewer_and_trader_get_403_on_approvals() {
+    let pool = test_pool().await;
+    let state = test_app_state(pool.clone());
+    let (_, pf) = order(&pool, user(&pool, "trader", "HUMAN").await.principal_id).await;
+    for (role, level) in [("viewer", "view"), ("trader", "trade")] {
+        let who = user(&pool, role, "HUMAN").await;
+        access(&pool, who.principal_id, pf, level).await;
+        let err = crate::compliance_api::list_approvals(State(state.clone()), Extension(who)).await.unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN, "{role}");
+    }
+    let pm = user(&pool, "pm", "HUMAN").await;
+    access(&pool, pm.principal_id, pf, "manage").await;
+    assert!(crate::compliance_api::list_approvals(State(state), Extension(pm)).await.is_ok());
+}
