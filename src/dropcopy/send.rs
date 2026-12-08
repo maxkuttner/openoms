@@ -183,6 +183,10 @@ async fn drain(state: &AppState, code: &str, send: &impl Fn(&SessionKey, ClientR
             if !sent {
                 return Ok(());
             }
+            // The line may have dropped during the send: keep the row, send it again.
+            if !state.fix_sessions().is_drop_copy_live(code) {
+                return Ok(());
+            }
             sqlx::query("DELETE FROM drop_copy_queue WHERE drop_copy_code = $1 AND global_position = $2")
                 .bind(code)
                 .bind(position)
@@ -360,7 +364,7 @@ mod tests {
     async fn an_offline_downstream_gets_the_backlog_at_logon() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let d = session(&pool, &[p], &[]).await;
+        let d = session(&pool, &[p]).await;
         let o = order(&pool, p, "API").await;
         let positions = three(&pool, o).await;
         assert_eq!(queued(&pool, &d.code).await, positions);
@@ -390,7 +394,7 @@ mod tests {
     async fn queue_rows_are_sent_in_order_and_deleted_after_the_send() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let d = session(&pool, &[p], &[]).await;
+        let d = session(&pool, &[p]).await;
         let o = order(&pool, p, "API").await;
         let positions = three(&pool, o).await;
         live(&state, &d);
@@ -423,7 +427,7 @@ mod tests {
     async fn a_failed_send_midway_keeps_the_rest() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let d = session(&pool, &[p], &[]).await;
+        let d = session(&pool, &[p]).await;
         let o = order(&pool, p, "API").await;
         let positions = three(&pool, o).await;
         live(&state, &d);
@@ -442,7 +446,7 @@ mod tests {
     async fn a_disabled_session_has_its_rows_skipped_and_deleted() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let d = session(&pool, &[p], &[]).await;
+        let d = session(&pool, &[p]).await;
         let o = order(&pool, p, "API").await;
         three(&pool, o).await;
         live(&state, &d);
@@ -463,7 +467,7 @@ mod tests {
     async fn one_sessions_backlog_does_not_block_others() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let (a, b) = (session(&pool, &[p], &[]).await, session(&pool, &[p], &[]).await);
+        let (a, b) = (session(&pool, &[p]).await, session(&pool, &[p]).await);
         let o = order(&pool, p, "API").await;
         let positions = three(&pool, o).await;
         live(&state, &a);
@@ -489,7 +493,7 @@ mod tests {
     async fn a_big_backlog_is_sent_in_batches_in_order() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let d = session(&pool, &[p], &[]).await;
+        let d = session(&pool, &[p]).await;
         let o = order(&pool, p, "API").await;
         let total = BATCH * 2 + 100;
         sqlx::query(
@@ -522,7 +526,7 @@ mod tests {
     async fn a_downstream_order_is_a_business_reject() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let d = session(&pool, &[p], &[]).await;
+        let d = session(&pool, &[p]).await;
         serve(&state, &pool, &[&d]).await;
         let port = start_acceptor(&state);
         let mut down = Downstream::connect(port, &d.sender_comp_id, "pw");
@@ -546,7 +550,7 @@ mod tests {
     async fn a_wrong_password_is_refused() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let (a_session, good) = (session(&pool, &[p], &[]).await, session(&pool, &[p], &[]).await);
+        let (a_session, good) = (session(&pool, &[p]).await, session(&pool, &[p]).await);
         serve(&state, &pool, &[&a_session, &good]).await;
         let port = start_acceptor(&state);
         let mut a = Downstream::connect(port, &a_session.sender_comp_id, "nope");
@@ -569,7 +573,7 @@ mod tests {
     async fn a_session_sees_only_its_portfolios() {
         let (pool, state) = world().await;
         let (p1, p2) = (portfolio(&pool).await, portfolio(&pool).await);
-        let (d1, d2) = (session(&pool, &[p1], &[]).await, session(&pool, &[p2], &[]).await);
+        let (d1, d2) = (session(&pool, &[p1]).await, session(&pool, &[p2]).await);
         let (o1, o2) = (order(&pool, p1, "API").await, order(&pool, p2, "FIX").await);
         event_row(&pool, o1, 1, "order_routed", serde_json::json!({})).await;
         event_row(&pool, o2, 1, "order_routed", serde_json::json!({})).await;
@@ -604,7 +608,7 @@ mod tests {
         state.strategies().reload(&pool).await.unwrap();
         let strategy = state.strategies().by_code(&code).unwrap();
         state.strategies().replace(vec![strategy.clone()]);
-        let d = session(&pool, &[strategy.portfolio_id], &[]).await;
+        let d = session(&pool, &[strategy.portfolio_id]).await;
         serve(&state, &pool, &[&d]).await;
         let port = start_acceptor(&state);
         let mut s = Downstream::connect(port, &code, "pw");
@@ -631,14 +635,14 @@ mod tests {
     async fn a_restart_after_a_create_keeps_the_queue() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let d = session(&pool, &[p], &[]).await;
+        let d = session(&pool, &[p]).await;
         let o = order(&pool, p, "API").await;
         let positions = three(&pool, o).await;
         serve(&state, &pool, &[&d]).await;
         let port = start_acceptor(&state);
 
         // A second session is created: the acceptor restarts, the queue stays.
-        let other = session(&pool, &[p], &[]).await;
+        let other = session(&pool, &[p]).await;
         serve(&state, &pool, &[&d, &other]).await;
         let s = state.clone();
         tokio::task::spawn_blocking(move || s.fix_sessions().restart(&s)).await.unwrap().unwrap();
@@ -660,7 +664,7 @@ mod tests {
     async fn replay_range_requeues_once() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let d = session(&pool, &[p], &[]).await;
+        let d = session(&pool, &[p]).await;
         let o = order(&pool, p, "API").await;
         three(&pool, o).await;
         live(&state, &d);
@@ -685,7 +689,7 @@ mod tests {
     async fn a_live_fill_reaches_a_logged_on_downstream_without_a_poll() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let d = session(&pool, &[p], &[]).await;
+        let d = session(&pool, &[p]).await;
         serve(&state, &pool, &[&d]).await;
         let port = start_acceptor(&state);
         let mut down = Downstream::connect(port, &d.sender_comp_id, "pw");
@@ -705,7 +709,7 @@ mod tests {
     async fn a_lagged_lane_replays_for_live_sessions() {
         let (pool, state) = world().await;
         let p = portfolio(&pool).await;
-        let d = session(&pool, &[p], &[]).await;
+        let d = session(&pool, &[p]).await;
         serve(&state, &pool, &[&d]).await;
         let port = start_acceptor(&state);
         let mut down = Downstream::connect(port, &d.sender_comp_id, "pw");

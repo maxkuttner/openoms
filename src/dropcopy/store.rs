@@ -8,14 +8,13 @@ use gateway::fix_acceptor::SessionKey;
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
-const SELECT: &str = "SELECT code, sender_comp_id, target_comp_id, allowed_addresses, portfolio_ids, enabled FROM drop_copy";
+const SELECT: &str = "SELECT code, sender_comp_id, target_comp_id, portfolio_ids, enabled FROM drop_copy";
 
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct DropCopy {
     pub code: String,
     pub sender_comp_id: String,
     pub target_comp_id: String,
-    pub allowed_addresses: Vec<String>,
     /// `None`: every portfolio.
     pub portfolio_ids: Option<Vec<Uuid>>,
     pub enabled: bool,
@@ -32,7 +31,6 @@ pub struct DropCopyLogon {
     pub sender_comp_id: String,
     pub target_comp_id: String,
     pub password_hash: String,
-    pub allowed_addresses: Vec<String>,
     pub enabled: bool,
 }
 
@@ -68,7 +66,7 @@ pub async fn get(pool: &PgPool, code: &str) -> Result<Option<DropCopy>, sqlx::Er
 
 /// Every session with its hash, for the logon snapshot.
 pub async fn logons(pool: &PgPool) -> Result<Vec<DropCopyLogon>, sqlx::Error> {
-    sqlx::query_as("SELECT code, sender_comp_id, target_comp_id, password_hash, allowed_addresses, enabled FROM drop_copy ORDER BY code")
+    sqlx::query_as("SELECT code, sender_comp_id, target_comp_id, password_hash, enabled FROM drop_copy ORDER BY code")
         .fetch_all(pool)
         .await
 }
@@ -88,7 +86,6 @@ pub async fn create(
     sender: &str,
     target: &str,
     password: &str,
-    addresses: &[String],
     portfolio_ids: Option<&[Uuid]>,
 ) -> Result<DropCopy, CreateError> {
     let plain = password.to_string();
@@ -105,15 +102,14 @@ pub async fn create(
         return Err(CreateError::Taken("the CompIDs belong to a strategy"));
     }
     let row = sqlx::query_as(&format!(
-        "INSERT INTO drop_copy (code, sender_comp_id, target_comp_id, password_hash, allowed_addresses, portfolio_ids) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
-         RETURNING code, sender_comp_id, target_comp_id, allowed_addresses, portfolio_ids, enabled"
+        "INSERT INTO drop_copy (code, sender_comp_id, target_comp_id, password_hash, portfolio_ids) \
+         VALUES ($1, $2, $3, $4, $5) \
+         RETURNING code, sender_comp_id, target_comp_id, portfolio_ids, enabled"
     ))
     .bind(code)
     .bind(sender)
     .bind(target)
     .bind(hash)
-    .bind(addresses)
     .bind(portfolio_ids)
     .fetch_one(&mut *tx)
     .await?;
@@ -122,44 +118,40 @@ pub async fn create(
 }
 
 /// A changed session, and whether the acceptor's session set changed with it
-/// (enabled or addresses; a portfolio edit changes nothing there).
+/// (enabled; a portfolio edit changes nothing there).
 pub struct Updated {
     pub session: DropCopy,
     pub session_changed: bool,
 }
 
 /// Change a session. `portfolio_ids`: `None` keeps it, `Some(None)` means
-/// every portfolio. Disabling clears the queue; narrowing the portfolios
+/// every portfolio. Disabling or enabling clears the queue; narrowing the portfolios
 /// drops the queued rows of the portfolios left out.
 pub async fn update(
     pool: &PgPool,
     code: &str,
     enabled: Option<bool>,
-    addresses: Option<&[String]>,
     portfolio_ids: Option<Option<&[Uuid]>>,
 ) -> Result<Option<Updated>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    // One change at a time. The trigger takes row locks, not this table lock,
-    // so it does not wait on it and cannot deadlock with it.
-    sqlx::query("LOCK TABLE drop_copy IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
     let Some(before) = sqlx::query_as::<_, DropCopy>(&format!("{SELECT} WHERE code = $1")).bind(code).fetch_optional(&mut *tx).await? else {
         return Ok(None);
     };
     let row: Option<DropCopy> = sqlx::query_as(
-        "UPDATE drop_copy SET enabled = COALESCE($2, enabled), allowed_addresses = COALESCE($3, allowed_addresses), \
-            portfolio_ids = CASE WHEN $4 THEN $5 ELSE portfolio_ids END \
+        "UPDATE drop_copy SET enabled = COALESCE($2, enabled), \
+            portfolio_ids = CASE WHEN $3 THEN $4 ELSE portfolio_ids END \
          WHERE code = $1 \
-         RETURNING code, sender_comp_id, target_comp_id, allowed_addresses, portfolio_ids, enabled",
+         RETURNING code, sender_comp_id, target_comp_id, portfolio_ids, enabled",
     )
     .bind(code)
     .bind(enabled)
-    .bind(addresses)
     .bind(portfolio_ids.is_some())
     .bind(portfolio_ids.flatten())
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else { return Ok(None) };
-    if !row.enabled {
+    // A session that is off, or comes on, starts with an empty queue.
+    if !row.enabled || !before.enabled {
         clear_queue(&mut tx, code).await?;
     } else if let Some(ids) = &row.portfolio_ids {
         sqlx::query(
@@ -173,7 +165,7 @@ pub async fn update(
         .await?;
     }
     tx.commit().await?;
-    let session_changed = before.enabled != row.enabled || before.allowed_addresses != row.allowed_addresses;
+    let session_changed = before.enabled != row.enabled;
     Ok(Some(Updated { session: row, session_changed }))
 }
 
@@ -261,7 +253,7 @@ mod tests {
     /// A session with fresh CompIDs on the given portfolios.
     async fn session(pool: &PgPool, portfolios: Option<&[Uuid]>) -> DropCopy {
         let c = code();
-        create(pool, &c, &c, "OMS", "pw", &[], portfolios).await.unwrap()
+        create(pool, &c, &c, "OMS", "pw", portfolios).await.unwrap()
     }
 
     /// An order of `portfolio`; returns its id.
@@ -342,11 +334,11 @@ mod tests {
         let pool = dev_pool().await;
         let p = portfolio(&pool).await;
         let s = session(&pool, Some(&[p])).await;
-        update(&pool, &s.code, Some(false), None, None).await.unwrap();
+        update(&pool, &s.code, Some(false), None).await.unwrap();
         let o = order(&pool, p).await;
         event(&pool, o, 1, "order_filled").await;
         assert!(queued(&pool, &s.code).await.is_empty());
-        update(&pool, &s.code, Some(true), None, None).await.unwrap();
+        update(&pool, &s.code, Some(true), None).await.unwrap();
         let later = event(&pool, o, 2, "order_partially_filled").await;
         assert_eq!(queued(&pool, &s.code).await, vec![later]);
         delete(&pool, &s.code).await.unwrap();
@@ -362,7 +354,7 @@ mod tests {
         event(&pool, o, 1, "order_routed").await;
         assert_eq!(queued(&pool, &s.code).await.len(), 1);
         assert_eq!(backlog(&pool).await.unwrap()[&s.code].0, 1);
-        update(&pool, &s.code, Some(false), None, None).await.unwrap();
+        update(&pool, &s.code, Some(false), None).await.unwrap();
         assert!(queued(&pool, &s.code).await.is_empty());
         delete(&pool, &s.code).await.unwrap();
     }
@@ -376,7 +368,7 @@ mod tests {
         let (o1, o2) = (order(&pool, p1).await, order(&pool, p2).await);
         let e1 = event(&pool, o1, 1, "order_routed").await;
         event(&pool, o2, 1, "order_routed").await;
-        update(&pool, &s.code, None, None, Some(Some(&[p1]))).await.unwrap();
+        update(&pool, &s.code, None, Some(Some(&[p1]))).await.unwrap();
         assert_eq!(queued(&pool, &s.code).await, vec![e1]);
         delete(&pool, &s.code).await.unwrap();
     }
@@ -436,7 +428,7 @@ mod tests {
     async fn a_comp_id_pair_of_a_strategy_is_refused() {
         let pool = dev_pool().await;
         let strategy = seed_strategy(&pool).await;
-        let err = create(&pool, &code(), &strategy, "OMS", "pw", &[], None).await.unwrap_err();
+        let err = create(&pool, &code(), &strategy, "OMS", "pw", None).await.unwrap_err();
         assert!(matches!(err, CreateError::Taken(_)), "{err:?}");
         crate::strategies::test_support::drop_strategy(&pool, &strategy).await;
     }
@@ -446,9 +438,9 @@ mod tests {
     async fn a_duplicate_pair_is_refused() {
         let pool = dev_pool().await;
         let s = session(&pool, None).await;
-        let again = create(&pool, &code(), &s.sender_comp_id, &s.target_comp_id, "pw", &[], None).await;
+        let again = create(&pool, &code(), &s.sender_comp_id, &s.target_comp_id, "pw", None).await;
         assert!(matches!(again, Err(CreateError::Taken(_))));
-        let same_code = create(&pool, &s.code, "OTHER", "OMS", "pw", &[], None).await;
+        let same_code = create(&pool, &s.code, "OTHER", "OMS", "pw", None).await;
         assert!(matches!(same_code, Err(CreateError::Taken(_))));
         delete(&pool, &s.code).await.unwrap();
     }
@@ -458,7 +450,7 @@ mod tests {
     async fn the_password_is_stored_as_a_hash() {
         let pool = dev_pool().await;
         let c = code();
-        create(&pool, &c, &c, "OMS", "s3cret", &[], None).await.unwrap();
+        create(&pool, &c, &c, "OMS", "s3cret", None).await.unwrap();
         let hash: String = sqlx::query_scalar("SELECT password_hash FROM drop_copy WHERE code = $1").bind(&c).fetch_one(&pool).await.unwrap();
         assert!(!hash.contains("s3cret"));
         assert!(crate::strategies::verify_fix_password("s3cret", &hash));
@@ -473,35 +465,24 @@ mod tests {
         let p = portfolio(&pool).await;
         let s = session(&pool, None).await;
         let flag = |u: Option<Updated>| u.unwrap().session_changed;
-        assert!(!flag(update(&pool, &s.code, None, None, Some(Some(&[p]))).await.unwrap()), "portfolio edit");
-        assert!(!flag(update(&pool, &s.code, Some(true), None, None).await.unwrap()), "enabled unchanged");
-        assert!(flag(update(&pool, &s.code, None, Some(&["10.0.0.1".to_string()]), None).await.unwrap()), "addresses");
-        assert!(flag(update(&pool, &s.code, Some(false), None, None).await.unwrap()), "enabled flipped");
+        assert!(!flag(update(&pool, &s.code, None, Some(Some(&[p]))).await.unwrap()), "portfolio edit");
+        assert!(!flag(update(&pool, &s.code, Some(true), None).await.unwrap()), "enabled unchanged");
+        assert!(flag(update(&pool, &s.code, Some(false), None).await.unwrap()), "enabled flipped");
         delete(&pool, &s.code).await.unwrap();
     }
 
-    /// An event that is mid-commit and a disable do not cross: no row is
-    /// left queued for the disabled session.
+    /// Rows a disabled session was left with are gone when it comes on again.
     #[tokio::test]
     #[ignore = "needs a throwaway Postgres"]
-    async fn a_disable_waits_for_an_event_in_flight() {
+    async fn enabling_starts_with_an_empty_queue() {
         let pool = dev_pool().await;
         let p = portfolio(&pool).await;
         let s = session(&pool, Some(&[p])).await;
         let o = order(&pool, p).await;
-        let mut tx = pool.begin().await.unwrap();
-        sqlx::query("INSERT INTO order_event (order_id, version, event_id, event_type) VALUES ($1, 1, $2, 'order_filled')")
-            .bind(o)
-            .bind(Uuid::new_v4())
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        let (pool2, code2) = (pool.clone(), s.code.clone());
-        let disable = tokio::spawn(async move { update(&pool2, &code2, Some(false), None, None).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(!disable.is_finished(), "the disable waits for the event");
-        tx.commit().await.unwrap();
-        disable.await.unwrap();
+        update(&pool, &s.code, Some(false), None).await.unwrap();
+        let pos = event(&pool, o, 1, "order_filled").await;
+        sqlx::query("INSERT INTO drop_copy_queue (drop_copy_code, global_position) VALUES ($1, $2)").bind(&s.code).bind(pos).execute(&pool).await.unwrap();
+        update(&pool, &s.code, Some(true), None).await.unwrap();
         assert!(queued(&pool, &s.code).await.is_empty());
         delete(&pool, &s.code).await.unwrap();
     }

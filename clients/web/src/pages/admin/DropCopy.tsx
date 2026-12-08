@@ -4,7 +4,6 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Textarea } from "@/components/ui/textarea";
 import { api } from "../../api/client";
 import { notifyWarn, useApiMutation, useList } from "../../api/hooks";
 import { CopyText, Notice, Spinner } from "../../components/common";
@@ -53,11 +52,6 @@ function FormDialog({ editing, initial, portfolios, onClose, onCreated }: {
             description="The CompID the client logs on with." />
           <TextField label="Target CompID" required value={f.targetCompId} disabled={!editing.creating} onChange={(v) => set({ targetCompId: v })}
             description="The CompID of the OMS in this session." />
-          <div className="flex flex-col gap-1">
-            <label htmlFor="dc-addresses" className="text-xs text-muted-foreground">Allowed addresses</label>
-            <Textarea id="dc-addresses" value={f.addresses} rows={3} onChange={(e) => set({ addresses: e.currentTarget.value })} />
-            <p className="text-xs text-muted-foreground">One per line or comma separated. Empty: any address.</p>
-          </div>
           <MultiSelect label="Portfolios" data={portfolios.map((p) => ({ value: p.id, label: p.code }))} value={f.portfolioIds}
             onChange={(v) => set({ portfolioIds: v })} placeholder="All portfolios" description="Empty sends the events of every portfolio." />
           {!editing.creating && (

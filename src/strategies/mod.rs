@@ -31,7 +31,6 @@ pub struct Strategy {
     pub sender_comp_id: String,
     pub target_comp_id: String,
     pub fix_password_hash: Option<String>,
-    pub allowed_addresses: Vec<String>,
     pub state: TradingState,
     pub rest_enabled: bool,
     pub limits: RiskLimits,
@@ -42,7 +41,7 @@ pub struct Strategy {
 }
 
 const STRATEGY_SELECT: &str = "code, portfolio_id, principal_id, sender_comp_id, target_comp_id, \
-    fix_password_hash, allowed_addresses, state, rest_enabled, \
+    fix_password_hash, state, rest_enabled, \
     max_order_quantity::double precision    AS max_order_quantity, \
     max_order_notional::double precision    AS max_order_notional, \
     max_position_quantity::double precision AS max_position_quantity, \
@@ -67,7 +66,6 @@ fn from_row(row: &sqlx::postgres::PgRow) -> Result<Strategy, sqlx::Error> {
         sender_comp_id: row.try_get("sender_comp_id")?,
         target_comp_id: row.try_get("target_comp_id")?,
         fix_password_hash: row.try_get("fix_password_hash")?,
-        allowed_addresses: row.try_get("allowed_addresses")?,
         state: parse_state(&row.try_get::<String, _>("state")?)?,
         rest_enabled: row.try_get("rest_enabled")?,
         limits: RiskLimits {
@@ -227,7 +225,6 @@ pub(crate) mod tests {
             sender_comp_id: sender.into(),
             target_comp_id: target.into(),
             fix_password_hash: None,
-            allowed_addresses: Vec::new(),
             state: crate::domain::orders::risk::TradingState::Active,
             rest_enabled: true,
             limits: crate::domain::orders::risk::RiskLimits {

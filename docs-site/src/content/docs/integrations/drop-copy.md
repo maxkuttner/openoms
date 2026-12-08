@@ -60,7 +60,6 @@ POST /admin/drop-copy
   "code": "auditor",
   "sender_comp_id": "AUDITOR",
   "target_comp_id": "OMS",
-  "allowed_addresses": ["203.0.113.10"],
   "portfolio_ids": ["<portfolio>"]
 }
 ```
@@ -68,8 +67,6 @@ POST /admin/drop-copy
 - `code` is the name of the session in the OMS.
 - `sender_comp_id` and `target_comp_id` are the CompIDs **as the downstream sends them**.
   Each is 1 to 32 characters: letters, digits, `_`, `-` or `.`.
-- `allowed_addresses` is a list of IP addresses or CIDR ranges (32 at most). The OMS refuses a logon from any other address.
-  An empty list allows every address.
 - `portfolio_ids` limits the session to these portfolios. Leave it out to send every portfolio. A list cannot be empty.
 
 The pair of CompIDs must be new. It cannot be the pair of another drop copy or of a strategy session.
@@ -79,13 +76,15 @@ The answer has a **password**. It has 32 characters and the OMS shows it **once*
 The OMS stores only a hash. If the password is lost, delete the session and create it again.
 
 The downstream sends the password in `Password (554)` of the Logon.
-The OMS checks the CompID pair, the password, the address list and that the session is enabled.
+The OMS checks the CompID pair, the password and that the session is enabled.
 Only one logon for each session can be open.
+
+The OMS does not check the client IP address. Restrict access with a firewall.
 
 ## Restart of the acceptor
 
 QuickFIX cannot add a session while it runs.
-When you create, delete or change the address list or the `enabled` flag of a session, the OMS **restarts the acceptor**.
+When you create, delete or change the `enabled` flag of a session, the OMS **restarts the acceptor**.
 Every FIX session, including strategy sessions, is logged out for a moment and logs on again.
 The answer has `sessions_logged_out`. A change of the portfolio list does not restart it.
 
@@ -100,9 +99,10 @@ The protocol is FIX 4.4.
 ## Delivery
 
 - **At least once.** The OMS puts every report in a queue when the event is booked.
-  A sender sends them and deletes a row only after it wrote the message to a logged-on session.
+  A sender sends them and deletes a row only after the session took the message and is still logged on.
   If the line drops or the OMS restarts, the rest stays in the queue and goes out at the next logon.
-- **In order.** The OMS sends the reports of a session in the order in which they were booked.
+  A resend after a reconnect can repeat a message: use `ExecID` (17) to drop duplicates.
+- **In position order.** The OMS sends the reports of a session in the order of their position in the event log. Across orders, a message can arrive slightly out of booking order.
 - **Duplicates are possible.** A message that was written to the socket may not reach the downstream.
   A report can also be sent again. The downstream must **de-duplicate on `ExecID`**.
 - **Sequence numbers restart at each Logon** (`ResetOnLogon=Y`). There is no FIX resend.
@@ -131,7 +131,7 @@ A report that is already in the queue is not added twice. The downstream de-dupl
 ### A disabled session
 
 A session with `enabled: false` gets nothing. The OMS deletes its queue and does not queue new reports.
-It does not accept a logon for it. If you enable it again, use replay for the time that it missed.
+It does not accept a logon for it. A session that you enable again starts with an empty queue. Then use replay for the time that it missed.
 
 ## Settings for the downstream
 

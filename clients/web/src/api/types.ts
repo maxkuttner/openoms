@@ -609,7 +609,6 @@ export type DropCopyRow = {
   code: string;
   sender_comp_id: string;
   target_comp_id: string;
-  allowed_addresses: string[];
   /** Null: every portfolio. */
   portfolio_ids?: string[] | null;
   enabled: boolean;
@@ -624,12 +623,10 @@ export type CreateDropCopy = {
   code: string;
   sender_comp_id: string;
   target_comp_id: string;
-  allowed_addresses?: string[];
   portfolio_ids?: string[];
 };
 
 export type UpdateDropCopy = {
-  allowed_addresses?: string[];
   enabled?: boolean;
   /** Omit to keep; null for every portfolio. */
   portfolio_ids?: string[] | null;

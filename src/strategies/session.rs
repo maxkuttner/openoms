@@ -56,7 +56,7 @@ pub fn logon_decision(strategy: Option<&Strategy>, password: Option<&str>, live:
 
 /// Whether a drop copy session may log on. It runs the checks a strategy
 /// does that apply to it: known pair, enabled, password, one live session.
-/// The address list is checked by the acceptor.
+/// The OMS does not check the client IP address.
 pub fn drop_copy_decision(session: Option<&DropCopyLogon>, password: Option<&str>, live: bool) -> Result<(), String> {
     let d = session.ok_or("unknown CompIDs")?;
     if !password.is_some_and(|p| verify_fix_password(p, &d.password_hash)) {
@@ -183,15 +183,15 @@ impl FixSessions {
             .strategies()
             .all()
             .iter()
-            .map(|s| (session_key(s), s.allowed_addresses.clone()))
+            .map(|s| session_key(s))
             .collect::<Vec<_>>();
         for d in state.strategies().drop_copies().iter().filter(|d| d.enabled) {
             // A pair used by both roles gets one session, and no logon.
-            if sessions.iter().any(|(k, _)| *k == d.key()) {
+            if sessions.contains(&d.key()) {
                 warn!(code = %d.code, "FIX acceptor: drop copy shares CompIDs with a strategy; not started");
                 continue;
             }
-            sessions.push((d.key(), d.allowed_addresses.clone()));
+            sessions.push(d.key());
         }
         if sessions.is_empty() {
             info!("FIX acceptor: no strategy or drop copy registered; restart it once one is");
@@ -765,7 +765,6 @@ mod tests {
             sender_comp_id: "S".into(),
             target_comp_id: "OMS".into(),
             password_hash: hash_fix_password("pw"),
-            allowed_addresses: vec![],
             enabled,
         }
     }

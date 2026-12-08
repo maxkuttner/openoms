@@ -141,18 +141,22 @@ pub fn free_port() -> u16 {
 /// Start the acceptor of `state` on a free port with the sessions it holds.
 pub fn start_acceptor(state: &AppState) -> u16 {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/crates/gateway/src/fix_acceptor/testdata");
-    let port = free_port();
-    let settings = FixAcceptorSettings { port, certificate: format!("{dir}/cert.pem"), private_key: format!("{dir}/key.pem") };
-    state.fix_sessions().start(state, Some(settings)).expect("acceptor starts");
-    port
+    // Another test may take the port between `free_port` and the bind: try again.
+    for _ in 0..5 {
+        let port = free_port();
+        let settings = FixAcceptorSettings { port, certificate: format!("{dir}/cert.pem"), private_key: format!("{dir}/key.pem") };
+        if state.fix_sessions().start(state, Some(settings)).is_ok() {
+            return port;
+        }
+    }
+    panic!("the acceptor did not start");
 }
 
 /// A session of this test only: fresh CompIDs, the given portfolios (never
 /// "every portfolio", which would queue other tests' orders). The password is "pw".
-pub async fn session(pool: &PgPool, portfolios: &[Uuid], addresses: &[&str]) -> DropCopy {
+pub async fn session(pool: &PgPool, portfolios: &[Uuid]) -> DropCopy {
     let c = format!("dc-{}", &Uuid::new_v4().simple().to_string()[..16]);
-    let addresses: Vec<String> = addresses.iter().map(|a| a.to_string()).collect();
-    store::create(pool, &c, &c, "OMS", "pw", &addresses, Some(portfolios)).await.unwrap()
+    store::create(pool, &c, &c, "OMS", "pw", Some(portfolios)).await.unwrap()
 }
 
 /// Put exactly these sessions in the registry the acceptor reads: not the
@@ -166,7 +170,6 @@ pub async fn serve(state: &AppState, pool: &PgPool, sessions: &[&DropCopy]) {
             sender_comp_id: d.sender_comp_id.clone(),
             target_comp_id: d.target_comp_id.clone(),
             password_hash: hash,
-            allowed_addresses: d.allowed_addresses.clone(),
             enabled: d.enabled,
         });
     }

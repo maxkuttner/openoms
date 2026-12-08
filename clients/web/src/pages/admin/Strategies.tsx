@@ -200,7 +200,7 @@ export function StrategiesPage() {
           { name: "owner_principal_id", label: "Responsible user", type: "select", required: true, inEdit: false, options: activeUserOptions(users) },
           { name: "sender_comp_id", label: "SenderCompID", required: true },
           { name: "target_comp_id", label: "TargetCompID", required: true, default: "OMS" },
-          { name: "allowed_addresses", label: "Allowed IP addresses" },
+          { name: "allowed_addresses", label: "Allowed IP addresses (not enforced; use a firewall)" },
           { name: "max_order_quantity", label: "Max order quantity", type: "number" },
           { name: "max_order_notional", label: "Max order notional", type: "number" },
           { name: "max_position_quantity", label: "Max position quantity", type: "number" },

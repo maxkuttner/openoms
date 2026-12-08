@@ -8,18 +8,12 @@ export type DropCopyForm = {
   code: string;
   senderCompId: string;
   targetCompId: string;
-  addresses: string;
   enabled: boolean;
   /** Empty means every portfolio. */
   portfolioIds: string[];
 };
 
-export const EMPTY_FORM: DropCopyForm = { code: "", senderCompId: "", targetCompId: "", addresses: "", enabled: true, portfolioIds: [] };
-
-/** Addresses typed one per line or comma separated; blanks and repeats are dropped. */
-export function parseAddresses(text: string): string[] {
-  return [...new Set(text.split(/[\s,]+/).filter((a) => a !== ""))];
-}
+export const EMPTY_FORM: DropCopyForm = { code: "", senderCompId: "", targetCompId: "", enabled: true, portfolioIds: [] };
 
 export function formProblem(f: DropCopyForm, creating: boolean): string | null {
   if (creating && f.code.trim() === "") return "Enter a code.";
@@ -33,14 +27,12 @@ export function createBody(f: DropCopyForm): CreateDropCopy {
     code: f.code.trim(),
     sender_comp_id: f.senderCompId.trim(),
     target_comp_id: f.targetCompId.trim(),
-    allowed_addresses: parseAddresses(f.addresses),
     ...(f.portfolioIds.length > 0 ? { portfolio_ids: f.portfolioIds } : {}),
   };
 }
 
 export function updateBody(f: DropCopyForm): UpdateDropCopy {
   return {
-    allowed_addresses: parseAddresses(f.addresses),
     enabled: f.enabled,
     portfolio_ids: f.portfolioIds.length > 0 ? f.portfolioIds : null,
   };
@@ -50,7 +42,6 @@ export const formFrom = (r: DropCopyRow): DropCopyForm => ({
   code: r.code,
   senderCompId: r.sender_comp_id,
   targetCompId: r.target_comp_id,
-  addresses: r.allowed_addresses.join("\n"),
   enabled: r.enabled,
   portfolioIds: r.portfolio_ids ?? [],
 });

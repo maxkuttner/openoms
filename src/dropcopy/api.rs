@@ -30,7 +30,6 @@ pub struct DropCopyRow {
     pub code: String,
     pub sender_comp_id: String,
     pub target_comp_id: String,
-    pub allowed_addresses: Vec<String>,
     /// Null: every portfolio.
     pub portfolio_ids: Option<Vec<Uuid>>,
     pub enabled: bool,
@@ -47,7 +46,6 @@ fn row(d: DropCopy, backlog: &std::collections::HashMap<String, (i64, Option<Dat
         code: d.code,
         sender_comp_id: d.sender_comp_id,
         target_comp_id: d.target_comp_id,
-        allowed_addresses: d.allowed_addresses,
         portfolio_ids: d.portfolio_ids,
         enabled: d.enabled,
         connected,
@@ -63,7 +61,6 @@ pub struct CreateDropCopy {
     pub sender_comp_id: String,
     pub target_comp_id: String,
     #[serde(default)]
-    pub allowed_addresses: Vec<String>,
     /// Omit for every portfolio; a list is never empty.
     pub portfolio_ids: Option<Vec<Uuid>>,
 }
@@ -72,7 +69,6 @@ pub struct CreateDropCopy {
 #[serde(deny_unknown_fields)]
 pub struct UpdateDropCopy {
     pub enabled: Option<bool>,
-    pub allowed_addresses: Option<Vec<String>>,
     /// Omit to keep; null for every portfolio.
     #[serde(default, deserialize_with = "crate::limits_api::nullable")]
     #[schema(value_type = Option<Vec<Uuid>>)]
@@ -97,25 +93,6 @@ pub struct DropCopyChanged {
 fn check_name(what: &str, v: &str) -> Result<(), ApiError> {
     let ok = !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
     if ok { Ok(()) } else { Err(bad(format!("{what} must be 1 to 32 letters, digits, '_', '-' or '.'"))) }
-}
-
-/// An IP address or a CIDR range; at most 32 entries.
-fn check_addresses(list: &[String]) -> Result<(), ApiError> {
-    let ok = |a: &str| match a.split_once('/') {
-        None => a.parse::<std::net::IpAddr>().is_ok(),
-        Some((ip, bits)) => match (ip.parse::<std::net::IpAddr>(), bits.parse::<u8>()) {
-            (Ok(std::net::IpAddr::V4(_)), Ok(b)) => b <= 32,
-            (Ok(std::net::IpAddr::V6(_)), Ok(b)) => b <= 128,
-            _ => false,
-        },
-    };
-    if list.len() > 32 {
-        return Err(bad("allowed_addresses has more than 32 entries"));
-    }
-    match list.iter().find(|a| !ok(a)) {
-        Some(a) => Err(bad(format!("allowed_addresses: {a:?} is not an IP address or CIDR range"))),
-        None => Ok(()),
-    }
 }
 
 /// A portfolio list is not empty and names portfolios that exist.
@@ -191,13 +168,12 @@ pub async fn create(
     check_name("code", &p.code)?;
     check_name("sender_comp_id", &p.sender_comp_id)?;
     check_name("target_comp_id", &p.target_comp_id)?;
-    check_addresses(&p.allowed_addresses)?;
     if let Some(ids) = &p.portfolio_ids {
         check_portfolios(&state, ids).await?;
     }
     info!(code = %p.code, "admin create drop copy session");
     let password = new_password();
-    let made = store::create(state.pool(), &p.code, &p.sender_comp_id, &p.target_comp_id, &password, &p.allowed_addresses, p.portfolio_ids.as_deref())
+    let made = store::create(state.pool(), &p.code, &p.sender_comp_id, &p.target_comp_id, &password, p.portfolio_ids.as_deref())
         .await
         .map_err(|e| match e {
             CreateError::Taken(why) => ApiError { status: StatusCode::CONFLICT, message: why.into() },
@@ -225,7 +201,6 @@ pub async fn update(
     Path(code): Path<String>,
     Json(p): Json<UpdateDropCopy>,
 ) -> Result<Json<DropCopyChanged>, ApiError> {
-    check_addresses(p.allowed_addresses.as_deref().unwrap_or_default())?;
     if let Some(Some(ids)) = &p.portfolio_ids {
         check_portfolios(&state, ids).await?;
     }
@@ -234,7 +209,6 @@ pub async fn update(
         state.pool(),
         &code,
         p.enabled,
-        p.allowed_addresses.as_deref(),
         p.portfolio_ids.as_ref().map(|o| o.as_deref()),
     )
     .await
@@ -325,16 +299,6 @@ mod tests {
         assert_eq!(p.len(), 32);
         assert!(p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         assert_ne!(p, new_password());
-    }
-
-    #[test]
-    fn addresses_are_ips_or_cidr_ranges_up_to_32() {
-        let v = |a: &[&str]| check_addresses(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert!(v(&["10.0.0.1", "10.0.0.0/8", "::1", "fd00::/8"]).is_ok());
-        for bad in ["host", "10.0.0.1/33", "10.0.0.0/x", "fd00::/129", ""] {
-            assert!(v(&[bad]).is_err(), "{bad:?}");
-        }
-        assert!(v(&vec!["10.0.0.1"; 33]).is_err());
     }
 
     #[test]
@@ -447,7 +411,7 @@ mod tests {
         let app = app(&state);
         let admin = session_for(&pool, true, true).await;
         let p = portfolio(&pool).await;
-        let d = session(&pool, &[p], &[]).await;
+        let d = session(&pool, &[p]).await;
         let o = order(&pool, p, "API").await;
         event(&pool, o, 1, "order_routed", serde_json::json!({})).await;
         sqlx::query("DELETE FROM drop_copy_queue WHERE drop_copy_code = $1").bind(&d.code).execute(&pool).await.unwrap();

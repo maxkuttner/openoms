@@ -9,7 +9,6 @@ CREATE TABLE drop_copy (
     sender_comp_id    TEXT NOT NULL,
     target_comp_id    TEXT NOT NULL,
     password_hash     TEXT NOT NULL,
-    allowed_addresses TEXT[] NOT NULL DEFAULT '{}',
     portfolio_ids     UUID[],
     enabled           BOOLEAN NOT NULL DEFAULT true,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -35,10 +34,7 @@ BEGIN
     SELECT d.code, NEW.global_position
     FROM order_state o
     JOIN drop_copy d ON d.enabled AND (d.portfolio_ids IS NULL OR o.portfolio_id = ANY (d.portfolio_ids))
-    WHERE o.order_id = NEW.order_id
-    -- A row lock, so a session change waits for this event, or this event
-    -- sees the change.
-    FOR SHARE OF d;
+    WHERE o.order_id = NEW.order_id;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;

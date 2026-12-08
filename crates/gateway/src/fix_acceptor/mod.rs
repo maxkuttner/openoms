@@ -150,10 +150,10 @@ pub struct AcceptorConfig {
     pub port: u16,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
-    /// Every session the acceptor knows, with its allowed remote addresses
-    /// (empty: any). QuickFIX has no dynamic sessions, so this list is fixed
-    /// until the acceptor is restarted.
-    pub sessions: Vec<(SessionKey, Vec<String>)>,
+    /// Every session the acceptor knows. QuickFIX has no dynamic sessions,
+    /// so this list is fixed until the acceptor is restarted. The acceptor
+    /// does not check the client IP address.
+    pub sessions: Vec<SessionKey>,
 }
 
 enum Cmd {
@@ -194,15 +194,12 @@ fn settings(cfg: &AcceptorConfig) -> Result<SessionSettings, QuickFixError> {
     d.set("ServerCertificateFile", cfg.certificate.display().to_string())?;
     d.set("ServerCertificateKeyFile", cfg.private_key.display().to_string())?;
     settings.set(None, d)?;
-    for (key, allowed) in &cfg.sessions {
+    for key in &cfg.sessions {
         let sid = oms_session_id(key)?;
         let mut s = Dictionary::new();
         s.set("BeginString", BEGIN_STRING.to_string())?;
         s.set("SenderCompID", key.target_comp_id.clone())?;
         s.set("TargetCompID", key.sender_comp_id.clone())?;
-        if !allowed.is_empty() {
-            s.set("AllowedRemoteAddresses", allowed.join(","))?;
-        }
         settings.set(Some(&sid), s)?;
     }
     Ok(settings)
@@ -266,7 +263,7 @@ impl AcceptorHandle {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<Cmd>();
         let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
-        let sessions: Vec<SessionKey> = cfg.sessions.iter().map(|(k, _)| k.clone()).collect();
+        let sessions: Vec<SessionKey> = cfg.sessions.clone();
         let known = sessions.clone();
         std::thread::Builder::new()
             .name("fix-acceptor".into())
@@ -414,7 +411,7 @@ mod tests {
             port,
             certificate: format!("{dir}/cert.pem").into(),
             private_key: format!("{dir}/key.pem").into(),
-            sessions: vec![(key(client), Vec::new())],
+            sessions: vec![key(client)],
         };
         AcceptorHandle::start(cfg, std::sync::Arc::new(Password("pw"))).expect("acceptor starts")
     }

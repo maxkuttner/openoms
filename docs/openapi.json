@@ -7228,12 +7228,6 @@
           "target_comp_id"
         ],
         "properties": {
-          "allowed_addresses": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
           "code": {
             "type": "string"
           },
@@ -7765,18 +7759,11 @@
           "code",
           "sender_comp_id",
           "target_comp_id",
-          "allowed_addresses",
           "enabled",
           "connected",
           "queued"
         ],
         "properties": {
-          "allowed_addresses": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
           "code": {
             "type": "string"
           },
@@ -11262,13 +11249,6 @@
       "UpdateDropCopy": {
         "type": "object",
         "properties": {
-          "allowed_addresses": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "nullable": true
-          },
           "enabled": {
             "type": "boolean",
             "nullable": true
