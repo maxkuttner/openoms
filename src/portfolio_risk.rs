@@ -1,6 +1,7 @@
 //! Portfolio-wide risk data: trading state, limits and halted people.
 //! Plain reads and writes. The rules live in `crates/risk`.
 
+use chrono::NaiveDate;
 use risk::{PortfolioLimits, TradingState};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
@@ -89,4 +90,32 @@ pub async fn principal_halted(conn: &mut PgConnection, principal_id: Uuid) -> Re
         .bind(principal_id)
         .fetch_one(&mut *conn)
         .await
+}
+
+/// What a daily-loss breach does, and the day its limit is waived.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LossRule {
+    pub action: TradingState,
+    pub waived_on: Option<NaiveDate>,
+}
+
+/// Read the breach action and waiver. No limit row: `None`.
+pub async fn loss_rule(conn: &mut PgConnection, portfolio_id: Uuid) -> Result<Option<LossRule>, sqlx::Error> {
+    let row: Option<(String, Option<NaiveDate>)> =
+        sqlx::query_as("SELECT breach_action, loss_waived_on FROM portfolio_limit WHERE portfolio_id = $1")
+            .bind(portfolio_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    row.map(|(action, waived_on)| Ok(LossRule { action: parse_state(&action)?, waived_on })).transpose()
+}
+
+/// Switch the daily-loss limit off until the next UTC day. A manual resume
+/// calls this, or the next check would trip again at once.
+pub async fn waive_loss_today(conn: &mut PgConnection, portfolio_id: Uuid, today: NaiveDate) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE portfolio_limit SET loss_waived_on = $2, updated_at = now() WHERE portfolio_id = $1")
+        .bind(portfolio_id)
+        .bind(today)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }

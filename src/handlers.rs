@@ -583,7 +583,7 @@ pub async fn get_portfolio_positions(
     load_positions(&state, portfolio_id).await.map(Json)
 }
 
-async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<Vec<Position>, ApiError> {
+pub(crate) async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<Vec<Position>, ApiError> {
 
     // contract_size scales the mark into money (x100 for options, 1 for spot).
     // LEFT JOIN: a position whose master row is missing still returns, valued at 1x.

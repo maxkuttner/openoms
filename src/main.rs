@@ -10,6 +10,7 @@ mod instruments_api;
 mod instruments_import;
 mod risk_engine;
 mod portfolio_risk;
+mod risk_watch;
 mod positions;
 mod fees;
 mod ingest;
@@ -1654,6 +1655,8 @@ async fn serve() {
     // supervised: `stream_supervisor` exists to reconnect streams, and treats a clean
     // return as a disconnect to back off from — wrong shape for a periodic job.
     tokio::spawn(expiry::run(state.pool().clone()));
+    // Trips a portfolio's state when its day loss reaches the limit.
+    tokio::spawn(risk_watch::run(state.clone(), state.marks().poke().clone()));
     tokio::spawn(jobs::eod_sweep::run(state.pool().clone()));
     // Reload the contract lists of viewed or held underlyings daily at 02:00 UTC.
     tokio::spawn(derivatives_api::run_daily_refresh(state.clone()));
