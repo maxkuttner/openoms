@@ -12,7 +12,7 @@ import { ConfirmButton } from "../../components/ConfirmButton";
 import { MultiSelect, NumberInput, Select, TextField } from "../../components/form";
 import { InstrumentSelect } from "../../components/InstrumentSelect";
 import {
-  ASSET_CLASSES, INSTRUMENT_CLASSES, complianceError, hasRule, portfolioBody, portfolioChanged, portfolioForm, restrictedBody,
+  ASSET_CLASSES, INSTRUMENT_CLASSES, complianceError, hasRule, instrumentLabel, portfolioBody, portfolioChanged, portfolioForm, restrictedBody,
   restrictedChanged, restrictionSummary, ruleLabel, toggleRule, validateApproval, validateRestriction,
   type PortfolioCompliance, type PortfolioForm, type RestrictedInstrument, type Rule,
 } from "../../compliance";
@@ -38,7 +38,6 @@ const RESTRICTED = "/admin/restricted-instruments";
 function RestrictedList() {
   const list = useList<RestrictedInstrument>(RESTRICTED);
   const groups = useList<{ id: string; name: string }>("/admin/groups");
-  const [labels, setLabels] = useState<Record<number, string>>({}); // symbols picked in this session
   const [editing, setEditing] = useState<{ row: RestrictedInstrument; isNew: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -74,7 +73,7 @@ function RestrictedList() {
             <TableBody>
               {(list.data ?? []).map((r) => (
                 <TableRow key={r.instrument_id}>
-                  <TableCell>{labels[r.instrument_id] ?? `Instrument ${r.instrument_id}`}</TableCell>
+                  <TableCell>{instrumentLabel(r)}</TableCell>
                   <TableCell>{restrictionSummary(r, groups.data ?? [])}</TableCell>
                   <TableCell>{r.reason ?? <span className="text-muted-foreground">—</span>}</TableCell>
                   <TableCell>
@@ -100,10 +99,9 @@ function RestrictedList() {
             <form onSubmit={(e) => { e.preventDefault(); if (!problem) save.mutate(row); }} className="flex flex-col gap-3">
               {editing!.isNew ? (
                 <InstrumentSelect label="Instrument" required apiGet={api.get} value={row.instrument_id ? String(row.instrument_id) : null}
-                  onChange={(v) => set({ instrument_id: v ? Number(v) : 0 })}
-                  onSelected={(i) => i && setLabels((l) => ({ ...l, [i.id]: `${i.symbol} · ${i.name}` }))} />
+                  onChange={(v) => set({ instrument_id: v ? Number(v) : 0 })} />
               ) : (
-                <p className="text-sm">{labels[row.instrument_id] ?? `Instrument ${row.instrument_id}`}</p>
+                <p className="text-sm">{instrumentLabel(row)}</p>
               )}
               <Select label="Mode" data={MODES} value={row.mode} onChange={(v) => set({ mode: v === "ALLOW_GROUPS" ? "ALLOW_GROUPS" : "BLOCK" })} />
               {row.mode === "ALLOW_GROUPS" && (

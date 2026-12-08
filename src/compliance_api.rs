@@ -70,6 +70,9 @@ async fn log_edit(
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct Restricted {
     pub instrument_id: i64,
+    /// Display symbol of the instrument.
+    pub symbol: String,
+    pub name: String,
     /// BLOCK or ALLOW_GROUPS.
     pub mode: String,
     pub reason: Option<String>,
@@ -93,12 +96,13 @@ pub struct PutRestricted {
     pub group_ids: Vec<Uuid>,
 }
 
-const RESTRICTED_SELECT: &str = "SELECT r.instrument_id, r.mode, r.reason, \
+const RESTRICTED_SELECT: &str = "SELECT r.instrument_id, i.symbol, i.name, r.mode, r.reason, \
         COALESCE(array_agg(g.group_id ORDER BY g.group_id) FILTER (WHERE g.group_id IS NOT NULL), '{}') AS group_ids \
-     FROM restricted_instrument r LEFT JOIN restricted_instrument_group g USING (instrument_id)";
+     FROM restricted_instrument r JOIN instrument i ON i.id = r.instrument_id \
+     LEFT JOIN restricted_instrument_group g ON g.instrument_id = r.instrument_id";
 
 async fn load_restricted(conn: &mut PgConnection, instrument_id: i64) -> Result<Option<Restricted>, ApiError> {
-    sqlx::query_as(&format!("{RESTRICTED_SELECT} WHERE r.instrument_id = $1 GROUP BY r.instrument_id"))
+    sqlx::query_as(&format!("{RESTRICTED_SELECT} WHERE r.instrument_id = $1 GROUP BY r.instrument_id, i.symbol, i.name"))
         .bind(instrument_id)
         .fetch_optional(&mut *conn)
         .await
@@ -112,7 +116,7 @@ async fn load_restricted(conn: &mut PgConnection, instrument_id: i64) -> Result<
     security(("bearer_token" = []))
 )]
 pub async fn list_restricted(State(state): State<AppState>) -> Result<Json<Vec<Restricted>>, ApiError> {
-    sqlx::query_as(&format!("{RESTRICTED_SELECT} GROUP BY r.instrument_id ORDER BY r.instrument_id"))
+    sqlx::query_as(&format!("{RESTRICTED_SELECT} GROUP BY r.instrument_id, i.symbol, i.name ORDER BY r.instrument_id"))
         .fetch_all(state.pool())
         .await
         .map(Json)
@@ -597,6 +601,7 @@ mod tests {
         assert_eq!(edits().await.unwrap(), n);
         let Json(all) = list_restricted(State(state.clone())).await.unwrap();
         assert!(all.iter().any(|r| r.instrument_id == inst && r.reason.as_deref() == Some("why")));
+        assert!(all.iter().any(|r| r.instrument_id == inst && !r.symbol.is_empty()));
         assert_eq!(put_r(&state, &auth, inst, RestrictedMode::Block, vec![g1]).await.unwrap_err().status, StatusCode::BAD_REQUEST);
         assert_eq!(delete_restricted(State(state.clone()), Extension(auth.clone()), Path(inst)).await.unwrap(), StatusCode::NO_CONTENT);
         let again = delete_restricted(State(state.clone()), Extension(auth.clone()), Path(inst)).await.unwrap_err();

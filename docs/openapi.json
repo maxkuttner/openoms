@@ -8346,6 +8346,8 @@
         "type": "object",
         "required": [
           "instrument_id",
+          "symbol",
+          "name",
           "mode",
           "group_ids"
         ],
@@ -8366,9 +8368,16 @@
             "type": "string",
             "description": "BLOCK or ALLOW_GROUPS."
           },
+          "name": {
+            "type": "string"
+          },
           "reason": {
             "type": "string",
             "nullable": true
+          },
+          "symbol": {
+            "type": "string",
+            "description": "Display symbol of the instrument."
           }
         }
       },

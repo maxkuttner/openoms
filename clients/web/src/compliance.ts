@@ -5,6 +5,8 @@ export type RestrictedMode = "BLOCK" | "ALLOW_GROUPS";
 
 export type RestrictedInstrument = {
   instrument_id: number;
+  symbol?: string;
+  name?: string;
   mode: RestrictedMode;
   group_ids: string[];
   reason: string | null;
@@ -48,6 +50,10 @@ export function ruleLabel(rule: { kind: string; value?: string | null }): string
   if (rule.kind === "NO_INSTRUMENT_CLASS") return `No ${INSTRUMENT_WORDS[v] ?? v}`;
   if (rule.kind === "NO_ASSET_CLASS") return `No ${v}`;
   return rule.kind;
+}
+
+export function instrumentLabel(r: { instrument_id: number; symbol?: string; name?: string }): string {
+  return r.symbol ? `${r.symbol} · ${r.name ?? ""}`.replace(/ · $/, "") : `Instrument ${r.instrument_id}`;
 }
 
 export function restrictionSummary(r: RestrictedInstrument, groups: { id: string; name: string }[]): string {

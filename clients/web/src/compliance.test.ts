@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   complianceError, portfolioBody, portfolioChanged, portfolioForm, restrictedBody, restrictedChanged, restrictionSummary,
-  ruleLabel, toggleRule, validateApproval, validateRestriction, type PortfolioCompliance, type RestrictedInstrument,
+  instrumentLabel, ruleLabel, toggleRule, validateApproval, validateRestriction, type PortfolioCompliance, type RestrictedInstrument,
 } from "./compliance.ts";
 
 const r = (o: Partial<RestrictedInstrument> = {}): RestrictedInstrument => ({ instrument_id: 7, mode: "BLOCK", group_ids: [], reason: null, ...o });
@@ -76,4 +76,8 @@ test("a 422 about the base currency says what to do", () => {
   assert.match(complianceError(422, "the portfolio needs a base currency while it has an approval threshold"), /Set a base currency/);
   assert.equal(complianceError(400, "bad"), "bad");
   assert.equal(complianceError(500, "x"), "500: x");
+});
+test("an instrument shows its symbol and name, else its id", () => {
+  assert.equal(instrumentLabel({ instrument_id: 7, symbol: "AAPL", name: "Apple" }), "AAPL · Apple");
+  assert.equal(instrumentLabel({ instrument_id: 7 }), "Instrument 7");
 });
