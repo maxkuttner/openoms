@@ -738,8 +738,13 @@ mod tests {
         let state = test_support::state(pool.clone());
         state.strategies().reload(&pool).await.unwrap();
         let strategy = state.strategies().by_code(&code).unwrap();
-        let (account, connection): (Uuid, String) =
-            sqlx::query_as("SELECT id, broker_connection_code FROM account LIMIT 1").fetch_one(&pool).await.unwrap();
+        // The test owns its connection and account: a fresh database has none.
+        let connection = format!("c-{}", Uuid::new_v4().simple());
+        sqlx::query("INSERT INTO broker_connection (code, broker_code, environment, status) VALUES ($1, 'BYBIT', 'PAPER', 'ACTIVE')")
+            .bind(&connection).execute(&pool).await.unwrap();
+        let account = Uuid::new_v4();
+        sqlx::query("INSERT INTO account (id, code, broker_connection_code, external_account_ref, status) VALUES ($1, $2, $3, 'EXT', 'ACTIVE')")
+            .bind(account).bind(format!("fixfill-{account}")).bind(&connection).execute(&pool).await.unwrap();
         let order_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO order_state (order_id, client_order_id, principal_id, portfolio_id, account_id, broker_connection_code, \
