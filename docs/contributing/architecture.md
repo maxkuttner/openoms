@@ -31,6 +31,11 @@ Stops and contingent orders add three files beside this flow:
 - `src/stops.rs` holds the pure trigger and trailing rules. `src/stop_watch.rs` reads the `armed` rows on each price update and calls `trigger_stop`, which checks risk again.
 - `src/contingency.rs` links bracket and OCO orders: it releases exits after the entry fills and cancels the partner.
 
+Compliance runs inside the same gate (`risk_gate` in `src/order_entry.rs`), after the risk checks.
+`crates/risk/src/compliance.rs` is pure. `src/compliance.rs` loads the facts. An order above the approval
+threshold is held as `pending_approval` (only at placement). `src/approvals.rs` approves, rejects and expires it,
+and it is the only place that moves a held order on, apart from cancel and kill.
+
 The order state machine lives in `src/domain/orders/`.
 
 ## Market data
@@ -85,6 +90,8 @@ Trading screens are for every user. The Admin Panel is for admins.
 | Order checks and booking | `src/order_entry.rs`, `src/order_engine.rs` |
 | Order state machine | `src/domain/orders/` |
 | Stop orders, trailing and the stop watcher | `src/stops.rs` (trigger rules), `src/stop_watch.rs` (the watcher), `src/order_entry.rs` (`placement`, `trigger_stop`) |
+| Compliance (restricted list, portfolio rules, approval threshold) | `crates/risk/src/compliance.rs` (pure decision), `src/compliance.rs` (facts), `src/compliance_api.rs` (admin routes) |
+| Held orders: approve, reject, timeout | `src/approvals.rs` |
 | Bracket and OCO | `src/contingency.rs` |
 | Prices and marks | `src/marks.rs`, `src/mark_router.rs` |
 | Options and futures | `src/contracts.rs`, `src/derivatives_api.rs`, `src/futures/` |
