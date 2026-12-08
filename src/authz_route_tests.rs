@@ -278,7 +278,7 @@ async fn idor_get_order_outside_scope_is_403() {
     .await;
     assert_eq!(events.err().map(|e| e.status), Some(StatusCode::FORBIDDEN));
 
-    let allocs = handlers::list_allocations(
+    let allocs = crate::allocations::api::list_allocations(
         State(test_app_state(pool.clone())),
         Extension(me.clone()),
         Path(neighbour),
@@ -467,11 +467,20 @@ async fn grant_allocate(pool: &PgPool, principal_id: Uuid, portfolio_id: Uuid, c
 /// A filled order by `owner` in a fresh portfolio; returns (order, portfolio).
 async fn filled_order(pool: &PgPool, owner: Uuid) -> (Uuid, Uuid) {
     let (order_id, portfolio) = order(pool, owner).await;
-    sqlx::query("UPDATE order_state SET cum_qty = 10, avg_px = 100 WHERE order_id = $1")
+    sqlx::query("UPDATE order_state SET cum_qty = 10, avg_px = 100, status = 'filled' WHERE order_id = $1")
         .bind(order_id)
         .execute(pool)
         .await
         .expect("fill order");
+    // The fills sit on the block portfolio until allocation.
+    sqlx::query(
+        "INSERT INTO position (portfolio_id, instrument_id, net_qty, avg_cost, realized_pnl) \
+         SELECT portfolio_id, instrument_id, 10, 100, 0 FROM order_state WHERE order_id = $1",
+    )
+    .bind(order_id)
+    .execute(pool)
+    .await
+    .expect("seed staging position");
     (order_id, portfolio)
 }
 
@@ -494,13 +503,13 @@ async fn allocate(
 ) -> Result<usize, StatusCode> {
     let splits = targets
         .iter()
-        .map(|p| handlers::AllocationSplit { portfolio_id: *p, qty: 1.0 })
+        .map(|p| crate::allocations::api::AllocationSplit { portfolio_id: *p, qty: 1.0 })
         .collect();
-    handlers::create_allocations(
+    crate::allocations::api::create_allocations(
         State(test_app_state(pool.clone())),
         Extension(auth.clone()),
         Path(order_id),
-        Json(handlers::CreateAllocations { splits }),
+        Json(crate::allocations::api::CreateAllocations { splits }),
     )
     .await
     .map(|Json(v)| v.len())
@@ -539,16 +548,69 @@ async fn allocate_to_unseen_target_portfolio_is_403() {
 
 #[tokio::test]
 #[ignore = "needs a live Postgres; run with --ignored"]
-async fn trader_with_trade_grant_can_allocate_to_visible_targets() {
+async fn trader_with_trade_grant_can_allocate_to_tradeable_targets() {
     let pool = test_pool().await;
     let trader = user(&pool, "trader", "HUMAN").await;
     let (order_id, source) = filled_order(&pool, trader.principal_id).await;
     grant_allocate(&pool, trader.principal_id, source, true).await;
     let a = new_portfolio(&pool).await;
     let b = new_portfolio(&pool).await;
-    grant(&pool, trader.principal_id, a, false).await;
+    grant(&pool, trader.principal_id, a, true).await;
     grant(&pool, trader.principal_id, b, true).await;
     assert_eq!(allocate(&pool, &trader, order_id, &[a, b]).await, Ok(2));
+}
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; run with --ignored"]
+async fn manual_allocation_needs_orders_create_on_targets() {
+    let pool = test_pool().await;
+    let trader = user(&pool, "trader", "HUMAN").await;
+    let (order_id, source) = filled_order(&pool, trader.principal_id).await;
+    grant_allocate(&pool, trader.principal_id, source, true).await;
+    let view_only = new_portfolio(&pool).await;
+    grant(&pool, trader.principal_id, view_only, false).await;
+    assert_eq!(allocate(&pool, &trader, order_id, &[view_only]).await, Err(StatusCode::FORBIDDEN));
+}
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; run with --ignored"]
+async fn manual_allocation_refused_while_the_order_works() {
+    let pool = test_pool().await;
+    let trader = user(&pool, "trader", "HUMAN").await;
+    let (order_id, source) = filled_order(&pool, trader.principal_id).await;
+    sqlx::query("UPDATE order_state SET status = 'partially_filled' WHERE order_id = $1")
+        .bind(order_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    grant_allocate(&pool, trader.principal_id, source, true).await;
+    let target = new_portfolio(&pool).await;
+    grant(&pool, trader.principal_id, target, true).await;
+    assert_eq!(allocate(&pool, &trader, order_id, &[target]).await, Err(StatusCode::CONFLICT));
+}
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; run with --ignored"]
+async fn manual_allocation_refused_when_a_plan_exists() {
+    let pool = test_pool().await;
+    let trader = user(&pool, "trader", "HUMAN").await;
+    let (order_id, source) = filled_order(&pool, trader.principal_id).await;
+    grant_allocate(&pool, trader.principal_id, source, true).await;
+    let target = new_portfolio(&pool).await;
+    grant(&pool, trader.principal_id, target, true).await;
+    let leg = crate::allocations::split::Leg { portfolio_id: target, weight: 100.0, residual: false };
+    let mut conn = pool.acquire().await.unwrap();
+    crate::allocations::plan::save_plan(
+        &mut conn,
+        order_id,
+        crate::allocations::split::Mode::Percent,
+        &[leg],
+        trader.principal_id,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    assert_eq!(allocate(&pool, &trader, order_id, &[target]).await, Err(StatusCode::CONFLICT));
 }
 
 // --- MFA gate -------------------------------------------------------------

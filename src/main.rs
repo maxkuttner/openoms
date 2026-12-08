@@ -44,7 +44,8 @@ use crate::credentials::{CredentialState, FeedCredentials};
 use gateway::connectors::RegistrationDeps;
 use crate::reload::RegistrationOutput;
 use crate::domain::orders::commands::CancelOrder;
-use crate::handlers::{SubmitOrderRequest, Allocation, CreateAllocations, AllocationSplit, BlotterRow};
+use crate::allocations::api::{Allocation, CreateAllocations, AllocationSplit};
+use crate::handlers::{SubmitOrderRequest, BlotterRow};
 use crate::domain::orders::state::{OrderAggregateState, OrderSide, OrderType, TimeInForce};
 use crate::domain::identity::{Principal, Portfolio, Account, BrokerConnection};
 use crate::admin::{
@@ -144,8 +145,8 @@ mod first_run_tests;
         handlers::get_portfolio_positions,
         handlers::get_portfolio_totals,
         handlers::get_portfolio_venues,
-        handlers::create_allocations,
-        handlers::list_allocations,
+        allocations::api::create_allocations,
+        allocations::api::list_allocations,
         handlers::get_orders_blotter,
         order_events::get_order_events,
         order_events::get_order_events_admin,
@@ -1035,7 +1036,7 @@ fn build_app(
         )
         .route(
             "/orders/:id/allocations",
-            post(handlers::create_allocations).get(handlers::list_allocations),
+            post(allocations::api::create_allocations).get(allocations::api::list_allocations),
         )
         .route("/instruments", get(instruments_api::list_instruments_for_trader))
         .route("/instruments/:id/derivatives", get(derivatives_api::get_derivatives))

@@ -4741,7 +4741,7 @@
         "tags": [
           "orders"
         ],
-        "summary": "Allocate a block order's fills across portfolios",
+        "summary": "Allocate a finished order's fills across portfolios",
         "operationId": "create_allocations",
         "parameters": [
           {
@@ -4780,10 +4780,13 @@
             }
           },
           "403": {
-            "description": "No allocate grant on the block portfolio; or mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+            "description": "No allocate grant on the block portfolio, or no order right on a target; or mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
           },
           "404": {
             "description": "Order not found"
+          },
+          "409": {
+            "description": "The order still works, or it has an allocation plan"
           },
           "422": {
             "description": "Nothing filled, over-allocation, or invalid target"

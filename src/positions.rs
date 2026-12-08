@@ -380,9 +380,10 @@ fn fill_time_sql(order: &str, exec: &str) -> String {
 }
 
 /// Every input the incremental path applies, in [`CANONICAL_ORDER`].
-/// Inputs are fills, fees and allocation transfers, for one portfolio ($1, NULL = all)
+/// Inputs are fills, fees, allocation transfers and allocation fee shares, for one portfolio ($1, NULL = all)
 /// and one instrument ($2, NULL = all).
 /// A transfer sits at its own time and touches both sides.
+/// A fee share is a quote fee that moves between two sides. It commutes and takes no ordering key.
 /// A reported fill (and its Quote or Base fees) joins at its trade time.
 /// It uses its own pinned portfolio (an admin rebook), else the portfolio of its strategy.
 /// Reported fills and transfers carry no global_position.
@@ -414,6 +415,16 @@ fn replay_sql() -> String {
                   a.qty::float8, a.price::float8, a.created_at, NULL, false, NULL \
            FROM allocation a JOIN order_state os ON os.order_id = a.order_id \
            WHERE ($1::uuid IS NULL OR a.to_portfolio_id = $1) AND ($2::text IS NULL OR a.instrument_id = $2) \
+           UNION ALL \
+           SELECT f.from_portfolio_id, f.instrument_id, os.side, 'fee_out', NULL, \
+                  f.amount::float8, NULL, f.created_at, NULL, false, NULL \
+           FROM allocation_fee f JOIN order_state os ON os.order_id = f.order_id \
+           WHERE ($1::uuid IS NULL OR f.from_portfolio_id = $1) AND ($2::text IS NULL OR f.instrument_id = $2) \
+           UNION ALL \
+           SELECT f.to_portfolio_id, f.instrument_id, os.side, 'fee_in', NULL, \
+                  f.amount::float8, NULL, f.created_at, NULL, false, NULL \
+           FROM allocation_fee f JOIN order_state os ON os.order_id = f.order_id \
+           WHERE ($1::uuid IS NULL OR f.to_portfolio_id = $1) AND ($2::text IS NULL OR f.instrument_id = $2) \
            UNION ALL \
            SELECT COALESCE(rf.portfolio_id, s.portfolio_id), rf.instrument_id::text, lower(rf.side), 'reported_fill', NULL, \
                   rf.qty::float8, rf.price::float8, rf.trade_time, rf.venue || '|' || rf.account_ref || '|' || rf.exec_id, false, NULL \
@@ -513,6 +524,14 @@ fn replay(rows: &[sqlx::postgres::PgRow]) -> HashMap<(Uuid, String), Replayed> {
                     bump(&mut acc, &key, trade_at.clone());
                 }
                 Box::new(move |p| p.apply_fee(amount, effect))
+            }
+            "fee_out" => {
+                let amount: f64 = r.get("qty");
+                Box::new(move |p| p.apply_fee(-amount, FeeEffect::Quote))
+            }
+            "fee_in" => {
+                let amount: f64 = r.get("qty");
+                Box::new(move |p| p.apply_fee(amount, FeeEffect::Quote))
             }
             "transfer_in" => {
                 let (qty, price): (f64, f64) = (r.get("qty"), r.get("price"));
@@ -786,6 +805,25 @@ pub async fn persist_transfer(
     Ok(())
 }
 
+/// Moves a quote fee of `amount` from one portfolio to another, in the caller's transaction.
+/// It is the fee side of an allocation. The caller inserts the `allocation_fee` row first.
+/// The source gets `apply_fee(-amount)`, the destination `apply_fee(amount)`.
+/// A quote fee commutes, so the transfer holds no place in the order and the last key stays.
+pub async fn persist_fee_transfer(
+    conn: &mut PgConnection,
+    from_portfolio: Uuid,
+    to_portfolio: Uuid,
+    instrument_id: &str,
+    amount: f64,
+) -> Result<(), sqlx::Error> {
+    lock_positions(conn, &[from_portfolio, to_portfolio], instrument_id).await?;
+    for (portfolio, signed) in [(from_portfolio, -amount), (to_portfolio, amount)] {
+        let next = load(conn, portfolio, instrument_id).await?.apply_fee(signed, FeeEffect::Quote);
+        upsert(conn, portfolio, instrument_id, next).await?;
+    }
+    Ok(())
+}
+
 /// Recovery and backfill. Rebuilds every position by replaying fills, fees and
 /// allocation transfers in canonical (trade-time) order.
 /// The late-fill rebuild uses the same order and inputs.
@@ -815,6 +853,8 @@ const INPUT_KEYS: &str = "SELECT os.instrument_id, os.portfolio_id FROM order_st
                      AND e.event_type IN ('order_partially_filled', 'order_filled', 'order_fee_charged')) \
      UNION SELECT instrument_id, from_portfolio_id FROM allocation WHERE ($1::uuid IS NULL OR from_portfolio_id = $1) \
      UNION SELECT instrument_id, to_portfolio_id FROM allocation WHERE ($1::uuid IS NULL OR to_portfolio_id = $1) \
+     UNION SELECT instrument_id, from_portfolio_id FROM allocation_fee WHERE ($1::uuid IS NULL OR from_portfolio_id = $1) \
+     UNION SELECT instrument_id, to_portfolio_id FROM allocation_fee WHERE ($1::uuid IS NULL OR to_portfolio_id = $1) \
      UNION SELECT rf.instrument_id::text, COALESCE(rf.portfolio_id, s.portfolio_id) FROM reported_fill rf JOIN strategy s ON s.code = rf.strategy_code \
        WHERE ($1::uuid IS NULL OR COALESCE(rf.portfolio_id, s.portfolio_id) = $1)";
 
@@ -1628,6 +1668,43 @@ mod tests {
             // long 1@80, sell@120 → +40 flat, buy 2@100; 1 transferred out at cost → long 1@100
             close(got, PositionMath { net_qty: 1.0, avg_cost: 100.0, realized_pnl: 40.0 }, "block");
             close(fund_pos, PositionMath { net_qty: 1.0, avg_cost: 100.0, realized_pnl: 0.0 }, "fund");
+        }
+
+        /// The fee of a fill moves with its quantity. A rebuild of both sides keeps the numbers.
+        #[tokio::test]
+        #[ignore = "needs a live Postgres; run with --ignored"]
+        async fn fee_transfer_moves_realized_pnl_and_rebuild_keeps_it() {
+            let pool = test_pool().await;
+            let b = book(&pool).await;
+            let fund = new_fund(&pool).await;
+            fill(&pool, &b, OrderSide::Buy, "b0", 4.0, 100.0, t(1)).await;
+            fee(&pool, &b, OrderSide::Buy, "b0", 2.0, FeeEffect::Quote).await;
+            allocate(&pool, &b, fund, 4.0, 100.0).await;
+            let fee_id = Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO order_fee (order_id, fee_id, execution_id, portfolio_id, instrument_id, amount, currency, effect) \
+                 VALUES ($1, $2, 'b0', $3, $4, 2, 'X', 'quote')")
+                .bind(b.buy).bind(&fee_id).bind(b.portfolio).bind(&b.instrument).execute(&pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO allocation_fee (order_id, fee_id, to_portfolio_id, from_portfolio_id, instrument_id, amount, currency) \
+                 VALUES ($1, $2, $3, $4, $5, 2, 'X')")
+                .bind(b.buy).bind(&fee_id).bind(fund).bind(b.portfolio).bind(&b.instrument).execute(&pool).await.unwrap();
+            let mut tx = pool.begin().await.unwrap();
+            persist_fee_transfer(&mut tx, b.portfolio, fund, &b.instrument, 2.0).await.unwrap();
+            tx.commit().await.unwrap();
+            let live = (pos(&pool, b.portfolio, &b.instrument).await, pos(&pool, fund, &b.instrument).await);
+            let mut tx = pool.begin().await.unwrap();
+            rebuild_position(&mut tx, b.portfolio, &b.instrument).await.unwrap();
+            rebuild_position(&mut tx, fund, &b.instrument).await.unwrap();
+            tx.commit().await.unwrap();
+            let rebuilt = (pos(&pool, b.portfolio, &b.instrument).await, pos(&pool, fund, &b.instrument).await);
+            sqlx::query("DELETE FROM allocation_fee WHERE order_id = $1").bind(b.buy).execute(&pool).await.unwrap();
+            drop_fund(&pool, &b, fund).await;
+            drop_book(&pool, &b).await;
+            close(live.0, PositionMath { net_qty: 0.0, avg_cost: 0.0, realized_pnl: 0.0 }, "staging live");
+            close(live.1, PositionMath { net_qty: 4.0, avg_cost: 100.0, realized_pnl: -2.0 }, "fund live");
+            close(rebuilt.0, PositionMath { net_qty: 0.0, avg_cost: 0.0, realized_pnl: 0.0 }, "staging rebuilt");
+            close(rebuilt.1, PositionMath { net_qty: 4.0, avg_cost: 100.0, realized_pnl: -2.0 }, "fund rebuilt");
         }
 
         #[tokio::test]
