@@ -157,16 +157,26 @@ pub async fn running(pool: &PgPool) -> Result<Vec<Algo>, sqlx::Error> {
 }
 
 /// An approved parent starts. The window starts no earlier than `now` and keeps its length.
+/// The arrival price is reset to the live one (`arrival_px` at `arrival_at`).
 /// Returns whether a row changed.
-pub async fn start_approved(conn: &mut PgConnection, order_id: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+pub async fn start_approved(
+    conn: &mut PgConnection,
+    order_id: Uuid,
+    now: DateTime<Utc>,
+    arrival_px: f64,
+    arrival_at: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    finite("arrival_px", arrival_px)?;
     let moved = sqlx::query(
         "UPDATE algo_order SET state = 'running', reason = NULL, \
             end_at = CASE WHEN start_at < $2 THEN end_at + ($2 - start_at) ELSE end_at END, \
-            start_at = GREATEST(start_at, $2) \
+            start_at = GREATEST(start_at, $2), arrival_px = $3, arrival_at = $4 \
          WHERE order_id = $1 AND state = 'pending_approval'",
     )
     .bind(order_id)
     .bind(now)
+    .bind(arrival_px)
+    .bind(arrival_at)
     .execute(conn)
     .await?;
     Ok(moved.rows_affected() == 1)

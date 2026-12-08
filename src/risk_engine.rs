@@ -332,7 +332,8 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
         // until the stop is cancelled. Accepted on purpose.
         // An exit leg of a bracket that waits for its entry (`release_on_fill`) does not count:
         // it has no size yet. It counts from its release.
-        // The children of an algo parent are left out: the parent's leaves already hold their size.
+        // The children of an open algo parent are left out: the parent's leaves already hold their size.
+        // A child whose parent has ended counts again.
         // One snapshot: the signed position and each side's working leaves are
         // read in a single statement, so a fill moving quantity from a working
         // order into the position cannot make exposure disappear between reads.
@@ -346,7 +347,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
              WHERE portfolio_id = $1 AND instrument_id = $2 \
                AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval') \
                AND NOT release_on_fill \
-               AND contingency IS DISTINCT FROM 'algo' \
+               AND (contingency IS DISTINCT FROM 'algo' OR NOT EXISTS (SELECT 1 FROM order_state p WHERE p.order_id = order_state.parent_order_id AND p.status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval'))) \
                AND ($3::uuid IS NULL OR order_id <> $3)",
         )
         .bind(scope.portfolio_id)
@@ -395,7 +396,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                 FROM order_state \
                 WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval') \
                   AND NOT release_on_fill \
-                  AND contingency IS DISTINCT FROM 'algo' \
+                  AND (contingency IS DISTINCT FROM 'algo' OR NOT EXISTS (SELECT 1 FROM order_state p WHERE p.order_id = order_state.parent_order_id AND p.status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval'))) \
                   AND ($3::uuid IS NULL OR order_id <> $3) \
                 GROUP BY instrument_id), \
              k AS ( \

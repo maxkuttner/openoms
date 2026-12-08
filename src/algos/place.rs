@@ -12,6 +12,7 @@ use crate::domain::orders::commands::SubmitOrder;
 use crate::domain::orders::state::OrderType;
 use crate::handlers::{internal, AlgoRequest, ApiError};
 use crate::order_entry::Origin;
+use crate::strategies::guard;
 use crate::valuation::{session_close_instant, session_open_instant, trading_day};
 use crate::venue_calendar::VenueCalendar;
 
@@ -50,11 +51,13 @@ pub(crate) fn refuse_unsupported(ctx: &Context, cmd: &SubmitOrder) -> Result<(),
     Ok(())
 }
 
-/// The arrival price: the mid of the mark, else its last price.
-fn arrival_price(state: &AppState, instrument_id: i64) -> Option<f64> {
-    let mark = state.marks().get_any(instrument_id)?;
+/// The price that measures slippage: the mid of a fresh two-sided mark, else the fresh last of a
+/// mark with no quote. Returns the price and the time of the mark. Older than `MAX_MARK_AGE` is no price.
+pub(crate) fn fresh_price(mark: Option<crate::marks::Mark>, now: DateTime<Utc>) -> Option<(f64, DateTime<Utc>)> {
+    let mark = mark?;
+    let fresh = now.signed_duration_since(mark.ts).to_std().map_or(true, |age| age <= guard::MAX_MARK_AGE);
     let px = if mark.is_two_sided() { Some(mark.mid()) } else { mark.last };
-    px.filter(|p| p.is_finite() && *p > 0.0)
+    px.filter(|p| fresh && p.is_finite() && *p > 0.0).map(|p| (p, mark.ts))
 }
 
 /// A venue without a calendar row is open all day.
@@ -103,7 +106,16 @@ pub(crate) async fn check_and_arm(
     {
         return Err(refuse("no volume data for this instrument"));
     }
-    let arrival_px = arrival_price(state, instrument_id).ok_or_else(|| refuse("no price to measure slippage against"))?;
+    let spread: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM future_spread WHERE instrument_id = $1)")
+        .bind(instrument_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| internal("failed to read the instrument", e))?;
+    if spread {
+        return Err(refuse("an algo order cannot be a spread or multi-leg order"));
+    }
+    let (arrival_px, arrival_at) =
+        fresh_price(state.marks().get_any(instrument_id), now).ok_or_else(|| refuse("no fresh price to measure slippage against"))?;
 
     let mut curve_source = None;
     if kind == Kind::Vwap {
@@ -131,7 +143,7 @@ pub(crate) async fn check_and_arm(
         complete_at_end: req.complete_at_end.unwrap_or(false),
         price_cap: cmd.limit_price,
         arrival_px,
-        arrival_at: now,
+        arrival_at,
         curve_source,
         state: State::Running,
         reason: None,
@@ -351,11 +363,11 @@ mod tests {
         // A listing the mark store has never seen.
         w.state.marks().retain(|id, _| id != w.inst);
         let message = refused(&w, parent(&w, 10.0, serde_json::json!({}))).await;
-        assert_eq!(message, "no price to measure slippage against");
+        assert_eq!(message, "no fresh price to measure slippage against");
         // A mark with no price at all.
         w.state.marks().set(w.inst, 0.0, 0.0, None, "TEST", false);
         let message = refused(&w, parent(&w, 10.0, serde_json::json!({ "order_type": "limit", "limit_price": 100.0 }))).await;
-        assert_eq!(message, "no price to measure slippage against");
+        assert_eq!(message, "no fresh price to measure slippage against");
     }
 
     #[tokio::test]
@@ -606,5 +618,55 @@ mod tests {
         assert!(matches!(outcome, crate::order_entry::CancelOutcome::Canceled));
         assert_eq!(order_row(&w, &id).await.0, "canceled");
         assert_eq!(w.venue.0.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_stale_mark_is_no_arrival_price_and_a_fresh_one_is_stored_with_its_time() {
+        let w = world("AL30").await;
+        w.state.marks().set_at(w.inst, 99.0, 101.0, Utc::now() - Duration::minutes(5));
+        let message = refused(&w, parent(&w, 10.0, serde_json::json!({}))).await;
+        assert_eq!(message, "no fresh price to measure slippage against");
+        // a stale last-only mark too
+        let stale = Utc::now() - Duration::minutes(5);
+        w.state.marks().set_at(w.inst, 0.0, 0.0, stale);
+        refused(&w, parent(&w, 10.0, serde_json::json!({}))).await;
+        let ts = DateTime::from_timestamp_micros((Utc::now() - Duration::seconds(5)).timestamp_micros()).unwrap();
+        w.state.marks().set_at(w.inst, 99.0, 101.0, ts);
+        let req = parent(&w, 10.0, serde_json::json!({}));
+        let id = req.order_id.clone();
+        submit(&w.state, &w.me, req, Origin::Api).await.unwrap();
+        let (px, at): (f64, DateTime<Utc>) = sqlx::query_as("SELECT arrival_px, arrival_at FROM algo_order WHERE order_id = $1::uuid").bind(&id).fetch_one(w.state.pool()).await.unwrap();
+        assert_eq!((px, at), (100.0, ts));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn algo_refused_on_a_spread_instrument() {
+        let w = world("AL31").await;
+        let pool = w.state.pool().clone();
+        let (near, far) = (crate::order_entry::tests::g_instrument(&pool, "AL31N").await, crate::order_entry::tests::g_instrument(&pool, "AL31F").await);
+        sqlx::query("INSERT INTO future_spread (instrument_id, near_id, far_id) VALUES ($1, $2, $3)").bind(w.inst).bind(near).bind(far).execute(&pool).await.unwrap();
+        let message = refused(&w, parent(&w, 10.0, serde_json::json!({}))).await;
+        sqlx::query("DELETE FROM future_spread WHERE instrument_id = $1").bind(w.inst).execute(&pool).await.unwrap();
+        assert!(message.contains("spread"), "{message}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_child_counts_again_once_its_parent_has_ended() {
+        let w = world("AL32").await;
+        sqlx::query("INSERT INTO risk_limits (portfolio_id, instrument_id, max_position_quantity) VALUES ($1, $2, 12)")
+            .bind(w.pf).bind(w.inst.to_string()).execute(w.state.pool()).await.unwrap();
+        let id = placed(&w).await;
+        let child = add_child(&w, &id, 0.0).await;
+        // at a venue: the parent's cancel leaves it working
+        sqlx::query("UPDATE order_state SET external_order_id = 'v-child' WHERE order_id = $1").bind(child).execute(w.state.pool()).await.unwrap();
+        // parent canceled, child still working: 4 + 9 > 12, 4 + 8 = 12
+        crate::order_entry::cancel_checked(&w.state, &w.me, id.parse().unwrap(), None).await.unwrap();
+        let e = submit(&w.state, &w.me, limit_buy(&w, 9.0), Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("position"), "{}", e.message);
+        submit(&w.state, &w.me, limit_buy(&w, 8.0), Origin::Api).await.unwrap();
+        sqlx::query("DELETE FROM order_state WHERE order_id = $1").bind(child).execute(w.state.pool()).await.unwrap();
     }
 }

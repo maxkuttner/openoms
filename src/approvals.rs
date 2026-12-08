@@ -227,6 +227,14 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
     let (submitter, order) = (held.submitter, held.state);
     // An algo parent never goes to a venue: no placement, no mapping, no adapter.
     let algo = crate::algos::store::load(&mut *tx, order_id).await.map_err(|e| internal("failed to load the algo", e))?;
+    // The arrival price restarts at approval: no fresh price, no start. The order stays held.
+    let live = match &algo {
+        Some(_) => Some(
+            crate::algos::place::fresh_price(state.marks().get_any(instrument_id), Utc::now())
+                .ok_or_else(|| ApiError { status: StatusCode::UNPROCESSABLE_ENTITY, message: "no fresh price to start the algo: try again when the market is quoted".to_string() })?,
+        ),
+        None => None,
+    };
     // A held stop is not armed yet, so ask the venue manifest, not the row.
     let placed = if algo.is_some() { Placement::Native } else { placement(&broker_code, order.order_type) };
     let synthetic = placed == Placement::Synthetic;
@@ -264,8 +272,8 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
         };
         let rules = venue_rules(&broker_code);
         // The whole size, at the live mid, else the arrival price.
-        let price = match &algo {
-            Some(algo) => Ok(Some(state.marks().get(instrument_id).map_or(algo.arrival_px, |m| m.mid()))),
+        let price = match &live {
+            Some((px, _)) => Ok(Some(*px)),
             None => trailing_price(state.marks(), &cmd, instrument_id, rules.band_exempt),
         };
         let facts = GateFacts {
@@ -316,7 +324,7 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
         let (started, second) = step(&mut tx, next, OrderCommand::StartAlgo(StartAlgo { order_id: order_id.to_string() }), &actor).await?;
         next = started;
         stored.push(second);
-        crate::algos::store::start_approved(&mut *tx, order_id, Utc::now()).await.map_err(|e| internal("failed to start the algo", e))?;
+        crate::algos::store::start_approved(&mut *tx, order_id, Utc::now(), live.map_or(0.0, |l| l.0), live.map_or_else(Utc::now, |l| l.1)).await.map_err(|e| internal("failed to start the algo", e))?;
     }
     log(&mut tx, Some(auth.principal_id), "approval_grant", portfolio_id, serde_json::json!({ "by": "human", "order_id": order_id }).to_string()).await?;
     tx.commit().await.map_err(|e| internal("failed to commit transaction", e))?;
@@ -987,5 +995,23 @@ mod tests {
         sqlx::query("UPDATE order_state SET approval_expires_at = now() - interval '1 minute' WHERE order_id = $1").bind(id).execute(w.state.pool()).await.unwrap();
         assert!(!expire_one(&w.state, id).await.unwrap());
         assert_eq!((status(&w, id).await.as_str(), algo_state(&w, id).await.0.as_str()), ("armed", "running"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn approval_resets_the_arrival_price_or_is_refused_without_one() {
+        let w = world("AC11").await;
+        let id = algo_parent(&w, serde_json::json!({})).await;
+        // the market went stale while the order waited
+        w.state.marks().set_at(w.inst, 99.0, 101.0, Utc::now() - chrono::Duration::minutes(5));
+        let e = approve(&w.state, &w.pm, id).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+        assert_eq!((status(&w, id).await.as_str(), algo_state(&w, id).await.0.as_str()), ("pending_approval", "pending_approval"));
+        // a fresh quote: the arrival price is the new mid
+        let ts = chrono::DateTime::from_timestamp_micros((Utc::now() - chrono::Duration::seconds(2)).timestamp_micros()).unwrap();
+        w.state.marks().set_at(w.inst, 199.0, 201.0, ts);
+        approve(&w.state, &w.pm, id).await.unwrap();
+        let (px, at): (f64, chrono::DateTime<Utc>) = sqlx::query_as("SELECT arrival_px, arrival_at FROM algo_order WHERE order_id = $1").bind(id).fetch_one(w.state.pool()).await.unwrap();
+        assert_eq!((px, at), (200.0, ts));
     }
 }
