@@ -25,6 +25,12 @@ An order passes through four steps. Each step has one owner.
 4. **Positions** (`src/positions.rs`): the read model of net quantity, cost basis and realized P&L.
    Unrealized P&L is not stored. It needs a mark.
 
+Stops and contingent orders add three files beside this flow:
+
+- `src/order_entry.rs` (`placement`) decides if an order is native, synthetic or refused.
+- `src/stops.rs` holds the pure trigger and trailing rules. `src/stop_watch.rs` reads the `armed` rows on each price update and calls `trigger_stop`, which checks risk again.
+- `src/contingency.rs` links bracket and OCO orders: it releases exits after the entry fills and cancels the partner.
+
 The order state machine lives in `src/domain/orders/`.
 
 ## Market data
@@ -78,6 +84,8 @@ Trading screens are for every user. The Admin Panel is for admins.
 | Portfolio risk and kill switch | `crates/risk/src/`, `src/risk_watch.rs`, `src/risk_kill.rs`, `src/risk_api.rs`, `src/limits_api.rs` |
 | Order checks and booking | `src/order_entry.rs`, `src/order_engine.rs` |
 | Order state machine | `src/domain/orders/` |
+| Stop orders, trailing and the stop watcher | `src/stops.rs` (trigger rules), `src/stop_watch.rs` (the watcher), `src/order_entry.rs` (`placement`, `trigger_stop`) |
+| Bracket and OCO | `src/contingency.rs` |
 | Prices and marks | `src/marks.rs`, `src/mark_router.rs` |
 | Options and futures | `src/contracts.rs`, `src/derivatives_api.rs`, `src/futures/` |
 | Sign-in and permissions | `src/auth.rs`, `src/authz.rs`, `src/local_auth.rs` |
