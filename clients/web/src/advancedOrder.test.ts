@@ -1,12 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ADVANCED_OPEN_BY_DEFAULT } from "./components/trading/advancedDefaults.ts";
-import { advancedProblem, contingencyFor, orderFields, placementFor, submitBody } from "./components/trading/advanced.ts";
+import { effectiveTif, advancedProblem, contingencyFor, orderFields, placementFor, submitBody } from "./components/trading/advanced.ts";
 import { EMPTY_ADVANCED, type AdvancedState, type VenueOption } from "./components/trading/types.ts";
 
 const venue = (native: string[]): VenueOption => ({
   broker_code: "X", environment: null, broker_connection_code: null, account_id: "a1",
-  eligible: true, reason: null, native_order_types: native,
+  eligible: true, reason: null, native_order_types: native, native_contingencies: [],
 });
 const adv = (p: Partial<AdvancedState>): AdvancedState => ({ ...EMPTY_ADVANCED, ...p });
 const base = {
@@ -85,4 +85,36 @@ test("a plain limit order sends no advanced fields", () => {
   const body = submitBody({ ...base, ...orderFields("limit", 10, EMPTY_ADVANCED), contingency: contingencyFor(EMPTY_ADVANCED, entry) });
   assert.equal(body.limit_price, 10);
   for (const k of ["stop_price", "trail_amount", "trail_percent", "contingency"] as const) assert.equal(body[k], undefined);
+});
+
+const buy = { side: "buy" as const, hasAccount: true };
+const sell = { side: "sell" as const, hasAccount: true };
+
+test("a stop, stop-limit or trailing order needs an account", () => {
+  const no = { side: "buy" as const, hasAccount: false };
+  assert.ok(advancedProblem("stop", adv({ stopPrice: "9" }), "", no));
+  assert.ok(advancedProblem("trailing_stop", adv({ trailValue: "1" }), "", no));
+  assert.equal(advancedProblem("limit", adv({}), 10, no), null);
+});
+
+test("a trailing stop cannot be a bracket entry", () => {
+  const a = adv({ trailValue: "1", takeProfit: "110", stopLoss: "95" });
+  assert.match(advancedProblem("trailing_stop", a, "", buy) ?? "", /trailing/);
+});
+
+test("bracket prices must sit on the right sides of the entry", () => {
+  assert.equal(advancedProblem("limit", adv({ takeProfit: "110", stopLoss: "95" }), 100, buy), null);
+  assert.ok(advancedProblem("limit", adv({ takeProfit: "95", stopLoss: "110" }), 100, buy));
+  assert.equal(advancedProblem("limit", adv({ takeProfit: "95", stopLoss: "110" }), 100, sell), null);
+  assert.ok(advancedProblem("limit", adv({ takeProfit: "110", stopLoss: "95" }), 100, sell));
+  assert.ok(advancedProblem("stop", adv({ stopPrice: "100", takeProfit: "90", stopLoss: "80" }), "", buy));
+  // A market entry has no price to compare.
+  assert.equal(advancedProblem("market", adv({ takeProfit: "95", stopLoss: "110" }), "", buy), null);
+});
+
+test("stop orders take day or gtc only; held stops are gtc", () => {
+  assert.equal(effectiveTif("stop", "ioc", false), "day");
+  assert.equal(effectiveTif("stop_limit", "fok", false), "day");
+  assert.equal(effectiveTif("stop", "day", true), "gtc");
+  assert.equal(effectiveTif("limit", "ioc", false), "ioc");
 });

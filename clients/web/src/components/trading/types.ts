@@ -56,6 +56,8 @@ export interface VenueOption {
   eligible: boolean;
   reason: string | null;
   native_order_types: string[];
+  /** The groups (bracket, oco) the venue holds itself. */
+  native_contingencies: string[];
 }
 
 // Mirrors src/admin.rs's InstrumentSummary (GET /instruments).

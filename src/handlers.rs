@@ -756,6 +756,18 @@ pub struct VenueOption {
     pub reason: Option<String>,
     /// The order types the venue holds itself.
     pub native_order_types: Vec<String>,
+    /// The groups (`bracket`, `oco`) the venue holds itself.
+    pub native_contingencies: Vec<String>,
+}
+
+/// The contingency groups a broker holds itself, as the API names them.
+fn native_contingencies(broker_code: &str) -> Vec<String> {
+    gateway::connectors::by_code(broker_code)
+        .map(|c| c.manifest().native_contingencies)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| serde_json::to_value(t).ok()?.as_str().map(str::to_string))
+        .collect()
 }
 
 /// The order types a broker holds itself, as the API names them.
@@ -826,6 +838,7 @@ pub async fn get_portfolio_venues(
             let (eligible, reason) = classify_venue(is_tradeable, v.connection_status.as_deref(), true);
             VenueOption {
                 native_order_types: native_order_types(&v.broker_code),
+                native_contingencies: native_contingencies(&v.broker_code),
                 broker_code: v.broker_code.clone(),
                 environment: v.environment.clone(),
                 broker_connection_code: Some(v.connection_code.clone()),
@@ -1160,6 +1173,10 @@ pub struct BlotterRow {
     pub limit_price: Option<f64>,
     /// The order's trigger price; None unless it is a stop or stop-limit order.
     pub stop_price: Option<f64>,
+    /// True while the OMS holds the order itself (a synthetic stop).
+    pub synthetic: bool,
+    /// Why the order was canceled or expired, from its latest such event; None when no reason was given.
+    pub cancel_reason: Option<String>,
     /// Same instant as `booked_at`; kept for existing clients.
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -1217,6 +1234,7 @@ async fn load_blotter(
                 os.avg_px::double precision       AS avg_px, \
                 os.limit_price::double precision  AS limit_price, \
                 os.stop_price::double precision   AS stop_price, \
+                os.synthetic, cr.reason AS cancel_reason, \
                 os.created_at, os.updated_at, os.parent_order_id, os.contingency, {TIMES_SELECT} \
          FROM (SELECT * FROM order_state os WHERE TRUE",
     ));
@@ -1252,6 +1270,10 @@ async fn load_blotter(
     qb.push(" LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
     qb.push(format!(
         ") os {TIMES_LATERAL} \
+         LEFT JOIN LATERAL ( \
+             SELECT e.payload_json->'payload'->>'reason' AS reason FROM order_event e \
+             WHERE e.order_id = os.order_id AND e.event_type IN ('order_canceled', 'order_expired') \
+             ORDER BY e.global_position DESC LIMIT 1) cr ON os.status IN ('canceled', 'expired') \
          JOIN principal p  ON p.id  = os.principal_id \
          JOIN portfolio pf ON pf.id = os.portfolio_id \
          LEFT JOIN instrument i ON i.id::text = os.instrument_id \
@@ -1295,6 +1317,8 @@ async fn load_blotter(
             avg_px: r.get("avg_px"),
             limit_price: r.get("limit_price"),
             stop_price: r.get("stop_price"),
+            synthetic: r.get("synthetic"),
+            cancel_reason: r.get("cancel_reason"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
             placed_at: r.get("placed_at"),

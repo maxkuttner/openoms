@@ -5138,6 +5138,7 @@
           "original_qty",
           "leaves_qty",
           "cum_qty",
+          "synthetic",
           "created_at",
           "updated_at",
           "placed_at",
@@ -5163,6 +5164,11 @@
           },
           "broker_connection_code": {
             "type": "string"
+          },
+          "cancel_reason": {
+            "type": "string",
+            "description": "Why the order was canceled or expired, from its latest such event; None when no reason was given.",
+            "nullable": true
           },
           "client_order_id": {
             "type": "string"
@@ -5260,6 +5266,10 @@
             "format": "double",
             "description": "The order's trigger price; None unless it is a stop or stop-limit order.",
             "nullable": true
+          },
+          "synthetic": {
+            "type": "boolean",
+            "description": "True while the OMS holds the order itself (a synthetic stop)."
           },
           "trade_time": {
             "type": "string",
@@ -8863,7 +8873,8 @@
         "required": [
           "broker_code",
           "eligible",
-          "native_order_types"
+          "native_order_types",
+          "native_contingencies"
         ],
         "properties": {
           "account_id": {
@@ -8884,6 +8895,13 @@
           "environment": {
             "type": "string",
             "nullable": true
+          },
+          "native_contingencies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The groups (`bracket`, `oco`) the venue holds itself."
           },
           "native_order_types": {
             "type": "array",

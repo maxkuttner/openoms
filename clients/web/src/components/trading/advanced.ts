@@ -49,7 +49,32 @@ const num = (s: string) => (s.trim() === "" ? NaN : Number(s));
 const pos = (s: string) => num(s) > 0;
 
 /** The one thing wrong with the Advanced fields, or null when they can be sent. */
-export function advancedProblem(orderType: OrderType, a: AdvancedState, limitPrice: number | string): string | null {
+export type TicketContext = { side: Side; hasAccount: boolean };
+
+/** Time in force a stop or stop-limit can take. */
+export const STOP_TIFS: TimeInForce[] = ["day", "gtc"];
+
+/** The tif that goes out: held stops are GTC, native stops take day or gtc only. */
+export function effectiveTif(orderType: OrderType, tif: TimeInForce, holdsGtc: boolean): TimeInForce {
+  if (holdsGtc) return "gtc";
+  if ((orderType === "stop" || orderType === "stop_limit") && !STOP_TIFS.includes(tif)) return "day";
+  return tif;
+}
+
+/** Price the entry is expected at, when the ticket knows one. */
+function entryPrice(orderType: OrderType, a: AdvancedState, limitPrice: number | string): number {
+  if (orderType === "limit" || orderType === "stop_limit") return Number(limitPrice);
+  if (orderType === "stop") return num(a.stopPrice);
+  return NaN;
+}
+
+export function advancedProblem(
+  orderType: OrderType,
+  a: AdvancedState,
+  limitPrice: number | string,
+  ctx: TicketContext = { side: "buy", hasAccount: true },
+): string | null {
+  if (orderType !== "market" && orderType !== "limit" && !ctx.hasAccount) return "Pick a venue account for this order type.";
   if ((orderType === "stop" || orderType === "stop_limit") && !pos(a.stopPrice)) return "Enter a stop price.";
   if (orderType === "stop_limit" && !(Number(limitPrice) > 0)) return "Enter a limit price.";
   if (orderType === "trailing_stop") {
@@ -60,6 +85,20 @@ export function advancedProblem(orderType: OrderType, a: AdvancedState, limitPri
   const hasSl = a.stopLoss.trim() !== "";
   if (hasTp !== hasSl) return "Take profit and stop loss go together.";
   if (hasTp && (!pos(a.takeProfit) || !pos(a.stopLoss))) return "Take profit and stop loss must be above 0.";
+  if (hasTp && orderType === "trailing_stop") return "A trailing stop cannot be a bracket entry.";
+  if (hasTp) {
+    const entry = entryPrice(orderType, a, limitPrice);
+    const tp = num(a.takeProfit);
+    const sl = num(a.stopLoss);
+    if (entry > 0) {
+      const ok = ctx.side === "buy" ? sl < entry && entry < tp : tp < entry && entry < sl;
+      if (!ok) {
+        return ctx.side === "buy"
+          ? "For a buy, stop loss must be below the entry and take profit above."
+          : "For a sell, take profit must be below the entry and stop loss above.";
+      }
+    }
+  }
   if (a.oco && hasTp) return "Use a bracket or OCO, not both.";
   if (a.oco && !pos(a.ocoPrice)) return "OCO needs a second leg: enter its price.";
   return null;

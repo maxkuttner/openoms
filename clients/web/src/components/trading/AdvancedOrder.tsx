@@ -87,6 +87,12 @@ export function AdvancedOrder(props: {
             disabled={value.oco} onChange={(v) => set({ stopLoss: String(v) })} />
         </div>
 
+        {venue && (value.oco || value.takeProfit.trim() !== "") && (
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            {value.oco ? "OCO" : "Bracket"}:
+            <Badge variant="outline">{venue.native_contingencies.includes(value.oco ? "oco" : "bracket") ? "native" : "linked"}</Badge>
+          </div>
+        )}
         <div className="flex items-center gap-2">
           <Switch id="adv-oco" checked={value.oco}
             onCheckedChange={(on) => set({ oco: on, takeProfit: on ? "" : value.takeProfit, stopLoss: on ? "" : value.stopLoss })} />

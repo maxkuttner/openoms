@@ -41,12 +41,6 @@ function notifyError(err: unknown) {
   toast.error(message);
 }
 
-// The rows do not carry the synthetic flag. An armed order and a trailing
-// stop are always held by the OMS.
-function isSynthetic(o: BlotterRow) {
-  return o.status === "armed" || o.order_type === "trailing_stop";
-}
-
 function TipText({ cell }: { cell: Cell }) {
   if (!cell.tooltip) return <>{cell.text}</>;
   return (
@@ -264,11 +258,14 @@ export function TradeBlotter({
                     <TableCell><SideBadge side={o.side} /></TableCell>
                     <TableCell>
                       <div className="flex flex-col items-start">
-                        {o.order_type}
-                        {isSynthetic(o) && <Pill className="num" tone="warn">synthetic</Pill>}
+                        {o.order_type}{o.stop_price != null && <span className="num text-muted-foreground"> @ {o.stop_price}</span>}
+                        {o.contingency && <Pill className="num" tone="info">{o.contingency}</Pill>}
+                        {o.synthetic && <Pill className="num" tone="warn">synthetic</Pill>}
                       </div>
                     </TableCell>
-                    <TableCell>{isCancelling ? <Pill>cancelling…</Pill> : <OrderStatus status={o.status} />}</TableCell>
+                    <TableCell>{isCancelling ? <Pill>cancelling…</Pill> : <OrderStatus status={o.status} />}
+                      {o.cancel_reason && <div className="max-w-48 truncate text-xs text-muted-foreground" title={o.cancel_reason}>{o.cancel_reason}</div>}
+                    </TableCell>
                     <TableCell className={numeric}>{o.original_qty}</TableCell>
                     <TableCell className={numeric}>{o.cum_qty}</TableCell>
                     <TableCell className={numeric}>{o.leaves_qty}</TableCell>

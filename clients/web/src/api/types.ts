@@ -181,7 +181,11 @@ export interface BlotterRow {
   /** The order's limit price; null for market orders. */
   limit_price: number | null;
   /** The trigger of a stop or stop-limit order; null otherwise. */
-  stop_price?: number | null;
+  stop_price: number | null;
+  /** True while the OMS holds the order itself. */
+  synthetic: boolean;
+  /** Why the order was canceled or expired, when known. */
+  cancel_reason: string | null;
   fees: FeeAmount[];
   created_at: string;
   /** When the order was placed; the first sighting when `placed_is_first_seen`. */
@@ -196,6 +200,8 @@ export interface BlotterRow {
   updated_at: string;
   /** Set on a leg of a futures roll: the roll's parent (spread) order. */
   parent_order_id?: string | null;
+  /** `bracket` or `oco` on a member of such a group. */
+  contingency?: string | null;
 }
 
 /** One entry in an order's audit trail (GET /admin/orders/:id/events). */

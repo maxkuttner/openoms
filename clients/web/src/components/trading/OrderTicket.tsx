@@ -11,7 +11,7 @@ import type { Instrument } from "../InstrumentSelect";
 import { FormRow } from "../common";
 import type { GrantedPortfolio } from "../../access";
 import { AdvancedOrder } from "./AdvancedOrder";
-import { advancedProblem, contingencyFor, orderFields, placementFor, ORDER_TYPE_LABEL } from "./advanced";
+import { advancedProblem, contingencyFor, effectiveTif as pickTif, orderFields, placementFor, ORDER_TYPE_LABEL } from "./advanced";
 import { EMPTY_ADVANCED, type AdvancedState, type VenueOption, type Side, type OrderType, type TimeInForce } from "./types";
 
 // Only what this ticket actually renders from a selected instrument: the
@@ -201,8 +201,11 @@ export function OrderTicket({
   const refused = placement === "refused";
   // A synthetic stop is held by the OMS and must be good till canceled.
   const ocoStopSynthetic = adv.oco && adv.ocoType === "stop" && venue !== null && placementFor(venue, "stop") === "synthetic";
-  const effectiveTif: TimeInForce = placement === "synthetic" || ocoStopSynthetic ? "gtc" : tif;
-  const problem = advancedProblem(orderType, adv, limitPrice);
+  const forcedGtc = placement === "synthetic" || ocoStopSynthetic;
+  const effectiveTif: TimeInForce = pickTif(orderType, tif, forcedGtc);
+  const hasAccount = eligible.some((v) => v.account_id === selectedAccountId);
+  const stopOnly = orderType === "stop" || orderType === "stop_limit";
+  const problem = advancedProblem(orderType, adv, limitPrice, { side, hasAccount });
 
   const canConfirm =
     !!portfolioId &&
@@ -443,12 +446,12 @@ export function OrderTicket({
         )}
         <Select
           label="Time in force"
-          disabled={effectiveTif !== tif}
+          disabled={forcedGtc}
           data={[
             { value: "day", label: "Day" },
             { value: "gtc", label: "GTC" },
-            { value: "ioc", label: "IOC" },
-            { value: "fok", label: "FOK" },
+            { value: "ioc", label: "IOC", disabled: stopOnly },
+            { value: "fok", label: "FOK", disabled: stopOnly },
           ]}
           value={effectiveTif}
           onChange={(v) => v && setTif(v as TimeInForce)}
@@ -460,7 +463,7 @@ export function OrderTicket({
       )}
 
       <AdvancedOrder venue={venue} orderType={orderType} value={adv} onChange={setAdv} onOrderType={setOrderType} />
-      {problem && orderType !== "market" && orderType !== "limit" && <p className="text-xs text-muted-foreground">{problem}</p>}
+      {problem && <p className="text-xs text-muted-foreground">{problem}</p>}
 
       {Number(quantity) > 0 && (
         <div className="flex items-center justify-between rounded-md border bg-background px-2.5 py-1.5">
