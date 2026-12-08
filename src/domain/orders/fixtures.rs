@@ -127,6 +127,7 @@ impl OrderTestData {
             order_type: OrderType::Limit,
             time_in_force: TimeInForce::Gtc,
             limit_price: Some(100.0),
+            stop_price: None,
             quantity: qty,
             venue: "BINANCE".to_string(),
             external_order_id: "x-1".to_string(),

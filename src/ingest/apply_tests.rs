@@ -84,6 +84,7 @@ fn order(venue_order: &str, qty: f64, cum: f64, status: VenueOrderStatus) -> Ven
         order_type: "LIMIT".into(),
         qty,
         limit_px: Some(100.0),
+        stop_px: None,
         status,
         cum_qty: cum,
         ts: None,
@@ -113,6 +114,23 @@ async fn position(w: &World) -> f64 {
         .await
         .unwrap()
         .unwrap_or(0.0)
+}
+
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn an_external_stop_limit_is_adopted_as_a_stop_limit() {
+    let w = world().await;
+    let VenueEvent::Order(mut o) = order("v-stop", 1.0, 0.0, VenueOrderStatus::Working) else { unreachable!() };
+    o.order_type = "stop_limit".into();
+    o.limit_px = Some(59900.0);
+    o.stop_px = Some(60000.0);
+    ingest(&w.pool, &w.bus, &w.conn, VenueEvent::Order(o), None).await.unwrap();
+    let row: (String, Option<f64>, Option<f64>) =
+        sqlx::query_as("SELECT order_type, limit_price::float8, stop_price::float8 FROM order_state")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("stop_limit".to_string(), Some(59900.0), Some(60000.0)));
 }
 
 #[tokio::test]
@@ -734,6 +752,7 @@ fn bag_update(r: &Roll, cum: f64, status: VenueOrderStatus) -> VenueEvent {
         order_type: "limit".into(),
         qty: 4.0,
         limit_px: Some(40.0),
+        stop_px: None,
         status,
         cum_qty: cum,
         ts: None,

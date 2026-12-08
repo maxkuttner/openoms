@@ -163,6 +163,7 @@ mod tests {
             order_type: "LIMIT".into(),
             qty,
             limit_px: Some(1.0),
+            stop_px: None,
             status: VenueOrderStatus::Working,
             cum_qty: 0.0,
             ts: None,

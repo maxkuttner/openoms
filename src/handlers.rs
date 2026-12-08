@@ -1629,7 +1629,7 @@ pub(crate) mod tests {
 
     #[test]
     fn venue_lists_its_native_order_types() {
-        assert_eq!(native_order_types("BINANCE"), ["market", "limit"]);
+        assert_eq!(native_order_types("BINANCE"), ["market", "limit", "stop_limit"]);
         assert!(native_order_types("NO_SUCH_BROKER").is_empty());
     }
 

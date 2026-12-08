@@ -351,7 +351,7 @@ impl OrderAggregate {
                 }])
             }
             OrderCommand::ObserveOrder(cmd) => {
-                invariants::validate_submit(cmd.quantity, cmd.order_type, cmd.limit_price)?;
+                invariants::validate_priced_submit(cmd.quantity, cmd.order_type, cmd.limit_price, cmd.stop_price, false)?;
                 if matches!(cmd.observed_status, OrderStatus::Submitted | OrderStatus::Suspended) {
                     return Err(CommandRejection::new(
                         RejectionCode::InvalidStateTransition,
@@ -380,6 +380,7 @@ impl OrderAggregate {
                         order_type: cmd.order_type,
                         time_in_force: cmd.time_in_force,
                         limit_price: cmd.limit_price,
+                        stop_price: cmd.stop_price,
                         quantity: cmd.quantity,
                         venue: cmd.venue,
                         external_order_id: cmd.external_order_id,
@@ -459,6 +460,7 @@ impl OrderAggregate {
                 order_type,
                 time_in_force,
                 limit_price,
+                stop_price,
                 quantity,
                 ..
             } => {
@@ -472,7 +474,7 @@ impl OrderAggregate {
                     order_type: *order_type,
                     time_in_force: *time_in_force,
                     limit_price: *limit_price,
-                    stop_price: None,
+                    stop_price: *stop_price,
                     original_qty: *quantity,
                     leaves_qty: *quantity,
                     cum_qty: 0.0,

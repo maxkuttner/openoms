@@ -32,6 +32,9 @@ Other connectors to copy:
    Bybit sets `code: "BYBIT"` and `credential_kind: "Bybit"`.
    `redaction` lists the fields that the UI never shows.
    `instrument_classes` lists what order entry accepts (`&["SPOT"]`).
+   `native_order_types` lists the order types the venue holds itself: `MARKET_LIMIT`, `MARKET_LIMIT_STOPS`, or your own list.
+   List a stop type only if the adapter sends it to the venue and parses it back from open orders and the stream.
+   An order type that is not listed is refused at order entry.
    `exec_stream: true` means the connector runs a stream next to its adapter.
    Set `live_only` if the broker has no paper environment.
    `quotes: QuoteScope::OwnVenue` means the connector prices its own venue only.

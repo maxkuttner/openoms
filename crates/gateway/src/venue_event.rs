@@ -42,6 +42,8 @@ pub struct VenueOrderUpdate {
     pub order_type: String,
     pub qty: f64,
     pub limit_px: Option<f64>,
+    /// Trigger price of a stop or stop-limit order.
+    pub stop_px: Option<f64>,
     pub status: VenueOrderStatus,
     pub cum_qty: f64,
     /// Venue update time.

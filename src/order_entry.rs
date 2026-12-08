@@ -1551,9 +1551,15 @@ pub(crate) mod tests {
 
     #[test]
     fn placement_native_when_manifest_lists_it() {
-        // Binance lists only market and limit today; a stop needs a connector that lists it.
         assert_eq!(placement("BINANCE", OrderType::Limit), Placement::Native);
         assert_eq!(placement("BINANCE", OrderType::Market), Placement::Native);
+        // Binance spot holds the stop-limit only; IBKR TWS and Alpaca hold both stops.
+        assert_eq!(placement("BINANCE", OrderType::StopLimit), Placement::Native);
+        assert_eq!(placement("BINANCE", OrderType::Stop), Placement::Refused);
+        for broker in ["IBKR_TWS", "ALPACA"] {
+            assert_eq!(placement(broker, OrderType::Stop), Placement::Native, "{broker}");
+            assert_eq!(placement(broker, OrderType::StopLimit), Placement::Native, "{broker}");
+        }
     }
 
     #[test]
@@ -1567,7 +1573,7 @@ pub(crate) mod tests {
 
     #[test]
     fn placement_refuses_what_no_path_can_take() {
-        for broker in ["BINANCE", "IBKR", "NO_SUCH_BROKER"] {
+        for broker in ["BYBIT", "IBKR", "NO_SUCH_BROKER"] {
             assert_eq!(placement(broker, OrderType::StopLimit), Placement::Refused);
             // No synthetic path yet: a plain stop is refused too.
             assert_eq!(placement(broker, OrderType::Stop), Placement::Refused);
@@ -2108,8 +2114,8 @@ pub(crate) mod tests {
         let pf = crate::groups_api::tests::portfolio(&pool).await;
         let me = g_trader(&pool, pf).await;
         let inst = g_instrument(&pool, "GSTOP").await;
-        let conn = g_connection(&pool, "BINANCE").await;
-        g_list(&pool, inst, "BINANCE").await;
+        let conn = g_connection(&pool, "BYBIT").await;
+        g_list(&pool, inst, "BYBIT").await;
         grant_venues(&pool, pf, &[&conn]).await;
         g_defaults(&pool, &[crate::access_grants::GrantKey::Orders]).await;
         for (order_type, limit) in [("stop", None), ("stop_limit", Some(95.0))] {
@@ -2127,7 +2133,7 @@ pub(crate) mod tests {
             }))
             .unwrap();
             let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
-            assert_eq!((e.status, e.message.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, format!("BINANCE does not hold {} orders", order_type.replace('_', "-")).as_str()));
+            assert_eq!((e.status, e.message.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, format!("BYBIT does not hold {} orders", order_type.replace('_', "-")).as_str()));
         }
         assert!(g_order_conn(&pool, pf).await.is_empty());
         let events: i64 = sqlx::query_scalar("SELECT count(*) FROM order_event")
@@ -2135,6 +2141,82 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(events, 0);
+    }
+
+    /// A venue that refuses every order, as Binance does when a stop would trigger at once.
+    struct TriggersAtOnce;
+
+    #[async_trait::async_trait]
+    impl gateway::adapter::BrokerAdapter for TriggersAtOnce {
+        async fn submit_order(&self, _: &BrokerOrderRequest) -> Result<gateway::adapter::BrokerOrderResponse, BrokerError> {
+            Err(BrokerError::BrokerRejected("Order would immediately trigger".into()))
+        }
+        async fn cancel_order(&self, _: &str, _: &str) -> Result<(), BrokerError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_venue_stop_reject_books_a_reject() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let (engine, engine_rx) = gateway::contract::EngineHandle::new();
+        tokio::spawn(crate::order_engine::run(engine_rx, pool.clone(), crate::event_bus::EventBus::new()));
+        let state = test_support::state_with_engine(pool.clone(), engine);
+        let pf = crate::groups_api::tests::portfolio(&pool).await;
+        let me = g_trader(&pool, pf).await;
+        let inst = g_instrument(&pool, "GSTOPR").await;
+        let conn = g_connection(&pool, "BINANCE").await;
+        g_list(&pool, inst, "BINANCE").await;
+        grant_venues(&pool, pf, &[&conn]).await;
+        g_defaults(&pool, &[crate::access_grants::GrantKey::Orders]).await;
+        let mut registry = gateway::adapter::BrokerRegistry::new();
+        registry.register("BINANCE", "PAPER", std::sync::Arc::new(TriggersAtOnce));
+        state.swap_registry(registry);
+        let req: SubmitOrderRequest = serde_json::from_value(serde_json::json!({
+            "order_id": Uuid::new_v4().to_string(),
+            "client_order_id": "stop",
+            "portfolio_id": pf.to_string(),
+            "instrument_id": inst.to_string(),
+            "side": "sell",
+            "order_type": "stop_limit",
+            "time_in_force": "gtc",
+            "stop_price": 100.0,
+            "limit_price": 99.0,
+            "quantity": 1.0,
+        }))
+        .unwrap();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_GATEWAY, "{}", e.message);
+        assert!(e.message.contains("Order would immediately trigger"), "{}", e.message);
+        // The engine books the reject on its own task.
+        let mut rows: Vec<(Uuid, String, Option<String>)> = Vec::new();
+        for _ in 0..50 {
+            rows = sqlx::query_as("SELECT order_id, status, external_order_id FROM order_state WHERE portfolio_id = $1")
+                .bind(pf)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            if rows.iter().all(|r| r.1 == "rejected") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].1.as_str(), rows[0].2.as_deref()), ("rejected", None));
+        let payload: serde_json::Value =
+            sqlx::query_scalar("SELECT payload_json FROM order_event WHERE order_id = $1 AND event_type = 'order_rejected'")
+                .bind(rows[0].0)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(payload.to_string().contains("Order would immediately trigger"), "{payload}");
+        let open: i64 = sqlx::query_scalar("SELECT count(*) FROM order_state WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled')")
+            .bind(pf)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(open, 0);
     }
 
     #[tokio::test]

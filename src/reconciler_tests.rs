@@ -312,6 +312,7 @@ async fn children_are_not_resolved_as_missing() {
         order_type: "limit".into(),
         qty: 4.0,
         limit_px: Some(1.0),
+        stop_px: None,
         status: VenueOrderStatus::Working,
         cum_qty: 0.0,
         ts: None,

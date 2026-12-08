@@ -408,6 +408,7 @@ pub(crate) fn order_update_from_row(d: &serde_json::Value, account_ref: &str) ->
         symbol: d["symbol"].as_str().unwrap_or("").to_string(),
         buy: d["side"].as_str() == Some("Buy"),
         limit_px: if order_type == "Market" { None } else { num(&d["price"]).filter(|p| *p != 0.0) },
+        stop_px: None,
         order_type,
         qty: num(&d["qty"]).unwrap_or(0.0),
         status: venue_status(d)?,

@@ -200,6 +200,7 @@ pub(crate) fn venue_events(data: &serde_json::Value) -> Vec<VEvent> {
         symbol,
         buy,
         limit_px: if order_type == "market" { None } else { num(&order["limit_price"]) },
+        stop_px: if order_type.starts_with("stop") { num(&order["stop_price"]) } else { None },
         order_type,
         qty: num(&order["qty"]).unwrap_or(0.0),
         status,
@@ -220,6 +221,16 @@ mod tests {
             "order": { "id": "ord-1", "client_order_id": "c-1", "symbol": "AAPL", "side": "buy", "type": "limit",
                        "qty": "5", "limit_price": "101.5", "filled_qty": filled, "status": order_status },
         })
+    }
+
+    #[test]
+    fn a_stream_update_of_a_stop_order_carries_the_stop_price() {
+        let mut v = update("new", "new", "0");
+        v["order"]["type"] = "stop_limit".into();
+        v["order"]["stop_price"] = "99".into();
+        let events = venue_events(&v);
+        let VEvent::Order(o) = events.last().unwrap() else { panic!() };
+        assert_eq!((o.order_type.as_str(), o.limit_px, o.stop_px), ("stop_limit", Some(101.5), Some(99.0)));
     }
 
     #[test]

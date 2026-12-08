@@ -231,36 +231,64 @@ fn decimal(value: f64) -> String {
     if trimmed.is_empty() || trimmed == "-" { "0".into() } else { trimmed.into() }
 }
 
+/// The `POST /api/v3/order` parameters. A stop-limit is `STOP_LOSS_LIMIT`:
+/// `stopPrice` triggers it, `price` is its limit, and the venue wants a
+/// `timeInForce`. Binance spot has no stop-market the OMS uses.
+fn order_params(req: &BrokerOrderRequest) -> Result<Vec<(&'static str, String)>, BrokerError> {
+    let mut params: Vec<(&'static str, String)> = vec![
+        ("symbol", req.symbol.clone()), // the Binance pair, e.g. BTCUSDT
+        ("side", req.side.to_uppercase()), // "buy"/"sell" -> BUY/SELL
+        ("newClientOrderId", req.order_id.clone()), // our UUID, echoed on fills
+        ("quantity", decimal(req.quantity)),
+    ];
+    // Day is meaningless on a 24/7 venue: treat as GTC.
+    let tif = match req.time_in_force.to_uppercase().as_str() {
+        "IOC" => "IOC",
+        "FOK" => "FOK",
+        _ => "GTC",
+    };
+    match req.order_type.as_str() {
+        "market" => params.push(("type", "MARKET".to_string())),
+        "limit" => {
+            let price = req
+                .limit_price
+                .ok_or_else(|| BrokerError::BrokerRejected("limit order missing limit_price".into()))?;
+            params.push(("type", "LIMIT".to_string()));
+            params.push(("timeInForce", tif.to_string()));
+            params.push(("price", decimal(price)));
+        }
+        "stop_limit" => {
+            let price = req
+                .limit_price
+                .ok_or_else(|| BrokerError::BrokerRejected("stop-limit order missing limit_price".into()))?;
+            let stop = req
+                .stop_price
+                .ok_or_else(|| BrokerError::BrokerRejected("stop-limit order missing stop_price".into()))?;
+            params.push(("type", "STOP_LOSS_LIMIT".to_string()));
+            params.push(("timeInForce", tif.to_string()));
+            params.push(("price", decimal(price)));
+            params.push(("stopPrice", decimal(stop)));
+        }
+        other => return Err(BrokerError::NotConfigured(format!("unsupported order type: {other}"))),
+    }
+    Ok(params)
+}
+
+/// The order type of a venue order: the spot stop types by their OMS names,
+/// any other type as Binance names it.
+pub(crate) fn venue_order_type(binance_type: &str) -> String {
+    match binance_type {
+        "STOP_LOSS_LIMIT" => "stop_limit".into(),
+        "STOP_LOSS" => "stop".into(),
+        other => other.into(),
+    }
+}
+
 #[async_trait::async_trait]
 impl BrokerAdapter for BinanceAdapter {
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
         crate::adapter::refuse_legs(req, "BINANCE")?;
-        let side = req.side.to_uppercase(); // "buy"/"sell" -> BUY/SELL
-        let mut params: Vec<(&str, String)> = vec![
-            ("symbol", req.symbol.clone()), // the Binance pair, e.g. BTCUSDT
-            ("side", side),
-            ("newClientOrderId", req.order_id.clone()), // our UUID, echoed on fills
-            ("quantity", decimal(req.quantity)),
-        ];
-
-        match req.order_type.as_str() {
-            "market" => params.push(("type", "MARKET".to_string())),
-            "limit" => {
-                let price = req
-                    .limit_price
-                    .ok_or_else(|| BrokerError::BrokerRejected("limit order missing limit_price".into()))?;
-                // Day is meaningless on a 24/7 venue — treat as GTC.
-                let tif = match req.time_in_force.to_uppercase().as_str() {
-                    "IOC" => "IOC",
-                    "FOK" => "FOK",
-                    _ => "GTC",
-                };
-                params.push(("type", "LIMIT".to_string()));
-                params.push(("timeInForce", tif.to_string()));
-                params.push(("price", decimal(price)));
-            }
-            other => return Err(BrokerError::NotConfigured(format!("unsupported order type: {other}"))),
-        }
+        let params = order_params(req)?;
 
         info!(symbol = %req.symbol, side = %req.side, "submitting order to Binance");
 
@@ -516,7 +544,7 @@ pub(crate) fn parse_open_order_snapshot(body: &serde_json::Value, account_ref: &
         .into_iter()
         .flatten()
         .filter_map(|o| {
-            let order_type = o["type"].as_str().unwrap_or("").to_string();
+            let order_type = venue_order_type(o["type"].as_str().unwrap_or(""));
             Some(VenueOrderUpdate {
                 venue_order_id: o["orderId"].as_i64()?.to_string(),
                 client_order_id: o["clientOrderId"].as_str().filter(|c| !c.is_empty()).map(str::to_string),
@@ -524,6 +552,7 @@ pub(crate) fn parse_open_order_snapshot(body: &serde_json::Value, account_ref: &
                 symbol: o["symbol"].as_str()?.to_string(),
                 buy: o["side"].as_str()? == "BUY",
                 limit_px: if order_type == "MARKET" { None } else { num(&o["price"]).filter(|p| *p != 0.0) },
+                stop_px: if order_type.starts_with("stop") { num(&o["stopPrice"]).filter(|p| *p != 0.0) } else { None },
                 order_type,
                 qty: num(&o["origQty"])?,
                 status: VenueOrderStatus::Working,
@@ -947,6 +976,56 @@ mod tests {
         assert!(matches!(submit_error(400, r#"{"code":-1006,"msg":"Unexpected response"}"#.into()), BrokerError::Network(_)));
         assert!(matches!(submit_error(503, "".into()), BrokerError::Network(_)));
         assert!(matches!(submit_error(400, r#"{"code":-2010,"msg":"insufficient balance"}"#.into()), BrokerError::BrokerRejected(_)));
+    }
+
+    fn stop_limit_req() -> BrokerOrderRequest {
+        BrokerOrderRequest {
+            order_id: "o-1".into(),
+            symbol: "BTCUSDT".into(),
+            native_id: None,
+            quantity: 0.001,
+            side: "sell".into(),
+            order_type: "stop_limit".into(),
+            time_in_force: "day".into(),
+            limit_price: Some(59900.0),
+            stop_price: Some(60000.0),
+            external_account_ref: "acc".into(),
+            legs: vec![],
+        }
+    }
+
+    #[test]
+    fn stop_limit_params_are_stop_loss_limit() {
+        let params = order_params(&stop_limit_req()).unwrap();
+        let get = |k: &str| params.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(
+            (get("type"), get("stopPrice"), get("price"), get("timeInForce"), get("side")),
+            (Some("STOP_LOSS_LIMIT"), Some("60000"), Some("59900"), Some("GTC"), Some("SELL"))
+        );
+    }
+
+    #[test]
+    fn a_stop_limit_needs_both_prices_and_a_plain_stop_is_refused() {
+        let no_stop = BrokerOrderRequest { stop_price: None, ..stop_limit_req() };
+        assert!(matches!(order_params(&no_stop), Err(BrokerError::BrokerRejected(_))));
+        let no_limit = BrokerOrderRequest { limit_price: None, ..stop_limit_req() };
+        assert!(matches!(order_params(&no_limit), Err(BrokerError::BrokerRejected(_))));
+        let stop = BrokerOrderRequest { order_type: "stop".into(), ..stop_limit_req() };
+        assert!(matches!(order_params(&stop), Err(BrokerError::NotConfigured(_))));
+    }
+
+    #[test]
+    fn stop_limit_reject_is_a_broker_rejection_not_a_network_error() {
+        let body = include_str!("testdata/order_stop_limit_rejected.json");
+        assert!(body.contains("-2021"));
+        assert!(matches!(submit_error(400, body.into()), BrokerError::BrokerRejected(m) if m.contains("immediately trigger")));
+    }
+
+    #[test]
+    fn open_stop_order_parses_back_to_stop() {
+        let body: serde_json::Value = serde_json::from_str(include_str!("testdata/open_orders_stop_limit.json")).unwrap();
+        let rows = parse_open_order_snapshot(&body, "a");
+        assert_eq!((rows[0].order_type.as_str(), rows[0].limit_px, rows[0].stop_px), ("stop_limit", Some(59900.0), Some(60000.0)));
     }
 
     #[test]

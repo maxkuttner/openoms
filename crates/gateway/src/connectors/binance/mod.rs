@@ -66,7 +66,7 @@ static MANIFEST: Manifest = Manifest {
     per_currency_notional: false,
     multi_account: false,
     instrument_classes: &["SPOT"],
-    native_order_types: super::MARKET_LIMIT,
+    native_order_types: &[crate::runtime::OrderType::Market, crate::runtime::OrderType::Limit, crate::runtime::OrderType::StopLimit],
     validate: super::no_validation,
 };
 

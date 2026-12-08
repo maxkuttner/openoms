@@ -17,7 +17,7 @@ use ibapi::contracts::{ComboLeg, Contract, Currency, Exchange, LegAction, Option
 use ibapi::market_data::historical::{BarSize, BarTimestamp, WhatToShow};
 use ibapi::market_data::realtime::TickTypes;
 use ibapi::market_data::MarketDataType;
-use ibapi::orders::{order_builder, Action, ExecutionFilter, Executions, OrderData, OrderUpdate, Orders, TimeInForce};
+use ibapi::orders::{order_builder, Action, ExecutionFilter, Executions, Order, OrderData, OrderUpdate, Orders, TimeInForce};
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi::Client;
 use tokio::sync::broadcast;
@@ -63,6 +63,8 @@ pub enum Side {
 pub enum OrderKind {
     Mkt,
     Lmt(f64),
+    Stp(f64),
+    StpLmt { stop: f64, limit: f64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -823,6 +825,31 @@ fn order_quantities(completed: bool, total: f64, filled_qty: f64, status: Option
     }
 }
 
+/// The order kind of a TWS order: `auxPrice` is the stop price.
+fn order_kind(o: &Order) -> OrderKind {
+    match (o.order_type.as_str(), o.limit_price, o.aux_price) {
+        ("LMT", Some(limit), _) => OrderKind::Lmt(limit),
+        ("STP", _, Some(stop)) => OrderKind::Stp(stop),
+        ("STP LMT", Some(limit), Some(stop)) => OrderKind::StpLmt { stop, limit },
+        _ => OrderKind::Mkt,
+    }
+}
+
+/// The TWS order for a kind.
+fn tws_order(action: Action, qty: f64, kind: OrderKind) -> Order {
+    match kind {
+        OrderKind::Mkt => order_builder::market_order(action, qty),
+        OrderKind::Lmt(px) => order_builder::limit_order(action, qty, px),
+        OrderKind::Stp(stop) => order_builder::stop(action, qty, stop),
+        OrderKind::StpLmt { stop, limit } => Order {
+            order_type: "STP LMT".into(),
+            limit_price: Some(limit),
+            aux_price: Some(stop),
+            ..order_builder::market_order(action, qty)
+        },
+    }
+}
+
 fn to_tws_order_state(d: &OrderData, completed: bool, status: Option<(f64, f64, Option<f64>)>) -> (i32, String, TwsOrderState) {
     let o = &d.order;
     let (qty, filled, remaining, avg_fill_price) = order_quantities(completed, o.total_quantity, o.filled_quantity, status);
@@ -835,10 +862,7 @@ fn to_tws_order_state(d: &OrderData, completed: bool, status: Option<(f64, f64, 
         currency: d.contract.currency.to_string(),
         action: if matches!(o.action, Action::Buy) { Side::Buy } else { Side::Sell },
         qty,
-        order_type: match (o.order_type.as_str(), o.limit_price) {
-            ("LMT", Some(p)) => OrderKind::Lmt(p),
-            _ => OrderKind::Mkt,
-        },
+        order_type: order_kind(o),
         tif: if matches!(o.tif, TimeInForce::GoodTillCanceled) { Tif::Gtc } else { Tif::Day },
         order_ref: o.order_ref.clone(),
         account: o.account.clone(),
@@ -896,10 +920,7 @@ impl TwsClient for IbapiClient {
             Side::Buy => Action::Buy,
             Side::Sell => Action::Sell,
         };
-        let mut order = match o.order_type {
-            OrderKind::Mkt => order_builder::market_order(action, o.qty),
-            OrderKind::Lmt(px) => order_builder::limit_order(action, o.qty, px),
-        };
+        let mut order = tws_order(action, o.qty, o.order_type);
         order.tif = match o.tif {
             Tif::Day => TimeInForce::Day,
             Tif::Gtc => TimeInForce::GoodTillCanceled,
@@ -1435,6 +1456,16 @@ impl TwsClient for FakeTws {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stops_build_stp_orders_with_the_stop_in_aux_price() {
+        let stp = tws_order(Action::Sell, 5.0, OrderKind::Stp(95.0));
+        assert_eq!((stp.order_type.as_str(), stp.aux_price, stp.limit_price), ("STP", Some(95.0), None));
+        let lmt = tws_order(Action::Sell, 5.0, OrderKind::StpLmt { stop: 95.0, limit: 94.0 });
+        assert_eq!((lmt.order_type.as_str(), lmt.aux_price, lmt.limit_price), ("STP LMT", Some(95.0), Some(94.0)));
+        assert_eq!(order_kind(&stp), OrderKind::Stp(95.0));
+        assert_eq!(order_kind(&lmt), OrderKind::StpLmt { stop: 95.0, limit: 94.0 });
+    }
 
     #[test]
     fn futures_history_uses_all_hours() {

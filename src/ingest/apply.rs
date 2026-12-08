@@ -1037,7 +1037,7 @@ pub(crate) fn event_json(event: &VenueEvent) -> serde_json::Value {
         VenueEvent::Order(o) => json!({
             "type": "order", "venue_order_id": o.venue_order_id, "client_order_id": o.client_order_id,
             "account_ref": o.account_ref, "symbol": o.symbol, "buy": o.buy, "order_type": o.order_type,
-            "qty": o.qty, "limit_px": o.limit_px, "status": status_name(&o.status),
+            "qty": o.qty, "limit_px": o.limit_px, "stop_px": o.stop_px, "status": status_name(&o.status),
             "reject_reason": match &o.status { VenueOrderStatus::Rejected { reason } => Some(reason.as_str()), _ => None },
             "cum_qty": o.cum_qty, "ts": o.ts, "created_at": o.created_at,
         }),
@@ -1091,6 +1091,7 @@ pub fn event_from_json(v: &serde_json::Value) -> Option<VenueEvent> {
             order_type: text("order_type")?,
             qty: num("qty")?,
             limit_px: num("limit_px"),
+            stop_px: num("stop_px"),
             status: match v.get("status")?.as_str()? {
                 "working" => VenueOrderStatus::Working,
                 "filled" => VenueOrderStatus::Filled,

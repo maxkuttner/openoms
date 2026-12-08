@@ -277,6 +277,15 @@ fn parse_kind(req: &BrokerOrderRequest) -> Result<OrderKind, BrokerError> {
         ("market", _) => Ok(OrderKind::Mkt),
         ("limit", Some(px)) => Ok(OrderKind::Lmt(px)),
         ("limit", None) => Err(BrokerError::BrokerRejected("a limit order needs a limit price".into())),
+        ("stop", _) => match req.stop_price {
+            Some(stop) => Ok(OrderKind::Stp(stop)),
+            None => Err(BrokerError::BrokerRejected("a stop order needs a stop price".into())),
+        },
+        ("stop_limit", Some(limit)) => match req.stop_price {
+            Some(stop) => Ok(OrderKind::StpLmt { stop, limit }),
+            None => Err(BrokerError::BrokerRejected("a stop-limit order needs a stop price".into())),
+        },
+        ("stop_limit", None) => Err(BrokerError::BrokerRejected("a stop-limit order needs a limit price".into())),
         (other, _) => Err(BrokerError::NotConfigured(format!("unsupported order type: {other}"))),
     }
 }
@@ -454,9 +463,11 @@ fn venue_status(status: &str) -> VenueOrderStatus {
 
 /// One IBKR order state as a venue order update; the caller sets `client_order_id`.
 pub(crate) fn order_update(order_id: i32, st: &TwsOrderState) -> VenueOrderUpdate {
-    let (order_type, limit_px) = match st.order.order_type {
-        OrderKind::Mkt => ("market", None),
-        OrderKind::Lmt(px) => ("limit", Some(px)),
+    let (order_type, limit_px, stop_px) = match st.order.order_type {
+        OrderKind::Mkt => ("market", None, None),
+        OrderKind::Lmt(px) => ("limit", Some(px), None),
+        OrderKind::Stp(stop) => ("stop", None, Some(stop)),
+        OrderKind::StpLmt { stop, limit } => ("stop_limit", Some(limit), Some(stop)),
     };
     VenueOrderUpdate {
         venue_order_id: venue_order_id(st.perm_id, order_id),
@@ -467,6 +478,7 @@ pub(crate) fn order_update(order_id: i32, st: &TwsOrderState) -> VenueOrderUpdat
         order_type: order_type.into(),
         qty: st.order.qty,
         limit_px,
+        stop_px,
         status: venue_status(&st.status),
         cum_qty: st.filled,
         ts: None,
@@ -664,6 +676,43 @@ pub(crate) mod tests {
         // A second order takes a fresh id and reuses the cached contract.
         fake.details.lock().unwrap().clear();
         assert_eq!(adapter.submit_order(&req(Some("265598"))).await.unwrap().external_order_id, "101");
+    }
+
+    #[tokio::test]
+    async fn stop_maps_to_stp() {
+        let (fake, adapter) = rig();
+        let r = BrokerOrderRequest { order_type: "stop".into(), limit_price: None, stop_price: Some(185.0), ..req(Some("265598")) };
+        adapter.submit_order(&r).await.unwrap();
+        assert_eq!(fake.placed.lock().unwrap()[0].order_type, OrderKind::Stp(185.0));
+    }
+
+    #[tokio::test]
+    async fn stop_limit_maps_to_stp_lmt() {
+        let (fake, adapter) = rig();
+        let r = BrokerOrderRequest { order_type: "stop_limit".into(), limit_price: Some(184.5), stop_price: Some(185.0), ..req(Some("265598")) };
+        adapter.submit_order(&r).await.unwrap();
+        assert_eq!(fake.placed.lock().unwrap()[0].order_type, OrderKind::StpLmt { stop: 185.0, limit: 184.5 });
+    }
+
+    #[tokio::test]
+    async fn a_stop_without_a_stop_price_is_rejected() {
+        let (_, adapter) = rig();
+        let r = BrokerOrderRequest { order_type: "stop".into(), limit_price: None, stop_price: None, ..req(Some("265598")) };
+        assert!(matches!(adapter.submit_order(&r).await, Err(BrokerError::BrokerRejected(_))));
+    }
+
+    #[tokio::test]
+    async fn open_stop_order_parses_back_to_stop() {
+        let (fake, adapter) = rig();
+        let mut stp = sample_state(7, "x");
+        stp.order.order_type = OrderKind::Stp(185.0);
+        let mut stp_lmt = sample_state(8, "y");
+        stp_lmt.perm_id = 4243;
+        stp_lmt.order.order_type = OrderKind::StpLmt { stop: 185.0, limit: 184.5 };
+        fake.open.lock().unwrap().extend([(7, "x".to_string(), stp), (8, "y".to_string(), stp_lmt)]);
+        let snap = adapter.open_order_snapshot("U1").await.unwrap();
+        let got: Vec<_> = snap.iter().map(|o| (o.order_type.as_str(), o.limit_px, o.stop_px)).collect();
+        assert_eq!(got, vec![("stop", None, Some(185.0)), ("stop_limit", Some(184.5), Some(185.0))]);
     }
 
     #[tokio::test]

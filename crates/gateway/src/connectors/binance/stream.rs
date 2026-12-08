@@ -354,7 +354,7 @@ pub(crate) fn venue_events(event: &serde_json::Value) -> Vec<VEvent> {
             return out;
         }
     };
-    let order_type = event["o"].as_str().unwrap_or("").to_string();
+    let order_type = super::adapter::venue_order_type(event["o"].as_str().unwrap_or(""));
     out.push(VEvent::Order(VenueOrderUpdate {
         venue_order_id,
         client_order_id,
@@ -362,6 +362,7 @@ pub(crate) fn venue_events(event: &serde_json::Value) -> Vec<VEvent> {
         symbol,
         buy,
         limit_px: if order_type == "MARKET" { None } else { num("p").filter(|p| *p != 0.0) },
+        stop_px: if order_type.starts_with("stop") { num("P").filter(|p| *p != 0.0) } else { None },
         order_type,
         qty: num("q").unwrap_or(0.0),
         status,
@@ -377,6 +378,16 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use crate::venue_event::{VenueEvent as VEvent, VenueFill, VenueOrderStatus};
+
+    #[test]
+    fn a_stop_limit_report_carries_its_stop_price() {
+        let event = serde_json::json!({
+            "e": "executionReport", "x": "NEW", "X": "NEW", "c": "c-1", "s": "BTCUSDT", "S": "SELL",
+            "o": "STOP_LOSS_LIMIT", "i": 9100, "q": "0.001", "p": "59900", "P": "60000", "z": "0",
+        });
+        let VEvent::Order(o) = venue_events(&event).pop().unwrap() else { panic!() };
+        assert_eq!((o.order_type.as_str(), o.limit_px, o.stop_px), ("stop_limit", Some(59900.0), Some(60000.0)));
+    }
 
     #[test]
     fn trade_on_non_uuid_client_id_is_a_venue_fill() {

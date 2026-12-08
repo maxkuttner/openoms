@@ -164,7 +164,7 @@ static MANIFEST: Manifest = Manifest {
     per_currency_notional: true,
     multi_account: true,
     instrument_classes: &["SPOT","FUTURE","OPTION"],
-    native_order_types: super::MARKET_LIMIT,
+    native_order_types: super::MARKET_LIMIT_STOPS,
     validate,
 };
 

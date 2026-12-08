@@ -631,6 +631,7 @@ impl Reconciler {
                 order_type,
                 qty,
                 limit_px: None,
+                stop_px: None,
                 status,
                 cum_qty: st.executed_qty,
                 ts: None,

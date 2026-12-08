@@ -57,6 +57,8 @@ struct AlpacaOrderRequest {
     time_in_force: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit_price: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_price: Option<String>,
 }
 
 /// An Alpaca API key pair.
@@ -285,25 +287,7 @@ impl BrokerAdapter for AlpacaAdapter {
         crate::adapter::refuse_legs(req, "ALPACA")?;
         let url = format!("{}/v2/orders", self.base_url);
 
-        let (order_type_str, final_limit_price) = match req.order_type.as_str() {
-            "market" => ("market", None),
-            "limit" => ("limit", req.limit_price.map(|p| p.to_string())),
-            other => return Err(BrokerError::NotConfigured(format!("unsupported order type: {other}"))),
-        };
-
-        // Alpaca's `symbol` field accepts the ticker OR the asset_id; prefer the
-        // immutable native_id (asset UUID) when present, falling back to the ticker.
-        let routing_symbol = req.native_id.clone().unwrap_or_else(|| req.symbol.clone());
-
-        let alpaca_order = AlpacaOrderRequest {
-            client_order_id: req.order_id.clone(),
-            symbol: routing_symbol,
-            qty: req.quantity.to_string(),
-            side: req.side.clone(),
-            order_type: order_type_str.to_string(),
-            time_in_force: req.time_in_force.clone(),
-            limit_price: final_limit_price,
-        };
+        let alpaca_order = order_body(req)?;
 
         info!(url = %url, symbol = %req.symbol, by_native_id = req.native_id.is_some(), "submitting order to Alpaca");
 
@@ -400,6 +384,32 @@ pub(crate) fn order_lookup_path(client_order_id: &str, external_order_id: &str) 
     } else {
         format!("/v2/orders/{external_order_id}")
     }
+}
+
+/// The `POST /v2/orders` body. Alpaca's symbol field takes the ticker or the
+/// asset id; the immutable asset id wins when there is one. A stop order has
+/// `stop_price`; a stop-limit has `limit_price` as well.
+fn order_body(req: &BrokerOrderRequest) -> Result<AlpacaOrderRequest, BrokerError> {
+    let price = |p: Option<f64>, what: &str| {
+        p.map(|p| p.to_string()).ok_or_else(|| BrokerError::BrokerRejected(format!("a {} order needs a {what}", req.order_type)))
+    };
+    let (order_type, limit_price, stop_price) = match req.order_type.as_str() {
+        "market" => ("market", None, None),
+        "limit" => ("limit", req.limit_price.map(|p| p.to_string()), None),
+        "stop" => ("stop", None, Some(price(req.stop_price, "stop price")?)),
+        "stop_limit" => ("stop_limit", Some(price(req.limit_price, "limit price")?), Some(price(req.stop_price, "stop price")?)),
+        other => return Err(BrokerError::NotConfigured(format!("unsupported order type: {other}"))),
+    };
+    Ok(AlpacaOrderRequest {
+        client_order_id: req.order_id.clone(),
+        symbol: req.native_id.clone().unwrap_or_else(|| req.symbol.clone()),
+        qty: req.quantity.to_string(),
+        side: req.side.clone(),
+        order_type: order_type.to_string(),
+        time_in_force: req.time_in_force.clone(),
+        limit_price,
+        stop_price,
+    })
 }
 
 /// `GET /v2/orders?status=open` as snapshot rows.
@@ -499,6 +509,7 @@ pub(crate) fn parse_open_order_snapshot(orders: &serde_json::Value, account_ref:
                 symbol: o["symbol"].as_str()?.to_string(),
                 buy: o["side"].as_str()? == "buy",
                 limit_px: if order_type == "market" { None } else { num(&o["limit_price"]) },
+                stop_px: if order_type.starts_with("stop") { num(&o["stop_price"]) } else { None },
                 order_type,
                 qty: num(&o["qty"])?,
                 status: VenueOrderStatus::Working,
@@ -584,6 +595,45 @@ mod tests {
             matches!(err, BrokerError::BrokerRejected(ref m) if m == "multi-leg orders are not supported on ALPACA"),
             "{err}"
         );
+    }
+
+    fn stop_req(order_type: &str, limit: Option<f64>, stop: Option<f64>) -> BrokerOrderRequest {
+        BrokerOrderRequest {
+            order_id: "o-1".into(),
+            symbol: "AAPL".into(),
+            native_id: None,
+            quantity: 5.0,
+            side: "sell".into(),
+            order_type: order_type.into(),
+            time_in_force: "gtc".into(),
+            limit_price: limit,
+            stop_price: stop,
+            external_account_ref: "acc".into(),
+            legs: vec![],
+        }
+    }
+
+    #[test]
+    fn stop_request_body_has_stop_price() {
+        let body = serde_json::to_value(order_body(&stop_req("stop", None, Some(185.5))).unwrap()).unwrap();
+        assert_eq!((body["type"].as_str(), body["stop_price"].as_str(), body.get("limit_price")), (Some("stop"), Some("185.5"), None));
+        let body = serde_json::to_value(order_body(&stop_req("stop_limit", Some(185.0), Some(185.5))).unwrap()).unwrap();
+        assert_eq!((body["type"].as_str(), body["stop_price"].as_str(), body["limit_price"].as_str()), (Some("stop_limit"), Some("185.5"), Some("185")));
+    }
+
+    #[test]
+    fn a_stop_needs_its_prices_and_other_types_stay_refused() {
+        assert!(matches!(order_body(&stop_req("stop", None, None)), Err(BrokerError::BrokerRejected(_))));
+        assert!(matches!(order_body(&stop_req("stop_limit", None, Some(1.0))), Err(BrokerError::BrokerRejected(_))));
+        assert!(matches!(order_body(&stop_req("trailing_stop", None, Some(1.0))), Err(BrokerError::NotConfigured(_))));
+    }
+
+    #[test]
+    fn open_stop_order_parses_back_to_stop() {
+        let body: serde_json::Value = serde_json::from_str(include_str!("testdata/order_stop.json")).unwrap();
+        let rows = parse_open_order_snapshot(&body, "a");
+        let got: Vec<_> = rows.iter().map(|o| (o.order_type.as_str(), o.limit_px, o.stop_px)).collect();
+        assert_eq!(got, vec![("stop", None, Some(185.5)), ("stop_limit", Some(185.0), Some(185.5))]);
     }
 
     #[test]

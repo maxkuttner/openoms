@@ -109,6 +109,9 @@ pub struct ObserveOrder {
     pub order_type: OrderType,
     pub time_in_force: TimeInForce,
     pub limit_price: Option<f64>,
+    /// Trigger price of an observed stop or stop-limit order.
+    #[serde(default)]
+    pub stop_price: Option<f64>,
     pub quantity: f64,
     pub venue: String,
     pub external_order_id: String,
