@@ -303,8 +303,8 @@ pub fn daily_loss_breached(day_pnl: f64, max_daily_loss: Option<f64>) -> bool {
 
 /// Check a new order against the account-wide limits. Bad numbers are
 /// refused. An order that does not raise an exposure is never refused for
-/// that exposure, and an order that lowers its position is never refused for
-/// the open-order cap.
+/// that exposure, and an order that only lowers its position (no flip) is
+/// never refused for the open-order cap.
 pub fn evaluate_portfolio(input: &PortfolioInput) -> Result<(), Reject> {
     let finite =
         input.positions.iter().all(|p| {
@@ -328,7 +328,8 @@ pub fn evaluate_portfolio(input: &PortfolioInput) -> Result<(), Reject> {
         ));
     };
 
-    let reducing = current.position * notional < 0.0;
+    // Reducing means opposite sign and no flip past zero.
+    let reducing = current.position * notional < 0.0 && notional.abs() <= current.position.abs();
     if let Some(max) = limits.max_open_orders {
         if input.open_orders >= max && !reducing {
             return Err(Reject::new(

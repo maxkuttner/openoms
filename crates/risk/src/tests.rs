@@ -535,6 +535,17 @@ fn a_reducing_order_bypasses_the_open_order_cap() {
 }
 
 #[test]
+fn a_flip_at_the_open_order_cap_is_refused() {
+    let limits = PortfolioLimits {
+        max_open_orders: Some(3),
+        ..Default::default()
+    };
+    let mut input = portfolio(limits, vec![pos(100.0, 0.0, 0.0)], Some((0, -150.0)));
+    input.open_orders = 3;
+    assert_eq!(code(evaluate_portfolio(&input)), "max_open_orders");
+}
+
+#[test]
 fn bad_input_is_refused() {
     let limits = PortfolioLimits {
         max_gross_exposure: Some(1e9),

@@ -137,13 +137,6 @@ pub async fn check_portfolio_limits<P: RiskDataProvider>(
     }
     let snapshot = provider.portfolio_exposure(portfolio_id, &cmd.instrument_id).await?;
 
-    // The pure rule treats any opposite-sign order as reducing. A flip is not.
-    if let Some(max) = portfolio.limits.max_open_orders {
-        if snapshot.open_orders >= max {
-            return Err(reject("max_open_orders", &format!("{} open orders, limit {max}", snapshot.open_orders)));
-        }
-    }
-
     // Money limits need a base currency and an instrument in it. No FX.
     let mut limits = portfolio.limits;
     if portfolio.base_currency.is_none() || !snapshot.candidate_in_base {
