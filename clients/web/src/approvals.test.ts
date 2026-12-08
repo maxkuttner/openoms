@@ -38,6 +38,7 @@ test("paths", () => {
 });
 
 test("outcome text", () => {
+  assert.equal(outcomeText({ outcome: "not_pending" }), "No longer waiting");
   assert.match(outcomeText({ outcome: "routed", detail: "x" }), /sent to the venue/);
   assert.match(outcomeText({ outcome: "blocked", detail: { rule_id: "r", reason: "restricted" } }), /restricted/);
   assert.match(outcomeText({ outcome: "unsettled", detail: "x" }), /Recon/);

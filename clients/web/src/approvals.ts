@@ -63,6 +63,7 @@ export function outcomeText(o: { outcome: string; detail?: unknown }): string {
       return `Refused at approval${reason ? `: ${reason}` : ""}. The order is canceled`;
     }
     case "unsettled": return "Sent, but the venue gave no clear answer. Recon will settle it";
+    case "not_pending": return "No longer waiting";
     default: return "Done";
   }
 }

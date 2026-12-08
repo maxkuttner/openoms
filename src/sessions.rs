@@ -739,7 +739,7 @@ mod tests {
     /// test without Postgres would only be testing sqlx.
     ///
     /// Run with: cargo test -- --ignored
-    /// Requires: a live Postgres reachable via the usual POSTGRES_* config.
+    /// Requires: a live Postgres reachable through OMS_TEST_DATABASE_URL (a disposable database).
     #[tokio::test]
     #[ignore = "needs a live Postgres; run with --ignored"]
     async fn a_session_lives_until_it_is_revoked() {

@@ -81,6 +81,7 @@ The OMS holds an order that it cannot value. It has no price, or the currency is
 - **Bracket and OCO orders** are refused, not held. The reason is `approval_needs_plain_order`.
   Place a plain order, or use a lower notional.
 - A stop that fires or a bracket leg that is released is refused or sent. It is never held.
+- A native bracket exit leg goes out with the entry. The OMS does not check it again when it triggers. The entry was checked.
 
 ### Who may approve
 
@@ -90,7 +91,7 @@ Admins may approve too.
 **You cannot approve your own order.** The OMS enforces this on the server. The queue shows your
 own orders, but Approve is off for them.
 
-Approve and reject need a fresh authenticator code, like other sensitive actions.
+Approve and reject need an MFA session, like other sensitive actions.
 
 ### The approvals queue
 

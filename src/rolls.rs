@@ -385,6 +385,8 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         };
         match verdict {
             Ok(order_entry::Verdict::Pass { checked }) => checked_legs[i] = checked,
+            // A roll leg is grouped, so the gate blocks it and never holds it.
+            // This arm cannot be reached. It refuses the roll if that ever changes.
             Ok(order_entry::Verdict::Hold { reason }) => {
                 refused = Some((i, order_entry::compliance_blocked("approval_unavailable", &reason)));
                 break;

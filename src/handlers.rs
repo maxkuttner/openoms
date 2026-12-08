@@ -1827,7 +1827,7 @@ pub(crate) mod tests {
     /// a fresh UUID the way `sessions.rs`'s Postgres tests do.
     ///
     /// Run with: cargo test -- --ignored
-    /// Requires: a live, migrated Postgres reachable via the usual POSTGRES_* config.
+    /// Requires: a live, migrated Postgres reachable through OMS_TEST_DATABASE_URL (a disposable database).
     #[tokio::test]
     #[ignore = "needs a live Postgres; run with --ignored"]
     async fn a_submitted_order_records_the_principal_that_sent_it() {

@@ -186,8 +186,7 @@ fn rule_id_of(rejection: &RiskRejection) -> String {
 }
 
 /// Approve a held order: run the gate again at the live price, as the submitter. So a submitter who
-/// is halted now has the order canceled (`principal_halted`).
-/// Run the gate again at the live price. If it passes, send the order,
+/// is halted now has the order canceled (`principal_halted`). If the gate passes, send the order,
 /// or arm it when it is a synthetic stop. If it refuses, cancel the order with the reason.
 pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Result<ApprovalOutcome, ApiError> {
     crate::authz::require_mfa(auth)?;

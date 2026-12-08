@@ -53,6 +53,7 @@ what may be traded, where, and who must agree.
    - An order that only reduces the position (`reduces_only`) is never held, so exits do not wait for a second person. It still runs LONG_ONLY and the other block rules.
    - A strategy order is **blocked** (`approval_required`), not held. No human waits on a strategy.
    - An order with a bracket or OCO link over the threshold is blocked (`approval_needs_plain_order`). Holding half a group is too complex.
+   - A native bracket exit leg goes out with the entry and is not checked again at trigger; the entry was checked.
    - A synthetic stop can be held. On approval it is armed, not routed.
 9. **Approve rules.** Needs `orders.approve` on the portfolio (role `pm`; admin passes). The submitter never approves their own order.
    The check is in `approvals::approve` under the row lock, not only in the API.
