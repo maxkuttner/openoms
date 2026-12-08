@@ -2,8 +2,9 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "./client";
 import { notify } from "../components/notify";
 import { positionsRefetchMs } from "./liveUpdatesCore";
+import { riskErrorText } from "../risk";
 import type {
-  AlertRow, FutureRoot, PortfolioTotals, RollIds, RollRequest, RollTargetRow, SaveVenueSources, VenueCheck, VenueSources,
+  AlertRow, FutureRoot, KillReport, KillScope, PortfolioTotals, ResumeRequest, RiskStatusData, RollIds, RollRequest, RollTargetRow, SaveVenueSources, VenueCheck, VenueSources,
 } from "./types";
 
 export function useList<T>(path: string, enabled = true) {
@@ -26,7 +27,7 @@ export function notifyWarn(message: string) {
 // Mutation that invalidates the given list paths and shows a toast on success/error.
 export function useApiMutation<TArgs>(
   fn: (args: TArgs) => Promise<unknown>,
-  opts: { invalidate: string[]; success: string; onDone?: (result: unknown) => void },
+  opts: { invalidate: string[]; success: string; onDone?: (result: unknown) => void; onError?: (err: unknown) => void },
 ) {
   const qc = useQueryClient();
   return useMutation({
@@ -36,7 +37,7 @@ export function useApiMutation<TArgs>(
       notifyOk(opts.success);
       opts.onDone?.(result);
     },
-    onError: notifyError,
+    onError: opts.onError ?? notifyError,
   });
 }
 
@@ -131,5 +132,31 @@ export function useVenueCheck(symbol: string, venue: string | null) {
       ),
     enabled: symbol.length > 0,
     retry: false,
+  });
+}
+
+// The global mfa_required prompt runs (and retries) before this; a toast shows only if it still failed.
+const notifyRiskError = (what: "kill" | "resume") => (err: unknown) =>
+  notify({ color: "red", title: "Error", message: err instanceof ApiError ? riskErrorText(err.status, err.message, what) : String(err) });
+
+/** Halts, halted people and the last risk events the caller may see. */
+export function useRiskStatus() {
+  return useQuery<RiskStatusData>({ queryKey: ["/risk/status"], queryFn: () => api.get<RiskStatusData>("/risk/status"), refetchInterval: 15_000 });
+}
+
+export function useKill(onDone: (report: KillReport) => void) {
+  return useApiMutation((req: { scope: KillScope; flatten: boolean }) => api.post<KillReport>("/risk/kill", req), {
+    invalidate: ["/risk/status", "/orders", "/portfolios"],
+    success: "Kill sent",
+    onDone: (r) => onDone(r as KillReport),
+    onError: notifyRiskError("kill"),
+  });
+}
+
+export function useResume() {
+  return useApiMutation((req: ResumeRequest) => api.post("/risk/resume", req), {
+    invalidate: ["/risk/status", "/admin/portfolio-limits"],
+    success: "Resumed",
+    onError: notifyRiskError("resume"),
   });
 }

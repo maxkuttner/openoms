@@ -323,6 +323,7 @@ async fn apply_once(
         publish_appended(bus, order_id, &new_events, &appended);
         // Quote feeds re-read the held set on this event, to price newly held instruments.
         if any_fill {
+            bus.risk_poke().poke();
             bus.publish_order(OrderLaneEvent::PositionChanged {
                 portfolio_id: portfolio_uuid,
                 instrument_id: new_state.instrument_id.clone(),
@@ -419,8 +420,11 @@ pub(crate) mod tests {
         let (order_id, portfolio_id, instrument_id) = seeded_order(&pool, 0).await;
         let bus = EventBus::new();
         let mut rx = bus.subscribe_order();
+        let poke = bus.risk_poke().clone();
 
         let applied = process_execution_report(&pool, order_id, fill(), "bus-test", Some(&bus)).await;
+        // a booked fill wakes the daily-loss watcher
+        let poked = tokio::time::timeout(std::time::Duration::from_millis(100), poke.notified()).await.is_ok();
         let mut got = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             got.push(ev);
@@ -429,6 +433,7 @@ pub(crate) mod tests {
         remove_seeded(&pool, order_id).await;
 
         applied.expect("apply fill");
+        assert!(poked, "fill pokes the risk watcher");
         let (last, appended) = got.split_last().expect("events published");
         assert!(!appended.is_empty());
         assert!(appended

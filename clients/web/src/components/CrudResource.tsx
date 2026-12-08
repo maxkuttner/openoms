@@ -14,7 +14,7 @@ import { useList, useApiMutation } from "../api/hooks";
 import { InstrumentSelect } from "./InstrumentSelect";
 import { useLifecycle } from "./Lifecycle";
 import type { Resource } from "../lifecycle";
-import { initialFormValues } from "../crud";
+import { changedOnly, initialFormValues } from "../crud";
 
 export type Field = {
   name: string;
@@ -62,6 +62,8 @@ type Props = {
   rowFilter?: (row: any) => boolean;
   // Hide the New button (default true).
   creatable?: boolean;
+  // Edit saves with PUT and sends only changed fields; a number left empty is sent as null (clears it).
+  partialPut?: boolean;
 };
 
 type Form = { values: Record<string, any>; set: (name: string, value: unknown) => void };
@@ -109,7 +111,7 @@ function FieldInput({ field, form }: { field: Field; form: Form }) {
 }
 
 export function CrudResource({
-  title, path, idKey = "id", columns, fields, editable, deletable, rowAction, lifecycle, derive, onCreated, rowFilter, creatable = true,
+  title, path, idKey = "id", columns, fields, editable, deletable, rowAction, lifecycle, derive, onCreated, rowFilter, creatable = true, partialPut,
 }: Props) {
   const list = useList<any>(path);
   const life = useLifecycle(list.data, {
@@ -141,6 +143,11 @@ export function CrudResource({
 
   const save = useApiMutation(
     (vals: Record<string, any>) => {
+      if (!isCreate && partialPut) {
+        const body = changedOnly(vals, fields, editing);
+        if (Object.keys(body).length === 0) return Promise.resolve(null); // nothing changed
+        return api.put(`${path}/${editing[idKey]}`, body);
+      }
       const body = cleanup(vals, fields, !!isCreate);
       return isCreate ? api.post(path, body) : api.patch(`${path}/${editing[idKey]}`, body);
     },

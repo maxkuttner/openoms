@@ -4,9 +4,12 @@
 mod evaluate;
 mod types;
 
-pub use evaluate::{evaluate, require_prices, resolve_limits};
+pub use evaluate::{
+    daily_loss_breached, evaluate, evaluate_portfolio, require_prices, resolve_limits,
+};
 pub use types::{
-    Exposure, Limits, OrderInput, Reject, RiskInput, Side, TradingState, Valuation, VenueRules, USD_LIKE,
+    BreachAction, Exposure, Limits, OrderInput, PortfolioInput, PortfolioLimits, PositionNotional,
+    Reject, RiskInput, Side, TradingState, Valuation, VenueRules, USD_LIKE,
 };
 
 #[cfg(test)]

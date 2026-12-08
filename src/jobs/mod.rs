@@ -372,19 +372,7 @@ mod tests {
     use serde_json::json;
 
     async fn test_pool() -> sqlx::PgPool {
-        use crate::setup::database::config;
-        dotenvy::dotenv().ok();
-        let cfg = config::resolve(config::PostgresOverrides::default());
-        sqlx::postgres::PgPoolOptions::new()
-            .after_connect(|conn, _| {
-                Box::pin(async move {
-                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
-                    Ok(())
-                })
-            })
-            .connect(&cfg.url())
-            .await
-            .expect("connect")
+        crate::strategies::test_support::dev_pool().await
     }
 
     /// A subject no other test (or real job) uses, so tests never collide on

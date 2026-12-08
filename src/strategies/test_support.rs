@@ -7,12 +7,11 @@ use uuid::Uuid;
 
 use crate::app_state::AppState;
 
-/// Admin credentials from `.env`, with the `oms` role's search path (see
-/// `handlers::tests::test_pool`).
+/// A pool on the throwaway database named by `OMS_TEST_DATABASE_URL`, with the
+/// `oms` role's search path. It never reads `.env`.
 pub async fn dev_pool() -> PgPool {
-    use crate::setup::database::config;
-    dotenvy::dotenv().ok();
-    let cfg = config::resolve(config::PostgresOverrides::default());
+    let url = std::env::var("OMS_TEST_DATABASE_URL")
+        .expect("set OMS_TEST_DATABASE_URL to a throwaway Postgres; these tests never use the .env database");
     sqlx::postgres::PgPoolOptions::new()
         .after_connect(|conn, _| {
             Box::pin(async move {
@@ -20,7 +19,7 @@ pub async fn dev_pool() -> PgPool {
                 Ok(())
             })
         })
-        .connect(&cfg.url())
+        .connect(&url)
         .await
         .expect("connect")
 }

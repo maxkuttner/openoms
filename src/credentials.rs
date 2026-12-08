@@ -753,10 +753,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a live Postgres; run with --ignored"]
     async fn credential_store_round_trips_through_save_load_and_rotate() {
-        use crate::setup::database::config;
 
-        let cfg = config::resolve(config::PostgresOverrides::default());
-        let pool = sqlx::PgPool::connect(&cfg.url()).await.expect("connect");
+        let pool = crate::strategies::test_support::dev_pool().await;
 
         let broker_code = "test-credential-roundtrip-broker";
         let feed_code = "test-credential-roundtrip-feed";

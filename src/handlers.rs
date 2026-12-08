@@ -583,7 +583,7 @@ pub async fn get_portfolio_positions(
     load_positions(&state, portfolio_id).await.map(Json)
 }
 
-async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<Vec<Position>, ApiError> {
+pub(crate) async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<Vec<Position>, ApiError> {
 
     // contract_size scales the mark into money (x100 for options, 1 for spot).
     // LEFT JOIN: a position whose master row is missing still returns, valued at 1x.
@@ -2359,19 +2359,7 @@ pub(crate) mod tests {
     /// against. The `oms` role carries `search_path = oms, public`
     /// (db/access/roles.sql); these are the admin credentials, so set it here.
     pub(crate) async fn test_pool() -> sqlx::PgPool {
-        use crate::setup::database::config;
-        dotenvy::dotenv().ok();
-        let cfg = config::resolve(config::PostgresOverrides::default());
-        sqlx::postgres::PgPoolOptions::new()
-            .after_connect(|conn, _| {
-                Box::pin(async move {
-                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
-                    Ok(())
-                })
-            })
-            .connect(&cfg.url())
-            .await
-            .expect("connect")
+        crate::strategies::test_support::dev_pool().await
     }
 
     /// `principal.code` is `UNIQUE` and these tests leave their rows behind, so

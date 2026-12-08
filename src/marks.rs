@@ -3,6 +3,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use std::sync::{Arc, RwLock};
 use std::collections::HashMap;
 
+use crate::risk_watch::Poke;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Mark {
     pub bid: f64,
@@ -32,14 +34,22 @@ pub struct MarkStore {
     /// Per instrument, the last mark of each venue session (see `valuation::session_of`).
     /// "At close" prices from this map. After-hours quotes do not change it.
     session: Arc<RwLock<HashMap<i64, (NaiveDate, Mark)>>>,
+    /// Woken on every write, so the daily-loss watcher sees a new price.
+    poke: Poke,
 }
 
 impl MarkStore {
     pub fn new() -> Self { Self::default() }
 
+    /// A store that wakes `poke` on every write.
+    pub fn with_poke(poke: Poke) -> Self { Self { poke, ..Self::default() } }
+
+    pub fn poke(&self) -> &Poke { &self.poke }
+
     #[cfg(test)]
     pub fn set_at(&self, instrument_id: i64, bid: f64, ask: f64, ts: DateTime<Utc>) {
         self.inner.write().unwrap().insert(instrument_id, Mark { bid, ask, last: None, ts, source: "TEST", delayed: false });
+        self.poke.poke();
     }
 
     pub fn set(
@@ -56,6 +66,7 @@ impl MarkStore {
         if let Ok(mut m) = self.inner.write() {
             m.insert(instrument_id, mark);
         }
+        self.poke.poke();
         mark
     }
 

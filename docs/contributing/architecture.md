@@ -75,6 +75,7 @@ Trading screens are for every user. The Admin Panel is for admins.
 | The connector list | `crates/gateway/src/connectors/mod.rs` (`all()`) |
 | What data a product serves | `crates/gateway/src/md/products.rs` |
 | Pre-trade risk rules | `crates/risk/src/` |
+| Portfolio risk and kill switch | `crates/risk/src/`, `src/risk_watch.rs`, `src/risk_kill.rs`, `src/risk_api.rs`, `src/limits_api.rs` |
 | Order checks and booking | `src/order_entry.rs`, `src/order_engine.rs` |
 | Order state machine | `src/domain/orders/` |
 | Prices and marks | `src/marks.rs`, `src/mark_router.rs` |

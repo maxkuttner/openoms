@@ -342,9 +342,15 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         )));
     }
     let mut refused: Option<(usize, RiskRejection)> = None;
-    for (i, cmd) in child_cmds.iter().enumerate() {
+    if crate::portfolio_risk::principal_halted(&mut tx, auth.principal_id)
+        .await
+        .map_err(|e| internal("failed to check the halt", e))?
+    {
+        refused = Some((0, RiskRejection { code: "principal_halted".into(), message: "you are halted: resume first".into() }));
+    }
+    for (i, cmd) in child_cmds.iter().enumerate().filter(|_| refused.is_none()) {
         let l = legs[i].0;
-        match RiskEngine::new(PgRiskDataProvider::new(&mut tx)).check_submit_at(pf, cmd, l.contract_size, leg_price(state, l.id)).await {
+        match RiskEngine::new(PgRiskDataProvider::with_marks(&mut tx, state.marks().clone())).check_submit_at(pf, cmd, l.contract_size, leg_price(state, l.id)).await {
             Ok(()) => {}
             Err(RiskCheckError::Rejected(r)) => {
                 refused = Some((i, r));
@@ -675,6 +681,22 @@ mod tests {
             .unwrap();
         let err = submit_roll(&w.state, &w.me, roll(&w, 1.0)).await.err().unwrap();
         assert_eq!((err.status, err.message.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "roll quantity 1 exceeds the 0 ESZ6 not already being closed"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_halted_person_cannot_roll() {
+        let w = world(4.0, false).await;
+        sqlx::query("INSERT INTO principal_halt (principal_id) VALUES ($1)").bind(w.me.principal_id).execute(&w.pool).await.unwrap();
+        let err = submit_roll(&w.state, &w.me, roll(&w, 4.0)).await.err().unwrap();
+        assert!(err.message.contains("[principal_halted]"), "{}", err.message);
+        let rejected: Vec<String> = sqlx::query_scalar("SELECT status FROM order_state WHERE portfolio_id = $1")
+            .bind(w.pf)
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+        assert!(w.bag.sent.lock().unwrap().is_empty(), "nothing reaches the broker");
+        assert_eq!(rejected, vec!["rejected"; 3]);
     }
 
     #[tokio::test]

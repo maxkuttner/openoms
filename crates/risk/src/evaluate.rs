@@ -1,4 +1,7 @@
-use crate::{Exposure, Limits, OrderInput, Reject, RiskInput, Side, TradingState, VenueRules, USD_LIKE};
+use crate::{
+    Exposure, Limits, OrderInput, PortfolioInput, PositionNotional, Reject, RiskInput, Side,
+    TradingState, VenueRules, USD_LIKE,
+};
 
 /// Evaluate one order. Pure: no clock, no I/O, no mutation. The caller owns
 /// the rate window and any reservation bookkeeping.
@@ -51,7 +54,8 @@ pub fn evaluate(input: &RiskInput) -> Result<(), Reject> {
         }
     }
 
-    if let (Some(max), Some(price)) = (limits.max_position_notional, input.valuation.position_price) {
+    if let (Some(max), Some(price)) = (limits.max_position_notional, input.valuation.position_price)
+    {
         let notional = projected_abs * price * order.multiplier;
         if notional > max {
             return Err(Reject::new(
@@ -85,21 +89,29 @@ pub fn evaluate(input: &RiskInput) -> Result<(), Reject> {
 pub fn require_prices(input: &RiskInput) -> Result<(), Reject> {
     let limits = &input.limits;
     let order = &input.order;
-    if limits.max_order_notional.is_some() && order.limit_price.or(input.valuation.order_price).is_none() {
+    if limits.max_order_notional.is_some()
+        && order.limit_price.or(input.valuation.order_price).is_none()
+    {
         return Err(missing_price("max_order_notional", "an order price"));
     }
     if limits.max_position_notional.is_some() && input.valuation.position_price.is_none() {
         return Err(missing_price("max_position_notional", "a position price"));
     }
     // The band bounds a limit price; a market order has none to bound.
-    if limits.price_band_pct.is_some() && order.limit_price.is_some() && input.valuation.reference_price.is_none() {
+    if limits.price_band_pct.is_some()
+        && order.limit_price.is_some()
+        && input.valuation.reference_price.is_none()
+    {
         return Err(missing_price("price_band", "a reference price"));
     }
     Ok(())
 }
 
 fn missing_price(limit: &str, needs: &str) -> Reject {
-    Reject::new("missing_price", format!("{limit} is configured but there is no {needs}"))
+    Reject::new(
+        "missing_price",
+        format!("{limit} is configured but there is no {needs}"),
+    )
 }
 
 /// Resolve per-field limits: an override wins only where it is configured;
@@ -115,7 +127,8 @@ pub fn resolve_limits(
     rules: VenueRules,
 ) -> Result<Limits, Reject> {
     let usd_like = USD_LIKE.contains(&quote_currency);
-    let inherited_notional = overrides.max_order_notional.is_none() && defaults.max_order_notional.is_some()
+    let inherited_notional = overrides.max_order_notional.is_none()
+        && defaults.max_order_notional.is_some()
         || overrides.max_position_notional.is_none() && defaults.max_position_notional.is_some();
     if inherited_notional && !usd_like && !rules.per_currency_notional {
         return Err(Reject::new(
@@ -123,14 +136,22 @@ pub fn resolve_limits(
             format!("no notional limit for quote currency {quote_currency}"),
         ));
     }
-    let notional = |own: Option<f64>, default: Option<f64>| own.or(if usd_like { default } else { None });
+    let notional =
+        |own: Option<f64>, default: Option<f64>| own.or(if usd_like { default } else { None });
 
     let resolved = Limits {
         max_order_qty: overrides.max_order_qty.or(defaults.max_order_qty),
         max_order_notional: notional(overrides.max_order_notional, defaults.max_order_notional),
         max_position_qty: overrides.max_position_qty.or(defaults.max_position_qty),
-        max_position_notional: notional(overrides.max_position_notional, defaults.max_position_notional),
-        price_band_pct: if rules.band_exempt { None } else { overrides.price_band_pct.or(defaults.price_band_pct) },
+        max_position_notional: notional(
+            overrides.max_position_notional,
+            defaults.max_position_notional,
+        ),
+        price_band_pct: if rules.band_exempt {
+            None
+        } else {
+            overrides.price_band_pct.or(defaults.price_band_pct)
+        },
         max_orders_per_sec: overrides.max_orders_per_sec.or(defaults.max_orders_per_sec),
     };
     validate_limits(&resolved)?;
@@ -202,7 +223,10 @@ fn validate_limits(limits: &Limits) -> Result<(), Reject> {
     .any(|value| !value.is_finite() || value < 0.0);
 
     if bad || limits.max_orders_per_sec == Some(0) {
-        return Err(Reject::new("invalid_limits", "risk limits must be finite and non-negative"));
+        return Err(Reject::new(
+            "invalid_limits",
+            "risk limits must be finite and non-negative",
+        ));
     }
     Ok(())
 }
@@ -225,13 +249,19 @@ fn validate_order(order: &OrderInput) -> Result<(), Reject> {
     if !order.quantity.is_finite() || order.quantity <= 0.0 {
         return Err(Reject::new(
             "invalid_quantity",
-            format!("order quantity must be finite and positive, got {}", order.quantity),
+            format!(
+                "order quantity must be finite and positive, got {}",
+                order.quantity
+            ),
         ));
     }
     if !order.multiplier.is_finite() || order.multiplier <= 0.0 {
         return Err(Reject::new(
             "invalid_multiplier",
-            format!("multiplier must be finite and positive, got {}", order.multiplier),
+            format!(
+                "multiplier must be finite and positive, got {}",
+                order.multiplier
+            ),
         ));
     }
     if let Some(price) = order.limit_price {
@@ -263,4 +293,94 @@ fn validate_price(price: f64, code: &str, label: &str) -> Result<(), Reject> {
         ));
     }
     Ok(())
+}
+
+/// True when the day loss reaches the limit (`day_pnl <= -max`). A NaN
+/// loss counts as breached.
+pub fn daily_loss_breached(day_pnl: f64, max_daily_loss: Option<f64>) -> bool {
+    max_daily_loss.is_some_and(|max| day_pnl.is_nan() || day_pnl <= -max)
+}
+
+/// Check a new order against the account-wide limits. Bad numbers are
+/// refused. An order that does not raise an exposure is never refused for
+/// that exposure, and an order that only lowers its position (no flip) is
+/// never refused for the open-order cap.
+pub fn evaluate_portfolio(input: &PortfolioInput) -> Result<(), Reject> {
+    let finite =
+        input.positions.iter().all(|p| {
+            p.position.is_finite() && p.working_buy.is_finite() && p.working_sell.is_finite()
+        }) && input.candidate.is_none_or(|(_, n)| n.is_finite());
+    if !finite {
+        return Err(Reject::new(
+            "invalid_portfolio_input",
+            "non-finite value in portfolio input",
+        ));
+    }
+
+    let limits = &input.limits;
+    let Some((index, notional)) = input.candidate else {
+        return Ok(());
+    };
+    let Some(current) = input.positions.get(index) else {
+        return Err(Reject::new(
+            "invalid_portfolio_input",
+            format!("no position at index {index}"),
+        ));
+    };
+
+    let reducing = input.candidate_reduces;
+    if let Some(max) = limits.max_open_orders {
+        if input.open_orders >= max && !reducing {
+            return Err(Reject::new(
+                "max_open_orders",
+                format!("{} open orders, limit {max}", input.open_orders),
+            ));
+        }
+    }
+
+    let mut after = input.positions.clone();
+    if notional >= 0.0 {
+        after[index].working_buy += notional;
+    } else {
+        after[index].working_sell -= notional;
+    }
+
+    if let Some(max) = limits.max_gross_exposure {
+        let (before, now) = (gross(&input.positions), gross(&after));
+        if now > max && now > before {
+            return Err(Reject::new(
+                "max_gross_exposure",
+                format!("gross exposure {now} > {max}"),
+            ));
+        }
+    }
+    if let Some(max) = limits.max_net_exposure {
+        let (before, now) = (net(&input.positions).abs(), net(&after).abs());
+        if now > max && now > before {
+            return Err(Reject::new(
+                "max_net_exposure",
+                format!("net exposure {now} > {max}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Sum of the worse side of each instrument.
+fn gross(positions: &[PositionNotional]) -> f64 {
+    positions
+        .iter()
+        .map(|p| {
+            (p.position + p.working_buy)
+                .abs()
+                .max((p.position - p.working_sell).abs())
+        })
+        .sum()
+}
+
+fn net(positions: &[PositionNotional]) -> f64 {
+    positions
+        .iter()
+        .map(|p| p.position + p.working_buy - p.working_sell)
+        .sum()
 }

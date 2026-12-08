@@ -416,3 +416,42 @@ export interface DataPlanView {
   can_detect: boolean;
   resolved: ResolvedEntitlement[];
 }
+
+export type KillScope = "own" | "managed" | "all";
+
+/** Answer of `POST /risk/kill`. */
+export type KillReport = {
+  cancelled: number;
+  cancel_failures: string[];
+  flatten_sent: number;
+  flatten_failures: string[];
+  halted_portfolios: string[];
+  halted_principal: string | null;
+};
+
+/** Target of `POST /risk/resume`: exactly one is set. */
+export type ResumeRequest = { portfolio_id?: string; principal_id?: string; all?: boolean };
+
+export type RiskPortfolioState = { portfolio_id: string; code: string; state: string; state_scope: string | null };
+export type RiskHalted = { principal_id: string; code: string; halted_at: string };
+export type RiskEvent = {
+  id: string;
+  at: string;
+  actor_principal_id: string | null;
+  action: string;
+  scope: string;
+  portfolio_id: string | null;
+  target_principal_id: string | null;
+  flatten: boolean;
+  cancelled: number;
+  detail: string | null;
+};
+
+/** Answer of `GET /risk/status`. */
+export type RiskStatusData = {
+  portfolios: RiskPortfolioState[];
+  halted_principals: RiskHalted[];
+  events: RiskEvent[];
+  /** Scopes the server lets this caller kill. */
+  kill_scopes: KillScope[];
+};

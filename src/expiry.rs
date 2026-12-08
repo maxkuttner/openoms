@@ -172,18 +172,7 @@ mod tests {
     #[ignore = "needs a live Postgres; run with --ignored"]
     async fn a_scheduled_sweep_that_expires_nothing_writes_no_job() {
         let _jobs = crate::jobs::test_lock::shared().await;
-        dotenvy::dotenv().ok();
-        let cfg = crate::setup::database::config::resolve(Default::default());
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .after_connect(|conn, _| {
-                Box::pin(async move {
-                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
-                    Ok(())
-                })
-            })
-            .connect(&cfg.url())
-            .await
-            .unwrap();
+        let pool = crate::strategies::test_support::dev_pool().await;
         assert_eq!(record_scheduled_sweep(&pool, 5, 0).await.unwrap(), None);
         let id = record_scheduled_sweep(&pool, 0, 2).await.unwrap().expect("a sweep that expired something is recorded");
         let (job, _) = crate::jobs::get(&pool, id).await.unwrap().unwrap();

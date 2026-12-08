@@ -257,29 +257,9 @@ impl OrderEventStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::database::config;
 
     async fn test_store() -> OrderEventStore {
-        // `main` loads .env before resolving config; a test binary does not, so
-        // without this the test would silently resolve a different database than
-        // the server runs against.
-        dotenvy::dotenv().ok();
-        // The runtime pool connects as the `oms` role, which carries
-        // `search_path = oms, public` (db/access/roles.sql). These are the admin
-        // credentials, so the test has to set the same path itself.
-        let cfg = config::resolve(config::PostgresOverrides::default());
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .after_connect(|conn, _| {
-                Box::pin(async move {
-                    sqlx::query("SET search_path TO oms, public")
-                        .execute(&mut *conn)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect(&cfg.url())
-            .await
-            .expect("connect");
+        let pool = crate::strategies::test_support::dev_pool().await;
         OrderEventStore::new(pool)
     }
 

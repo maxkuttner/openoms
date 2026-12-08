@@ -265,3 +265,8 @@ test("installation's Docker tab gives real commands", () => {
   assert.ok(docker.includes("[ -f .env ] ||"), ".env is overwritten on a re-run");
   assert.ok(/Back up\s*<code[^>]*>\.env<\/code>/.test(dockerTab), "no instruction to back up .env (the master key)");
 });
+
+test("the Trade sidebar lists the risk and kill page", () => {
+  const html = readFileSync(join(DIST, "trade", "risk-and-kill", "index.html"), "utf8");
+  assert.ok(html.includes('href="/trade/risk-and-kill/"'), "risk-and-kill is not in the sidebar");
+});

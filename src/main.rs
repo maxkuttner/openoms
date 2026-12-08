@@ -9,6 +9,10 @@ mod admin;
 mod instruments_api;
 mod instruments_import;
 mod risk_engine;
+mod portfolio_risk;
+mod risk_api;
+mod risk_kill;
+mod risk_watch;
 mod positions;
 mod fees;
 mod ingest;
@@ -213,6 +217,11 @@ mod first_run_tests;
         strategies::admin::enable_strategy,
         strategies::admin::handover,
         strategies::admin::flatten_strategy,
+        risk_api::kill,
+        risk_api::resume,
+        risk_api::status,
+        limits_api::list_portfolio_limits,
+        limits_api::put_portfolio_limit,
         auth_api::login,
         auth_api::callback,
         auth_api::logout,
@@ -250,6 +259,9 @@ mod first_run_tests;
         CreateKey, ApiKeyRecord,
         admin::CreateTradingToken, admin::TradingTokenCreated, admin::TradingTokenRow,
         admin::RiskLimit, admin::CreateRiskLimit, admin::UpdateRiskLimit,
+        risk_kill::KillReport, risk_api::KillBody, risk_api::ScopeBody, risk_api::ResumeBody, risk_api::RiskStatus,
+        risk_api::PortfolioStateRow, risk_api::HaltedPrincipal, risk_api::RiskEventRow,
+        limits_api::PortfolioLimits, limits_api::PutPortfolioLimits,
         admin::InstrumentSummary, admin::FeedConnectionSummary,
         venue_sources_api::VenueSources, venue_sources_api::VenueProduct, venue_sources_api::ContractMarket, venue_sources_api::PlanInfo, venue_sources_api::SourceStatus, venue_sources_api::SourceKind,
         venue_sources_api::SaveVenueSources, venue_sources_api::SourceCheck, venue_sources_api::CheckedListing,
@@ -281,6 +293,7 @@ mod first_run_tests;
         (name = "orders", description = "Order submission and cancellation"),
         (name = "market", description = "Market data: chart bars"),
         (name = "admin", description = "Admin management of principals, portfolios, accounts, broker connections, and keys"),
+        (name = "risk", description = "Kill switch, resume and portfolio risk limits"),
         (name = "auth", description = "OIDC login and the signed-in principal"),
     )
 )]
@@ -992,6 +1005,14 @@ fn build_app(
             "/portfolios/:id/limits/:instrument_id",
             axum::routing::put(limits_api::put_limit),
         )
+        .route("/risk/kill", post(risk_api::kill))
+        .route("/risk/resume", post(risk_api::resume))
+        .route("/risk/status", get(risk_api::status))
+        .route("/admin/portfolio-limits", get(limits_api::list_portfolio_limits))
+        .route(
+            "/admin/portfolio-limits/:portfolio_id",
+            axum::routing::put(limits_api::put_portfolio_limit),
+        )
         .route(
             "/orders/:id/allocations",
             post(handlers::create_allocations).get(handlers::list_allocations),
@@ -1653,6 +1674,8 @@ async fn serve() {
     // supervised: `stream_supervisor` exists to reconnect streams, and treats a clean
     // return as a disconnect to back off from — wrong shape for a periodic job.
     tokio::spawn(expiry::run(state.pool().clone()));
+    // Trips a portfolio's state when its day loss reaches the limit.
+    tokio::spawn(risk_watch::supervise(state.clone(), state.marks().poke().clone()));
     tokio::spawn(jobs::eod_sweep::run(state.pool().clone()));
     // Reload the contract lists of viewed or held underlyings daily at 02:00 UTC.
     tokio::spawn(derivatives_api::run_daily_refresh(state.clone()));

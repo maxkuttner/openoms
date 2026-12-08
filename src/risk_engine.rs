@@ -17,8 +17,10 @@ use uuid::Uuid;
 
 use crate::domain::orders::commands::SubmitOrder;
 use crate::domain::orders::risk::{
-    evaluate, Exposure, RiskLimits, RiskRejection, TradingState,
+    check_trading_state, evaluate, Exposure, RiskLimits, RiskRejection, TradingState,
 };
+use crate::marks::MarkStore;
+use crate::portfolio_risk::{self, PortfolioRisk};
 
 /// The (portfolio, instrument) slice that limits and exposure are keyed by.
 pub struct RiskScope<'a> {
@@ -31,6 +33,25 @@ pub struct RiskScope<'a> {
 pub struct RiskConfig {
     pub trading_state: TradingState,
     pub limits: RiskLimits,
+}
+
+/// One snapshot of a portfolio for the exposure limits. Money values are in
+/// the portfolio base currency.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PortfolioExposure {
+    /// Base-currency instruments with a position or working orders, plus the
+    /// candidate instrument (always present, zero when it has none).
+    pub positions: Vec<risk::PositionNotional>,
+    /// Index of the candidate instrument in `positions`.
+    pub candidate: usize,
+    /// False when the candidate instrument is not in the base currency.
+    pub candidate_in_base: bool,
+    /// Working orders in the portfolio.
+    pub open_orders: u32,
+    /// An instrument with a position or working orders has no price.
+    pub unpriced: bool,
+    /// Fresh mark price of the candidate instrument, for orders without a limit price.
+    pub candidate_price: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -57,6 +78,87 @@ pub trait RiskDataProvider {
 
     /// Current signed exposure for the scope (buys positive, sells negative).
     async fn exposure(&mut self, scope: &RiskScope<'_>) -> Result<Exposure, sqlx::Error>;
+
+    /// Serialize orders of one portfolio until the transaction ends.
+    /// Lock order: this lock first, then any `risk_limits` row lock.
+    async fn lock_portfolio(&mut self, portfolio_id: Uuid) -> Result<(), sqlx::Error>;
+
+    /// State, limits and base currency of the portfolio.
+    async fn portfolio_risk(&mut self, portfolio_id: Uuid) -> Result<PortfolioRisk, sqlx::Error>;
+
+    /// One snapshot of the portfolio: positions, working orders and marks.
+    /// `instrument_id` is the instrument of the new order.
+    async fn portfolio_exposure(
+        &mut self,
+        portfolio_id: Uuid,
+        instrument_id: &str,
+    ) -> Result<PortfolioExposure, sqlx::Error>;
+}
+
+/// True when the order cuts the position and does not cross flat.
+pub fn is_reducing(side: crate::domain::orders::state::OrderSide, quantity: f64, position_qty: f64) -> bool {
+    let sign = match side {
+        crate::domain::orders::state::OrderSide::Buy => 1.0,
+        crate::domain::orders::state::OrderSide::Sell => -1.0,
+    };
+    position_qty * sign < 0.0 && quantity <= position_qty.abs()
+}
+
+/// True when the order path has a portfolio limit to check.
+pub fn has_order_limits(l: &risk::PortfolioLimits) -> bool {
+    l.max_open_orders.is_some() || l.max_gross_exposure.is_some() || l.max_net_exposure.is_some()
+}
+
+fn reject(code: &str, message: &str) -> RiskCheckError {
+    RiskCheckError::Rejected(RiskRejection { code: code.into(), message: message.into() })
+}
+
+/// Check a new order against the portfolio limits (open orders, gross and net
+/// exposure). `exposure` is the instrument position of the order.
+/// A reducing order skips them: it cannot add exposure or work.
+pub async fn check_portfolio_limits<P: RiskDataProvider>(
+    provider: &mut P,
+    portfolio_id: Uuid,
+    cmd: &SubmitOrder,
+    contract_size: f64,
+    price: Option<f64>,
+    portfolio: &PortfolioRisk,
+    exposure: &Exposure,
+) -> Result<(), RiskCheckError> {
+    if !has_order_limits(&portfolio.limits) {
+        return Ok(());
+    }
+    let sign = match cmd.side {
+        crate::domain::orders::state::OrderSide::Buy => 1.0,
+        crate::domain::orders::state::OrderSide::Sell => -1.0,
+    };
+    if is_reducing(cmd.side, cmd.quantity, exposure.position_qty) {
+        return Ok(());
+    }
+    let snapshot = provider.portfolio_exposure(portfolio_id, &cmd.instrument_id).await?;
+
+    // Money limits need a base currency and an instrument in it. No FX.
+    let mut limits = portfolio.limits;
+    if portfolio.base_currency.is_none() || !snapshot.candidate_in_base {
+        limits.max_gross_exposure = None;
+        limits.max_net_exposure = None;
+    }
+    let order_price = cmd.limit_price.or(price).or(snapshot.candidate_price);
+    if limits.max_gross_exposure.is_some() || limits.max_net_exposure.is_some() {
+        if snapshot.unpriced || order_price.is_none() {
+            return Err(reject("no_price_for_exposure", "a position or the order has no price"));
+        }
+    }
+    // The price only sizes the order when a money limit is set.
+    let notional = sign * cmd.quantity * contract_size * order_price.unwrap_or(1.0);
+    risk::evaluate_portfolio(&risk::PortfolioInput {
+        limits,
+        positions: snapshot.positions,
+        open_orders: snapshot.open_orders,
+        candidate: Some((snapshot.candidate, notional)),
+        candidate_reduces: is_reducing(cmd.side, cmd.quantity, exposure.position_qty),
+    })
+    .map_err(RiskCheckError::Rejected)
 }
 
 pub struct RiskEngine<P> {
@@ -97,12 +199,37 @@ impl<P: RiskDataProvider> RiskEngine<P> {
             instrument_id: &cmd.instrument_id,
         };
 
-        // No risk_limits row => nothing to enforce for this scope.
-        let Some(config) = self.provider.risk_config(&scope).await? else {
+        let portfolio = self.provider.portfolio_risk(portfolio_id).await?;
+        // Lock order: the portfolio lock, then the risk_limits row (a roll does the same).
+        if has_order_limits(&portfolio.limits) {
+            self.provider.lock_portfolio(portfolio_id).await?;
+        }
+        let config = self.provider.risk_config(&scope).await?;
+
+        // No risk_limits row and an open portfolio without limits: nothing to enforce.
+        if config.is_none()
+            && portfolio.state == TradingState::Active
+            && !has_order_limits(&portfolio.limits)
+        {
             return Ok(());
-        };
+        }
 
         let exposure = self.provider.exposure(&scope).await?;
+        let side = match cmd.side {
+            crate::domain::orders::state::OrderSide::Buy => risk::Side::Buy,
+            crate::domain::orders::state::OrderSide::Sell => risk::Side::Sell,
+        };
+
+        // Portfolio state first, then its limits, then the instrument checks.
+        let instrument_state = config.as_ref().map_or(TradingState::Active, |c| c.trading_state);
+        let state = instrument_state.strictest(portfolio.state);
+        check_trading_state(state, cmd.side, cmd.quantity, &exposure)
+            .map_err(RiskCheckError::Rejected)?;
+        check_portfolio_limits(&mut self.provider, portfolio_id, cmd, contract_size, price, &portfolio, &exposure)
+            .await?;
+        let Some(config) = config else {
+            return Ok(());
+        };
 
         // One pure evaluation covers the state gate and every numeric limit.
         // The multiplier stays separate from the price so it is applied once.
@@ -110,17 +237,14 @@ impl<P: RiskDataProvider> RiskEngine<P> {
         // checks when no order valuation is supplied (documented in risk.rs).
         let input = risk::RiskInput {
             order: risk::OrderInput {
-                side: match cmd.side {
-                    crate::domain::orders::state::OrderSide::Buy => risk::Side::Buy,
-                    crate::domain::orders::state::OrderSide::Sell => risk::Side::Sell,
-                },
+                side,
                 quantity: cmd.quantity,
                 limit_price: cmd.limit_price,
                 multiplier: contract_size,
             },
             exposure,
             limits: config.limits,
-            state: config.trading_state,
+            state,
             valuation: risk::Valuation {
                 order_price: price,
                 position_price: price,
@@ -135,11 +259,18 @@ impl<P: RiskDataProvider> RiskEngine<P> {
 /// run inside the same transaction as the subsequent `order_state` insert.
 pub struct PgRiskDataProvider<'c> {
     conn: &'c mut PgConnection,
+    marks: MarkStore,
 }
 
 impl<'c> PgRiskDataProvider<'c> {
+    /// No marks: every position counts as unpriced.
     pub fn new(conn: &'c mut PgConnection) -> Self {
-        Self { conn }
+        Self { conn, marks: MarkStore::new() }
+    }
+
+    /// Price positions from `marks` (the latest mark, mid or last).
+    pub fn with_marks(conn: &'c mut PgConnection, marks: MarkStore) -> Self {
+        Self { conn, marks }
     }
 }
 
@@ -204,18 +335,122 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
             working_sell_qty: row.get("working_sell_qty"),
         })
     }
+
+    async fn portfolio_risk(&mut self, portfolio_id: Uuid) -> Result<PortfolioRisk, sqlx::Error> {
+        // A shared lock makes a state change wait for orders in flight.
+        sqlx::query("SELECT 1 FROM portfolio WHERE id = $1 FOR SHARE")
+            .bind(portfolio_id)
+            .fetch_one(&mut *self.conn)
+            .await?;
+        portfolio_risk::load(&mut *self.conn, portfolio_id).await
+    }
+
+    async fn lock_portfolio(&mut self, portfolio_id: Uuid) -> Result<(), sqlx::Error> {
+        // One order at a time per portfolio, so two orders cannot both pass a limit.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("portfolio_risk:{portfolio_id}"))
+            .execute(&mut *self.conn)
+            .await?;
+        Ok(())
+    }
+
+    async fn portfolio_exposure(
+        &mut self,
+        portfolio_id: Uuid,
+        instrument_id: &str,
+    ) -> Result<PortfolioExposure, sqlx::Error> {
+        // One statement: positions, working orders and the instrument rows.
+        let rows = sqlx::query(
+            "WITH w AS ( \
+                SELECT instrument_id, \
+                       SUM(CASE WHEN side = 'buy'  THEN leaves_qty ELSE 0 END)::float8 AS buy, \
+                       SUM(CASE WHEN side = 'sell' THEN leaves_qty ELSE 0 END)::float8 AS sell, \
+                       COUNT(*) AS orders \
+                FROM order_state \
+                WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended') \
+                GROUP BY instrument_id), \
+             k AS ( \
+                SELECT instrument_id FROM position WHERE portfolio_id = $1 AND net_qty <> 0 \
+                UNION SELECT instrument_id FROM w \
+                UNION SELECT $2::text) \
+             SELECT k.instrument_id, i.id AS instrument_key, i.currency, \
+                    i.contract_size::float8 AS contract_size, \
+                    COALESCE(p.net_qty, 0)::float8 AS position, \
+                    COALESCE(w.buy, 0)::float8 AS buy, \
+                    COALESCE(w.sell, 0)::float8 AS sell, \
+                    COALESCE(w.orders, 0) AS orders \
+             FROM k \
+             LEFT JOIN position p ON p.portfolio_id = $1 AND p.instrument_id = k.instrument_id \
+             LEFT JOIN w ON w.instrument_id = k.instrument_id \
+             LEFT JOIN instrument i ON i.id::text = k.instrument_id",
+        )
+        .bind(portfolio_id)
+        .bind(instrument_id)
+        .fetch_all(&mut *self.conn)
+        .await?;
+        let base: Option<String> =
+            sqlx::query_scalar("SELECT base_currency FROM portfolio WHERE id = $1")
+                .bind(portfolio_id)
+                .fetch_one(&mut *self.conn)
+                .await?;
+
+        let mut out = PortfolioExposure::default();
+        for row in rows {
+            let id: String = row.get("instrument_id");
+            let orders: i64 = row.get("orders");
+            out.open_orders += u32::try_from(orders).unwrap_or(u32::MAX);
+            let currency: Option<String> = row.get("currency");
+            let in_base = base.is_some() && currency == base;
+            let is_candidate = id == instrument_id;
+            if is_candidate {
+                out.candidate_in_base = in_base;
+            }
+            if !in_base && !is_candidate {
+                continue;
+            }
+            let (position, buy, sell): (f64, f64, f64) = (row.get("position"), row.get("buy"), row.get("sell"));
+            let active = position != 0.0 || buy != 0.0 || sell != 0.0;
+            let key: Option<i64> = row.get("instrument_key");
+            let size: Option<f64> = row.get("contract_size");
+            // A mark older than the strategy staleness rule is no price.
+            let price = key
+                .and_then(|k| self.marks.get_any(k))
+                .filter(|m| {
+                    chrono::Utc::now()
+                        .signed_duration_since(m.ts)
+                        .to_std()
+                        .map_or(true, |age| age <= crate::strategies::guard::MAX_MARK_AGE)
+                })
+                .and_then(|m| if m.is_two_sided() { Some(m.mid()) } else { m.last })
+                .filter(|p| p.is_finite());
+            if is_candidate {
+                out.candidate_price = price;
+            }
+            let value = price.filter(|_| in_base).zip(size).map(|(p, size)| p * size);
+            let notional = match value {
+                Some(unit) => risk::PositionNotional {
+                    position: position * unit,
+                    working_buy: buy * unit,
+                    working_sell: sell * unit,
+                },
+                None => {
+                    if in_base && active {
+                        out.unpriced = true;
+                    }
+                    risk::PositionNotional::default()
+                }
+            };
+            if is_candidate {
+                out.candidate = out.positions.len();
+            }
+            out.positions.push(notional);
+        }
+        Ok(out)
+    }
 }
 
 fn parse_trading_state(value: String) -> Result<TradingState, sqlx::Error> {
-    match value.as_str() {
-        "ACTIVE" => Ok(TradingState::Active),
-        "REDUCING" => Ok(TradingState::Reducing),
-        "HALTED" => Ok(TradingState::Halted),
-        other => Err(sqlx::Error::ColumnDecode {
-            index: "trading_state".into(),
-            source: format!("unknown trading_state: {other}").into(),
-        }),
-    }
+    portfolio_risk::parse_state(&value)
 }
 
 #[cfg(test)]
@@ -224,9 +459,12 @@ mod tests {
     use crate::domain::orders::state::{OrderSide, OrderType, TimeInForce};
 
     /// In-memory provider: proves the engine is testable without a database.
+    #[derive(Default)]
     struct StubProvider {
         config: Option<RiskConfig>,
         exposure: Exposure,
+        portfolio: PortfolioRisk,
+        snapshot: PortfolioExposure,
     }
 
     impl RiskDataProvider for StubProvider {
@@ -236,6 +474,18 @@ mod tests {
 
         async fn exposure(&mut self, _: &RiskScope<'_>) -> Result<Exposure, sqlx::Error> {
             Ok(self.exposure)
+        }
+
+        async fn lock_portfolio(&mut self, _: Uuid) -> Result<(), sqlx::Error> {
+            Ok(())
+        }
+
+        async fn portfolio_risk(&mut self, _: Uuid) -> Result<PortfolioRisk, sqlx::Error> {
+            Ok(self.portfolio.clone())
+        }
+
+        async fn portfolio_exposure(&mut self, _: Uuid, _: &str) -> Result<PortfolioExposure, sqlx::Error> {
+            Ok(self.snapshot.clone())
         }
     }
 
@@ -284,6 +534,7 @@ mod tests {
         let provider = StubProvider {
             config: None,
             exposure: Exposure { position_qty: 0.0, working_buy_qty: 0.0, working_sell_qty: 0.0 },
+            ..Default::default()
         };
         let r = run(provider, &submit(OrderSide::Buy, 1_000_000.0, None)).await;
         assert!(r.is_ok());
@@ -294,6 +545,7 @@ mod tests {
         let provider = StubProvider {
             config: config(TradingState::Halted, NO_LIMITS),
             exposure: Exposure { position_qty: 0.0, working_buy_qty: 0.0, working_sell_qty: 0.0 },
+            ..Default::default()
         };
         let err = run(provider, &submit(OrderSide::Buy, 1.0, None)).await.unwrap_err();
         match err {
@@ -310,6 +562,7 @@ mod tests {
                 RiskLimits { max_order_qty: Some(100.0), ..NO_LIMITS },
             ),
             exposure: Exposure { position_qty: 0.0, working_buy_qty: 0.0, working_sell_qty: 0.0 },
+            ..Default::default()
         };
         let err = run(provider, &submit(OrderSide::Buy, 150.0, None)).await.unwrap_err();
         match err {
@@ -327,6 +580,7 @@ mod tests {
                 RiskLimits { max_position_qty: Some(100.0), ..NO_LIMITS },
             ),
             exposure: Exposure { position_qty: 80.0, working_buy_qty: 15.0, working_sell_qty: 0.0 },
+            ..Default::default()
         };
         let err = run(provider, &submit(OrderSide::Buy, 10.0, None)).await.unwrap_err();
         match err {
@@ -345,6 +599,7 @@ mod tests {
             StubProvider {
                 config: config(TradingState::Active, limits),
                 exposure: Exposure { position_qty: 0.0, working_buy_qty: 0.0, working_sell_qty: 0.0 },
+                ..Default::default()
             },
             &submit(OrderSide::Buy, 1.0, Some(3.0)),
             1.0,
@@ -356,6 +611,7 @@ mod tests {
             StubProvider {
                 config: config(TradingState::Active, limits),
                 exposure: Exposure { position_qty: 0.0, working_buy_qty: 0.0, working_sell_qty: 0.0 },
+                ..Default::default()
             },
             &submit(OrderSide::Buy, 1.0, Some(3.0)),
             100.0,
@@ -380,6 +636,7 @@ mod tests {
                 working_buy_qty: 100.0,
                 working_sell_qty: 100.0,
             },
+            ..Default::default()
         };
         let err = run(provider, &submit(OrderSide::Buy, 100.0, None)).await.unwrap_err();
         match err {
@@ -396,9 +653,215 @@ mod tests {
                 RiskLimits { max_order_notional: Some(1.0), ..NO_LIMITS },
             ),
             exposure: Exposure::default(),
+            ..Default::default()
         };
         let r = run(provider, &submit(OrderSide::Buy, 50.0, None)).await;
         assert!(r.is_ok());
+    }
+
+    fn portfolio(state: TradingState, limits: risk::PortfolioLimits) -> PortfolioRisk {
+        PortfolioRisk { state, limits, base_currency: Some("USD".into()) }
+    }
+
+    fn rejected_code(r: Result<(), RiskCheckError>) -> String {
+        match r.unwrap_err() {
+            RiskCheckError::Rejected(r) => r.code,
+            other => panic!("expected rejection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn halted_portfolio_refuses_a_manual_order() {
+        let provider = StubProvider {
+            portfolio: portfolio(TradingState::Halted, Default::default()),
+            ..Default::default()
+        };
+        let r = run(provider, &submit(OrderSide::Buy, 1.0, None)).await;
+        assert_eq!(rejected_code(r), "trading_halted");
+    }
+
+    #[tokio::test]
+    async fn reducing_portfolio_admits_a_reducing_order_and_refuses_a_growing_one() {
+        let long = Exposure { position_qty: 10.0, ..Default::default() };
+        let stub = || StubProvider {
+            portfolio: portfolio(TradingState::Reducing, Default::default()),
+            exposure: long,
+            ..Default::default()
+        };
+        assert!(run(stub(), &submit(OrderSide::Sell, 5.0, None)).await.is_ok());
+        let r = run(stub(), &submit(OrderSide::Buy, 5.0, None)).await;
+        assert_eq!(rejected_code(r), "trading_reducing");
+    }
+
+    #[tokio::test]
+    async fn portfolio_state_stricter_than_instrument_state_wins() {
+        let provider = StubProvider {
+            config: config(TradingState::Active, NO_LIMITS),
+            portfolio: portfolio(TradingState::Halted, Default::default()),
+            ..Default::default()
+        };
+        let r = run(provider, &submit(OrderSide::Buy, 1.0, None)).await;
+        assert_eq!(rejected_code(r), "trading_halted");
+        // And the other way: the instrument state is stricter.
+        let provider = StubProvider {
+            config: config(TradingState::Halted, NO_LIMITS),
+            portfolio: portfolio(TradingState::Active, Default::default()),
+            ..Default::default()
+        };
+        let r = run(provider, &submit(OrderSide::Buy, 1.0, None)).await;
+        assert_eq!(rejected_code(r), "trading_halted");
+    }
+
+    #[tokio::test]
+    async fn exposure_limit_without_a_price_refuses_a_growing_order() {
+        let limits = risk::PortfolioLimits { max_gross_exposure: Some(1000.0), ..Default::default() };
+        let stub = |position_qty| StubProvider {
+            portfolio: portfolio(TradingState::Active, limits),
+            exposure: Exposure { position_qty, ..Default::default() },
+            snapshot: PortfolioExposure {
+                positions: vec![risk::PositionNotional::default()],
+                candidate_in_base: true,
+                unpriced: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r = run(stub(0.0), &submit(OrderSide::Buy, 1.0, Some(10.0))).await;
+        assert_eq!(rejected_code(r), "no_price_for_exposure");
+        // An order that cuts the position needs no price.
+        assert!(run(stub(5.0), &submit(OrderSide::Sell, 1.0, Some(10.0))).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn exposure_limit_refuses_an_order_without_its_own_price() {
+        let limits = risk::PortfolioLimits { max_net_exposure: Some(1000.0), ..Default::default() };
+        let provider = StubProvider {
+            portfolio: portfolio(TradingState::Active, limits),
+            snapshot: PortfolioExposure {
+                positions: vec![risk::PositionNotional::default()],
+                candidate_in_base: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r = run(provider, &submit(OrderSide::Buy, 1.0, None)).await;
+        assert_eq!(rejected_code(r), "no_price_for_exposure");
+    }
+
+    #[tokio::test]
+    async fn gross_limit_refuses_an_order_that_breaks_it() {
+        let limits = risk::PortfolioLimits { max_gross_exposure: Some(1000.0), ..Default::default() };
+        let stub = |position| StubProvider {
+            portfolio: portfolio(TradingState::Active, limits),
+            snapshot: PortfolioExposure {
+                positions: vec![risk::PositionNotional { position, ..Default::default() }],
+                candidate_in_base: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // 950 held + 100 ordered > 1000
+        let r = run(stub(950.0), &submit(OrderSide::Buy, 10.0, Some(10.0))).await;
+        assert_eq!(rejected_code(r), "max_gross_exposure");
+        assert!(run(stub(100.0), &submit(OrderSide::Buy, 10.0, Some(10.0))).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn open_order_cap_refuses_a_growing_order_but_not_a_reducing_one() {
+        let limits = risk::PortfolioLimits { max_open_orders: Some(2), ..Default::default() };
+        let stub = |position_qty| StubProvider {
+            portfolio: portfolio(TradingState::Active, limits),
+            exposure: Exposure { position_qty, ..Default::default() },
+            snapshot: PortfolioExposure {
+                positions: vec![risk::PositionNotional::default()],
+                open_orders: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r = run(stub(0.0), &submit(OrderSide::Buy, 1.0, None)).await;
+        assert_eq!(rejected_code(r), "max_open_orders");
+        assert!(run(stub(5.0), &submit(OrderSide::Sell, 1.0, None)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn open_cap_decides_reducing_by_quantity_without_a_price() {
+        let limits = risk::PortfolioLimits { max_open_orders: Some(2), ..Default::default() };
+        let stub = || StubProvider {
+            portfolio: portfolio(TradingState::Active, limits),
+            exposure: Exposure { position_qty: 10.0, ..Default::default() },
+            snapshot: PortfolioExposure {
+                positions: vec![risk::PositionNotional::default()],
+                open_orders: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(run(stub(), &submit(OrderSide::Sell, 4.0, None)).await.is_ok());
+        let r = run(stub(), &submit(OrderSide::Sell, 15.0, None)).await;
+        assert_eq!(rejected_code(r), "max_open_orders");
+    }
+
+    #[tokio::test]
+    async fn a_market_order_is_priced_at_the_mark() {
+        let limits = risk::PortfolioLimits { max_gross_exposure: Some(1000.0), ..Default::default() };
+        let stub = |candidate_price| StubProvider {
+            portfolio: portfolio(TradingState::Active, limits),
+            snapshot: PortfolioExposure {
+                positions: vec![risk::PositionNotional::default()],
+                candidate_in_base: true,
+                candidate_price,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // 20 x 100 = 2000 > 1000
+        let r = run(stub(Some(100.0)), &submit(OrderSide::Buy, 20.0, None)).await;
+        assert_eq!(rejected_code(r), "max_gross_exposure");
+        assert!(run(stub(Some(10.0)), &submit(OrderSide::Buy, 20.0, None)).await.is_ok());
+        let r = run(stub(None), &submit(OrderSide::Buy, 20.0, None)).await;
+        assert_eq!(rejected_code(r), "no_price_for_exposure");
+    }
+
+    #[tokio::test]
+    async fn an_order_that_flips_the_position_is_not_reducing() {
+        let limits = risk::PortfolioLimits { max_open_orders: Some(2), ..Default::default() };
+        let stub = || StubProvider {
+            portfolio: portfolio(TradingState::Active, limits),
+            exposure: Exposure { position_qty: 5.0, ..Default::default() },
+            snapshot: PortfolioExposure {
+                positions: vec![risk::PositionNotional { position: 5.0, ..Default::default() }],
+                open_orders: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Sell 5 flattens the position: reducing, skips the cap.
+        assert!(run(stub(), &submit(OrderSide::Sell, 5.0, Some(1.0))).await.is_ok());
+        // Sell 6 flips it: the cap applies.
+        let r = run(stub(), &submit(OrderSide::Sell, 6.0, Some(1.0))).await;
+        assert_eq!(rejected_code(r), "max_open_orders");
+    }
+
+    #[tokio::test]
+    async fn money_limits_are_skipped_without_a_base_currency() {
+        let limits = risk::PortfolioLimits { max_gross_exposure: Some(1.0), ..Default::default() };
+        let provider = StubProvider {
+            portfolio: PortfolioRisk { state: TradingState::Active, limits, base_currency: None },
+            snapshot: PortfolioExposure {
+                positions: vec![risk::PositionNotional::default()],
+                candidate_in_base: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(run(provider, &submit(OrderSide::Buy, 100.0, Some(100.0))).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn no_portfolio_limit_row_passes() {
+        let provider = StubProvider::default();
+        assert!(run(provider, &submit(OrderSide::Buy, 1_000_000.0, Some(1.0))).await.is_ok());
     }
 
     /// A disposable database selected explicitly, never the shared dev config.
@@ -553,6 +1016,54 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn portfolio_exposure_values_positions_and_orders_at_the_mark() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        sqlx::query("INSERT INTO venue (code, name) VALUES ('CRYPTO', 'c') ON CONFLICT DO NOTHING").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO currency (code, name) VALUES ('USDT', 'tether') ON CONFLICT DO NOTHING").execute(&pool).await.unwrap();
+        let inst = crate::handlers::tests::seed_instrument(&pool, "PX").await;
+        let other = crate::handlers::tests::seed_instrument(&pool, "PY").await;
+        let currency: String = sqlx::query_scalar("SELECT currency FROM instrument WHERE id = $1").bind(inst).fetch_one(&pool).await.unwrap();
+        let mut fixture = seed_fixture(&pool).await;
+        fixture.instrument_id = inst.to_string();
+        sqlx::query("UPDATE portfolio SET base_currency = $2 WHERE id = $1").bind(fixture.portfolio_id).bind(&currency).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO position (portfolio_id, instrument_id, net_qty, avg_cost, realized_pnl) VALUES ($1, $2, 10, 1, 0)")
+            .bind(fixture.portfolio_id).bind(inst.to_string()).execute(&pool).await.unwrap();
+        seed_order(&pool, &fixture, "buy", 5.0, "submitted").await;
+        seed_order(&pool, &fixture, "sell", 3.0, "routed").await;
+        seed_order(&pool, &fixture, "buy", 9.0, "filled").await;
+        seed_order(&pool, &fixture, "buy", 1.0, "suspended").await;
+        let marks = MarkStore::new();
+        marks.set(inst, 1.9, 2.1, None, "TEST", false);
+        let stale = MarkStore::new();
+        stale.set_at(inst, 1.9, 2.1, chrono::Utc::now() - chrono::Duration::minutes(5));
+
+        let mut tx = pool.begin().await.unwrap();
+        let mut provider = PgRiskDataProvider::with_marks(&mut tx, marks.clone());
+        let pr = provider.portfolio_risk(fixture.portfolio_id).await.unwrap();
+        let snap = provider.portfolio_exposure(fixture.portfolio_id, &inst.to_string()).await.unwrap();
+        // A new instrument without a position or mark is not "unpriced".
+        let fresh = provider.portfolio_exposure(fixture.portfolio_id, &other.to_string()).await.unwrap();
+        // No mark for the held instrument is unpriced.
+        let mut bare = PgRiskDataProvider::new(&mut tx);
+        let unpriced = bare.portfolio_exposure(fixture.portfolio_id, &inst.to_string()).await.unwrap();
+        // A stale mark is no price.
+        let mut old = PgRiskDataProvider::with_marks(&mut tx, stale);
+        let aged = old.portfolio_exposure(fixture.portfolio_id, &inst.to_string()).await.unwrap();
+        tx.rollback().await.unwrap();
+
+        assert_eq!((pr.state, pr.base_currency.as_deref()), (TradingState::Active, Some(currency.as_str())));
+        assert_eq!(snap.open_orders, 3, "submitted, routed and suspended count");
+        assert_eq!(snap.candidate_price, Some(2.0));
+        assert!(snap.candidate_in_base && !snap.unpriced);
+        let n = &snap.positions[snap.candidate];
+        assert_eq!((n.position, n.working_buy, n.working_sell), (20.0, 12.0, 6.0));
+        assert!(!fresh.unpriced && fresh.positions.len() == 2);
+        assert!(unpriced.unpriced);
+        assert!(aged.unpriced && aged.candidate_price.is_none());
+    }
+
+    #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn concurrent_submits_share_capacity() {
         let pool = isolated_pool().await;
@@ -643,6 +1154,7 @@ mod tests {
                 },
             ),
             exposure: Exposure { position_qty: 50.0, working_buy_qty: 10.0, working_sell_qty: 0.0 },
+            ..Default::default()
         };
         let r = run(provider, &submit(OrderSide::Buy, 20.0, Some(100.0))).await;
         assert!(r.is_ok());

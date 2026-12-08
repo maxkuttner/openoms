@@ -664,19 +664,7 @@ mod tests {
     // Copied from `sessions.rs`'s test module — see its comments for why.
 
     async fn test_pool() -> sqlx::PgPool {
-        use crate::setup::database::config;
-        dotenvy::dotenv().ok();
-        let cfg = config::resolve(config::PostgresOverrides::default());
-        sqlx::postgres::PgPoolOptions::new()
-            .after_connect(|conn, _| {
-                Box::pin(async move {
-                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
-                    Ok(())
-                })
-            })
-            .connect(&cfg.url())
-            .await
-            .expect("connect")
+        crate::strategies::test_support::dev_pool().await
     }
 
     async fn seed_principal(pool: &sqlx::PgPool, code: &str) -> (Uuid, String) {

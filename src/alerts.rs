@@ -21,6 +21,7 @@ use crate::futures::front::{roll_date, venue_today};
 use crate::handlers::ApiError;
 
 pub const ROLL_DUE: &str = "ROLL_DUE";
+pub const DAILY_LOSS: &str = "DAILY_LOSS";
 
 /// Where a raised alert is announced. Set once at boot; unset (tests, CLI), raising
 /// still writes the row and the Kafka bridge still publishes it.
@@ -33,7 +34,7 @@ pub fn install_bus(bus: EventBus) {
 pub struct NewAlert {
     pub kind: &'static str,
     pub portfolio_id: Uuid,
-    pub instrument_id: i64,
+    pub instrument_id: Option<i64>,
     pub dedupe_key: String,
     pub payload: Value,
 }
@@ -104,7 +105,7 @@ pub async fn roll_warnings(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sql
         let alert = NewAlert {
             kind: ROLL_DUE,
             portfolio_id,
-            instrument_id,
+            instrument_id: Some(instrument_id),
             dedupe_key: format!("{ROLL_DUE}:{portfolio_id}:{instrument_id}"),
             payload: json!({
                 "root": root,

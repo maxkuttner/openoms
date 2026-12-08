@@ -379,18 +379,7 @@ mod tests {
     // --- start_load: the checks behind POST …/universe/load ------------------
 
     async fn test_pool() -> sqlx::PgPool {
-        dotenvy::dotenv().ok();
-        let cfg = crate::setup::database::config::resolve(Default::default());
-        sqlx::postgres::PgPoolOptions::new()
-            .after_connect(|conn, _| {
-                Box::pin(async move {
-                    sqlx::query("SET search_path TO oms, public").execute(&mut *conn).await?;
-                    Ok(())
-                })
-            })
-            .connect(&cfg.url())
-            .await
-            .expect("connect")
+        crate::strategies::test_support::dev_pool().await
     }
 
     /// A broker connection row with no credentials stored. `(broker_code,
