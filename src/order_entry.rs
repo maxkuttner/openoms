@@ -1617,6 +1617,16 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
         let (events, appended) = cancel_locally(&mut tx, stop, Some(reason.clone()), ACTOR).await?;
         tx.commit().await.map_err(|e| crate::handlers::internal("failed to commit transaction", e))?;
         publish_appended(state.event_bus(), order_id, &events, &appended);
+        let alert = alerts::NewAlert {
+            kind: alerts::STOP_NOT_SENT,
+            portfolio_id,
+            instrument_id: Some(instrument_id),
+            dedupe_key: format!("stop_not_sent:{order_id}"),
+            payload: serde_json::json!({ "order_id": order_id, "reason": reason }),
+        };
+        if let Err(e) = alerts::raise(&pool, alert).await {
+            error!(order_id = %order_id, error = %e, "cannot raise the stop alert");
+        }
         return Ok(TriggerOutcome::Canceled { reason });
     }
     let (broker_symbol, native_id) = mapping.unwrap_or_default();

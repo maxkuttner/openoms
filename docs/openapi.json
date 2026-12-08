@@ -5269,7 +5269,7 @@
           },
           "synthetic": {
             "type": "boolean",
-            "description": "True while the OMS holds the order itself (a synthetic stop)."
+            "description": "True if the order was placed as a synthetic stop. It stays true after the trigger."
           },
           "trade_time": {
             "type": "string",

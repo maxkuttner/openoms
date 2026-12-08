@@ -68,6 +68,7 @@ The check uses the price at that moment.
 
 - If the check refuses the order, the OMS **cancels** the stop.
   The cancel reason starts with `stop not sent:` and the blotter shows it.
+  The OMS also raises a `STOP_NOT_SENT` alert.
 - If the venue is down, the stop **stays armed**. The OMS tries again on the next pass.
 - If the OMS cannot tell whether the venue got the order, it raises a
   `STOP_NOT_SENT` alert. Check the order at the venue.
@@ -102,7 +103,8 @@ Rules:
   A take profit and a stop loss must lie on the correct sides of the price.
 - A trailing stop cannot be a bracket entry.
 - An exit is a limit or stop order. A stop exit follows the stop rules above.
-  A venue that holds no stop refuses a bracket with a stop loss.
+  A venue with no native stop uses a synthetic stop loss.
+  A bracket with a stop-limit loss is refused on a venue that holds no stop-limit.
 
 ### Native or linked
 

@@ -182,7 +182,7 @@ export interface BlotterRow {
   limit_price: number | null;
   /** The trigger of a stop or stop-limit order; null otherwise. */
   stop_price: number | null;
-  /** True while the OMS holds the order itself. */
+  /** True if the order was placed as a synthetic stop. */
   synthetic: boolean;
   /** Why the order was canceled or expired, when known. */
   cancel_reason: string | null;

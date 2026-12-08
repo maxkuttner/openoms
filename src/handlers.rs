@@ -1173,7 +1173,7 @@ pub struct BlotterRow {
     pub limit_price: Option<f64>,
     /// The order's trigger price; None unless it is a stop or stop-limit order.
     pub stop_price: Option<f64>,
-    /// True while the OMS holds the order itself (a synthetic stop).
+    /// True if the order was placed as a synthetic stop. It stays true after the trigger.
     pub synthetic: bool,
     /// Why the order was canceled or expired, from its latest such event; None when no reason was given.
     pub cancel_reason: Option<String>,

@@ -115,6 +115,16 @@ pub(crate) async fn on_booked(
     filled: bool,
 ) -> Result<Followup, Failure> {
     let mut out = Followup::default();
+    if order.cum_qty > 0.0 {
+        // The venue holds the exits of a native bracket. From the entry's first fill they are live.
+        sqlx::query(
+            "UPDATE order_state SET release_on_fill = false \
+             WHERE parent_order_id = $1 AND contingency = 'bracket' AND native_group AND release_on_fill",
+        )
+        .bind(Uuid::parse_str(&order.order_id)?)
+        .execute(&mut *tx)
+        .await?;
+    }
     if filled {
         cancel_siblings_in(tx, order, &mut out).await?;
     }
@@ -1786,6 +1796,39 @@ mod tests {
         fill(&w, tp, 1.0).await;
         run_work(&w, &mut rx).await;
         assert_eq!((submits(&w), cancels(&w), status(&w, sl).await.as_str()), (0, 0, "routed"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn native_exit_legs_count_as_exposure_after_the_entry_fills() {
+        use crate::risk_engine::{PgRiskDataProvider, RiskDataProvider, RiskScope};
+        let w = world_on("ALPACA", "NA6").await;
+        let mut entry = limit(&w, serde_json::json!({}));
+        entry["contingency"] = serde_json::json!({ "kind": "bracket", "take_profit": 110.0, "stop_loss": 90.0 });
+        let id = place(&w, entry).await;
+        let inst: String = sqlx::query_scalar("SELECT instrument_id FROM order_state WHERE order_id = $1")
+            .bind(id)
+            .fetch_one(w.state.pool())
+            .await
+            .unwrap();
+        async fn open_and_sells(w: &World, inst: &str) -> (u32, f64) {
+            let mut conn = w.state.pool().acquire().await.unwrap();
+            let mut data = PgRiskDataProvider::new(&mut conn);
+            let open = data.portfolio_exposure(w.pf, inst).await.unwrap().open_orders;
+            let scope = RiskScope { portfolio_id: w.pf, instrument_id: inst };
+            (open, data.exposure(&scope).await.unwrap().working_sell_qty)
+        }
+        // Waiting legs have no size yet: only the entry counts.
+        assert_eq!(open_and_sells(&w, &inst).await, (1, 0.0));
+        fill(&w, id, 1.0).await;
+        // The entry filled: both venue-held exits are live exposure.
+        assert_eq!(open_and_sells(&w, &inst).await, (2, 2.0));
+        let flags: Vec<bool> = sqlx::query_scalar("SELECT release_on_fill FROM order_state WHERE parent_order_id = $1")
+            .bind(id)
+            .fetch_all(w.state.pool())
+            .await
+            .unwrap();
+        assert_eq!(flags, vec![false, false]);
     }
 
     #[tokio::test]

@@ -433,6 +433,17 @@ mod tests {
             .await
             .unwrap();
         assert!(shown.contains("stop not sent"), "{shown}");
+        assert_eq!(
+            stop_alerts(&w).await,
+            [("STOP_NOT_SENT".to_string(), format!("stop_not_sent:{id}"))]
+        );
+    }
+
+    async fn stop_alerts(w: &World) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT kind, dedupe_key FROM alert")
+            .fetch_all(w.state.pool())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -674,6 +685,10 @@ mod tests {
         assert_eq!(
             (status(&w, id).await.as_str(), w.venue.0.load(SeqCst)),
             ("canceled", 0)
+        );
+        assert_eq!(
+            stop_alerts(&w).await,
+            [("STOP_NOT_SENT".to_string(), format!("stop_not_sent:{id}"))]
         );
     }
 }
