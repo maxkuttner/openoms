@@ -14,6 +14,7 @@ Open **Trade → Order entry**.
    **quantity**, **Market** or **Limit** (with a limit price) and the time in force
    (Day, GTC, IOC, FOK). Open **Advanced** for stop, stop-limit and trailing orders,
    and for bracket and OCO. See [Stop orders and contingencies](/trade/stop-orders/).
+   To work a large order over a window, use the **Algo** section: see [Execution algorithms](/trade/algos/).
 3. Submit. The order passes the portfolio's pre-trade checks (size, notional, price
    band); a rejection shows the reason.
 

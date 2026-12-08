@@ -15,6 +15,7 @@ pub enum CommandKind {
     ObserveOrder,
     RecordLegsFilled,
     ArmOrder,
+    StartAlgo,
     MoveStop,
     TriggerStop,
     ReleaseLeg,
@@ -37,6 +38,7 @@ impl CommandKind {
             Self::ObserveOrder => "observe_order",
             Self::RecordLegsFilled => "record_legs_filled",
             Self::ArmOrder => "arm_order",
+            Self::StartAlgo => "start_algo",
             Self::MoveStop => "move_stop",
             Self::TriggerStop => "trigger_stop",
             Self::ReleaseLeg => "release_leg",
@@ -61,6 +63,7 @@ impl OrderCommand {
             OrderCommand::ObserveOrder(_) => CommandKind::ObserveOrder,
             OrderCommand::RecordLegsFilled(_) => CommandKind::RecordLegsFilled,
             OrderCommand::ArmOrder(_) => CommandKind::ArmOrder,
+            OrderCommand::StartAlgo(_) => CommandKind::StartAlgo,
             OrderCommand::MoveStop(_) => CommandKind::MoveStop,
             OrderCommand::TriggerStop(_) => CommandKind::TriggerStop,
             OrderCommand::ReleaseLeg(_) => CommandKind::ReleaseLeg,
@@ -81,6 +84,7 @@ pub fn allowed_kinds_for_status(status: OrderStatus) -> &'static [CommandKind] {
         Submitted => &[
             RouteOrder,
             ArmOrder,
+            StartAlgo,
             HoldForApproval,
             ReplaceOrder,
             CancelOrder,
@@ -105,7 +109,8 @@ pub fn allowed_kinds_for_status(status: OrderStatus) -> &'static [CommandKind] {
             RecordLegsFilled,
         ],
         // The OMS holds an armed stop: no venue report reaches it.
-        Armed => &[CancelOrder, MoveStop, TriggerStop, ReleaseLeg],
+        // An armed algo parent takes the progress of its children (`RecordLegsFilled`).
+        Armed => &[CancelOrder, MoveStop, TriggerStop, ReleaseLeg, RecordLegsFilled],
         // Held for a second person: not at a venue, so no venue report reaches it.
         PendingApproval => &[CancelOrder, ApproveOrder, RejectApproval],
         Filled | Rejected | Canceled | Expired => &[],

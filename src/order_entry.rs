@@ -17,7 +17,7 @@ use crate::alerts;
 use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::domain::orders::aggregate::{EventMetadata, OrderAggregate};
-use crate::domain::orders::commands::{ArmOrder, CancelOrder, HoldForApproval, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, SubmitOrder, TriggerStop};
+use crate::domain::orders::commands::{ArmOrder, CancelOrder, HoldForApproval, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, StartAlgo, SubmitOrder, TriggerStop};
 use crate::domain::orders::events::{OrderDomainEvent, OrderEventPayload, OrderEventType};
 use crate::domain::orders::state::{OrderAggregateState, OrderStatus, OrderType, TimeInForce};
 use crate::event_bus::publish_appended;
@@ -310,6 +310,8 @@ pub(crate) struct Link {
     /// Held natively by the venue. A member sent with its group, not on its own.
     /// As a request: the caller allows it. The order keeps it only if the venue holds the group.
     pub native: bool,
+    /// An algo parent: the OMS holds it and sends child orders. Set by `submit_inner`, not by the caller.
+    pub algo: bool,
 }
 
 /// Insert an order's state row (status and quantities as `s` has them).
@@ -977,6 +979,10 @@ pub async fn submit(state: &AppState, auth: &AuthContext, mut req: SubmitOrderRe
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message: "a block order cannot be part of a bracket or OCO".to_string(),
         }),
+        Some(_) if req.algo.is_some() => Err(ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "an algo order cannot be part of a bracket or OCO".to_string(),
+        }),
         Some(contingency) => crate::contingency::submit_contingent(state, auth, req, contingency, origin).await,
     }
 }
@@ -1239,6 +1245,14 @@ async fn submit_inner(
 
     // A block order: check its plan before anything is written.
     let allocation = req.allocation.take();
+    let algo_req = req.algo.take();
+    // Refused first: a block has its own checks and they must not decide for an algo order.
+    if algo_req.is_some() && allocation.is_some() {
+        return Err(ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "an algo order cannot be a block order".to_string(),
+        });
+    }
     // Boundary to domain: put the resolved account into the pure SubmitOrder command.
     let mut cmd = req.into_command(account_id.to_string(), instrument_id_bigint);
     cmd.parent_order_id = link.parent.map(|p| p.to_string());
@@ -1405,6 +1419,25 @@ async fn submit_inner(
         }
     }
 
+    // An algo parent: check the request and read the arrival price. Nothing is written yet.
+    // The window is its lifetime, so the stored time in force is gtc.
+    let algo = match &algo_req {
+        Some(request) => {
+            let ctx = crate::algos::place::Context {
+                origin: &origin,
+                strategy: strategy.is_some(),
+                grouped: link.parent.is_some() || link.contingency.is_some() || exits.is_some(),
+                block: block.is_some(),
+            };
+            let venue: Option<String> = instrument_row.get("venue");
+            let algo = crate::algos::place::check_and_arm(state, &ctx, request, &cmd, venue.as_deref(), Utc::now()).await?;
+            cmd.time_in_force = TimeInForce::Gtc;
+            Some(algo)
+        }
+        None => None,
+    };
+    let link = Link { algo: algo.is_some(), ..link };
+
     // Look up the reference price of a strategy order before the transaction.
     // Waiting for a first quote then never holds the lock on the strategy row.
     let rules = venue_rules(&broker_code);
@@ -1499,7 +1532,11 @@ async fn submit_inner(
                 rules,
                 contract_size,
                 strategy_mark: mark,
-                price: trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt),
+                // The whole size is gated, at the arrival price when the order has no price of its own.
+                price: match &algo {
+                    Some(algo) => Ok(Some(algo.arrival_px)),
+                    None => trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt),
+                },
                 exclude_order: None,
                 phase: crate::compliance::Phase::Placement,
                 instrument_class: &instrument_class,
@@ -1585,6 +1622,18 @@ async fn submit_inner(
         approval = Some((reason.clone(), expires_at));
     }
 
+    // An algo parent goes to `armed` too, as an algo that is not synthetic. The stop watcher never takes it.
+    if link.algo && hold.is_none() {
+        let metadata = EventMetadata { event_id: Uuid::new_v4().to_string(), timestamp: Utc::now(), actor: actor_for(auth), occurred_at: None };
+        let started = applied
+            .decide(OrderCommand::StartAlgo(StartAlgo { order_id: order_id.to_string() }), metadata)
+            .map_err(map_rejection_to_api_error)?;
+        for event in &started {
+            applied.apply(event).map_err(|err| crate::handlers::internal("failed to apply domain event", err))?;
+        }
+        events.extend(started);
+    }
+
     // A synthetic stop goes straight to `armed`. The OMS holds it and never routes it here.
     if synthetic && hold.is_none() {
         let metadata = EventMetadata { event_id: Uuid::new_v4().to_string(), timestamp: Utc::now(), actor: actor_for(auth), occurred_at: None };
@@ -1605,6 +1654,15 @@ async fn submit_inner(
     })?;
 
     insert_order_state(&mut tx, order_id, &state_after_submit, auth.principal_id, &broker_connection_code, &origin, &fix_cl_ord_id, link).await?;
+    // The algo row goes in with the order: both commit, or neither.
+    if let Some(mut algo) = algo {
+        if hold.is_some() {
+            algo.state = crate::algos::store::State::PendingApproval;
+        }
+        crate::algos::store::insert(&mut *tx, &algo)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to store the algo", e))?;
+    }
     // The plan goes in with the order: both commit, or neither.
     if let Some(block) = &block {
         crate::allocations::plan::save_plan(&mut tx, order_id, block.mode, &block.legs, auth.principal_id)
@@ -1664,6 +1722,11 @@ async fn submit_inner(
     }
     if synthetic {
         info!(order_id = %order_id, "synthetic stop armed");
+        return Ok(order_id);
+    }
+    if link.algo {
+        info!(order_id = %order_id, "algo parent started");
+        state.event_bus().algo_poke().poke();
         return Ok(order_id);
     }
     if natively {
@@ -1734,20 +1797,8 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
     let Some((account_id, instrument_id)) = head else { return Ok(TriggerOutcome::AlreadyDone) };
     let account_id = Uuid::parse_str(&account_id).map_err(|e| crate::handlers::internal("bad account id", e))?;
     let instrument_id: i64 = instrument_id.parse().map_err(|e| crate::handlers::internal("bad instrument id", e))?;
-    let AccountRoute { broker_code, environment, external_account_ref, .. } = account_route(&pool, account_id).await?;
-    let (quote_currency, contract_size, instrument_class, asset_class): (String, f64, String, Option<String>) =
-        sqlx::query_as("SELECT currency, contract_size::double precision, instrument_class, asset_class FROM instrument WHERE id = $1")
-            .bind(instrument_id)
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| crate::handlers::internal("failed to load instrument", e))?;
-    let mapping: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT broker_symbol, native_id FROM broker_instrument WHERE instrument_id = $1 AND broker_code = $2 AND is_tradeable = true")
-            .bind(instrument_id)
-            .bind(&broker_code)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| crate::handlers::internal("failed to load broker instrument", e))?;
+    let SendFacts { route: AccountRoute { broker_code, environment, external_account_ref, .. }, quote_currency, contract_size, instrument_class, asset_class, mapping, .. } =
+        send_facts(&pool, account_id, instrument_id).await?;
     // No adapter: do not fire. The stop stays armed and the next pass tries again.
     if mapping.is_some() && state.registry().get(&broker_code, &environment).is_none() {
         return Ok(TriggerOutcome::Unavailable);
@@ -1763,7 +1814,8 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
     .map_err(|e| crate::handlers::internal("failed to load order state", e))?;
     let Some(row) = row else { return Ok(TriggerOutcome::AlreadyDone) };
     let stop = state_from_row(&row)?;
-    if stop.status != OrderStatus::Armed {
+    // Only a synthetic stop fires. An armed algo parent is not one.
+    if stop.status != OrderStatus::Armed || !stop.synthetic {
         return Ok(TriggerOutcome::AlreadyDone);
     }
     let auth = AuthContext {
@@ -1808,18 +1860,10 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
                 asset_class: asset_class.as_deref().unwrap_or_default(),
                 grouped: false,
             };
-            match risk_gate(&mut tx, state, &auth, portfolio_id, &cmd, &Origin::Api, facts).await {
-                Ok(verdict) => {
-                    // The trigger phase never holds.
-                    debug_assert!(!matches!(verdict, Verdict::Hold { .. }));
-                    None
-                }
-                Err(RiskCheckError::Rejected(rejection)) => {
-                    warn!(order_id = %order_id, code = %rejection.code, "triggered stop refused by risk");
-                    Some(gate_refusal("stop not sent", &rejection))
-                }
-                Err(RiskCheckError::Data(e)) => return Err(crate::handlers::internal("failed to evaluate pre-trade risk", e)),
-            }
+            gate_trigger(&mut tx, state, &auth, portfolio_id, &cmd, facts).await?.map(|rejection| {
+                warn!(order_id = %order_id, code = %rejection.code, "triggered stop refused by risk");
+                gate_refusal("stop not sent", &rejection)
+            })
         }
     };
 
@@ -1886,10 +1930,71 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
     Ok(send_held(state, &auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol, alerts::STOP_NOT_SENT).await)
 }
 
-/// Sends an order the OMS held (a triggered stop, a released exit leg) and tells the operator when
+/// What a send needs from other tables: the route, the instrument facts and the venue symbol.
+pub(crate) struct SendFacts {
+    pub route: AccountRoute,
+    pub quote_currency: String,
+    pub contract_size: f64,
+    pub instrument_class: String,
+    pub asset_class: Option<String>,
+    pub lot_size: Option<f64>,
+    /// The venue symbol and native id. `None` if the instrument has no tradeable mapping on the route.
+    pub mapping: Option<(String, Option<String>)>,
+}
+
+/// Reads `SendFacts`. Call it before a transaction starts: it uses other connections.
+pub(crate) async fn send_facts(pool: &sqlx::PgPool, account_id: Uuid, instrument_id: i64) -> Result<SendFacts, ApiError> {
+    let route = account_route(pool, account_id).await?;
+    let (quote_currency, contract_size, instrument_class, asset_class, lot_size): (String, f64, String, Option<String>, Option<f64>) =
+        sqlx::query_as("SELECT currency, contract_size::double precision, instrument_class, asset_class, lot_size::double precision FROM instrument WHERE id = $1")
+            .bind(instrument_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to load instrument", e))?;
+    let mapping: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT broker_symbol, native_id FROM broker_instrument WHERE instrument_id = $1 AND broker_code = $2 AND is_tradeable = true")
+            .bind(instrument_id)
+            .bind(&route.broker_code)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to load broker instrument", e))?;
+    Ok(SendFacts { route, quote_currency, contract_size, instrument_class, asset_class, lot_size, mapping })
+}
+
+/// The risk gate for an order the OMS sends on its own (a triggered stop, an exit leg, an algo child).
+/// `Some(rejection)` is a refusal. The trigger phase never holds.
+pub(crate) async fn gate_trigger(
+    tx: &mut sqlx::PgConnection,
+    state: &AppState,
+    auth: &AuthContext,
+    portfolio_id: Uuid,
+    cmd: &SubmitOrder,
+    facts: GateFacts<'_>,
+) -> Result<Option<RiskRejection>, ApiError> {
+    match risk_gate(tx, state, auth, portfolio_id, cmd, &Origin::Api, facts).await {
+        Ok(verdict) => {
+            debug_assert!(!matches!(verdict, Verdict::Hold { .. }));
+            Ok(None)
+        }
+        Err(RiskCheckError::Rejected(rejection)) => Ok(Some(rejection)),
+        Err(RiskCheckError::Data(e)) => Err(crate::handlers::internal("failed to evaluate pre-trade risk", e)),
+    }
+}
+
+/// How a send of a stored order ended.
+pub(crate) enum Delivery {
+    /// The venue took it, or a fill or cancel closed the order first.
+    Taken,
+    /// The venue refused it. The reject is booked. The text is the reason.
+    Refused(String),
+    /// No clear answer. The order is `submitted`, one alert is raised and recon settles it.
+    Unconfirmed,
+}
+
+/// Sends an order the OMS held (a triggered stop, a released exit leg, an algo child) and tells the operator when
 /// the venue gives no clear answer. The order is then `submitted` and recon settles it.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_held(
+pub(crate) async fn deliver(
     state: &AppState,
     auth: &AuthContext,
     order_id: Uuid,
@@ -1899,13 +2004,13 @@ pub(crate) async fn send_held(
     broker_req: &BrokerOrderRequest,
     broker_symbol: &str,
     alert_kind: &'static str,
-) -> TriggerOutcome {
+) -> Delivery {
     let pool = state.pool();
     let routed = tokio::time::timeout(STOP_ROUTE_TIMEOUT, route_stored(state, auth, order_id, broker_code, environment, broker_req, broker_symbol)).await;
     let why = match routed {
-        Ok(Ok(Routing::Taken(..))) => return TriggerOutcome::Routed(order_id),
+        Ok(Ok(Routing::Taken(..))) => return Delivery::Taken,
         // The venue refused it and the reject is booked: the order shows `rejected` with the reason.
-        Ok(Ok(Routing::Rejected(_))) => return TriggerOutcome::Routed(order_id),
+        Ok(Ok(Routing::Rejected(err))) => return Delivery::Refused(err.message),
         Ok(Ok(Routing::Unknown(err))) | Ok(Err(err)) => err.message,
         Err(_) => format!("no answer from the venue in {} s", STOP_ROUTE_TIMEOUT.as_secs()),
     };
@@ -1921,7 +2026,26 @@ pub(crate) async fn send_held(
     if let Err(e) = alerts::raise(pool, alert).await {
         error!(order_id = %order_id, error = %e, "cannot raise the alert");
     }
-    TriggerOutcome::Unsettled
+    Delivery::Unconfirmed
+}
+
+/// `deliver`, as a trigger outcome.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_held(
+    state: &AppState,
+    auth: &AuthContext,
+    order_id: Uuid,
+    portfolio_id: Uuid,
+    instrument_id: i64,
+    route: (&str, &str),
+    broker_req: &BrokerOrderRequest,
+    broker_symbol: &str,
+    alert_kind: &'static str,
+) -> TriggerOutcome {
+    match deliver(state, auth, order_id, portfolio_id, instrument_id, route, broker_req, broker_symbol, alert_kind).await {
+        Delivery::Taken | Delivery::Refused(_) => TriggerOutcome::Routed(order_id),
+        Delivery::Unconfirmed => TriggerOutcome::Unsettled,
+    }
 }
 
 /// Sends an exit leg of a bracket that was released: the entry has filled and the leg is sized.
@@ -1938,20 +2062,8 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
     let Some((account_id, instrument_id)) = head else { return Ok(()) };
     let account_id = Uuid::parse_str(&account_id).map_err(|e| crate::handlers::internal("bad account id", e))?;
     let instrument_id: i64 = instrument_id.parse().map_err(|e| crate::handlers::internal("bad instrument id", e))?;
-    let AccountRoute { broker_code, environment, external_account_ref, .. } = account_route(&pool, account_id).await?;
-    let (quote_currency, contract_size, instrument_class, asset_class): (String, f64, String, Option<String>) =
-        sqlx::query_as("SELECT currency, contract_size::double precision, instrument_class, asset_class FROM instrument WHERE id = $1")
-            .bind(instrument_id)
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| crate::handlers::internal("failed to load instrument", e))?;
-    let mapping: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT broker_symbol, native_id FROM broker_instrument WHERE instrument_id = $1 AND broker_code = $2 AND is_tradeable = true")
-            .bind(instrument_id)
-            .bind(&broker_code)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| crate::handlers::internal("failed to load broker instrument", e))?;
+    let SendFacts { route: AccountRoute { broker_code, environment, external_account_ref, .. }, quote_currency, contract_size, instrument_class, asset_class, mapping, .. } =
+        send_facts(&pool, account_id, instrument_id).await?;
 
     let mut tx = pool.begin().await.map_err(|e| crate::handlers::internal("failed to start transaction", e))?;
     let row = sqlx::query(&format!("SELECT {STATE_COLUMNS}, principal_id, external_order_id FROM order_state WHERE order_id = $1 FOR UPDATE"))
@@ -2005,18 +2117,10 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
                 asset_class: asset_class.as_deref().unwrap_or_default(),
                 grouped: false,
             };
-            match risk_gate(&mut tx, state, &auth, portfolio_id, &cmd, &Origin::Api, facts).await {
-                Ok(verdict) => {
-                    // The trigger phase never holds.
-                    debug_assert!(!matches!(verdict, Verdict::Hold { .. }));
-                    None
-                }
-                Err(RiskCheckError::Rejected(rejection)) => {
-                    warn!(order_id = %order_id, code = %rejection.code, "released exit leg refused by risk");
-                    Some(gate_refusal("exit not sent", &rejection))
-                }
-                Err(RiskCheckError::Data(e)) => return Err(crate::handlers::internal("failed to evaluate pre-trade risk", e)),
-            }
+            gate_trigger(&mut tx, state, &auth, portfolio_id, &cmd, facts).await?.map(|rejection| {
+                warn!(order_id = %order_id, code = %rejection.code, "released exit leg refused by risk");
+                gate_refusal("exit not sent", &rejection)
+            })
         }
     };
     if let Some(reason) = refusal {
@@ -2054,20 +2158,47 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
     Ok(())
 }
 
+/// A cancel and what came with it.
+#[derive(Debug)]
+pub struct Cancelled {
+    pub outcome: CancelOutcome,
+    /// Children of an algo parent that could not be cancelled. The parent's cancel stands.
+    pub warnings: Vec<String>,
+    /// Children of an algo parent that got a cancel.
+    pub children: Vec<Uuid>,
+}
+
 /// Cancels one order. The caller needs `orders.cancel_any` in its portfolio,
 /// or `orders.cancel_own` for the caller's own order.
 /// Both need `can_trade` on the portfolio grant.
 pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
+    Ok(cancel_with_warnings(app_state, auth, order_id, reason).await?.outcome)
+}
+
+/// `cancel`, with the child cancel failures of an algo parent.
+pub async fn cancel_with_warnings(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<Cancelled, ApiError> {
     info!(%order_id, principal_id = %auth.principal_id, "cancel order received");
     crate::authz::require_mfa(auth)?;
     require_order_grant(app_state.pool(), auth.principal_id, order_id, OrderAccess::Cancel).await?;
-    cancel_checked(app_state, auth, order_id, reason).await
+    cancel_full(app_state, auth, order_id, reason).await
+}
+
+pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
+    Ok(cancel_full(app_state, auth, order_id, reason).await?.outcome)
 }
 
 /// The cancel itself. Kill path only: grant and MFA checks are skipped.
 /// Cancelling a leg of an OCO pair cancels the other leg too.
-pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
-    let outcome = cancel_one(app_state, auth, order_id, reason.clone()).await?;
+/// An algo parent: its working children are cancelled after it, even when the parent is closed already.
+pub(crate) async fn cancel_full(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<Cancelled, ApiError> {
+    let first = cancel_one(app_state, auth, order_id, reason.clone()).await;
+    let kids = crate::algos::cancel::cancel_children(app_state, auth, order_id, reason.as_deref().unwrap_or("algo canceled")).await;
+    let outcome = match first {
+        Ok(outcome) => outcome,
+        // The parent was closed already but had working children: they are cancelled now.
+        Err(e) if e.status == StatusCode::UNPROCESSABLE_ENTITY && !kids.cancelled.is_empty() => CancelOutcome::Requested,
+        Err(e) => return Err(e),
+    };
     let partners = crate::contingency::oco_partners(app_state.pool(), order_id)
         .await
         .map_err(|e| crate::handlers::internal("failed to load the OCO partner", e))?;
@@ -2081,7 +2212,7 @@ pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, ord
             Err(e) => return Err(e),
         }
     }
-    Ok(outcome)
+    Ok(Cancelled { outcome, warnings: kids.failures, children: kids.cancelled })
 }
 
 /// One order's cancel, with its legs. An order that is at a venue gets a cancel request there.
@@ -2326,6 +2457,11 @@ pub(crate) async fn cancel_locally(
         });
     }
 
+    // A canceled algo parent ends its algo, whatever path canceled it (cancel, kill, reject, timeout).
+    crate::algos::store::set_state(&mut *tx, order_id, crate::algos::store::State::Canceled, None)
+        .await
+        .map_err(|e| crate::handlers::internal("failed to end the algo", e))?;
+
     let new_events = events.iter().map(domain_event_to_new_event).collect::<Result<Vec<_>, _>>()?;
     let appended = OrderEventStore::append_on(tx, order_id, expected_version, &new_events)
         .await
@@ -2482,7 +2618,7 @@ pub(crate) mod tests {
     }
     use crate::strategies::test_support;
 
-    fn request(portfolio_id: Uuid, symbol: &str, venue: &str) -> SubmitOrderRequest {
+    pub(crate) fn request(portfolio_id: Uuid, symbol: &str, venue: &str) -> SubmitOrderRequest {
         serde_json::from_value(serde_json::json!({
             "order_id": Uuid::new_v4().to_string(),
             "client_order_id": "leg",

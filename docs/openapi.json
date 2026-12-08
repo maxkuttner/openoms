@@ -4569,6 +4569,16 @@
           "required": true
         },
         "responses": {
+          "202": {
+            "description": "Cancel requested at the broker. For an algo parent whose children could not all be cancelled, a body lists them",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelWarnings"
+                }
+              }
+            }
+          },
           "204": {
             "description": "Cancel accepted"
           },
@@ -5379,6 +5389,141 @@
           }
         }
       },
+      "AlgoRequest": {
+        "type": "object",
+        "description": "An execution algorithm for a parent order. The OMS cuts the order into child orders over the window\nand shows progress, average price and slippage on the parent.",
+        "required": [
+          "kind",
+          "end_at"
+        ],
+        "properties": {
+          "complete_at_end": {
+            "type": "boolean",
+            "description": "At the end of the window, send the rest as one market child. Default: leave it unfilled.",
+            "nullable": true
+          },
+          "end_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "End of the window: at most 24 hours after the start."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`twap` (equal slices), `vwap` (slices that follow the volume curve) or `pov` (a share of market volume).",
+            "example": "twap"
+          },
+          "participation": {
+            "type": "number",
+            "format": "double",
+            "description": "Share of market volume, above 0 and at most 0.5. Required for `pov`, refused for the others.",
+            "example": null,
+            "nullable": true
+          },
+          "slice_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds between slices. Default 60, minimum 10.",
+            "example": null,
+            "nullable": true
+          },
+          "start_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Start of the window. Omit to start now.",
+            "nullable": true
+          }
+        }
+      },
+      "AlgoView": {
+        "type": "object",
+        "description": "The algo block of an order view. The numbers are read when asked, not stored.",
+        "required": [
+          "kind",
+          "state",
+          "start_at",
+          "end_at",
+          "slice_secs",
+          "complete_at_end",
+          "arrival_px",
+          "progress",
+          "filled_qty",
+          "working_qty",
+          "slices_sent"
+        ],
+        "properties": {
+          "arrival_px": {
+            "type": "number",
+            "format": "double",
+            "description": "The price when the algo was placed (or approved). Slippage is measured against it."
+          },
+          "avg_px": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "complete_at_end": {
+            "type": "boolean"
+          },
+          "curve_source": {
+            "type": "string",
+            "nullable": true
+          },
+          "end_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "filled_qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`twap`, `vwap` or `pov`."
+          },
+          "participation": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "progress": {
+            "type": "number",
+            "format": "double",
+            "description": "Filled quantity over order quantity, 0 to 1."
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "slice_secs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "slices_sent": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Slices sent as a child order (refused slices are not counted)."
+          },
+          "slippage_bps": {
+            "type": "number",
+            "format": "double",
+            "description": "Cost against the arrival price in bps (positive is a cost). `None` until a fill.",
+            "nullable": true
+          },
+          "start_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending_approval`, `running`, `done`, `ended` or `canceled`."
+          },
+          "working_qty": {
+            "type": "number",
+            "format": "double",
+            "description": "Quantity left on the open child orders."
+          }
+        }
+      },
       "Allocation": {
         "type": "object",
         "required": [
@@ -5576,6 +5721,26 @@
                 "type": "string",
                 "enum": [
                   "armed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "outcome",
+              "detail"
+            ],
+            "properties": {
+              "detail": {
+                "type": "string",
+                "format": "uuid",
+                "description": "An algo parent: the OMS holds it and sends its child orders over the window."
+              },
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "algo_started"
                 ]
               }
             }
@@ -5823,6 +5988,14 @@
             "type": "string",
             "format": "uuid"
           },
+          "algo": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AlgoView"
+              }
+            ],
+            "nullable": true
+          },
           "avg_px": {
             "type": "number",
             "format": "double",
@@ -5904,7 +6077,7 @@
           "parent_order_id": {
             "type": "string",
             "format": "uuid",
-            "description": "Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).",
+            "description": "Set on a leg of a roll (the spread order), a bracket exit (the entry), the second order of an OCO pair (the first) or a child order of an algo parent.",
             "nullable": true
           },
           "placed_at": {
@@ -6007,6 +6180,21 @@
           "reason": {
             "type": "string",
             "nullable": true
+          }
+        }
+      },
+      "CancelWarnings": {
+        "type": "object",
+        "description": "The answer to a cancel of an algo parent when a child could not be cancelled.",
+        "required": [
+          "warnings"
+        ],
+        "properties": {
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -7716,6 +7904,14 @@
               "updated_at"
             ],
             "properties": {
+              "algo": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/AlgoView"
+                  }
+                ],
+                "nullable": true
+              },
               "contingency": {
                 "type": "string",
                 "description": "`bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.",
@@ -7724,7 +7920,7 @@
               "parent_order_id": {
                 "type": "string",
                 "format": "uuid",
-                "description": "Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).",
+                "description": "Set on a leg of a roll (the spread order), a bracket exit (the entry), the second order of an OCO pair (the first) or a child order of an algo parent.",
                 "nullable": true
               },
               "updated_at": {
@@ -9393,6 +9589,14 @@
             "type": "string",
             "description": "Optional account UUID; omit to use the portfolio's single granted venue.",
             "example": null,
+            "nullable": true
+          },
+          "algo": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AlgoRequest"
+              }
+            ],
             "nullable": true
           },
           "allocation": {

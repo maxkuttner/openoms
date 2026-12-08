@@ -2,8 +2,10 @@ import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Link } from "react-router-dom";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -24,6 +26,7 @@ import type { PendingOrder } from "../../approvals";
 import { hasGrant } from "../../accessGrants";
 import { useSession } from "../../shell/session";
 import type { GrantedPortfolio } from "../../access";
+import { curveNote, durationLabel, groupChildren, parentStatusLabel, progressLabel, slippageLabel } from "../../algos";
 import {
   allocationsPath, fmtNum, reportHref, type Allocation,
 } from "../../allocations";
@@ -57,6 +60,45 @@ function TipText({ cell }: { cell: Cell }) {
   );
 }
 
+/** The status pill. A running algo parent is "working", not "armed". */
+function AlgoStatus({ row }: { row: BlotterRow }) {
+  const label = parentStatusLabel(row.status, row.algo);
+  if (label === row.status) return <OrderStatus status={row.status} />;
+  return <Pill tone="info">{label}</Pill>;
+}
+
+/** The algo block of the detail sheet. */
+function AlgoDetail({ row }: { row: BlotterRow }) {
+  const a = row.algo!;
+  const items: [string, string][] = [
+    ["Kind", a.kind.toUpperCase() + (a.participation ? ` · ${+(a.participation * 100).toPrecision(6)} %` : "")],
+    ["State", a.state],
+    ["Window", `${fmtLocal(a.start_at)} to ${fmtLocal(a.end_at)}`],
+    ["Slice interval", durationLabel(a.slice_secs)],
+    ["Slices sent", String(a.slices_sent)],
+    ["Progress", progressLabel(a, row.original_qty)],
+    ["Working", String(a.working_qty)],
+    ["Avg px", a.avg_px != null ? String(a.avg_px) : "—"],
+    ["Arrival px", String(a.arrival_px)],
+    ["Slippage", slippageLabel(a.slippage_bps) || "—"],
+    ["At the end", a.complete_at_end ? "Send the rest as one market order" : "Leave the rest unfilled"],
+  ];
+  return (
+    <div className="mb-4 flex flex-col gap-2">
+      <span className="text-sm font-semibold">Algo order</span>
+      <Progress value={Math.min(100, a.progress * 100)} aria-label="Algo progress" />
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+        {items.map(([k, v]) => (
+          <div key={k} className="contents"><dt className="text-muted-foreground">{k}</dt><dd className="num">{v}</dd></div>
+        ))}
+      </dl>
+      {a.reason && <Notice tone="info">{a.reason}</Notice>}
+      {a.kind === "vwap" && a.curve_source && <p className="text-xs text-muted-foreground">{curveNote(a.curve_source)}</p>}
+      <p className="text-xs text-muted-foreground">Cancel on this order cancels its child orders too. Slippage is against the arrival price; positive is a cost.</p>
+    </div>
+  );
+}
+
 export function TradeBlotter({
   portfolios,
   followOrderId = null,
@@ -85,7 +127,10 @@ export function TradeBlotter({
   const controlled = onPortfolioChange !== undefined;
   const portfolioId = controlled ? (controlledId ?? null) : ownId;
   const setPortfolioId = controlled ? onPortfolioChange : setOwnId;
-  const [selected, setSelected] = useState<BlotterRow | null>(null);
+  const [selectedRow, setSelected] = useState<BlotterRow | null>(null);
+  // Algo parents whose children are shown.
+  const [open, setOpen] = useState<Set<string>>(new Set());
+  const toggle = (id: string) => setOpen((s) => { const n = new Set(s); if (!n.delete(id)) n.add(id); return n; });
 
   // POST /orders/cancel answers 202 when the cancel was FORWARDED to the broker
   // and is still working, and 204 only when it is already done. The execution
@@ -112,6 +157,9 @@ export function TradeBlotter({
     },
     refetchInterval: live ? false : 2000,
   });
+
+  // The open sheet follows the polled row, so progress and state stay current.
+  const selected = (selectedRow && orders.data?.find((r) => r.order_id === selectedRow.order_id)) || selectedRow;
 
   // The order the ticket just sent, watched on its own until it leaves
   // `submitted` — the spec's "after submission" behaviour. The submit response
@@ -147,14 +195,19 @@ export function TradeBlotter({
     });
   }, [orders.data]);
 
-  async function cancel(orderId: string) {
+  async function cancel(orderId: string, algoParent = false) {
     setCancelling((s) => new Set(s).add(orderId));
     try {
-      await api.post("/orders/cancel", { order_id: orderId });
+      const answer = await api.post<{ warnings?: string[] } | undefined>("/orders/cancel", { order_id: orderId });
       // Either 202 or 204: in both cases the row keeps polling until the
       // order's own status changes. We never render "cancelled" on our own
       // authority.
-      toast("Cancel sent");
+      const warnings = answer?.warnings ?? [];
+      if (warnings.length > 0) {
+        toast.error("Parent canceled. Some child orders could not be canceled.", { description: warnings.join("\n") });
+      } else {
+        toast(algoParent ? "Cancel sent. The child orders are canceled too." : "Cancel sent");
+      }
     } catch (err) {
       setCancelling((s) => {
         const n = new Set(s);
@@ -186,11 +239,103 @@ export function TradeBlotter({
   // No client-side filtering or sorting: the server returns the page already
   // ordered (trade time desc, nulls last, then booked desc).
   const rows = filterOrders(orders.data ?? [], statusFilter, query);
+  const groups = groupChildren(rows);
   const windowFull = (orders.data ?? []).length >= BLOTTER_LIMIT;
+
+  function renderRow(o: BlotterRow, child: boolean, kids: number) {
+    const isCancelling = cancelling.has(o.order_id) && !TERMINAL.has(o.status);
+    const canCancel = !TERMINAL.has(o.status) && !isCancelling;
+    const algo = o.algo;
+    const slice = o.contingency === "algo";
+    const shown = open.has(o.order_id);
+    return (
+      <TableRow
+        key={o.order_id}
+        onClick={() => setSelected(o)}
+        className={cn("cursor-pointer", o.order_id === followOrderId && "bg-primary/10")}
+      >
+        <TableCell className="num"><TipText cell={placedCell(o)} /></TableCell>
+        <TableCell className="num"><TipText cell={tradeTimeCell(o)} /></TableCell>
+        <TableCell className="num">{fmtLocal(o.booked_at)}</TableCell>
+        <TableCell className="num">{fmtLocal(o.updated_at)}</TableCell>
+        <TableCell className={child ? "pl-8" : undefined}>
+          <div className="flex flex-col items-start">
+            {kids > 0 && (
+              <Button type="button" size="xs" variant="ghost" className="-ml-2" aria-label={shown ? "Hide child orders" : "Show child orders"} aria-expanded={shown}
+                onClick={(e) => { e.stopPropagation(); toggle(o.order_id); }}>
+                {shown ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                <span className="num text-xs text-muted-foreground">{kids}</span>
+              </Button>
+            )}
+            {o.instrument_name ? (
+              <Tooltip>
+                <TooltipTrigger asChild><span>{o.instrument_symbol ?? o.instrument_id}</span></TooltipTrigger>
+                <TooltipContent>{o.instrument_name}</TooltipContent>
+              </Tooltip>
+            ) : (
+              <span>{o.instrument_symbol ?? o.instrument_id}</span>
+            )}
+            {slice ? <Pill className="num" tone="info">slice</Pill> : o.parent_order_id && <Pill className="num" tone="info">roll leg</Pill>}
+            {o.client_order_id.startsWith("combo-") && <Pill className="num">{o.client_order_id}</Pill>}
+          </div>
+        </TableCell>
+        <TableCell><SideBadge side={o.side} /></TableCell>
+        <TableCell>
+          <div className="flex flex-col items-start">
+            {o.order_type}{o.stop_price != null && <span className="num text-muted-foreground"> @ {o.stop_price}</span>}
+            {o.is_block && <Badge variant="secondary">Block</Badge>}
+            {algo && <Pill className="num" tone="info">{algo.kind.toUpperCase()}</Pill>}
+            {o.contingency && !slice && <Pill className="num" tone="info">{o.contingency}</Pill>}
+            {o.synthetic && <Pill className="num" tone="warn">synthetic</Pill>}
+          </div>
+        </TableCell>
+        <TableCell>{isCancelling ? <Pill>cancelling…</Pill> : <AlgoStatus row={o} />}
+          {o.status === "pending_approval" && (
+            <Tooltip>
+              <TooltipTrigger asChild><span><Pill className="mt-0.5" tone="warn">awaiting approval</Pill></span></TooltipTrigger>
+              <TooltipContent>{holdReason.get(o.order_id) ?? "Held for approval. The order timeline shows why."}</TooltipContent>
+            </Tooltip>
+          )}
+          {o.cancel_reason && <div className="max-w-48 truncate text-xs text-muted-foreground" title={o.cancel_reason}>{o.cancel_reason}</div>}
+        </TableCell>
+        <TableCell className={numeric}>{o.original_qty}</TableCell>
+        <TableCell className={numeric}>{o.cum_qty}</TableCell>
+        <TableCell className={numeric}>{o.leaves_qty}</TableCell>
+        <TableCell className={numeric}>
+          {o.avg_px ?? "—"}
+          {algo && <div className="text-xs text-muted-foreground">arrival {algo.arrival_px}</div>}
+        </TableCell>
+        <TableCell className="min-w-32">
+          {algo && (
+            <div className="flex flex-col gap-1">
+              <Progress value={Math.min(100, algo.progress * 100)} aria-label="Algo progress" />
+              <span className="num text-xs">{progressLabel(algo, o.original_qty)}</span>
+            </div>
+          )}
+        </TableCell>
+        <TableCell className={numeric}>{algo ? slippageLabel(algo.slippage_bps) : ""}</TableCell>
+        <TableCell className={numeric}>{formatFees(o.fees)}</TableCell>
+        <TableCell className="text-right">
+          {(mayCancelAny || o.principal_id === me?.principal_id) && <Button
+            size="xs"
+            variant="destructive"
+            disabled={!canCancel}
+            title={algo ? "Cancels the child orders too" : slice ? "Cancels this slice only; the algo keeps going" : undefined}
+            onClick={(e) => {
+              e.stopPropagation();
+              cancel(o.order_id, !!algo);
+            }}
+          >
+            {isCancelling ? "Cancelling…" : "Cancel"}
+          </Button>}
+        </TableCell>
+      </TableRow>
+    );
+  }
 
   const HEAD: [string, boolean][] = [
     ["Placed", false], ["Trade time", false], ["Booked", false], ["Updated", false], ["Instrument", false], ["Side", false], ["Type", false], ["Status", false],
-    ["Qty", true], ["Cum", true], ["Leaves", true], ["Avg px", true], ["Fees", true], ["", false],
+    ["Qty", true], ["Cum", true], ["Leaves", true], ["Avg px", true], ["Progress", false], ["Slippage", true], ["Fees", true], ["", false],
   ];
   const followTone = followedStatus === null || followedStatus === "submitted" ? "muted" : ORDER_STATUS_TONE[followedStatus] ?? "muted";
 
@@ -234,6 +379,7 @@ export function TradeBlotter({
                 <SheetDescription className="num text-xs">{selected.order_id} · {selected.portfolio_code}</SheetDescription>
               </SheetHeader>
               <div className="px-4 pb-4">
+                {selected.algo && <AlgoDetail row={selected} />}
                 {selected.is_block && (
                   <div className="mb-4 flex flex-col gap-2">
                     <div className="flex items-center justify-between">
@@ -280,82 +426,20 @@ export function TradeBlotter({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {rows.map((o) => {
-                const isCancelling = cancelling.has(o.order_id) && !TERMINAL.has(o.status);
-                const canCancel = !TERMINAL.has(o.status) && !isCancelling;
-                return (
-                  <TableRow
-                    key={o.order_id}
-                    onClick={() => setSelected(o)}
-                    className={cn("cursor-pointer", o.order_id === followOrderId && "bg-primary/10")}
-                  >
-                    <TableCell className="num"><TipText cell={placedCell(o)} /></TableCell>
-                    <TableCell className="num"><TipText cell={tradeTimeCell(o)} /></TableCell>
-                    <TableCell className="num">{fmtLocal(o.booked_at)}</TableCell>
-                    <TableCell className="num">{fmtLocal(o.updated_at)}</TableCell>
-                    <TableCell>
-                      <div className="flex flex-col items-start">
-                        {o.instrument_name ? (
-                          <Tooltip>
-                            <TooltipTrigger asChild><span>{o.instrument_symbol ?? o.instrument_id}</span></TooltipTrigger>
-                            <TooltipContent>{o.instrument_name}</TooltipContent>
-                          </Tooltip>
-                        ) : (
-                          <span>{o.instrument_symbol ?? o.instrument_id}</span>
-                        )}
-                        {o.parent_order_id && <Pill className="num" tone="info">roll leg</Pill>}
-                        {o.client_order_id.startsWith("combo-") && <Pill className="num">{o.client_order_id}</Pill>}
-                      </div>
-                    </TableCell>
-                    <TableCell><SideBadge side={o.side} /></TableCell>
-                    <TableCell>
-                      <div className="flex flex-col items-start">
-                        {o.order_type}{o.stop_price != null && <span className="num text-muted-foreground"> @ {o.stop_price}</span>}
-                        {o.is_block && <Badge variant="secondary">Block</Badge>}
-                        {o.contingency && <Pill className="num" tone="info">{o.contingency}</Pill>}
-                        {o.synthetic && <Pill className="num" tone="warn">synthetic</Pill>}
-                      </div>
-                    </TableCell>
-                    <TableCell>{isCancelling ? <Pill>cancelling…</Pill> : <OrderStatus status={o.status} />}
-                      {o.status === "pending_approval" && (
-                        <Tooltip>
-                          <TooltipTrigger asChild><span><Pill className="mt-0.5" tone="warn">awaiting approval</Pill></span></TooltipTrigger>
-                          <TooltipContent>{holdReason.get(o.order_id) ?? "Held for approval. The order timeline shows why."}</TooltipContent>
-                        </Tooltip>
-                      )}
-                      {o.cancel_reason && <div className="max-w-48 truncate text-xs text-muted-foreground" title={o.cancel_reason}>{o.cancel_reason}</div>}
-                    </TableCell>
-                    <TableCell className={numeric}>{o.original_qty}</TableCell>
-                    <TableCell className={numeric}>{o.cum_qty}</TableCell>
-                    <TableCell className={numeric}>{o.leaves_qty}</TableCell>
-                    <TableCell className={numeric}>{o.avg_px ?? "—"}</TableCell>
-                    <TableCell className={numeric}>{formatFees(o.fees)}</TableCell>
-                    <TableCell className="text-right">
-                      {(mayCancelAny || o.principal_id === me?.principal_id) && <Button
-                        size="xs"
-                        variant="destructive"
-                        disabled={!canCancel}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          cancel(o.order_id);
-                        }}
-                      >
-                        {isCancelling ? "Cancelling…" : "Cancel"}
-                      </Button>}
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
+              {groups.flatMap((g) => [
+                renderRow(g.row, false, g.children.length),
+                ...(open.has(g.row.order_id) ? g.children.map((c) => renderRow(c, true, 0)) : []),
+              ])}
               {windowFull && (
                 <TableRow>
-                  <TableCell colSpan={14} className="text-center text-xs text-muted-foreground">
+                  <TableCell colSpan={16} className="text-center text-xs text-muted-foreground">
                     Showing the {BLOTTER_LIMIT} most recent orders; older ones are not listed.
                   </TableCell>
                 </TableRow>
               )}
               {rows.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={14} className="py-4 text-center text-muted-foreground">No orders.</TableCell>
+                  <TableCell colSpan={16} className="py-4 text-center text-muted-foreground">No orders.</TableCell>
                 </TableRow>
               )}
             </TableBody>

@@ -131,6 +131,7 @@ pub fn summarize(event: &OrderDomainEvent) -> String {
             format!("exit released at {quantity}{}", if *hold { ": held by the OMS until the stop triggers" } else { ": sent to the venue" })
         }
         OrderEventPayload::StopTriggered { at_price } => format!("stop triggered at {at_price}: sent as a market order"),
+        OrderEventPayload::AlgoStarted { .. } => "algo started: the OMS sends child orders over the window".to_string(),
         OrderEventPayload::StopArmed { .. } => "armed: held by the OMS until the stop triggers".to_string(),
         OrderEventPayload::ComplianceChecked { decision, rules } => match decision.strip_prefix("hold: ") {
             Some(reason) => format!("compliance: held for approval ({reason})"),

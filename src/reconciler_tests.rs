@@ -312,6 +312,36 @@ async fn an_armed_stop_is_not_resolved_as_missing() {
     assert_eq!(status, "armed");
 }
 
+/// An algo parent is held by the OMS, armed or partly filled by its children. The venue never lists it
+/// and recon never asks for it.
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn an_algo_parent_is_not_resolved_as_missing() {
+    use crate::ingest::apply::tests::insert_order;
+    let w = world().await;
+    set_cursor(&w, "c0").await;
+    let (armed, partial) = (Uuid::new_v4(), Uuid::new_v4());
+    for (id, status) in [(armed, "armed"), (partial, "partially_filled")] {
+        insert_order(&w, id, &id.to_string(), w.instrument, "buy", None, None).await;
+        sqlx::query("UPDATE order_state SET status = $2, cum_qty = CASE WHEN $2 = 'armed' THEN 0 ELSE 1 END, external_order_id = NULL WHERE order_id = $1")
+            .bind(id).bind(status).execute(&w.pool).await.unwrap();
+        crate::algos::store::insert(&mut *w.pool.acquire().await.unwrap(), &crate::algos::store::sample(id)).await.unwrap();
+    }
+    let venue = Arc::new(AskedAtVenue::default());
+    let (engine, seen) = fake_engine(ok);
+    let (_tx, rx) = mpsc::channel(16);
+    let h = spawn_with(w.conn.clone(), Arc::new(FakeSource::default()), rx, engine, w.pool.clone(), Some(venue.clone()), None);
+    h.pull_now();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(venue.asked.lock().unwrap().is_empty(), "looked up as gone: {:?}", venue.asked.lock().unwrap());
+    assert!(seen.lock().unwrap().is_empty(), "nothing applied: {:?}", seen.lock().unwrap());
+    for (id, want) in [(armed, "armed"), (partial, "partially_filled")] {
+        let status: String = sqlx::query_scalar("SELECT status FROM order_state WHERE order_id = $1").bind(id).fetch_one(&w.pool).await.unwrap();
+        assert_eq!(status, want);
+    }
+    sqlx::query("DELETE FROM algo_order WHERE order_id = ANY($1)").bind(vec![armed, partial]).execute(&w.pool).await.unwrap();
+}
+
 /// A held order waits for approval. The venue never lists it and recon never asks for it.
 #[tokio::test]
 #[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]

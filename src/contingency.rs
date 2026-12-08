@@ -146,6 +146,22 @@ pub(crate) async fn lock_group(
     tx: &mut sqlx::PgConnection,
     order_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // An algo child: its parent first, as `place_slice` takes them.
+    sqlx::query(
+        "SELECT p.order_id FROM order_state me JOIN order_state p ON p.order_id = me.parent_order_id \
+         WHERE me.order_id = $1 AND me.contingency = 'algo' FOR UPDATE OF p",
+    )
+    .bind(order_id)
+    .execute(&mut *tx)
+    .await?;
+    // An algo parent: its own row first, then its children below.
+    sqlx::query(
+        "SELECT order_id FROM order_state WHERE order_id = $1 \
+         AND EXISTS (SELECT 1 FROM order_state c WHERE c.parent_order_id = $1 AND c.contingency = 'algo') FOR UPDATE",
+    )
+    .bind(order_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "SELECT o.order_id FROM order_state o JOIN order_state me ON me.order_id = $1 \
          WHERE o.order_id = me.order_id \
@@ -174,7 +190,8 @@ pub(crate) async fn cancel_siblings_in(
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
-    let Some(kind) = kind else { return Ok(()) };
+    // An algo child has no sibling: the scheduler fills the gap, not a cancel.
+    let Some(kind) = kind.filter(|k| k != "algo") else { return Ok(()) };
     let group = match kind.as_str() {
         BRACKET => "parent_order_id = $2 AND order_id <> $1",
         _ => "(order_id = $2 OR parent_order_id = $1)",
@@ -599,6 +616,7 @@ pub(crate) async fn insert_exits(
             contingency: Some(BRACKET),
             release_on_fill: true,
             native,
+            algo: false,
         };
         insert_order_state(
             tx,
@@ -692,6 +710,7 @@ pub(crate) async fn submit_contingent(
                 contingency: Some(OCO),
                 release_on_fill: false,
                 native: held,
+                algo: false,
             };
             let stored = crate::order_entry::submit_linked(state, auth, other, origin, link, None).await;
             match stored {

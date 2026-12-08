@@ -128,6 +128,7 @@ fn submit_request(portfolio: Uuid, instrument: i64) -> (Uuid, SubmitOrderRequest
         quantity: 1.0,
         contingency: None,
         allocation: None,
+        algo: None,
     };
     (order_id, req)
 }

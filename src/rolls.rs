@@ -336,7 +336,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     let (net_now, closing): (f64, f64) = sqlx::query_as(
         "SELECT COALESCE((SELECT net_qty::float8 FROM position WHERE portfolio_id = $1 AND instrument_id = $2), 0)::float8, \
                 COALESCE((SELECT SUM(leaves_qty)::float8 FROM order_state WHERE portfolio_id = $1 AND instrument_id = $2 \
-                          AND side = $3 AND NOT release_on_fill AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval')), 0)::float8",
+                          AND side = $3 AND NOT release_on_fill AND (contingency IS DISTINCT FROM 'algo' OR NOT EXISTS (SELECT 1 FROM order_state p WHERE p.order_id = order_state.parent_order_id AND p.status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval'))) AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval')), 0)::float8",
     )
     .bind(pf)
     .bind(from.id.to_string())

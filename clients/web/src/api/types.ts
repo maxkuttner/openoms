@@ -204,6 +204,8 @@ export interface BlotterRow {
   parent_order_id?: string | null;
   /** `bracket` or `oco` on a member of such a group. */
   contingency?: string | null;
+  /** Set on an algo parent: the algo's window, progress, price and slippage. */
+  algo?: AlgoView | null;
 }
 
 /** One entry in an order's audit trail (GET /admin/orders/:id/events). */
@@ -225,6 +227,36 @@ export interface OrderEvent {
   summary: string;
   payload: unknown;
 }
+
+/** The `algo` field of POST /orders/submit. */
+export type AlgoRequest = {
+  kind: "twap" | "vwap" | "pov";
+  start_at?: string;
+  end_at: string;
+  slice_secs: number;
+  participation?: number;
+  complete_at_end: boolean;
+};
+
+/** The algo block of an order view (AlgoView in docs/openapi.json). */
+export type AlgoView = {
+  kind: string;
+  state: string;
+  start_at: string;
+  end_at: string;
+  slice_secs: number;
+  complete_at_end: boolean;
+  participation?: number | null;
+  arrival_px: number;
+  avg_px?: number | null;
+  progress: number;
+  filled_qty: number;
+  working_qty: number;
+  slices_sent: number;
+  slippage_bps?: number | null;
+  curve_source?: string | null;
+  reason?: string | null;
+};
 
 export interface InstrumentSummary {
   id: number;

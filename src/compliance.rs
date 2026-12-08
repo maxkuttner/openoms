@@ -149,6 +149,7 @@ async fn load_position(
          WHERE portfolio_id = $1 AND instrument_id = $2 AND side = 'sell' \
            AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval') \
            AND NOT release_on_fill \
+           AND (contingency IS DISTINCT FROM 'algo' OR NOT EXISTS (SELECT 1 FROM order_state p WHERE p.order_id = order_state.parent_order_id AND p.status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval'))) \
            AND ($3::uuid IS NULL OR order_id <> $3) \
            AND ($4::uuid IS NULL OR contingency IS NULL OR (parent_order_id IS DISTINCT FROM $4 AND order_id <> $4))",
     )

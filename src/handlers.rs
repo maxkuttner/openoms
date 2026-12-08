@@ -14,6 +14,7 @@ use axum::{
 };
 
 use serde::{Deserialize, Serialize};
+use crate::algos::view::AlgoView;
 use crate::fees::FeeAmount;
 use crate::app_state::AppState;
 use crate::domain::orders::commands;
@@ -163,6 +164,35 @@ pub struct SubmitOrderRequest {
     /// Market and limit orders only. The order's portfolio is the staging book.
     #[serde(default)]
     pub allocation: Option<AllocationRequest>,
+    /// Makes this order an algo parent: the OMS sends small child orders over a time window.
+    /// Market and limit orders only, from the API or the web. See `AlgoRequest`.
+    #[serde(default)]
+    pub algo: Option<AlgoRequest>,
+}
+
+/// An execution algorithm for a parent order. The OMS cuts the order into child orders over the window
+/// and shows progress, average price and slippage on the parent.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct AlgoRequest {
+    /// `twap` (equal slices), `vwap` (slices that follow the volume curve) or `pov` (a share of market volume).
+    #[schema(example = "twap")]
+    pub kind: String,
+    /// Start of the window. Omit to start now.
+    #[serde(default)]
+    pub start_at: Option<DateTime<Utc>>,
+    /// End of the window: at most 24 hours after the start.
+    pub end_at: DateTime<Utc>,
+    /// Share of market volume, above 0 and at most 0.5. Required for `pov`, refused for the others.
+    #[serde(default)]
+    #[schema(example = json!(null))]
+    pub participation: Option<f64>,
+    /// Seconds between slices. Default 60, minimum 10.
+    #[serde(default)]
+    #[schema(example = json!(null))]
+    pub slice_secs: Option<i64>,
+    /// At the end of the window, send the rest as one market child. Default: leave it unfilled.
+    #[serde(default)]
+    pub complete_at_end: Option<bool>,
 }
 
 /// How a block order is split. `fixed`: weights are quantities that add up to the order quantity.
@@ -422,12 +452,19 @@ pub async fn orders_submit(
 
 
 
+/// The answer to a cancel of an algo parent when a child could not be cancelled.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct CancelWarnings {
+    pub warnings: Vec<String>,
+}
+
 /// Cancel an order
 #[utoipa::path(
     post, path = "/orders/cancel", tag = "orders",
     request_body = CancelOrder,
     responses(
         (status = 204, description = "Cancel accepted"),
+        (status = 202, description = "Cancel requested at the broker. For an algo parent whose children could not all be cancelled, a body lists them", body = CancelWarnings),
         (status = 400, description = "Invalid UUID"),
         (status = 404, description = "Order not found"),
         (status = 409, description = "Order state version mismatch"),
@@ -443,10 +480,15 @@ pub async fn orders_cancel(
         status: StatusCode::BAD_REQUEST,
         message: "order_id must be a UUID".to_string(),
     })?;
-    let status = match crate::order_entry::cancel(&app_state, &auth, order_id, req.reason).await? {
+    let done = crate::order_entry::cancel_with_warnings(&app_state, &auth, order_id, req.reason).await?;
+    let status = match done.outcome {
         crate::order_entry::CancelOutcome::Requested => StatusCode::ACCEPTED,
         crate::order_entry::CancelOutcome::Canceled => StatusCode::NO_CONTENT,
     };
+    // Child cancels of an algo parent that failed: the parent's cancel stands. 202 with the list.
+    if !done.warnings.is_empty() {
+        return Ok((StatusCode::ACCEPTED, Json(CancelWarnings { warnings: done.warnings })).into_response());
+    }
     Ok(Response::builder()
         .status(status)
         .body(Body::empty())
@@ -462,10 +504,12 @@ pub struct OrderDetail {
     #[serde(flatten)]
     pub times: OrderTimes,
     pub updated_at: DateTime<Utc>,
-    /// Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).
+    /// Set on a leg of a roll (the spread order), a bracket exit (the entry), the second order of an OCO pair (the first) or a child order of an algo parent.
     pub parent_order_id: Option<Uuid>,
     /// `bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.
     pub contingency: Option<String>,
+    /// The execution algo of an algo parent order: progress, average price and slippage. Empty on any other order.
+    pub algo: Option<AlgoView>,
 }
 
 /// Get an order's current state
@@ -556,7 +600,9 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
         armed_at: row.get("armed_at"),
     };
 
-    Ok(OrderDetail { state, times: OrderTimes::from_row(&row), updated_at: row.get("updated_at"), parent_order_id: row.get("parent_order_id"), contingency: row.get("contingency") })
+    let mut conn = pool.acquire().await.map_err(|e| internal("failed to load the algo", e))?;
+    let algo = crate::algos::view::load(&mut conn, order_id).await.map_err(|e| internal("failed to load the algo", e))?;
+    Ok(OrderDetail { state, times: OrderTimes::from_row(&row), updated_at: row.get("updated_at"), parent_order_id: row.get("parent_order_id"), contingency: row.get("contingency"), algo })
 }
 
 /// One portfolio the caller is entitled to, with the entitlement itself.
@@ -987,10 +1033,12 @@ pub struct BlotterRow {
     pub trade_time_estimated: bool,
     /// Venue fees booked on the order, summed per currency (never FX-converted).
     pub fees: Vec<FeeAmount>,
-    /// Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).
+    /// Set on a leg of a roll (the spread order), a bracket exit (the entry), the second order of an OCO pair (the first) or a child order of an algo parent.
     pub parent_order_id: Option<Uuid>,
     /// `bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.
     pub contingency: Option<String>,
+    /// The execution algo of an algo parent order: progress, average price and slippage. Empty on any other order.
+    pub algo: Option<AlgoView>,
     /// True when the order is a block order: it has an allocation plan.
     pub is_block: bool,
 }
@@ -1081,6 +1129,10 @@ async fn load_blotter(
     })?;
 
     let order_ids: Vec<Uuid> = rows.iter().map(|r| r.get("order_id")).collect();
+    let mut algos = {
+        let mut conn = state.pool().acquire().await.map_err(|e| internal("failed to load the algos", e))?;
+        crate::algos::view::load_many(&mut conn, &order_ids).await.map_err(|e| internal("failed to load the algos", e))?
+    };
     let mut fees = crate::fees::fees_by_order(state.pool(), &order_ids).await.map_err(|err| ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: format!("failed to load order fees: {:?}", err),
@@ -1093,6 +1145,7 @@ async fn load_blotter(
             parent_order_id: r.get("parent_order_id"),
             contingency: r.get("contingency"),
             is_block: r.get("is_block"),
+            algo: algos.remove(&r.get::<Uuid, _>("order_id")),
             order_id: r.get("order_id"),
             client_order_id: r.get("client_order_id"),
             principal_id: r.get("principal_id"),
@@ -1762,6 +1815,7 @@ pub(crate) mod tests {
             quantity: 1.0,
             contingency: None,
             allocation: None,
+            algo: None,
         };
 
         let auth = AuthContext::machine(principal_id, principal_code.clone());
@@ -1902,6 +1956,7 @@ pub(crate) mod tests {
             quantity: 1.0,
             contingency: None,
             allocation: None,
+            algo: None,
         };
 
         let result = orders_submit(
@@ -2002,6 +2057,7 @@ pub(crate) mod tests {
             quantity: 1.0,
             contingency: None,
             allocation: None,
+            algo: None,
         };
 
         let result = orders_submit(State(state), Extension(auth), Json(request)).await;
@@ -2561,6 +2617,88 @@ pub(crate) mod tests {
                   "trade_time_estimated", "updated_at", "status"] {
             assert!(json.get(k).is_some(), "missing {k}");
         }
+    }
+
+    /// An armed algo parent (arrival 100) with `cum` of `qty` filled at `avg`.
+    async fn algo_parent(pool: &sqlx::PgPool, principal: Uuid, instrument: i64, tag: &str, side: &str, qty: f64, cum: f64, avg: Option<f64>) -> Uuid {
+        let id = seed_order_state(pool, principal, instrument, tag).await;
+        sqlx::query(
+            "UPDATE order_state SET side = $2, original_qty = $3, cum_qty = $4, leaves_qty = $3 - $4, avg_px = $5, status = 'armed' WHERE order_id = $1",
+        )
+        .bind(id).bind(side).bind(qty).bind(cum).bind(avg)
+        .execute(pool).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        crate::algos::store::insert(&mut conn, &crate::algos::store::sample(id)).await.unwrap();
+        id
+    }
+
+    /// An open child of `parent` with `leaves` left.
+    async fn algo_child(pool: &sqlx::PgPool, parent: Uuid, leaves: f64) -> Uuid {
+        let child = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO order_state (order_id, client_order_id, principal_id, portfolio_id, account_id, broker_connection_code, \
+                instrument_id, side, order_type, time_in_force, limit_price, original_qty, leaves_qty, cum_qty, status, version, origin, \
+                parent_order_id, contingency) \
+             SELECT $2, client_order_id, principal_id, portfolio_id, account_id, broker_connection_code, instrument_id, side, 'limit', 'gtc', \
+                100, $3, $3, 0, 'routed', 0, 'API', order_id, 'algo' FROM order_state WHERE order_id = $1",
+        )
+        .bind(parent).bind(child).bind(leaves)
+        .execute(pool).await.unwrap();
+        child
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn algo_view_shows_progress_arrival_and_slippage() {
+        let pool = test_pool().await;
+        let (principal_id, _) = seed_principal(&pool, "algo-view").await;
+        let instrument_id = seed_instrument(&pool, "ALGOVIEW").await;
+        let order = algo_parent(&pool, principal_id, instrument_id, "algo-view", "buy", 10.0, 4.0, Some(101.0)).await;
+        algo_child(&pool, order, 6.0).await;
+        let a = load_order_detail(&pool, order).await.expect("detail").algo.expect("algo block");
+        assert_eq!((a.kind.as_str(), a.state.as_str(), a.arrival_px), ("twap", "running", 100.0));
+        assert_eq!((a.progress, a.filled_qty, a.working_qty, a.avg_px), (0.4, 4.0, 6.0, Some(101.0)));
+        // bought at 101 against 100: a cost of 100 bps
+        assert!((a.slippage_bps.unwrap() - 100.0).abs() < 1e-9);
+        let json = serde_json::to_value(load_order_detail(&pool, order).await.unwrap()).unwrap();
+        assert_eq!(json["algo"]["progress"], 0.4);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn slippage_sign_for_a_sell() {
+        let pool = test_pool().await;
+        let (principal_id, _) = seed_principal(&pool, "algo-sell").await;
+        let instrument_id = seed_instrument(&pool, "ALGOSELL").await;
+        let low = algo_parent(&pool, principal_id, instrument_id, "algo-sell", "sell", 10.0, 4.0, Some(99.0)).await;
+        let high = algo_parent(&pool, principal_id, instrument_id, "algo-sell", "sell", 10.0, 4.0, Some(101.0)).await;
+        let none = algo_parent(&pool, principal_id, instrument_id, "algo-sell", "sell", 10.0, 0.0, None).await;
+        let bps = |id| { let pool = pool.clone(); async move { load_order_detail(&pool, id).await.unwrap().algo.unwrap().slippage_bps } };
+        // sold below the arrival price is a cost, above it a gain
+        assert!((bps(low).await.unwrap() - 100.0).abs() < 1e-9);
+        assert!((bps(high).await.unwrap() + 100.0).abs() < 1e-9);
+        // no fill, no slippage
+        assert_eq!(bps(none).await, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn order_list_returns_the_algo_block_for_parents_only() {
+        let pool = test_pool().await;
+        let (principal_id, _) = seed_principal(&pool, "algo-list").await;
+        let instrument_id = seed_instrument(&pool, "ALGOLIST").await;
+        let tag = format!("al-{}", &Uuid::new_v4().to_string()[..8]);
+        let parent = algo_parent(&pool, principal_id, instrument_id, &tag, "buy", 10.0, 0.0, None).await;
+        let child = algo_child(&pool, parent, 4.0).await;
+        let plain = seed_order_state(&pool, principal_id, instrument_id, &tag).await;
+        let state = test_app_state(pool);
+        let rows = load_blotter(&state, &no_filter(Some(tag)), BlotterScope::All).await.expect("blotter");
+        let by = |id| rows.iter().find(|r| r.order_id == id).unwrap();
+        assert!(by(parent).algo.is_some());
+        assert!(by(plain).algo.is_none());
+        // a child names its parent and has no block of its own
+        let c = by(child);
+        assert_eq!((c.parent_order_id, c.contingency.as_deref(), c.algo.is_none()), (Some(parent), Some("algo"), true));
     }
 
     #[tokio::test]

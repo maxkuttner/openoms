@@ -585,7 +585,8 @@ impl Reconciler {
                ON bi.instrument_id = os.instrument_id::bigint AND bi.broker_code = bc.broker_code \
              WHERE os.broker_connection_code = $1 AND os.account_id = $2 \
                AND os.status IN ('routed', 'partially_filled') \
-               AND (os.parent_order_id IS NULL OR os.contingency IS NOT NULL)",
+               AND (os.parent_order_id IS NULL OR os.contingency IS NOT NULL) \
+               AND NOT EXISTS (SELECT 1 FROM algo_order a WHERE a.order_id = os.order_id)",
         )
         .bind(&self.connection)
         .bind(account_id)

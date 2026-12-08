@@ -1090,3 +1090,207 @@ async fn an_unmatched_leg_is_matched_through_its_parent() {
     assert!(matches!(d, Decision::Adopt { .. }), "{d:?}");
 }
 
+
+// ---- algo parents: progress comes from the children ----
+
+/// A running algo parent of 10 (armed, not synthetic) on the world's instrument.
+async fn algo_parent(w: &World) -> Uuid {
+    let parent = Uuid::new_v4();
+    insert_order(w, parent, &parent.to_string(), w.instrument, "buy", None, None).await;
+    sqlx::query("UPDATE order_state SET original_qty = 10, leaves_qty = 10, status = 'armed', synthetic = false WHERE order_id = $1")
+        .bind(parent).execute(&w.pool).await.unwrap();
+    let mut conn = w.pool.acquire().await.unwrap();
+    crate::algos::store::insert(&mut conn, &crate::algos::store::sample(parent)).await.unwrap();
+    parent
+}
+
+/// A routed limit child of `qty` with its own venue order id.
+async fn algo_child(w: &World, parent: Uuid, qty: f64) -> Uuid {
+    let child = Uuid::new_v4();
+    insert_order(w, child, &child.to_string(), w.instrument, "buy", Some(&format!("v-{child}")), Some(parent)).await;
+    sqlx::query(
+        "UPDATE order_state SET contingency = 'algo', order_type = 'limit', limit_price = 101, time_in_force = 'gtc', \
+         original_qty = $2, leaves_qty = $2 WHERE order_id = $1",
+    )
+    .bind(child).bind(qty).execute(&w.pool).await.unwrap();
+    child
+}
+
+async fn child_fill(w: &World, child: Uuid, exec: &str, qty: f64, price: f64) {
+    let VenueEvent::Fill(mut f) = fill(exec, &format!("v-{child}"), Some(&child.to_string()), qty) else { unreachable!() };
+    f.price = price;
+    ingest(&w.pool, &w.bus, &w.conn, VenueEvent::Fill(f), None).await.unwrap();
+}
+
+/// (status, cum, leaves, avg_px) of the parent.
+async fn algo_progress(w: &World, parent: Uuid) -> (String, f64, f64, Option<f64>) {
+    sqlx::query_as("SELECT status, cum_qty::float8, leaves_qty::float8, avg_px::float8 FROM order_state WHERE order_id = $1")
+        .bind(parent).fetch_one(&w.pool).await.unwrap()
+}
+
+async fn algo_state(w: &World, parent: Uuid) -> String {
+    sqlx::query_scalar("SELECT state FROM algo_order WHERE order_id = $1").bind(parent).fetch_one(&w.pool).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn parent_cum_qty_is_the_sum_of_the_children() {
+    let w = world().await;
+    let p = algo_parent(&w).await;
+    let (a, b) = (algo_child(&w, p, 4.0).await, algo_child(&w, p, 6.0).await);
+    child_fill(&w, a, "x1", 1.0, 100.0).await;
+    child_fill(&w, b, "x2", 2.0, 100.0).await;
+    child_fill(&w, a, "x3", 1.0, 100.0).await;
+    // leaves drop with the fills: the parent no longer counts its full size as working
+    assert_eq!(algo_progress(&w, p).await, ("partially_filled".to_string(), 4.0, 6.0, Some(100.0)));
+    assert_eq!(algo_state(&w, p).await, "running");
+}
+
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn parent_avg_px_is_quantity_weighted() {
+    let w = world().await;
+    let p = algo_parent(&w).await;
+    let (a, b) = (algo_child(&w, p, 4.0).await, algo_child(&w, p, 6.0).await);
+    child_fill(&w, a, "x1", 4.0, 100.0).await;
+    child_fill(&w, b, "x2", 6.0, 101.0).await;
+    let (_, _, _, avg) = algo_progress(&w, p).await;
+    assert!((avg.unwrap() - 100.6).abs() < 1e-9, "{avg:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn parent_is_filled_when_the_children_fill_it() {
+    let w = world().await;
+    let p = algo_parent(&w).await;
+    let (a, b) = (algo_child(&w, p, 4.0).await, algo_child(&w, p, 6.0).await);
+    child_fill(&w, a, "x1", 4.0, 100.0).await;
+    assert_eq!(algo_state(&w, p).await, "running");
+    child_fill(&w, b, "x2", 6.0, 101.0).await;
+    let (status, cum, leaves, _) = algo_progress(&w, p).await;
+    assert_eq!((status.as_str(), cum, leaves), ("filled", 10.0, 0.0));
+    assert_eq!(algo_state(&w, p).await, "done");
+}
+
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn the_parent_books_no_fill_and_no_position_itself() {
+    let w = world().await;
+    let p = algo_parent(&w).await;
+    let (a, b) = (algo_child(&w, p, 4.0).await, algo_child(&w, p, 6.0).await);
+    child_fill(&w, a, "x1", 4.0, 100.0).await;
+    child_fill(&w, b, "x2", 6.0, 101.0).await;
+    // the position is the children's fills once, not twice
+    assert_eq!(position(&w).await, 10.0);
+    let fills = count(&w.pool, &format!(
+        "SELECT count(*) FROM order_event WHERE order_id = '{p}' AND event_type IN ('order_filled', 'order_partially_filled')")).await;
+    assert_eq!(fills, 0);
+    assert_eq!(count(&w.pool, &format!("SELECT count(*) FROM venue_fill WHERE order_id = '{p}'")).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn a_cancelled_child_keeps_its_fill_in_the_parent() {
+    let w = world().await;
+    let p = algo_parent(&w).await;
+    let a = algo_child(&w, p, 4.0).await;
+    child_fill(&w, a, "x1", 3.0, 100.0).await;
+    let VenueEvent::Order(mut o) = order(&format!("v-{a}"), 4.0, 3.0, VenueOrderStatus::Canceled) else { unreachable!() };
+    o.client_order_id = Some(a.to_string());
+    ingest(&w.pool, &w.bus, &w.conn, VenueEvent::Order(o), None).await.unwrap();
+    assert_eq!(state_of(&w, a).await, ("canceled".to_string(), 3.0));
+    assert_eq!(algo_progress(&w, p).await, ("partially_filled".to_string(), 3.0, 7.0, Some(100.0)));
+    // a later child adds to it
+    let b = algo_child(&w, p, 7.0).await;
+    child_fill(&w, b, "x2", 7.0, 101.0).await;
+    let (status, cum, _, avg) = algo_progress(&w, p).await;
+    assert_eq!((status.as_str(), cum), ("filled", 10.0));
+    assert!((avg.unwrap() - 100.7).abs() < 1e-9);
+}
+
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn progress_is_idempotent_for_a_repeated_fill() {
+    let w = world().await;
+    let p = algo_parent(&w).await;
+    let a = algo_child(&w, p, 4.0).await;
+    child_fill(&w, a, "x1", 2.0, 100.0).await;
+    let before = algo_progress(&w, p).await;
+    let events = count(&w.pool, &format!("SELECT count(*) FROM order_event WHERE order_id = '{p}'")).await;
+    child_fill(&w, a, "x1", 2.0, 100.0).await;
+    assert_eq!(algo_progress(&w, p).await, before);
+    assert_eq!(count(&w.pool, &format!("SELECT count(*) FROM order_event WHERE order_id = '{p}'")).await, events);
+    assert_eq!(position(&w).await, 2.0);
+}
+
+/// A canceled parent still takes a late child fill into its numbers, and stays canceled.
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn a_canceled_parent_takes_a_late_child_fill_and_stays_canceled() {
+    let w = world().await;
+    let p = algo_parent(&w).await;
+    let a = algo_child(&w, p, 4.0).await;
+    sqlx::query("UPDATE order_state SET status = 'canceled', leaves_qty = 0 WHERE order_id = $1").bind(p).execute(&w.pool).await.unwrap();
+    sqlx::query("UPDATE algo_order SET state = 'canceled' WHERE order_id = $1").bind(p).execute(&w.pool).await.unwrap();
+    child_fill(&w, a, "x1", 3.0, 100.0).await;
+    let (status, cum, _, avg) = algo_progress(&w, p).await;
+    assert_eq!((status.as_str(), cum, avg), ("canceled", 3.0, Some(100.0)));
+    assert_eq!(algo_state(&w, p).await, "canceled");
+    assert_eq!(position(&w).await, 3.0);
+}
+
+/// Child fills take the parent's row lock before the child's, as `place_slice` does.
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn a_child_fill_locks_the_parent_before_its_child() {
+    let w = world().await;
+    let p = algo_parent(&w).await;
+    let a = algo_child(&w, p, 4.0).await;
+    let mut holder = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM order_state WHERE order_id = $1 FOR UPDATE").bind(p).execute(&mut *holder).await.unwrap();
+    let (pool, bus, conn) = (w.pool.clone(), w.bus.clone(), w.conn.clone());
+    let VenueEvent::Fill(mut f) = fill("x1", &format!("v-{a}"), Some(&a.to_string()), 4.0) else { unreachable!() };
+    f.price = 100.0;
+    let task = tokio::spawn(async move { ingest(&pool, &bus, &conn, VenueEvent::Fill(f), None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!task.is_finished(), "the child fill waits for the parent");
+    let mut probe = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM order_state WHERE order_id = $1 FOR UPDATE NOWAIT")
+        .bind(a).execute(&mut *probe).await.expect("child row must be unlocked while the parent is held");
+    probe.rollback().await.unwrap();
+    holder.commit().await.unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(state_of(&w, a).await, ("filled".to_string(), 4.0));
+    assert_eq!(algo_progress(&w, p).await.1, 4.0);
+}
+
+/// A parent cancel (locks the group as `cancel_one` does) racing a child fill: both complete.
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn a_child_fill_racing_a_parent_cancel_completes() {
+    for i in 0..5 {
+        let w = world().await;
+        let p = algo_parent(&w).await;
+        let a = algo_child(&w, p, 4.0).await;
+        let pool = w.pool.clone();
+        let cancel = async move {
+            let mut tx = pool.begin().await?;
+            crate::contingency::lock_group(&mut tx, p).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(20 * i)).await;
+            sqlx::query("UPDATE order_state SET status = 'canceled' WHERE order_id = $1 OR parent_order_id = $1")
+                .bind(p).execute(&mut *tx).await?;
+            tx.commit().await
+        };
+        let VenueEvent::Fill(mut f) = fill("x1", &format!("v-{a}"), Some(&a.to_string()), 2.0) else { unreachable!() };
+        f.price = 100.0;
+        let (c, fl) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(cancel, ingest(&w.pool, &w.bus, &w.conn, VenueEvent::Fill(f), None))
+        })
+        .await
+        .expect("no deadlock");
+        c.unwrap();
+        fl.unwrap();
+        assert_eq!(state_of(&w, p).await.0, "canceled");
+        assert_eq!(algo_progress(&w, p).await.1, 2.0);
+    }
+}

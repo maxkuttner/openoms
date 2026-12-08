@@ -687,12 +687,17 @@ async fn progress_parent(
     ctx: &Ctx<'_>,
     leg: Uuid,
 ) -> Result<Progress, IngestError> {
-    let parent: Option<Uuid> = sqlx::query_scalar("SELECT parent_order_id FROM order_state WHERE order_id = $1 AND contingency IS NULL")
-        .bind(leg)
-        .fetch_optional(&mut **tx)
-        .await?
-        .flatten();
-    let Some(parent) = parent else { return Ok(Progress::Unchanged) };
+    let row: Option<(Option<Uuid>, Option<String>)> =
+        sqlx::query_as("SELECT parent_order_id, contingency FROM order_state WHERE order_id = $1")
+            .bind(leg)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((Some(parent), contingency)) = row else { return Ok(Progress::Unchanged) };
+    match contingency.as_deref() {
+        None => {}
+        Some("algo") => return progress_algo_parent(tx, ctx, parent).await,
+        Some(_) => return Ok(Progress::Unchanged),
+    }
     let legs: Vec<(String, f64, f64, Option<f64>)> = sqlx::query_as(
         "SELECT side, original_qty::float8, cum_qty::float8, avg_px::float8 FROM order_state \
          WHERE parent_order_id = $1 AND contingency IS NULL ORDER BY client_order_id",
@@ -728,6 +733,40 @@ async fn progress_parent(
     // times, so `book` writes the order row and the event only.
     match book(tx, ctx, parent, Some(state), vec![command], None, &VenueEvent::Connected).await? {
         BookOutcome::Booked(b) => Ok(Progress::Booked(b)),
+        BookOutcome::Retry => Ok(Progress::Retry),
+        BookOutcome::Duplicate => Ok(Progress::Unchanged),
+    }
+}
+
+/// After a fill on an algo child: the parent takes the sum of its children (`algos::view::progress`).
+/// The parent is locked already (`lock_group`). It books no fill and no position. A closed parent keeps
+/// its status. The parent that is filled ends its algo.
+async fn progress_algo_parent(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &Ctx<'_>,
+    parent: Uuid,
+) -> Result<Progress, IngestError> {
+    let Some(state) = load_state(tx, parent).await.map_err(|e| IngestError::Other(e.to_string()))? else {
+        return Err(IngestError::Other(format!("parent order {parent} vanished")));
+    };
+    let (sum, avg_px) = crate::algos::view::progress(tx, parent).await?;
+    // a sum above the order quantity (dust, an overfill) stops at the quantity
+    let cum_qty = sum.min(state.original_qty).max(state.cum_qty);
+    let Some(avg_px) = avg_px.filter(|_| cum_qty > EPS) else { return Ok(Progress::Unchanged) };
+    let same = state.avg_px.is_some_and(|a| (a - avg_px).abs() <= EPS);
+    if (cum_qty - state.cum_qty).abs() <= EPS && same {
+        return Ok(Progress::Unchanged);
+    }
+    // a closed parent (canceled) keeps its algo state
+    let done = state.original_qty - cum_qty <= EPS && !state.status.is_terminal();
+    let command = OrderCommand::RecordLegsFilled(RecordLegsFilled { order_id: parent.to_string(), cum_qty, avg_px });
+    match book(tx, ctx, parent, Some(state), vec![command], None, &VenueEvent::Connected).await? {
+        BookOutcome::Booked(b) => {
+            if done {
+                crate::algos::store::set_state(tx, parent, crate::algos::store::State::Done, None).await?;
+            }
+            Ok(Progress::Booked(b))
+        }
         BookOutcome::Retry => Ok(Progress::Retry),
         BookOutcome::Duplicate => Ok(Progress::Unchanged),
     }

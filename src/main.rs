@@ -28,6 +28,7 @@ mod local_auth;
 mod local_auth_api;
 mod auth_api;
 mod accounts;
+mod algos;
 mod allocations;
 mod users_api;
 mod groups_api;
@@ -256,7 +257,7 @@ mod first_run_tests;
         local_auth_api::methods,
     ),
     components(schemas(
-        SubmitOrderRequest, handlers::ContingencyRequest, handlers::AllocationRequest, handlers::AllocationLegRequest, CancelOrder, OrderSide, OrderType, TimeInForce, OrderAggregateState, handlers::OrderDetail, handlers::OrderTimes,
+        SubmitOrderRequest, handlers::ContingencyRequest, handlers::AlgoRequest, handlers::AllocationRequest, handlers::AllocationLegRequest, CancelOrder, OrderSide, OrderType, TimeInForce, OrderAggregateState, handlers::OrderDetail, handlers::OrderTimes, handlers::CancelWarnings, algos::view::AlgoView,
         crate::domain::orders::state::OrderStatus,
         crate::positions::Position, crate::positions::Marked,
         bars::BarsResponse, bars::BarRow,
@@ -1711,6 +1712,8 @@ async fn serve() {
     tokio::spawn(contingency::supervise(state.clone()));
     // Moves a finished block order's fills to its child portfolios, once.
     tokio::spawn(allocations::finalize::supervise(state.clone(), state.event_bus().alloc_poke().clone()));
+    // Works each running algo parent over its window: one child order per slice.
+    tokio::spawn(algos::run::supervise(state.clone(), state.event_bus().algo_poke().clone()));
     tokio::spawn(jobs::eod_sweep::run(state.pool().clone()));
     // Reload the contract lists of viewed or held underlyings daily at 02:00 UTC.
     tokio::spawn(derivatives_api::run_daily_refresh(state.clone()));
