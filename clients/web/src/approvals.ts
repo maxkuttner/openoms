@@ -8,18 +8,20 @@ export type PendingOrder = {
   order_id: string;
   portfolio_id: string;
   instrument_id: string;
+  instrument_symbol: string;
   side: string;
   quantity: number;
   notional?: number | null;
   reason: string;
   submitted_by: string;
+  submitted_by_id: string;
   requested_at: string;
   expires_at?: string | null;
 };
 
-/** The submitter never approves their own order. The server enforces it too. `submitted_by` is the principal code. */
-export function canApprove(row: PendingOrder, me: { code: string }): boolean {
-  return row.submitted_by !== me.code;
+/** The submitter never approves their own order. The server enforces it too. */
+export function canApprove(row: PendingOrder, me: { principal_id: string }): boolean {
+  return row.submitted_by_id !== me.principal_id;
 }
 
 /** An order is open until it reaches a final state. A held order is open. */

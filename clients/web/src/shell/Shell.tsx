@@ -62,10 +62,10 @@ function Group({ group, pathname }: { group: NavGroup; pathname: string }) {
 
 /** shadcn sidebar (Trade group, main pages, Admin group for admins) + top bar + page. */
 export function Shell() {
-  const { admin } = useSession();
+  const { admin, me } = useSession();
   const { pathname } = useLocation();
   const [cmdOpen, setCmdOpen] = useState(false);
-  const nav = sidebarFor(admin);
+  const nav = sidebarFor(admin, me.can_approve === true);
   const title = pathname.startsWith("/admin") ? "Admin Panel" : (pageFor(pathname)?.title ?? "");
 
   const signOut = () => {
@@ -124,7 +124,7 @@ export function Shell() {
           <Outlet />
         </main>
       </SidebarInset>
-      <CommandMenu open={cmdOpen} setOpen={setCmdOpen} admin={admin} onSignOut={signOut} />
+      <CommandMenu open={cmdOpen} setOpen={setCmdOpen} admin={admin} canApprove={me.can_approve === true} onSignOut={signOut} />
     </SidebarProvider>
   );
 }

@@ -7257,6 +7257,7 @@
           "principal_id",
           "code",
           "portfolios",
+          "can_approve",
           "auth_method",
           "role",
           "must_change_password",
@@ -7267,6 +7268,10 @@
           "auth_method": {
             "type": "string",
             "description": "How this session signed in (`local`, `oidc`, …): decides which step\na 403 `mfa_required` asks for."
+          },
+          "can_approve": {
+            "type": "boolean",
+            "description": "True when the caller may approve held orders on at least one portfolio."
           },
           "code": {
             "type": "string"
@@ -7656,10 +7661,12 @@
           "order_id",
           "portfolio_id",
           "instrument_id",
+          "instrument_symbol",
           "side",
           "quantity",
           "reason",
           "submitted_by",
+          "submitted_by_id",
           "requested_at"
         ],
         "properties": {
@@ -7670,6 +7677,10 @@
           },
           "instrument_id": {
             "type": "string"
+          },
+          "instrument_symbol": {
+            "type": "string",
+            "description": "The instrument symbol; the id when the instrument is gone."
           },
           "notional": {
             "type": "number",
@@ -7701,6 +7712,11 @@
           },
           "submitted_by": {
             "type": "string"
+          },
+          "submitted_by_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The submitter's principal id."
           }
         }
       },

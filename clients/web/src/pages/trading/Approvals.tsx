@@ -72,7 +72,7 @@ export function ApprovalsPage({ me }: { me: Me }) {
                 return (
                   <TableRow key={o.order_id}>
                     <TableCell>{portfolio(o.portfolio_id)}</TableCell>
-                    <TableCell className="num">{o.instrument_id}</TableCell>
+                    <TableCell className="num">{o.instrument_symbol}</TableCell>
                     <TableCell><SideBadge side={o.side} /></TableCell>
                     <TableCell className="num text-right">{o.quantity}</TableCell>
                     <TableCell className="num text-right">{o.notional != null ? o.notional.toLocaleString() : "—"}</TableCell>

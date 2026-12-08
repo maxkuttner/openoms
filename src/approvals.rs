@@ -58,12 +58,16 @@ pub struct PendingOrder {
     pub order_id: Uuid,
     pub portfolio_id: Uuid,
     pub instrument_id: String,
+    /// The instrument symbol; the id when the instrument is gone.
+    pub instrument_symbol: String,
     pub side: String,
     pub quantity: f64,
     /// Price x quantity x contract size. None for an order with no price.
     pub notional: Option<f64>,
     pub reason: String,
     pub submitted_by: String,
+    /// The submitter's principal id.
+    pub submitted_by_id: Uuid,
     pub requested_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
 }
@@ -416,13 +420,13 @@ pub async fn pending(pool: &sqlx::PgPool, auth: &AuthContext) -> Result<Vec<Pend
         .await
         .map_err(|e| internal("permission check failed", e))?;
     sqlx::query_as(
-        "SELECT o.order_id, o.portfolio_id, o.instrument_id, o.side, o.leaves_qty::float8 AS quantity, \
+        "SELECT o.order_id, o.portfolio_id, o.instrument_id, COALESCE(i.symbol, o.instrument_id) AS instrument_symbol, o.side, o.leaves_qty::float8 AS quantity, \
                 (COALESCE(o.limit_price, o.stop_price) * o.leaves_qty * i.contract_size)::float8 AS notional, \
-                COALESCE(o.approval_reason, '') AS reason, p.code AS submitted_by, \
+                COALESCE(o.approval_reason, '') AS reason, p.code AS submitted_by, o.principal_id AS submitted_by_id, \
                 o.created_at AS requested_at, o.approval_expires_at AS expires_at \
            FROM order_state o \
            JOIN principal p ON p.id = o.principal_id \
-           JOIN instrument i ON i.id = o.instrument_id::bigint \
+           LEFT JOIN instrument i ON i.id = o.instrument_id::bigint \
           WHERE o.status = 'pending_approval' AND o.portfolio_id = ANY($1) \
           ORDER BY o.created_at",
     )
@@ -867,6 +871,8 @@ mod tests {
         let row = &rows[0];
         assert_eq!((row.order_id, row.portfolio_id, row.side.as_str(), row.quantity), (id, w.pf, "buy", 1.0));
         assert_eq!((row.submitted_by.as_str(), row.notional), (w.me.principal_code.as_str(), Some(100.0)));
+        assert_eq!(row.submitted_by_id, w.me.principal_id);
+        assert!(!row.instrument_symbol.is_empty());
         assert!(row.reason.contains("approval threshold"), "{}", row.reason);
         assert!(row.expires_at.is_some());
         assert!(pending(&pool, &elsewhere).await.unwrap().is_empty());

@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import { approvePath, canApprove, expiresIn, isOpen, outcomeText, rejectBody, rejectPath, type PendingOrder } from "./approvals.ts";
 
 const row = (over: Partial<PendingOrder> = {}): PendingOrder => ({
-  order_id: "o1", portfolio_id: "p1", instrument_id: "1", side: "buy", quantity: 10, notional: 1000,
-  reason: "above threshold", submitted_by: "alice", requested_at: "2026-12-08T10:00:00Z", expires_at: "2026-12-09T10:00:00Z", ...over,
+  order_id: "o1", portfolio_id: "p1", instrument_id: "1", instrument_symbol: "BTCUSDT", side: "buy", quantity: 10, notional: 1000,
+  reason: "above threshold", submitted_by: "alice", submitted_by_id: "u-alice", requested_at: "2026-12-08T10:00:00Z", expires_at: "2026-12-09T10:00:00Z", ...over,
 });
 
-test("submitter_cannot_approve_in_the_ui", () => assert.equal(canApprove(row(), { code: "alice" }), false));
-test("others_can_approve", () => assert.equal(canApprove(row(), { code: "bob" }), true));
+test("submitter_cannot_approve_in_the_ui", () => assert.equal(canApprove(row(), { principal_id: "u-alice" }), false));
+test("others_can_approve", () => assert.equal(canApprove(row(), { principal_id: "u-bob" }), true));
 
 test("expiry_text_counts_down", () => {
   const at = (iso: string) => expiresIn(row({ expires_at: iso }), new Date("2026-12-08T10:00:00Z"));
