@@ -1473,27 +1473,10 @@ async fn submit_inner(
     }
 
     // Pre-trade risk check. It runs inside TX1 (see `risk_gate`).
-    let facts = GateFacts {
-        quote_currency: &quote_currency,
-        rules,
-        contract_size,
-        strategy_mark: mark,
-        price: trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt),
-        exclude_order: None,
-        phase: crate::compliance::Phase::Placement,
-        instrument_class: &instrument_class,
-        asset_class: &asset_class,
-        grouped: link.parent.is_some() || link.contingency.is_some() || exits.is_some(),
-    };
-    let risk = risk_gate(&mut tx, state, auth, portfolio_id, &cmd, &origin, facts).await;
-    // A block is never held. Each child's share is checked as an order of its own.
-    let risk = match (risk, &block) {
-        (Ok(Verdict::Hold { .. }), Some(_)) => Err(RiskCheckError::Rejected(RiskRejection {
-            code: "block_needs_approval".into(),
-            message: "a block order cannot be held for approval".into(),
-        })),
-        (Ok(verdict), Some(block)) => {
-            let child_facts = || GateFacts {
+    // A block is gated as a set: the staging portfolio and every child, in one lock order.
+    let risk = match &block {
+        Some(block) => {
+            let block_facts = || GateFacts {
                 quote_currency: &quote_currency,
                 rules,
                 contract_size,
@@ -1506,11 +1489,25 @@ async fn submit_inner(
                 grouped: false,
             };
             let lot = instrument_row.get::<Option<f64>, _>("lot_size");
-            crate::allocations::gate::check_children(&mut tx, state, auth, &origin, &cmd, block, lot, child_facts)
+            crate::allocations::gate::check_block(&mut tx, state, auth, &origin, &cmd, block, lot, block_facts)
                 .await
-                .map(|()| verdict)
+                .map(|checked| Verdict::Pass { checked })
         }
-        (risk, _) => risk,
+        None => {
+            let facts = GateFacts {
+                quote_currency: &quote_currency,
+                rules,
+                contract_size,
+                strategy_mark: mark,
+                price: trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt),
+                exclude_order: None,
+                phase: crate::compliance::Phase::Placement,
+                instrument_class: &instrument_class,
+                asset_class: &asset_class,
+                grouped: link.parent.is_some() || link.contingency.is_some() || exits.is_some(),
+            };
+            risk_gate(&mut tx, state, auth, portfolio_id, &cmd, &origin, facts).await
+        }
     };
     let (checked, hold) = match risk {
         Ok(Verdict::Pass { checked }) => (checked, None),
@@ -4018,11 +4015,39 @@ pub(crate) mod tests {
         }
         let mut sell = block_request(pf, inst, &kids, 8.0);
         sell.side = crate::domain::orders::state::OrderSide::Sell;
+        let sell_id = sell.order_id.clone();
         submit(&state, &me, sell, Origin::Api).await.unwrap();
+        // The audit lists each child's rules, tagged with its code.
+        let audit: String = sqlx::query_scalar("SELECT payload_json::text FROM order_event WHERE order_id = $1::uuid AND event_type = 'compliance_checked'")
+            .bind(&sell_id).fetch_one(&pool).await.unwrap();
+        assert!(audit.contains(&kid_code(&pool, kids[1]).await), "{audit}");
         // A share above the position would go short: refused.
         let mut big = block_request(pf, inst, &kids, 12.0);
         big.side = crate::domain::orders::state::OrderSide::Sell;
         let e = submit(&state, &me, big, Origin::Api).await.unwrap_err();
         assert!(e.message.contains("compliance"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn crossed_blocks_do_not_deadlock() {
+        let (state, me, a, inst, kids) = block_world("BK13", 1).await;
+        let pool = state.pool().clone();
+        let b = kids[0];
+        let first = block_request(a, inst, &[b], 10.0);
+        let first_id = first.order_id.clone();
+        submit(&state, &me, first, Origin::Api).await.unwrap();
+        let conn: String = sqlx::query_scalar("SELECT broker_connection_code FROM order_state WHERE order_id = $1::uuid").bind(&first_id).fetch_one(&pool).await.unwrap();
+        grant_venues(&pool, b, &[&conn]).await;
+        sqlx::query("UPDATE principal_portfolio_grant SET can_allocate = true WHERE principal_id = $1 AND portfolio_id = $2")
+            .bind(me.principal_id).bind(b).execute(&pool).await.unwrap();
+        for _ in 0..10 {
+            let (x, y) = tokio::join!(
+                submit(&state, &me, block_request(a, inst, &[b], 10.0), Origin::Api),
+                submit(&state, &me, block_request(b, inst, &[a], 10.0), Origin::Api),
+            );
+            // The test venue may reuse an external id; only a deadlock fails this test.
+            assert!(!format!("{x:?}{y:?}").contains("deadlock"), "{x:?} {y:?}");
+        }
     }
 }

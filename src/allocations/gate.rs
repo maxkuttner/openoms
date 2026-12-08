@@ -81,13 +81,15 @@ pub(crate) async fn authorize(pool: &PgPool, auth: &AuthContext, staging: Uuid, 
     Ok(())
 }
 
-/// Run each child's share through `risk_gate` (risk limits, then compliance).
-/// The first refusal ends the check and names the child. A child that would be held also refuses.
+/// Gate the staging portfolio and every child, each through `risk_gate` (risk limits, then compliance).
+/// Returns the compliance rules that applied. A child's rules are tagged with its code.
+/// The first refusal ends the check. A child refusal names the child. A hold refuses the block.
 ///
-/// The staging portfolio is gated by the caller with the full quantity: its own book, not the children's.
-/// A child is checked against its own book only. Shares of other open blocks are not counted.
-/// Children are checked in id order, so two blocks with the same children take locks in the same order.
-pub(crate) async fn check_children<'a>(
+/// Staging is gated on the full order quantity, on its own book, as for any order.
+/// A child is gated on its planned share of the ordered quantity (split_qty), on its own book.
+/// Allocation later splits the filled quantity, which can be less. Shares of other open blocks are not counted.
+/// All portfolios are gated in id order, so two blocks with crossed portfolios take their locks in one order.
+pub(crate) async fn check_block<'a>(
     tx: &mut PgConnection,
     state: &AppState,
     auth: &AuthContext,
@@ -96,32 +98,51 @@ pub(crate) async fn check_children<'a>(
     block: &Block,
     lot: Option<f64>,
     facts: impl Fn() -> GateFacts<'a>,
-) -> Result<(), RiskCheckError> {
-    let plan_error = |e: String| RiskCheckError::Rejected(RiskRejection { code: "allocation_plan".into(), message: e });
+) -> Result<Vec<String>, RiskCheckError> {
+    let staging: Uuid = cmd.portfolio_id.parse().map_err(|_| plan_error("bad portfolio id".into()))?;
     let shares = split_qty(cmd.quantity, lot, &block.legs).map_err(|e| plan_error(e.to_string()))?;
-    let mut children: Vec<(Uuid, f64)> =
-        block.legs.iter().zip(shares).filter(|(_, q)| to_units(*q) > 0).map(|(l, q)| (l.portfolio_id, q)).collect();
-    children.sort_by_key(|c| c.0);
-    for (child, share) in children {
+    let mut gates: Vec<(Uuid, f64)> = vec![(staging, cmd.quantity)];
+    gates.extend(block.legs.iter().zip(shares).filter(|(_, q)| to_units(*q) > 0).map(|(l, q)| (l.portfolio_id, q)));
+    gates.sort_by_key(|g| g.0);
+    let mut checked = Vec::new();
+    for (portfolio, qty) in gates {
+        if portfolio == staging {
+            match risk_gate(&mut *tx, state, auth, portfolio, cmd, origin, facts()).await? {
+                Verdict::Pass { checked: c } => checked.extend(c),
+                Verdict::Hold { .. } => {
+                    return Err(RiskCheckError::Rejected(RiskRejection {
+                        code: "block_needs_approval".into(),
+                        message: "a block order cannot be held for approval".into(),
+                    }))
+                }
+            }
+            continue;
+        }
         let code: String = query_scalar("SELECT code FROM portfolio WHERE id = $1")
-            .bind(child)
+            .bind(portfolio)
             .fetch_optional(&mut *tx)
             .await
             .map_err(RiskCheckError::Data)?
-            .ok_or_else(|| plan_error(format!("child portfolio {child} does not exist")))?;
-        let refuse = |code_: &str, message: String| RiskCheckError::Rejected(RiskRejection { code: code_.into(), message: format!("child {code}: {message}") });
-        if state.strategies().by_portfolio_id(child).is_some() {
+            .ok_or_else(|| plan_error(format!("child portfolio {portfolio} does not exist")))?;
+        let refuse = |code_: &str, message: String| {
+            RiskCheckError::Rejected(RiskRejection { code: code_.into(), message: format!("child {code}: {message}") })
+        };
+        if state.strategies().by_portfolio_id(portfolio).is_some() {
             return Err(refuse("allocation_child", "a strategy portfolio cannot be a child".into()));
         }
-        let child_cmd = SubmitOrder { portfolio_id: child.to_string(), quantity: share, ..cmd.clone() };
-        match risk_gate(&mut *tx, state, auth, child, &child_cmd, origin, facts()).await {
-            Ok(Verdict::Pass { .. }) => {}
+        let child_cmd = SubmitOrder { portfolio_id: portfolio.to_string(), quantity: qty, ..cmd.clone() };
+        match risk_gate(&mut *tx, state, auth, portfolio, &child_cmd, origin, facts()).await {
+            Ok(Verdict::Pass { checked: c }) => checked.extend(c.into_iter().map(|r| format!("{code}: {r}"))),
             Ok(Verdict::Hold { .. }) => return Err(refuse("child_needs_approval", "child needs approval".into())),
             Err(RiskCheckError::Rejected(r)) => return Err(refuse(&r.code, r.message)),
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(checked)
+}
+
+fn plan_error(message: String) -> RiskCheckError {
+    RiskCheckError::Rejected(RiskRejection { code: "allocation_plan".into(), message })
 }
 
 #[cfg(test)]
