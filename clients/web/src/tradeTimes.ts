@@ -32,9 +32,17 @@ export function placedCell(
     : { text: fmt(o.placed_at), tooltip: null };
 }
 
+const EVENT_LABEL: Record<string, string> = {
+  order_observed: "Observed at venue",
+  compliance_checked: "Compliance checked",
+  approval_requested: "Held for approval",
+  approval_granted: "Approved",
+  approval_rejected: "Approval rejected",
+};
+
 /// order_observed is a venue sighting, never a submission or routing by us.
 export function eventLabel(eventType: string): string {
-  return eventType === "order_observed" ? "Observed at venue" : eventType;
+  return EVENT_LABEL[eventType] ?? eventType;
 }
 
 /// Labelled times for a timeline row: venue time, plus booked time only when it differs.

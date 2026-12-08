@@ -12,6 +12,7 @@ import { PortfoliosPage as TradingPortfoliosPage } from "./pages/trading/Portfol
 import { StrategiesPage as ReportedStrategiesPage } from "./pages/trading/Strategies";
 import { ApiKeysPage } from "./pages/trading/Api";
 import { OrdersPage } from "./pages/trading/Orders";
+import { ApprovalsPage } from "./pages/trading/Approvals";
 import { JobsPage } from "./pages/Jobs";
 import { EventsPage } from "./pages/Events";
 import { AccessPage } from "./pages/trading/Access";
@@ -39,6 +40,11 @@ function Orders() {
   return <OrdersPage me={me} />;
 }
 
+function Approvals() {
+  const { me } = useSession();
+  return <ApprovalsPage me={me} />;
+}
+
 function Portfolios() {
   const { me } = useSession();
   return <TradingPortfoliosPage me={me} />;
@@ -56,6 +62,7 @@ export function App() {
         <Route path="api" element={<ApiKeysPage />} />
         <Route path="portfolios" element={<Portfolios />} />
         <Route path="orders" element={<Orders />} />
+        <Route path="approvals" element={<Approvals />} />
         <Route path="jobs" element={<JobsPage />} />
         <Route path="events" element={<EventsPage />} />
         <Route path="positions" element={<Navigate to={legacyRedirect("/positions")!} replace />} />

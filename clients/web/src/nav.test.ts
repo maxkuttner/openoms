@@ -6,7 +6,7 @@ import {
 
 test("trade group is Trade entry, Strategies, API", () =>
   assert.deepEqual(TRADE_GROUP.pages.map((p) => [p.title, p.path]), [["Trade entry", "/"], ["Strategies", "/strategies"], ["API", "/api"]]));
-test("main pages", () => assert.deepEqual(MAIN_PAGES.map((p) => p.path), ["/portfolios", "/orders", "/jobs", "/events"]));
+test("main pages", () => assert.deepEqual(MAIN_PAGES.map((p) => p.path), ["/portfolios", "/orders", "/approvals", "/jobs", "/events"]));
 test("admin group deep-links each admin tab's first page", () =>
   assert.deepEqual(ADMIN_GROUP.pages.map((p) => [p.title, p.path]), [
     ["Organisation", "/admin/users"], ["Trading", "/admin/portfolios"], ["Connectivity", "/admin/broker-connections"], ["Reconciliation", "/admin/breaks"], ["Security", "/admin/sign-in"],

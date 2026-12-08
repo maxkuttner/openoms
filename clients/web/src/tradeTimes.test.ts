@@ -5,6 +5,8 @@ import { eventLabel, eventTimes, positionLabel, tradeTimeCell, placedCell } from
 test("timeline_labels_observed_not_submitted", () => {
   assert.equal(eventLabel("order_observed"), "Observed at venue");
   assert.equal(eventLabel("order_submitted"), "order_submitted");
+  assert.equal(eventLabel("compliance_checked"), "Compliance checked");
+  assert.equal(eventLabel("approval_requested"), "Held for approval");
   assert.equal(eventTimes("2026-01-01T00:00:00Z", "2026-01-01T00:00:05Z").length, 2);
   assert.equal(eventTimes("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z").length, 1);
 });
