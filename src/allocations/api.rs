@@ -1,8 +1,9 @@
 //! Manual allocation of a finished order. A block with a plan is allocated by the plan, not here.
 
 use axum::{
-    extract::{Extension, Path, State},
-    http::StatusCode,
+    extract::{Extension, Path, Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::{DateTime, Utc};
@@ -12,6 +13,7 @@ use uuid::Uuid;
 
 use super::apply::{apply, load_block, ApplyError};
 use super::plan::load_plan;
+use super::report::{self, Report};
 use super::split::{in_range, to_units};
 use crate::app_state::AppState;
 use crate::auth::AuthContext;
@@ -209,4 +211,138 @@ pub async fn list_allocations(
         })
         .collect();
     Ok(Json(allocs))
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct ReportQuery {
+    /// `json` (default) or `csv`
+    pub format: Option<String>,
+}
+
+/// An unknown order answers like an order the caller may not see.
+async fn require_view(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Result<(), ApiError> {
+    let known: bool = query_scalar("SELECT EXISTS (SELECT 1 FROM order_state WHERE order_id = $1)")
+        .bind(order_id)
+        .fetch_one(state.pool())
+        .await
+        .map_err(|e| internal("failed to check order", e))?;
+    if !known {
+        return Err(forbidden());
+    }
+    require_order_grant(state.pool(), auth.principal_id, order_id, OrderAccess::View).await
+}
+
+/// Allocation report of a block order
+#[utoipa::path(
+    get, path = "/orders/{id}/allocation-report", tag = "orders",
+    params(("id" = Uuid, Path, description = "Block order ID"), ReportQuery),
+    responses(
+        (status = 200, description = "The report: JSON, or `text/csv` with `?format=csv`", body = Report),
+        (status = 400, description = "Unknown format"),
+        (status = 403, description = "Unknown order, or no view access on the block"),
+    ),
+    security(("basic_auth" = []), ("bearer_token" = []))
+)]
+pub async fn allocation_report(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(order_id): Path<Uuid>,
+    Query(q): Query<ReportQuery>,
+) -> Result<Response, ApiError> {
+    let csv = match q.format.as_deref() {
+        None | Some("json") => false,
+        Some("csv") => true,
+        Some(_) => return Err(api_err(StatusCode::BAD_REQUEST, "format must be json or csv")),
+    };
+    require_view(&state, &auth, order_id).await?;
+    // Child rows are shown only for portfolios the caller can view.
+    let viewable = authz::visible_portfolios(state.pool(), auth.principal_id, Permission::PositionsView)
+        .await
+        .map_err(|e| internal("failed to load portfolios", e))?;
+    let mut conn = state.pool().acquire().await.map_err(|e| internal("failed to get a connection", e))?;
+    let report = report::build(&mut conn, order_id, &viewable)
+        .await
+        .map_err(|e| internal("failed to build report", e))?
+        .ok_or_else(forbidden)?;
+    if csv {
+        Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], report::to_csv(&report)).into_response())
+    } else {
+        Ok(Json(report).into_response())
+    }
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct BlocksQuery {
+    /// 1 to 500, default 100
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct BlockSummary {
+    pub order_id: Uuid,
+    pub symbol: String,
+    pub side: String,
+    pub status: String,
+    pub filled_qty: f64,
+    pub avg_px: Option<f64>,
+    /// Child portfolios the caller can view
+    pub children: i64,
+}
+
+/// Blocks the caller can view, newest first
+#[utoipa::path(
+    get, path = "/allocations", tag = "orders",
+    params(BlocksQuery),
+    responses((status = 200, description = "OK", body = [BlockSummary])),
+    security(("basic_auth" = []), ("bearer_token" = []))
+)]
+pub async fn list_blocks(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(q): Query<BlocksQuery>,
+) -> Result<Json<Vec<BlockSummary>>, ApiError> {
+    let fail = |e| internal("failed to list blocks", e);
+    let pool = state.pool();
+    let view_all = authz::visible_portfolios(pool, auth.principal_id, Permission::OrdersViewAll).await.map_err(fail)?;
+    let view_own = authz::visible_portfolios(pool, auth.principal_id, Permission::OrdersViewOwn).await.map_err(fail)?;
+    let viewable = authz::visible_portfolios(pool, auth.principal_id, Permission::PositionsView).await.map_err(fail)?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
+    // A block has a plan or booked allocations. The order scope is the same as the order read.
+    let rows = sqlx::query(
+        "SELECT os.order_id, COALESCE(i.symbol, os.instrument_id) AS symbol, os.side, os.status, \
+                os.cum_qty::float8 AS filled_qty, os.avg_px::float8 AS avg_px, \
+                (SELECT count(*) FROM ( \
+                     SELECT portfolio_id FROM allocation_plan_leg WHERE order_id = os.order_id \
+                     UNION SELECT to_portfolio_id FROM allocation WHERE order_id = os.order_id) c \
+                 WHERE c.portfolio_id = ANY($3)) AS children \
+         FROM order_state os LEFT JOIN instrument i ON i.id::text = os.instrument_id \
+         WHERE (os.portfolio_id = ANY($1) OR (os.portfolio_id = ANY($2) AND os.principal_id = $4)) \
+           AND (EXISTS (SELECT 1 FROM allocation_plan p WHERE p.order_id = os.order_id) \
+                OR EXISTS (SELECT 1 FROM allocation a WHERE a.order_id = os.order_id)) \
+         ORDER BY os.created_at DESC, os.order_id LIMIT $5 OFFSET $6",
+    )
+    .bind(&view_all)
+    .bind(&view_own)
+    .bind(&viewable)
+    .bind(auth.principal_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+    .map_err(fail)?;
+    let out = rows
+        .iter()
+        .map(|r| BlockSummary {
+            order_id: r.get("order_id"),
+            symbol: r.get("symbol"),
+            side: r.get("side"),
+            status: r.get("status"),
+            filled_qty: r.get("filled_qty"),
+            avg_px: r.get("avg_px"),
+            children: r.get("children"),
+        })
+        .collect();
+    Ok(Json(out))
 }

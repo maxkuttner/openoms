@@ -44,7 +44,8 @@ use crate::credentials::{CredentialState, FeedCredentials};
 use gateway::connectors::RegistrationDeps;
 use crate::reload::RegistrationOutput;
 use crate::domain::orders::commands::CancelOrder;
-use crate::allocations::api::{Allocation, CreateAllocations, AllocationSplit};
+use crate::allocations::api::{Allocation, AllocationSplit, BlockSummary, CreateAllocations};
+use crate::allocations::report::{CurrencyAmount, Report, ReportLeg};
 use crate::handlers::{SubmitOrderRequest, BlotterRow};
 use crate::domain::orders::state::{OrderAggregateState, OrderSide, OrderType, TimeInForce};
 use crate::domain::identity::{Principal, Portfolio, Account, BrokerConnection};
@@ -147,6 +148,8 @@ mod first_run_tests;
         handlers::get_portfolio_venues,
         allocations::api::create_allocations,
         allocations::api::list_allocations,
+        allocations::api::allocation_report,
+        allocations::api::list_blocks,
         handlers::get_orders_blotter,
         order_events::get_order_events,
         order_events::get_order_events_admin,
@@ -259,7 +262,7 @@ mod first_run_tests;
         bars::BarsResponse, bars::BarRow,
         crate::positions::PortfolioTotals, crate::positions::CurrencyTotals,
         handlers::VenueOption,
-        Allocation, CreateAllocations, AllocationSplit, BlotterRow, crate::fees::FeeAmount,
+        Allocation, CreateAllocations, AllocationSplit, BlockSummary, Report, ReportLeg, CurrencyAmount, BlotterRow, crate::fees::FeeAmount,
         order_events::OrderEventView,
         handlers::GrantedPortfolio,
         Principal, Portfolio, Account, BrokerConnection,
@@ -1038,6 +1041,8 @@ fn build_app(
             "/orders/:id/allocations",
             post(allocations::api::create_allocations).get(allocations::api::list_allocations),
         )
+        .route("/orders/:id/allocation-report", get(allocations::api::allocation_report))
+        .route("/allocations", get(allocations::api::list_blocks))
         .route("/instruments", get(instruments_api::list_instruments_for_trader))
         .route("/instruments/:id/derivatives", get(derivatives_api::get_derivatives))
         .route("/instruments/:id/derivatives/:venue/:kind/load", post(derivatives_api::load_derivatives))

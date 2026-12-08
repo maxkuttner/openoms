@@ -3252,6 +3252,61 @@
         ]
       }
     },
+    "/allocations": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Blocks the caller can view, newest first",
+        "operationId": "list_blocks",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "path",
+            "description": "1 to 500, default 100",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "nullable": true
+            }
+          },
+          {
+            "name": "offset",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BlockSummary"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/approvals": {
       "get": {
         "tags": [
@@ -4694,6 +4749,63 @@
         ]
       }
     },
+    "/orders/{id}/allocation-report": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Allocation report of a block order",
+        "operationId": "allocation_report",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Block order ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "format",
+            "in": "path",
+            "description": "`json` (default) or `csv`",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The report: JSON, or `text/csv` with `?format=csv`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown format"
+          },
+          "403": {
+            "description": "Unknown order, or no view access on the block"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/orders/{id}/allocations": {
       "get": {
         "tags": [
@@ -5638,6 +5750,46 @@
           }
         }
       },
+      "BlockSummary": {
+        "type": "object",
+        "required": [
+          "order_id",
+          "symbol",
+          "side",
+          "status",
+          "filled_qty",
+          "children"
+        ],
+        "properties": {
+          "avg_px": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "children": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Child portfolios the caller can view"
+          },
+          "filled_qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "order_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "side": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          }
+        }
+      },
       "BlotterRow": {
         "type": "object",
         "required": [
@@ -6477,6 +6629,22 @@
             "type": "string",
             "description": "ISO 4217 numeric code (3 digits); none for crypto assets.",
             "nullable": true
+          }
+        }
+      },
+      "CurrencyAmount": {
+        "type": "object",
+        "required": [
+          "currency",
+          "amount"
+        ],
+        "properties": {
+          "amount": {
+            "type": "number",
+            "format": "double"
+          },
+          "currency": {
+            "type": "string"
           }
         }
       },
@@ -8296,6 +8464,111 @@
           },
           "product": {
             "type": "string"
+          }
+        }
+      },
+      "Report": {
+        "type": "object",
+        "required": [
+          "order_id",
+          "symbol",
+          "side",
+          "mode",
+          "status",
+          "filled_qty",
+          "legs",
+          "unsplit_fees"
+        ],
+        "properties": {
+          "avg_px": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "filled_qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "legs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportLeg"
+            },
+            "description": "Only the portfolios the caller can view."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`fixed`, `percent`, `weight`, or `manual` (no plan)."
+          },
+          "order_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "side": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "description": "`pending`, `done` or `failed`; `none` for a manual order with no allocation."
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "unsplit_fees": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CurrencyAmount"
+            },
+            "description": "Fees that stayed on the block portfolio."
+          }
+        }
+      },
+      "ReportLeg": {
+        "type": "object",
+        "required": [
+          "portfolio_id",
+          "portfolio_code",
+          "weight",
+          "qty",
+          "price",
+          "notional",
+          "fees"
+        ],
+        "properties": {
+          "fees": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CurrencyAmount"
+            }
+          },
+          "notional": {
+            "type": "number",
+            "format": "double"
+          },
+          "portfolio_code": {
+            "type": "string"
+          },
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "price": {
+            "type": "number",
+            "format": "double"
+          },
+          "qty": {
+            "type": "number",
+            "format": "double",
+            "description": "Allocated quantity. 0 until the block is allocated."
+          },
+          "weight": {
+            "type": "number",
+            "format": "double",
+            "description": "Planned weight. 0 for a manual allocation."
           }
         }
       },

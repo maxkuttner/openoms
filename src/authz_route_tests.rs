@@ -614,6 +614,136 @@ async fn manual_allocation_refused_when_a_plan_exists() {
     assert_eq!(allocate(&pool, &trader, order_id, &[target]).await, Err(StatusCode::CONFLICT));
 }
 
+// --- Allocation report ----------------------------------------------------
+
+/// A filled block with a plan over `kids`, each booked 5 at 100.
+async fn block_with_plan(pool: &PgPool, owner: Uuid, kids: &[Uuid]) -> Uuid {
+    let (order_id, staging) = filled_order(pool, owner).await;
+    grant(pool, owner, staging, true).await;
+    let legs: Vec<_> = kids
+        .iter()
+        .enumerate()
+        .map(|(i, p)| crate::allocations::split::Leg { portfolio_id: *p, weight: 50.0, residual: i == 0 })
+        .collect();
+    let mut conn = pool.acquire().await.unwrap();
+    crate::allocations::plan::save_plan(&mut conn, order_id, crate::allocations::split::Mode::Percent, &legs, owner)
+        .await
+        .unwrap();
+    for p in kids {
+        sqlx::query(
+            "INSERT INTO allocation (order_id, from_portfolio_id, to_portfolio_id, instrument_id, qty, price) \
+             SELECT order_id, portfolio_id, $2, instrument_id, 5, 100 FROM order_state WHERE order_id = $1",
+        )
+        .bind(order_id)
+        .bind(p)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    order_id
+}
+
+async fn report_call(pool: &PgPool, auth: &AuthContext, order_id: Uuid, format: Option<&str>) -> Result<(String, String), StatusCode> {
+    use axum::response::IntoResponse;
+    let q = crate::allocations::api::ReportQuery { format: format.map(String::from) };
+    let res = crate::allocations::api::allocation_report(
+        State(test_app_state(pool.clone())),
+        Extension(auth.clone()),
+        Path(order_id),
+        Query(q),
+    )
+    .await
+    .map_err(|e| e.status)?
+    .into_response();
+    let ctype = res.headers()[axum::http::header::CONTENT_TYPE].to_str().unwrap().to_string();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    Ok((ctype, String::from_utf8(body.to_vec()).unwrap()))
+}
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; run with --ignored"]
+async fn report_needs_view_access_on_the_block() {
+    let pool = test_pool().await;
+    let owner = user(&pool, "trader", "HUMAN").await;
+    let kid = new_portfolio(&pool).await;
+    let order_id = block_with_plan(&pool, owner.principal_id, &[kid]).await;
+    let stranger = user(&pool, "viewer", "HUMAN").await;
+    assert_eq!(report_call(&pool, &stranger, order_id, None).await, Err(StatusCode::FORBIDDEN));
+    // A missing order answers the same.
+    assert_eq!(report_call(&pool, &stranger, Uuid::new_v4(), None).await, Err(StatusCode::FORBIDDEN));
+    assert!(report_call(&pool, &owner, order_id, None).await.is_ok());
+}
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; run with --ignored"]
+async fn a_child_only_viewer_gets_no_report() {
+    let pool = test_pool().await;
+    let owner = user(&pool, "trader", "HUMAN").await;
+    let kid = new_portfolio(&pool).await;
+    let order_id = block_with_plan(&pool, owner.principal_id, &[kid]).await;
+    let viewer = user(&pool, "viewer", "HUMAN").await;
+    grant(&pool, viewer.principal_id, kid, false).await;
+    assert_eq!(report_call(&pool, &viewer, order_id, None).await, Err(StatusCode::FORBIDDEN));
+}
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; run with --ignored"]
+async fn report_shows_only_viewable_children_as_json_and_csv() {
+    let pool = test_pool().await;
+    let owner = user(&pool, "trader", "HUMAN").await;
+    let (seen, hidden) = (new_portfolio(&pool).await, new_portfolio(&pool).await);
+    let order_id = block_with_plan(&pool, owner.principal_id, &[seen, hidden]).await;
+    let viewer = user(&pool, "viewer", "HUMAN").await;
+    grant(&pool, viewer.principal_id, portfolio_of(&pool, order_id).await, false).await;
+    grant(&pool, viewer.principal_id, seen, false).await;
+    let (ctype, body) = report_call(&pool, &viewer, order_id, None).await.unwrap();
+    assert!(ctype.starts_with("application/json"), "{ctype}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["legs"].as_array().unwrap().len(), 1);
+    assert_eq!(json["legs"][0]["portfolio_id"], seen.to_string());
+    let (ctype, body) = report_call(&pool, &viewer, order_id, Some("csv")).await.unwrap();
+    assert!(ctype.starts_with("text/csv"), "{ctype}");
+    assert!(body.starts_with("portfolio,weight,qty,price,notional,fee_currency,fee\n"), "{body}");
+    assert!(body.contains(&format!("authz-alloc-{seen},50,5,100,500,,\n")), "{body}");
+    assert!(!body.contains(&hidden.to_string()), "{body}");
+    assert_eq!(report_call(&pool, &viewer, order_id, Some("xml")).await, Err(StatusCode::BAD_REQUEST));
+}
+
+async fn blocks_call(pool: &PgPool, auth: &AuthContext, limit: Option<i64>, offset: Option<i64>) -> Vec<Uuid> {
+    let q = crate::allocations::api::BlocksQuery { limit, offset };
+    let Json(v) = crate::allocations::api::list_blocks(
+        State(test_app_state(pool.clone())),
+        Extension(auth.clone()),
+        Query(q),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("list blocks: {}", e.status));
+    v.into_iter().map(|b| b.order_id).collect()
+}
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; run with --ignored"]
+async fn block_list_shows_viewable_blocks_newest_first_with_paging() {
+    let pool = test_pool().await;
+    let owner = user(&pool, "trader", "HUMAN").await;
+    let other = user(&pool, "trader", "HUMAN").await;
+    let kid = new_portfolio(&pool).await;
+    let first = block_with_plan(&pool, owner.principal_id, &[kid]).await;
+    let second = block_with_plan(&pool, owner.principal_id, &[kid]).await;
+    let theirs = block_with_plan(&pool, other.principal_id, &[kid]).await;
+    // A plain order with no plan is not a block.
+    let (plain, _) = filled_order(&pool, owner.principal_id).await;
+    let all = blocks_call(&pool, &owner, Some(500), None).await;
+    assert_eq!(all, vec![second, first]);
+    assert!(!all.contains(&theirs) && !all.contains(&plain));
+    assert_eq!(blocks_call(&pool, &owner, Some(1), None).await, vec![second]);
+    assert_eq!(blocks_call(&pool, &owner, Some(1), Some(1)).await, vec![first]);
+    assert!(blocks_call(&pool, &owner, Some(1), Some(2)).await.is_empty());
+    // A caller with no portfolio access sees nothing.
+    let stranger = user(&pool, "viewer", "HUMAN").await;
+    assert!(blocks_call(&pool, &stranger, None, None).await.is_empty());
+}
+
 // --- MFA gate -------------------------------------------------------------
 
 const MFA_REQUIRED: &str = r#"{"error":"mfa_required"}"#;
