@@ -352,6 +352,8 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         )));
     }
     let mut refused: Option<(usize, RiskRejection)> = None;
+    // The compliance rules that applied to each leg.
+    let mut checked_legs: Vec<Vec<String>> = vec![Vec::new(); child_cmds.len()];
     if crate::portfolio_risk::principal_halted(&mut tx, auth.principal_id)
         .await
         .map_err(|e| internal("failed to check the halt", e))?
@@ -382,7 +384,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
             Err(e) => Err(e),
         };
         match verdict {
-            Ok(order_entry::Verdict::Pass { .. }) => {}
+            Ok(order_entry::Verdict::Pass { checked }) => checked_legs[i] = checked,
             Ok(order_entry::Verdict::Hold { reason }) => {
                 refused = Some((i, order_entry::compliance_blocked("approval_unavailable", &reason)));
                 break;
@@ -397,9 +399,9 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     let store = OrderEventStore::new(pool.clone());
     let conn_code = route.broker_connection_code.as_str();
     // (order id, parent, command, reject reason when refused)
-    let mut orders = vec![(parent_id, None, parent_cmd, None)];
+    let mut orders = vec![(parent_id, None, parent_cmd, None, Vec::new())];
     for (j, cmd) in child_cmds.into_iter().enumerate() {
-        orders.push((child_ids[j], Some(parent_id), cmd, None));
+        orders.push((child_ids[j], Some(parent_id), cmd, None, std::mem::take(&mut checked_legs[j])));
     }
     if let Some((i, rejection)) = &refused {
         // Release the risk locks, then keep all three refusals on record.
@@ -412,10 +414,10 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         }
     }
     let mut stored = Vec::with_capacity(3);
-    for (id, parent, cmd, rejected) in orders {
+    for (id, parent, cmd, rejected, checked) in orders {
         let (s, events) = match rejected {
             Some(reason) => order_entry::rejected_order(auth, id, cmd, reason)?,
-            None => order_entry::submitted_order(auth, cmd)?,
+            None => order_entry::submitted_checked(auth, cmd, checked)?,
         };
         order_entry::insert_order_state(&mut tx, id, &s, auth.principal_id, conn_code, &Origin::Api, &None, order_entry::Link { parent, ..Default::default() }).await?;
         stored.push((id, events));
@@ -756,6 +758,41 @@ mod tests {
         .await
         .unwrap();
         assert!(reasons.iter().any(|r| r.starts_with("compliance:restricted:block")), "{reasons:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_roll_leg_records_the_rules_that_applied() {
+        let w = world(4.0, false).await;
+        sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind, value) VALUES ($1, 'NO_ASSET_CLASS', 'FX')")
+            .bind(w.pf)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let ids = submit_roll(&w.state, &w.me, roll(&w, 4.0)).await.unwrap();
+        let kinds = |id: Uuid| {
+            let pool = w.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT event_type FROM order_event WHERE order_id = $1 ORDER BY version")
+                    .bind(id)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        // The near leg only closes, so no rule applied to it. The far leg opens exposure.
+        assert!(!kinds(ids.child_order_ids[0]).await.contains(&"compliance_checked".to_string()));
+        let far = kinds(ids.child_order_ids[1]).await;
+        assert_eq!(&far[..2], ["order_submitted", "compliance_checked"], "{far:?}");
+        let version: i64 = sqlx::query_scalar("SELECT version FROM order_state WHERE order_id = $1").bind(ids.child_order_ids[1]).fetch_one(&w.pool).await.unwrap();
+        assert_eq!(version, far.len() as i64);
+        // The parent has no rule of its own.
+        let parent_kinds: Vec<String> = sqlx::query_scalar("SELECT event_type FROM order_event WHERE order_id = $1")
+            .bind(ids.parent_order_id)
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+        assert!(!parent_kinds.contains(&"compliance_checked".to_string()));
     }
 
     #[tokio::test]

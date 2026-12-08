@@ -24,6 +24,7 @@ pub(crate) struct Ctx {
     pub exclude_order: Option<Uuid>,
 }
 
+/// The reads are not one snapshot. The portfolio risk lock serialises submits, so this is safe.
 pub(crate) async fn decide(
     tx: &mut PgConnection,
     auth: &AuthContext,
@@ -44,7 +45,19 @@ pub(crate) async fn decide(
             .bind(portfolio_id)
             .fetch_optional(&mut *tx)
             .await?;
-    let (net_position, working_sell) = load_position(&mut *tx, portfolio_id, instrument_id, ctx.exclude_order).await?;
+    // The group of the order: the parent it names, or the one it already has.
+    let parent = match cmd.parent_order_id.as_deref().and_then(|p| p.parse::<Uuid>().ok()) {
+        Some(p) => Some(p),
+        None => match cmd.order_id.parse::<Uuid>() {
+            Ok(id) => sqlx::query_scalar("SELECT parent_order_id FROM order_state WHERE order_id = $1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten(),
+            Err(_) => None,
+        },
+    };
+    let (net_position, working_sell) = load_position(&mut *tx, portfolio_id, instrument_id, ctx.exclude_order, parent).await?;
 
     let base: Option<String> = sqlx::query_scalar("SELECT base_currency FROM portfolio WHERE id = $1")
         .bind(portfolio_id)
@@ -119,11 +132,13 @@ async fn load_rules(tx: &mut PgConnection, portfolio_id: Uuid) -> Result<Vec<Rul
 }
 
 /// Net position (0 when none) and working sell quantity of the portfolio in one instrument.
+/// Members of the order's own bracket or OCO group are left out: only one of them can fill.
 async fn load_position(
     tx: &mut PgConnection,
     portfolio_id: Uuid,
     instrument_id: i64,
     exclude_order: Option<Uuid>,
+    group: Option<Uuid>,
 ) -> Result<(f64, f64), sqlx::Error> {
     let row = sqlx::query(
         "SELECT \
@@ -134,11 +149,13 @@ async fn load_position(
          WHERE portfolio_id = $1 AND instrument_id = $2 AND side = 'sell' \
            AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
            AND NOT release_on_fill \
-           AND ($3::uuid IS NULL OR order_id <> $3)",
+           AND ($3::uuid IS NULL OR order_id <> $3) \
+           AND ($4::uuid IS NULL OR contingency IS NULL OR (parent_order_id IS DISTINCT FROM $4 AND order_id <> $4))",
     )
     .bind(portfolio_id)
     .bind(instrument_id.to_string())
     .bind(exclude_order)
+    .bind(group)
     .fetch_one(&mut *tx)
     .await?;
     Ok((row.get("net"), row.get("working_sell")))
@@ -186,7 +203,7 @@ mod tests {
         let (pf, other) = (crate::groups_api::tests::portfolio(&pool).await, crate::groups_api::tests::portfolio(&pool).await);
         let mut conn = pool.acquire().await.unwrap();
         // No position row is net 0.
-        assert_eq!(load_position(&mut conn, pf, inst, None).await.unwrap(), (0.0, 0.0));
+        assert_eq!(load_position(&mut conn, pf, inst, None, None).await.unwrap(), (0.0, 0.0));
 
         sqlx::query("INSERT INTO position (portfolio_id, instrument_id, net_qty, avg_cost, realized_pnl) VALUES ($1, $2, 7, 1, 0)")
             .bind(pf).bind(inst.to_string()).execute(&pool).await.unwrap();
@@ -210,8 +227,8 @@ mod tests {
             .bind(inst.to_string()).bind(side).bind(leaves)
             .execute(&pool).await.unwrap();
         }
-        assert_eq!(load_position(&mut conn, pf, inst, None).await.unwrap(), (7.0, 3.0));
-        assert_eq!(load_position(&mut conn, pf, inst, Some(sell)).await.unwrap(), (7.0, 0.0));
-        assert_eq!(load_position(&mut conn, other, inst, None).await.unwrap(), (0.0, 5.0));
+        assert_eq!(load_position(&mut conn, pf, inst, None, None).await.unwrap(), (7.0, 3.0));
+        assert_eq!(load_position(&mut conn, pf, inst, Some(sell), None).await.unwrap(), (7.0, 0.0));
+        assert_eq!(load_position(&mut conn, other, inst, None, None).await.unwrap(), (0.0, 5.0));
     }
 }

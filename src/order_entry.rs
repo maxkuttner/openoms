@@ -465,11 +465,38 @@ pub(crate) fn rejected_order(
 
 /// A new order as submitted: its state and its `order_submitted` event.
 pub(crate) fn submitted_order(auth: &AuthContext, cmd: SubmitOrder) -> Result<(OrderAggregateState, Vec<NewOrderEvent>), ApiError> {
+    submitted_checked(auth, cmd, Vec::new())
+}
+
+/// A `compliance_checked` event for an order that is already submitted in `applied`.
+fn compliance_event(auth: &AuthContext, order_id: &str, version: i64, rules: Vec<String>) -> OrderDomainEvent {
+    OrderDomainEvent {
+        event_id: Uuid::new_v4().to_string(),
+        event_type: OrderEventType::ComplianceChecked,
+        order_id: order_id.to_string(),
+        timestamp: Utc::now(),
+        actor: actor_for(auth),
+        occurred_at: None,
+        payload: OrderEventPayload::ComplianceChecked { decision: "pass".to_string(), rules },
+        version,
+        status_after: OrderStatus::Submitted,
+    }
+}
+
+/// `submitted_order`, and a `compliance_checked` event after the submit when rules applied.
+pub(crate) fn submitted_checked(auth: &AuthContext, cmd: SubmitOrder, checked: Vec<String>) -> Result<(OrderAggregateState, Vec<NewOrderEvent>), ApiError> {
+    let order_id = cmd.order_id.clone();
     let metadata = EventMetadata { event_id: Uuid::new_v4().to_string(), timestamp: Utc::now(), actor: actor_for(auth), occurred_at: None };
-    let events = OrderAggregate::empty().decide(OrderCommand::SubmitOrder(cmd), metadata).map_err(map_rejection_to_api_error)?;
+    let mut events = OrderAggregate::empty().decide(OrderCommand::SubmitOrder(cmd), metadata).map_err(map_rejection_to_api_error)?;
     let mut applied = OrderAggregate::empty();
     for event in &events {
         applied.apply(event).map_err(|e| crate::handlers::internal("failed to apply domain event", e))?;
+    }
+    if !checked.is_empty() {
+        let version = applied.state.as_ref().map_or(1, |s| s.version + 1);
+        let event = compliance_event(auth, &order_id, version, checked);
+        applied.apply(&event).map_err(|e| crate::handlers::internal("failed to apply domain event", e))?;
+        events.push(event);
     }
     let state = applied.state.ok_or_else(|| crate::handlers::internal("missing aggregate state after submit", "no state"))?;
     let new_events = events.iter().map(domain_event_to_new_event).collect::<Result<Vec<_>, _>>()?;
@@ -1489,17 +1516,8 @@ async fn submit_inner(
 
     // A rule that applied leaves a record, next to the submit.
     if !checked.is_empty() {
-        let event = OrderDomainEvent {
-            event_id: Uuid::new_v4().to_string(),
-            event_type: OrderEventType::ComplianceChecked,
-            order_id: order_id.to_string(),
-            timestamp: Utc::now(),
-            actor: actor_for(auth),
-            occurred_at: None,
-            payload: OrderEventPayload::ComplianceChecked { decision: "pass".to_string(), rules: checked },
-            version: applied.state.as_ref().map_or(1, |s| s.version + 1),
-            status_after: OrderStatus::Submitted,
-        };
+        let version = applied.state.as_ref().map_or(1, |s| s.version + 1);
+        let event = compliance_event(auth, &order_id.to_string(), version, checked);
         applied.apply(&event).map_err(|err| crate::handlers::internal("failed to apply domain event", err))?;
         events.push(event);
     }
@@ -1709,7 +1727,11 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
                 grouped: false,
             };
             match risk_gate(&mut tx, state, &auth, portfolio_id, &cmd, &Origin::Api, facts).await {
-                Ok(_) => None,
+                Ok(verdict) => {
+                    // The trigger phase never holds.
+                    debug_assert!(!matches!(verdict, Verdict::Hold { .. }));
+                    None
+                }
                 Err(RiskCheckError::Rejected(rejection)) => {
                     warn!(order_id = %order_id, code = %rejection.code, "triggered stop refused by risk");
                     Some(gate_refusal("stop not sent", &rejection))
@@ -1901,7 +1923,11 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
                 grouped: false,
             };
             match risk_gate(&mut tx, state, &auth, portfolio_id, &cmd, &Origin::Api, facts).await {
-                Ok(_) => None,
+                Ok(verdict) => {
+                    // The trigger phase never holds.
+                    debug_assert!(!matches!(verdict, Verdict::Hold { .. }));
+                    None
+                }
                 Err(RiskCheckError::Rejected(rejection)) => {
                     warn!(order_id = %order_id, code = %rejection.code, "released exit leg refused by risk");
                     Some(gate_refusal("exit not sent", &rejection))

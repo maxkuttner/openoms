@@ -132,25 +132,23 @@ pub fn evaluate(input: &ComplianceInput) -> Decision {
 
     // Only a new order can wait. Flatten never waits.
     if let (Phase::Placement, Some(limit), false) = (input.phase, input.threshold, f.flatten) {
-        match f.notional.filter(|n| n.is_finite()) {
-            None => {
-                return Decision::Hold { reason: "cannot value the order for approval".to_string() };
+        let wait = match f.notional.filter(|n| n.is_finite()) {
+            None => Some("cannot value the order for approval".to_string()),
+            Some(n) if n > limit => Some(format!("notional {n} is above the approval threshold {limit}")),
+            Some(_) => {
+                checked.push("approval_threshold".to_string());
+                None
             }
-            Some(n) if n > limit => {
-                if f.strategy {
-                    return block("approval_required", "strategy orders cannot wait for approval");
-                }
-                if f.grouped {
-                    return block(
-                        "approval_needs_plain_order",
-                        "grouped orders cannot wait for approval",
-                    );
-                }
-                return Decision::Hold {
-                    reason: format!("notional {n} is above the approval threshold {limit}"),
-                };
+        };
+        // An order that would wait but cannot: a strategy order or a group member.
+        if let Some(reason) = wait {
+            if f.strategy {
+                return block("approval_required", "strategy orders cannot wait for approval");
             }
-            Some(_) => checked.push("approval_threshold".to_string()),
+            if f.grouped {
+                return block("approval_needs_plain_order", "grouped orders cannot wait for approval");
+            }
+            return Decision::Hold { reason };
         }
     }
 
@@ -191,6 +189,21 @@ mod tests {
             Decision::Block { rule_id, .. } => rule_id,
             other => panic!("expected block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_unpriced_strategy_or_group_order_is_blocked_not_held() {
+        let mut f = facts();
+        f.notional = None;
+        f.strategy = true;
+        let mut i = input(f);
+        i.threshold = Some(10.0);
+        assert_eq!(block_id(evaluate(&i)), "approval_required");
+        i.facts.strategy = false;
+        i.facts.grouped = true;
+        assert_eq!(block_id(evaluate(&i)), "approval_needs_plain_order");
+        i.facts.grouped = false;
+        assert!(matches!(evaluate(&i), Decision::Hold { .. }));
     }
 
     #[test]

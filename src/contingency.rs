@@ -1458,11 +1458,29 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
-    async fn a_released_exit_reaches_the_compliance_gate() {
+    async fn long_only_does_not_count_the_other_exit_of_a_bracket() {
         let w = world("CT18").await;
         let mut rx = w.state.event_bus().subscribe_contingency();
+        let (entry, tp, sl) = bracket(&w, limit(&w, serde_json::json!({}))).await;
+        sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind, value) VALUES ($1, 'LONG_ONLY', NULL)")
+            .bind(w.pf)
+            .execute(w.state.pool())
+            .await
+            .unwrap();
+        fill(&w, entry, 1.0).await;
+        run_work(&w, &mut rx).await;
+        // Both exits are alternatives, so neither is refused.
+        assert_eq!((status(&w, tp).await.as_str(), status(&w, sl).await.as_str()), ("routed", "armed"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_released_exit_reaches_the_compliance_gate() {
+        let w = world("CT19").await;
+        let mut rx = w.state.event_bus().subscribe_contingency();
         let (entry, tp, _) = bracket(&w, limit(&w, serde_json::json!({}))).await;
-        // Long only counts the other working exit, so the released sell is refused.
+        // An unrelated working sell still counts under long only.
+        place(&w, limit(&w, serde_json::json!({ "side": "sell", "limit_price": 120.0 }))).await;
         sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind, value) VALUES ($1, 'LONG_ONLY', NULL)")
             .bind(w.pf)
             .execute(w.state.pool())
@@ -1476,7 +1494,7 @@ mod tests {
             .await
             .unwrap();
         assert!(reason.starts_with("compliance:rule:long_only"), "{reason}");
-        assert_eq!((status(&w, tp).await.as_str(), submits(&w)), ("canceled", 1));
+        assert_eq!(status(&w, tp).await, "canceled");
     }
 
     #[tokio::test]
