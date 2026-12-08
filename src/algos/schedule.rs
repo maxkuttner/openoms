@@ -63,6 +63,8 @@ fn scale_units(qty_u: i128, num: i128, den: i128) -> i128 {
 
 /// Target quantity done by `now` when the slices are equal in time.
 /// 0 before the start, the whole `qty` from the end on.
+/// A target of 0.0 never means "done". The algo is done only when `now >= end`,
+/// when the rest is within the tolerance, or on cancel.
 pub fn twap_target(qty: f64, start: DateTime<Utc>, end: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
     if !good_qty(qty) || end <= start {
         return 0.0;
@@ -77,15 +79,37 @@ pub fn twap_target(qty: f64, start: DateTime<Utc>, end: DateTime<Utc>, now: Date
 }
 
 /// Shares of a session in 5-minute buckets. The sum is 1.
+/// `wrap` is for a 24/7 venue: the curve repeats, so a window may cross the end of the curve.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Curve {
     pub buckets: Vec<f64>,
+    pub wrap: bool,
 }
 
 impl Curve {
-    /// Cumulative share at `t`: 0 before the session, the total after it, linear inside a bucket.
-    fn cumulative(&self, session_start: DateTime<Utc>, t: DateTime<Utc>) -> f64 {
-        let ms = t.signed_duration_since(session_start).num_milliseconds();
+    /// Build a curve. It fails for no buckets, a bad bucket (not finite or negative) or a zero sum.
+    pub fn new(buckets: Vec<f64>, wrap: bool) -> Result<Curve, String> {
+        let c = Curve { buckets, wrap };
+        if c.is_usable() { Ok(c) } else { Err("curve needs finite, not negative buckets with a positive sum".into()) }
+    }
+
+    /// False for a curve that `share` cannot use. VWAP then falls back to TWAP; the caller should log it.
+    pub fn is_usable(&self) -> bool {
+        !self.buckets.is_empty()
+            && self.buckets.iter().all(|b| b.is_finite() && *b >= 0.0)
+            && self.buckets.iter().sum::<f64>() > 1e-12
+    }
+
+    /// The end of one pass of the curve.
+    pub fn session_end(&self, session_start: DateTime<Utc>) -> DateTime<Utc> {
+        let secs = (self.buckets.len() as i64).saturating_mul(BUCKET_SECS);
+        session_start
+            .checked_add_signed(chrono::Duration::seconds(secs))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+    }
+
+    /// Cumulative share inside one pass: 0 before it, the total after it, linear inside a bucket.
+    fn within(&self, ms: i64) -> f64 {
         if ms <= 0 {
             return 0.0;
         }
@@ -98,14 +122,38 @@ impl Curve {
         }
     }
 
+    /// Cumulative share at `t`. A wrapping curve adds the whole total for each full pass.
+    fn cumulative(&self, session_start: DateTime<Utc>, t: DateTime<Utc>) -> f64 {
+        let ms = t.signed_duration_since(session_start).num_milliseconds();
+        if !self.wrap {
+            return self.within(ms);
+        }
+        let period = self.buckets.len() as i64 * BUCKET_SECS * 1000;
+        let total: f64 = self.buckets.iter().sum();
+        self.within(ms.rem_euclid(period)) + ms.div_euclid(period) as f64 * total
+    }
+
     /// The part of the curve between two instants. 0 outside the session or for a bad curve.
     pub fn share(&self, session_start: DateTime<Utc>, from: DateTime<Utc>, to: DateTime<Utc>) -> f64 {
-        if to <= from || self.buckets.iter().any(|b| !b.is_finite() || *b < 0.0) {
+        if to <= from || !self.is_usable() {
             return 0.0;
         }
         let share = self.cumulative(session_start, to) - self.cumulative(session_start, from);
         if share.is_finite() { share.max(0.0) } else { 0.0 }
     }
+}
+
+/// True if `vwap_target` follows TWAP for this window: a bad curve or no curve share in the window.
+pub fn vwap_is_fallback(curve: &Curve, session_start: DateTime<Utc>, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
+    curve.share(session_start, start, end) <= 1e-12
+}
+
+/// A VWAP window must stay inside one pass of a session curve. A 24/7 curve wraps, so it has no limit.
+pub fn validate_vwap_window(curve: &Curve, session_start: DateTime<Utc>, end: DateTime<Utc>) -> Result<(), String> {
+    if !curve.wrap && end > curve.session_end(session_start) {
+        return Err("vwap window must end inside one session".into());
+    }
+    Ok(())
 }
 
 /// The built-in curve. Flat for a 24/7 venue, else heavy at the open and the close.
@@ -123,11 +171,11 @@ pub fn default_curve(session_minutes: usize, round_the_clock: bool) -> Curve {
         })
         .collect();
     let sum: f64 = weights.iter().sum();
-    Curve { buckets: weights.into_iter().map(|w| w / sum).collect() }
+    Curve { buckets: weights.into_iter().map(|w| w / sum).collect(), wrap: round_the_clock }
 }
 
 /// Target quantity done by `now` when the slices follow the curve inside the window.
-/// It falls back to TWAP if the curve has no share in the window.
+/// It falls back to TWAP if the curve has no share in the window (see `vwap_is_fallback`).
 pub fn vwap_target(
     qty: f64,
     curve: &Curve,
@@ -140,7 +188,7 @@ pub fn vwap_target(
         return 0.0;
     }
     let whole = curve.share(session_start, start, end);
-    if whole <= 1e-12 {
+    if vwap_is_fallback(curve, session_start, start, end) {
         return twap_target(qty, start, end, now);
     }
     let qty_u = to_units(qty);
@@ -153,15 +201,16 @@ pub fn vwap_target(
 }
 
 /// Target quantity for POV: the set percent of the market volume since the start.
-pub fn pov_target(participation: f64, market_volume_since_start: f64) -> f64 {
-    if !participation.is_finite()
-        || participation <= 0.0
-        || participation > MAX_PARTICIPATION
-        || !good_qty(market_volume_since_start)
-    {
-        return 0.0;
+/// `None` for no volume, a bad volume or a bad participation.
+pub fn pov_target(participation: f64, market_volume_since_start: f64) -> Option<f64> {
+    if !good_participation(participation) || !good_qty(market_volume_since_start) || market_volume_since_start <= 0.0 {
+        return None;
     }
-    from_units(to_units(participation * market_volume_since_start))
+    Some(from_units(to_units(participation * market_volume_since_start)))
+}
+
+fn good_participation(p: f64) -> bool {
+    p.is_finite() && p > 0.0 && p <= MAX_PARTICIPATION
 }
 
 /// The next slice: `min(target - done, leaves)` rounded down to the lot.
@@ -186,11 +235,12 @@ pub fn slice_qty(target_cum: f64, done_or_working: f64, leaves: f64, lot: Option
 }
 
 /// The most a POV pass may send: a guard against a volume spike.
-pub fn pov_spike_cap(participation: f64, last_minute_volume: f64) -> f64 {
-    if !participation.is_finite() || participation <= 0.0 || !good_qty(last_minute_volume) {
-        return 0.0;
+/// `None` for no volume, a bad volume or a bad participation.
+pub fn pov_spike_cap(participation: f64, last_minute_volume: f64) -> Option<f64> {
+    if !good_participation(participation) || !good_qty(last_minute_volume) || last_minute_volume <= 0.0 {
+        return None;
     }
-    from_units(to_units(participation * last_minute_volume * 2.0))
+    Some(from_units(to_units(participation * last_minute_volume * 2.0)))
 }
 
 /// The limit price of a child: buy at the ask, sell at the bid.
@@ -207,7 +257,7 @@ pub fn child_price(side: OrderSide, bid: f64, ask: f64, cap: Option<f64>) -> Opt
 
 /// Cost against the arrival price in bps. Positive is a cost. `None` if the arrival price is not positive.
 pub fn slippage_bps(side: OrderSide, avg_px: f64, arrival_px: f64) -> Option<f64> {
-    if !good_px(arrival_px) || !avg_px.is_finite() {
+    if !good_px(arrival_px) || !good_px(avg_px) {
         return None;
     }
     let sign = match side {
@@ -250,7 +300,7 @@ pub fn validate(
     }
     match (kind, participation) {
         (Kind::Pov, None) => Err("pov needs a participation".into()),
-        (Kind::Pov, Some(p)) if !(p.is_finite() && p > 0.0 && p <= MAX_PARTICIPATION) => {
+        (Kind::Pov, Some(p)) if !good_participation(p) => {
             Err(format!("participation must be above 0 and at most {MAX_PARTICIPATION}"))
         }
         (Kind::Twap | Kind::Vwap, Some(_)) => Err("participation is only for pov".into()),
@@ -301,7 +351,7 @@ mod tests {
 
     #[test]
     fn vwap_target_follows_the_curve() {
-        let c = Curve { buckets: vec![0.7, 0.1, 0.1, 0.1] };
+        let c = Curve::new(vec![0.7, 0.1, 0.1, 0.1], false).unwrap();
         // The window is the whole 20-minute session. At 10 minutes the first bucket is done.
         let v = vwap_target(100.0, &c, mins(0), mins(0), mins(10), mins(20));
         assert!(v > 50.0, "{v}");
@@ -311,7 +361,7 @@ mod tests {
 
     #[test]
     fn vwap_target_falls_back_to_twap_when_the_window_has_no_curve() {
-        let c = Curve { buckets: vec![0.5, 0.5] };
+        let c = Curve::new(vec![0.5, 0.5], false).unwrap();
         // The window is after the session.
         let v = vwap_target(100.0, &c, mins(0), mins(60), mins(90), mins(120));
         assert_eq!(v, 50.0);
@@ -319,10 +369,11 @@ mod tests {
 
     #[test]
     fn pov_target_is_the_percent_of_volume() {
-        assert_eq!(pov_target(0.1, 1000.0), 100.0);
-        assert_eq!(pov_target(0.0, 1000.0), 0.0);
-        assert_eq!(pov_target(0.6, 1000.0), 0.0);
-        assert_eq!(pov_target(0.1, f64::NAN), 0.0);
+        assert_eq!(pov_target(0.1, 1000.0), Some(100.0));
+        assert_eq!(pov_target(0.0, 1000.0), None);
+        assert_eq!(pov_target(0.6, 1000.0), None);
+        assert_eq!(pov_target(0.1, f64::NAN), None);
+        assert_eq!(pov_target(0.1, 0.0), None);
     }
 
     #[test]
@@ -341,8 +392,10 @@ mod tests {
 
     #[test]
     fn pov_spike_cap_is_twice_the_share_of_the_last_minute() {
-        assert_eq!(pov_spike_cap(0.1, 500.0), 100.0);
-        assert_eq!(pov_spike_cap(0.1, f64::NAN), 0.0);
+        assert_eq!(pov_spike_cap(0.1, 500.0), Some(100.0));
+        assert_eq!(pov_spike_cap(0.1, f64::NAN), None);
+        assert_eq!(pov_spike_cap(0.6, 500.0), None);
+        assert_eq!(pov_spike_cap(0.1, 0.0), None);
     }
 
     #[test]
@@ -373,6 +426,8 @@ mod tests {
         let b = slippage_bps(OrderSide::Buy, 101.0, 100.0).unwrap();
         assert!((b - 100.0).abs() < 1e-9);
         assert_eq!(slippage_bps(OrderSide::Buy, 101.0, 0.0), None);
+        assert_eq!(slippage_bps(OrderSide::Buy, 0.0, 100.0), None);
+        assert_eq!(slippage_bps(OrderSide::Buy, f64::NAN, 100.0), None);
     }
 
     #[test]
@@ -397,6 +452,44 @@ mod tests {
     }
 
     #[test]
+    fn round_the_clock_window_across_midnight_follows_the_curve() {
+        // 24/7 curve from 00:00: heavy in the first hours, light later.
+        let mut b = vec![0.0; 288];
+        b[0..12].fill(0.05);
+        b[12..].fill(0.4 / 276.0);
+        let c = Curve::new(b, true).unwrap();
+        let s0 = mins(-9 * 60); // 00:00
+        let (start, end) = (mins(3 * 60), mins(27 * 60)); // 12:00 to 12:00
+        let mid = vwap_target(100.0, &c, s0, start, mins(15 * 60), end); // 00:00
+        let share = c.share(s0, start, mins(15 * 60)) / c.share(s0, start, end);
+        assert!((mid - 100.0 * share).abs() < 1e-4, "{mid}");
+        assert!(mid > 0.0 && mid < 100.0);
+        assert!(vwap_target(100.0, &c, s0, start, mins(27 * 60 - 1), end) < 100.0);
+        assert_eq!(vwap_target(100.0, &c, s0, start, end, end), 100.0);
+        assert!(!vwap_is_fallback(&c, s0, start, end));
+        assert!(validate_vwap_window(&c, s0, end).is_ok());
+    }
+
+    #[test]
+    fn equity_window_over_two_sessions_is_refused() {
+        let c = default_curve(390, false);
+        // Session 09:00 to 15:30. A window to the next day is refused; one inside is fine.
+        assert!(validate_vwap_window(&c, mins(0), mins(24 * 60)).is_err());
+        assert!(validate_vwap_window(&c, mins(0), mins(390)).is_ok());
+    }
+
+    #[test]
+    fn bad_curves_are_refused_and_flagged_as_fallback() {
+        for b in [vec![], vec![0.0, 0.0], vec![0.5, f64::NAN], vec![1.5, -0.5]] {
+            assert!(Curve::new(b.clone(), false).is_err());
+            let c = Curve { buckets: b, wrap: false };
+            assert!(!c.is_usable());
+            assert!(vwap_is_fallback(&c, mins(0), mins(0), mins(60)));
+            assert_eq!(vwap_target(100.0, &c, mins(0), mins(0), mins(30), mins(60)), 50.0);
+        }
+    }
+
+    #[test]
     fn kind_round_trip() {
         for k in [Kind::Twap, Kind::Vwap, Kind::Pov] {
             assert_eq!(Kind::parse(k.as_str()), Some(k));
@@ -408,7 +501,7 @@ mod tests {
     fn bad_inputs_give_zero_and_do_not_panic() {
         for q in [f64::NAN, f64::INFINITY, -1.0, 1e300] {
             assert_eq!(twap_target(q, mins(0), mins(60), mins(30)), 0.0);
-            assert_eq!(pov_target(0.1, q), 0.0);
+            assert_eq!(pov_target(0.1, q), None);
             assert_eq!(slice_qty(q, 0.0, 1.0, None, 0.0), 0.0);
         }
         // An extreme window does not overflow.
@@ -433,7 +526,7 @@ mod tests {
                 let n = rng.gen_range(1..40);
                 let w: Vec<f64> = (0..n).map(|_| rng.gen_range(0.0..1.0)).collect();
                 let s: f64 = w.iter().sum::<f64>().max(1e-9);
-                Curve { buckets: w.into_iter().map(|x| x / s).collect() }
+                Curve { buckets: w.into_iter().map(|x| x / s).collect(), wrap: rng.gen_bool(0.3) }
             };
             let session = mins(rng.gen_range(-20..20));
             let (mut pt, mut pv) = (0.0, 0.0);
