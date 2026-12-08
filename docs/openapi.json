@@ -4718,7 +4718,7 @@
             "description": "Bad body, or flatten with scope own"
           },
           "403": {
-            "description": "Scope not allowed"
+            "description": "Scope not allowed, or flatten without MFA"
           },
           "404": {
             "description": "No managed portfolio"
@@ -7372,7 +7372,7 @@
       },
       "PutPortfolioLimits": {
         "type": "object",
-        "description": "Omitted fields keep their value. `trading_state` may tighten the state\n(scope pm) or lift it to ACTIVE when the caller may resume.",
+        "description": "Omitted fields keep their value; `null` clears a limit. `trading_state`\nmay tighten the state (scope pm) or lift it to ACTIVE when the caller may\nresume.",
         "properties": {
           "breach_action": {
             "type": "string",

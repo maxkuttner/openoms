@@ -61,6 +61,33 @@ pub enum ResumeTarget {
     All,
 }
 
+/// Make a portfolio at least as strict as `target` inside the caller's
+/// transaction, and log it with the actor. No change: no event.
+pub(crate) async fn tighten_in(
+    tx: &mut sqlx::PgConnection,
+    actor: &Actor,
+    portfolio_id: Uuid,
+    target: TradingState,
+    detail: &str,
+) -> Result<(), ApiError> {
+    let fail = |e| internal("failed to set the portfolio state", e);
+    let (current, old) = lock_state(tx, portfolio_id).await.map_err(fail)?;
+    if current.strictest(target) == current {
+        return Ok(());
+    }
+    let label = if actor.is_admin { "admin" } else { "pm" };
+    portfolio_risk::set_state(tx, portfolio_id, target, Some(wider(old.as_deref(), label))).await.map_err(fail)?;
+    sqlx::query("INSERT INTO risk_event (actor_principal_id, action, scope, portfolio_id, detail) VALUES ($1, 'kill', $2, $3, $4)")
+        .bind(actor.principal_id)
+        .bind(label)
+        .bind(portfolio_id)
+        .bind(detail)
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?;
+    Ok(())
+}
+
 /// May the actor lift a state set with `state_scope`? `manages` says the
 /// actor is a pm of that portfolio. Only an admin lifts an admin kill.
 pub fn can_resume(actor: &Actor, manages: bool, state_scope: Option<&str>) -> bool {
@@ -92,7 +119,7 @@ async fn actor_auth(state: &AppState, actor: &Actor) -> Result<AuthContext, ApiE
 }
 
 /// Read a portfolio's state and scope under its row lock.
-async fn lock_state(tx: &mut sqlx::PgConnection, portfolio_id: Uuid) -> Result<(TradingState, Option<String>), sqlx::Error> {
+pub(crate) async fn lock_state(tx: &mut sqlx::PgConnection, portfolio_id: Uuid) -> Result<(TradingState, Option<String>), sqlx::Error> {
     let row = sqlx::query("SELECT trading_state, state_scope FROM portfolio WHERE id = $1 FOR UPDATE")
         .bind(portfolio_id)
         .fetch_one(&mut *tx)
@@ -359,6 +386,14 @@ async fn resume_portfolio(state: &AppState, actor: &Actor, portfolio_id: Uuid) -
     // between this read and the lock trips the watcher again, which is right.
     let breached = risk_watch::breached_now(state, portfolio_id).await.map_err(fail)?;
     let mut tx = state.pool().begin().await.map_err(fail)?;
+    resume_in(&mut tx, actor, portfolio_id, breached).await?;
+    tx.commit().await.map_err(fail)
+}
+
+/// Lift a portfolio's state inside the caller's transaction. `breached`: the
+/// loss limit is still over, so it is waived for today.
+pub(crate) async fn resume_in(tx: &mut sqlx::PgConnection, actor: &Actor, portfolio_id: Uuid, breached: bool) -> Result<(), ApiError> {
+    let fail = |e| internal("failed to resume", e);
     let row = sqlx::query("SELECT trading_state, state_scope FROM portfolio WHERE id = $1 FOR UPDATE")
         .bind(portfolio_id)
         .fetch_optional(&mut *tx)
@@ -381,10 +416,10 @@ async fn resume_portfolio(state: &AppState, actor: &Actor, portfolio_id: Uuid) -
     if !can_resume(actor, manages, scope.as_deref()) {
         return Err(forbidden());
     }
-    portfolio_risk::set_state(&mut tx, portfolio_id, TradingState::Active, None).await.map_err(fail)?;
+    portfolio_risk::set_state(&mut *tx, portfolio_id, TradingState::Active, None).await.map_err(fail)?;
     // With the loss still over the limit, the watcher would halt again at once.
     if breached {
-        portfolio_risk::waive_loss_today(&mut tx, portfolio_id, Utc::now().date_naive()).await.map_err(fail)?;
+        portfolio_risk::waive_loss_today(&mut *tx, portfolio_id, Utc::now().date_naive()).await.map_err(fail)?;
     }
     sqlx::query(
         "INSERT INTO risk_event (actor_principal_id, action, scope, portfolio_id, detail) VALUES ($1, 'resume', $2, $3, $4)",
@@ -396,7 +431,7 @@ async fn resume_portfolio(state: &AppState, actor: &Actor, portfolio_id: Uuid) -
     .execute(&mut *tx)
     .await
     .map_err(fail)?;
-    tx.commit().await.map_err(fail)
+    Ok(())
 }
 
 async fn resume_principal(state: &AppState, actor: &Actor, target: Uuid) -> Result<(), ApiError> {

@@ -117,7 +117,7 @@ async fn holds(state: &AppState, actor: &Actor, perm: Permission) -> Result<bool
     responses(
         (status = 200, description = "Killed", body = KillReport),
         (status = 400, description = "Bad body, or flatten with scope own"),
-        (status = 403, description = "Scope not allowed"),
+        (status = 403, description = "Scope not allowed, or flatten without MFA"),
         (status = 404, description = "No managed portfolio"),
     ),
     security(("bearer_token" = []))
@@ -127,9 +127,13 @@ pub async fn kill(
     Extension(auth): Extension<AuthContext>,
     body: Bytes,
 ) -> Result<Json<KillReport>, ApiError> {
-    authz::require_mfa(&auth)?;
     let actor = caller(&state, &auth).await?;
     let body: KillBody = parse(&body)?;
+    // A kill without flatten only cuts risk, so it needs no MFA. A flatten
+    // sends orders and skips the order path's MFA check: it needs one.
+    if body.flatten {
+        authz::require_mfa(&auth)?;
+    }
     let (scope, perm) = match body.scope {
         ScopeBody::Own => (KillScope::Own, Some(Permission::KillOwn)),
         ScopeBody::Managed => (KillScope::Managed, Some(Permission::KillManaged)),
@@ -417,6 +421,46 @@ mod tests {
         let w = world().await;
         let mut pm = person(&w, "pm", None).await;
         pm.auth_method = crate::auth::AuthMethod::Local;
-        assert_eq!(post_kill(&w, &pm, r#"{"scope":"own","flatten":false}"#).await.unwrap_err().message, crate::authz::MFA_REQUIRED_BODY);
+        let body = format!(r#"{{"all":true}}"#);
+        assert_eq!(post_resume(&w, &pm, &body).await.unwrap_err().message, crate::authz::MFA_REQUIRED_BODY);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn mfa_is_needed_for_flatten_and_resume_only() {
+        let w = world().await;
+        let pf = t::portfolio(&w.pool).await;
+        let mut pm = person(&w, "pm", Some(pf)).await;
+        pm.auth_method = crate::auth::AuthMethod::Local;
+        post_kill(&w, &pm, r#"{"scope":"managed","flatten":false}"#).await.unwrap();
+        let e = post_kill(&w, &pm, r#"{"scope":"managed","flatten":true}"#).await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::FORBIDDEN, crate::authz::MFA_REQUIRED_BODY));
+        let body = format!(r#"{{"portfolio_id":"{pf}"}}"#);
+        let e = post_resume(&w, &pm, &body).await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::FORBIDDEN, crate::authz::MFA_REQUIRED_BODY));
+        assert_eq!(pf_state(&w, pf).await.0, "HALTED");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn host_token_gets_403() {
+        let w = world().await;
+        let who = AuthContext { principal_id: Uuid::nil(), principal_code: "host-cli".into(), auth_method: crate::auth::AuthMethod::HostCli, mfa: false };
+        assert_eq!(code(post_kill(&w, &who, r#"{"scope":"all","flatten":false}"#).await), StatusCode::FORBIDDEN);
+        assert_eq!(code(post_resume(&w, &who, r#"{"all":true}"#).await), StatusCode::FORBIDDEN);
+        assert_eq!(code(status(State(w.state.clone()), Extension(who)).await), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn trader_cannot_resume_an_admin_kill() {
+        let w = world().await;
+        let pf = t::portfolio(&w.pool).await;
+        let admin = person(&w, "admin", None).await;
+        let trader = person(&w, "trader", Some(pf)).await;
+        post_kill(&w, &admin, r#"{"scope":"all","flatten":false}"#).await.unwrap();
+        let body = format!(r#"{{"portfolio_id":"{pf}"}}"#);
+        assert_eq!(code(post_resume(&w, &trader, &body).await), StatusCode::FORBIDDEN);
+        assert_eq!(pf_state(&w, pf).await.0, "HALTED");
     }
 }
