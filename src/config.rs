@@ -76,8 +76,8 @@ pub struct FileConfig {
     pub fix_acceptor: FixAcceptorSection,
     /// Removed with co-located strategies. Still accepted (and dropped) so an
     /// oms.toml written before then keeps loading.
-    #[serde(default, skip_serializing)]
-    control_link: Option<toml::Value>,
+    #[serde(default, skip_serializing, rename = "control_link")]
+    _control_link: Option<toml::Value>,
 }
 
 /// Where strategies log on over FIX (TLS only). All three set, or no acceptor.

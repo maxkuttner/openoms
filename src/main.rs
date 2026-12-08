@@ -2,7 +2,6 @@ mod event_store;
 mod order_events;
 mod domain;
 mod handlers;
-mod models;
 mod app_state;
 mod auth;
 mod admin;
@@ -29,7 +28,10 @@ mod local_auth_api;
 mod auth_api;
 mod accounts;
 mod algos;
+mod tca;
 mod allocations;
+mod statements;
+mod csv;
 mod users_api;
 mod groups_api;
 mod portfolio_access_api;
@@ -108,6 +110,7 @@ mod market_data;
 mod order_entry;
 mod compliance;
 mod strategies;
+mod dropcopy;
 mod mark_router;
 mod feeds;
 mod preflight;
@@ -146,10 +149,15 @@ mod first_run_tests;
         handlers::list_portfolios,
         handlers::get_portfolio_positions,
         handlers::get_portfolio_totals,
+        statements::api::get_statement,
+        statements::api::export_trades,
+        statements::api::export_fees,
         handlers::get_portfolio_venues,
         allocations::api::create_allocations,
         allocations::api::list_allocations,
         allocations::api::allocation_report,
+        tca::api::get_order_tca,
+        tca::api::get_tca,
         allocations::api::list_blocks,
         handlers::get_orders_blotter,
         order_events::get_order_events,
@@ -229,6 +237,11 @@ mod first_run_tests;
         strategies::admin::enable_strategy,
         strategies::admin::handover,
         strategies::admin::flatten_strategy,
+        dropcopy::api::list,
+        dropcopy::api::create,
+        dropcopy::api::update,
+        dropcopy::api::remove,
+        dropcopy::api::replay,
         risk_api::kill,
         risk_api::resume,
         risk_api::status,
@@ -262,7 +275,9 @@ mod first_run_tests;
         crate::positions::Position, crate::positions::Marked,
         bars::BarsResponse, bars::BarRow,
         crate::positions::PortfolioTotals, crate::positions::CurrencyTotals,
+        statements::build::Statement, statements::build::Line, statements::build::Trade, statements::build::Fee, statements::build::CurrencySummary,
         handlers::VenueOption,
+        tca::store::OrderTca, tca::measure::Row, tca::api::Pending,
         Allocation, CreateAllocations, AllocationSplit, BlockSummary, Report, ReportLeg, CurrencyAmount, BlotterRow, crate::fees::FeeAmount,
         order_events::OrderEventView,
         handlers::GrantedPortfolio,
@@ -311,6 +326,7 @@ mod first_run_tests;
         strategies::admin::StrategyRow, strategies::admin::Responsible, strategies::admin::Handover, strategies::admin::CreateStrategy, strategies::admin::UpdateStrategy,
         strategies::admin::ConnectionEntry, strategies::admin::NewPassword, strategies::admin::AcceptorRestarted,
         strategies::admin::TradeableInstrument, strategies::control::ControlReport,
+        dropcopy::api::DropCopyRow, dropcopy::api::CreateDropCopy, dropcopy::api::UpdateDropCopy, dropcopy::api::DropCopyCreated, dropcopy::api::DropCopyChanged, dropcopy::api::ReplayRange, dropcopy::api::Replayed,
     )),
     modifiers(&SecurityAddon, &MfaAddon),
     tags(
@@ -1024,6 +1040,9 @@ fn build_app(
         .route("/updates", get(live_updates::ws_updates))
         .route("/portfolios/:id/positions", get(handlers::get_portfolio_positions))
         .route("/portfolios/:id/totals", get(handlers::get_portfolio_totals))
+        .route("/portfolios/:id/statement", get(statements::api::get_statement))
+        .route("/portfolios/:id/exports/trades", get(statements::api::export_trades))
+        .route("/portfolios/:id/exports/fees", get(statements::api::export_fees))
         .route("/portfolios/:id/venues", get(handlers::get_portfolio_venues))
         .route("/portfolios/:id/limits", get(limits_api::list_limits))
         .route(
@@ -1043,6 +1062,8 @@ fn build_app(
             post(allocations::api::create_allocations).get(allocations::api::list_allocations),
         )
         .route("/orders/:id/allocation-report", get(allocations::api::allocation_report))
+        .route("/orders/:id/tca", get(tca::api::get_order_tca))
+        .route("/tca", get(tca::api::get_tca))
         .route("/allocations", get(allocations::api::list_blocks))
         .route("/instruments", get(instruments_api::list_instruments_for_trader))
         .route("/instruments/:id/derivatives", get(derivatives_api::get_derivatives))
@@ -1198,6 +1219,7 @@ fn build_app(
         .route("/admin/strategies/:code/flatten", post(strategies::admin::flatten_strategy))
         .route("/admin/instruments", get(admin::list_instruments))
         .merge(compliance_api::admin_routes())
+        .merge(dropcopy::api::admin_routes())
         .merge(instruments_import::routes())
         .route("/admin/futures/sync", post(futures::sync::sync_now))
         .merge(venue_sources_api::routes())
@@ -1712,6 +1734,7 @@ async fn serve() {
     tokio::spawn(contingency::supervise(state.clone()));
     // Moves a finished block order's fills to its child portfolios, once.
     tokio::spawn(allocations::finalize::supervise(state.clone(), state.event_bus().alloc_poke().clone()));
+    tca::sweep::supervise(state.clone());
     // Works each running algo parent over its window: one child order per slice.
     tokio::spawn(algos::run::supervise(state.clone(), state.event_bus().algo_poke().clone()));
     tokio::spawn(jobs::eod_sweep::run(state.pool().clone()));
@@ -1958,7 +1981,7 @@ mod tests {
     #[test]
     fn init_takes_the_guided_setup_flags() {
         use clap::Parser;
-        use crate::{setup, Cli, Command, ConfigCmd};
+        use crate::{setup, Cli, Command};
         let cli = Cli::try_parse_from([
             "oms", "init", "--non-interactive", "--postgres", "docker",
             "--bind", "localhost:4000",
@@ -1980,7 +2003,7 @@ mod tests {
     #[test]
     fn config_path_is_a_command() {
         use clap::Parser;
-        use crate::{setup, Cli, Command, ConfigCmd};
+        use crate::{Cli, Command, ConfigCmd};
         let cli = Cli::try_parse_from(["oms", "config", "path"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Config(ConfigCmd::Path))));
     }

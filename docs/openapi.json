@@ -1086,6 +1086,235 @@
         ]
       }
     },
+    "/admin/drop-copy": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Drop copy sessions with their backlog",
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "description": "Every session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DropCopyRow"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Add a drop copy session",
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDropCopy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created; the password is shown once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DropCopyCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A name or a portfolio list is invalid"
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "409": {
+            "description": "Code or CompIDs already used, by a strategy too"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/drop-copy/{code}": {
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Delete a drop copy session and its queue",
+        "operationId": "remove",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Session code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DropCopyChanged"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Change a drop copy session; disabling clears its queue",
+        "operationId": "update",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Session code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDropCopy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DropCopyChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A portfolio list is invalid"
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/drop-copy/{code}/replay": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Queue the executions of a time range again",
+        "description": "Puts every execution event with a trade time in `[from, to)` back in the\nsession's queue and sends them if it is logged on. The downstream\nde-duplicates on `ExecID`.",
+        "operationId": "replay",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Session code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplayRange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Replayed"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "The session is disabled"
+          },
+          "422": {
+            "description": "More than 100000 rows match"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/admin/feed-connections": {
       "get": {
         "tags": [
@@ -4974,6 +5203,50 @@
         ]
       }
     },
+    "/orders/{id}/tca": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "TCA of one order",
+        "operationId": "get_order_tca",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Order ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stored result, or `{\"status\":\"pending\"}` while it is not measured, or `not_measured` with a `reason` when it never will be",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderTca"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Unknown order, or no view access on it"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/portfolios": {
       "get": {
         "tags": [
@@ -4995,6 +5268,174 @@
                 }
               }
             }
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/portfolios/{id}/exports/fees": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Fees of a portfolio over a range of days",
+        "description": "The fees with a time in the range, one row each.\nCSV has plain rows only and writes an audit row.",
+        "operationId": "export_fees",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Portfolio ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "First UTC day, `YYYY-MM-DD`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Last UTC day, included",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`json` (default) or `csv`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The fees, or `text/csv` with `format=csv`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Fee"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or bad date, from after to, over 366 days, or bad format"
+          },
+          "403": {
+            "description": "No view grant for principal/portfolio, or unknown portfolio"
+          },
+          "422": {
+            "description": "More than 50000 rows: narrow the range"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/portfolios/{id}/exports/trades": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Trades of a portfolio over a range of days",
+        "description": "The fills, allocation transfers and reported fills with a time in the range, one row each.\nCSV has plain rows only and writes an audit row.",
+        "operationId": "export_trades",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Portfolio ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "First UTC day, `YYYY-MM-DD`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Last UTC day, included",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`json` (default) or `csv`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The trades, or `text/csv` with `format=csv`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Trade"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or bad date, from after to, over 366 days, or bad format"
+          },
+          "403": {
+            "description": "No view grant for principal/portfolio, or unknown portfolio"
+          },
+          "422": {
+            "description": "More than 50000 rows: narrow the range"
           }
         },
         "security": [
@@ -5042,6 +5483,87 @@
           },
           "403": {
             "description": "No view grant for principal/portfolio"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/portfolios/{id}/statement": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Daily statement of a portfolio",
+        "description": "Trades, fees, opening and closing positions and P&L for one finished UTC day.\nIt is computed on demand from the position inputs and stored daily closes, so a late fill\nchanges the day when it is read again. A line without a stored close has no value and says why.",
+        "operationId": "get_statement",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Portfolio ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "date",
+            "in": "query",
+            "description": "A finished UTC day, `YYYY-MM-DD`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`json` (default) or `csv`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "section",
+            "in": "query",
+            "description": "With `format=csv`: `summary`, `positions`, `trades` or `fees`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The statement, or one section as `text/csv` with `format=csv`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Statement"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or bad date, bad format, or no section with format=csv"
+          },
+          "403": {
+            "description": "No view grant for principal/portfolio, or unknown portfolio"
+          },
+          "422": {
+            "description": "The day is not finished, or it has too many rows"
           }
         },
         "security": [
@@ -5289,6 +5811,95 @@
           }
         },
         "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/tca": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "TCA summary of the orders the caller can view",
+        "operationId": "get_tca",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "UTC date of the last fill, default 30 days before `to`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "nullable": true
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "UTC date of the last fill, included; default today",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "nullable": true
+            }
+          },
+          {
+            "name": "portfolio_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "nullable": true
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "`strategy` (default), `portfolio` or `order`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`json` (default) or `csv`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per group and currency (`group` strategy or portfolio), or the orders (`group=order`). JSON or `text/csv`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TcaRow"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad group, format or range, or more than 20000 orders"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
           {
             "bearer_token": []
           }
@@ -6609,6 +7220,35 @@
           }
         }
       },
+      "CreateDropCopy": {
+        "type": "object",
+        "required": [
+          "code",
+          "sender_comp_id",
+          "target_comp_id"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "portfolio_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Omit for every portfolio; a list is never empty.",
+            "nullable": true
+          },
+          "sender_comp_id": {
+            "type": "string"
+          },
+          "target_comp_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateKey": {
         "type": "object",
         "properties": {
@@ -6841,6 +7481,53 @@
           }
         }
       },
+      "CurrencySummary": {
+        "type": "object",
+        "description": "One instrument currency. Nothing is added across currencies.",
+        "required": [
+          "currency",
+          "realized_pnl_day",
+          "unpriced_lines",
+          "fees"
+        ],
+        "properties": {
+          "currency": {
+            "type": "string"
+          },
+          "fees": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "allOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number",
+                    "format": "double"
+                  }
+                ]
+              }
+            },
+            "description": "Fees of this currency's instruments, summed per fee currency."
+          },
+          "realized_pnl_day": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_pnl": {
+            "type": "number",
+            "format": "double",
+            "description": "`None` while any line of this currency has no close.",
+            "nullable": true
+          },
+          "unpriced_lines": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "CurrencyTotals": {
         "type": "object",
         "description": "Totals of the positions in one currency.\nMark-dependent sums cover priced positions only. `unpriced` counts the open positions left out.",
@@ -7025,6 +7712,95 @@
           }
         }
       },
+      "DropCopyChanged": {
+        "type": "object",
+        "required": [
+          "sessions_logged_out"
+        ],
+        "properties": {
+          "session": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/DropCopyRow"
+              }
+            ],
+            "nullable": true
+          },
+          "sessions_logged_out": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "DropCopyCreated": {
+        "type": "object",
+        "required": [
+          "session",
+          "password",
+          "sessions_logged_out"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "description": "Shown once; only its hash is stored."
+          },
+          "session": {
+            "$ref": "#/components/schemas/DropCopyRow"
+          },
+          "sessions_logged_out": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "DropCopyRow": {
+        "type": "object",
+        "required": [
+          "code",
+          "sender_comp_id",
+          "target_comp_id",
+          "enabled",
+          "connected",
+          "queued"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "connected": {
+            "type": "boolean",
+            "description": "A logon is open now."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "oldest_queued_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "portfolio_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Null: every portfolio.",
+            "nullable": true
+          },
+          "queued": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Reports waiting to be sent."
+          },
+          "sender_comp_id": {
+            "type": "string"
+          },
+          "target_comp_id": {
+            "type": "string"
+          }
+        }
+      },
       "ExpirySweepResult": {
         "type": "object",
         "required": [
@@ -7043,6 +7819,61 @@
             "format": "int64",
             "description": "Contracts whose UTC `expires_at` was derived or corrected from the venue\ncalendar. Non-zero on the first run after seeding a calendar, or after\ncorrecting one; zero on a steady-state run.",
             "minimum": 0
+          }
+        }
+      },
+      "Fee": {
+        "type": "object",
+        "required": [
+          "at",
+          "instrument_id",
+          "symbol",
+          "amount",
+          "currency",
+          "effect",
+          "fee_id",
+          "source",
+          "moves_pnl"
+        ],
+        "properties": {
+          "amount": {
+            "type": "number",
+            "format": "double"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency of the fee. It can differ from the instrument currency."
+          },
+          "effect": {
+            "type": "string",
+            "description": "`quote`, `base` or `other`."
+          },
+          "fee_id": {
+            "type": "string"
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "moves_pnl": {
+            "type": "boolean",
+            "description": "False for an `other` fee: it is shown but it does not change quantity or realized P&L."
+          },
+          "order_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "`None` for a reported fill.",
+            "nullable": true
+          },
+          "source": {
+            "type": "string",
+            "description": "`order`, `allocation_in`, `allocation_out` or `reported`.\nAn allocation fee share moves a quote fee between two portfolios: `in` is +, `out` is -."
+          },
+          "symbol": {
+            "type": "string"
           }
         }
       },
@@ -7540,6 +8371,102 @@
           }
         }
       },
+      "Line": {
+        "type": "object",
+        "description": "One instrument. Money uses the instrument currency, with no FX.\nA value with no stored close is `None` and `no_price_reason` says why. It is never 0.",
+        "required": [
+          "instrument_id",
+          "symbol",
+          "currency",
+          "open_qty",
+          "open_avg_cost",
+          "close_qty",
+          "close_avg_cost",
+          "realized_pnl_day"
+        ],
+        "properties": {
+          "close_avg_cost": {
+            "type": "number",
+            "format": "double"
+          },
+          "close_date": {
+            "type": "string",
+            "format": "date",
+            "nullable": true
+          },
+          "close_kind": {
+            "type": "string",
+            "description": "`settlement`, `official_close` or `utc_close`.",
+            "nullable": true
+          },
+          "close_px": {
+            "type": "number",
+            "format": "double",
+            "description": "The close used for the closing position.",
+            "nullable": true
+          },
+          "close_qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "no_price_reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "open_avg_cost": {
+            "type": "number",
+            "format": "double"
+          },
+          "open_close_date": {
+            "type": "string",
+            "format": "date",
+            "nullable": true
+          },
+          "open_close_kind": {
+            "type": "string",
+            "nullable": true
+          },
+          "open_close_px": {
+            "type": "number",
+            "format": "double",
+            "description": "The close used for the opening position.",
+            "nullable": true
+          },
+          "open_qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "realized_pnl_day": {
+            "type": "number",
+            "format": "double"
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "total_pnl": {
+            "type": "number",
+            "format": "double",
+            "description": "(realized + unrealized at the end) minus (realized + unrealized at the start).",
+            "nullable": true
+          },
+          "unrealized_close": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "unrealized_open": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          }
+        }
+      },
       "ListingStatus": {
         "type": "string",
         "enum": [
@@ -8020,6 +8947,113 @@
           "pending_approval"
         ]
       },
+      "OrderTca": {
+        "type": "object",
+        "required": [
+          "order_id",
+          "portfolio_id",
+          "portfolio_code",
+          "symbol",
+          "side",
+          "filled_qty",
+          "avg_px",
+          "notional",
+          "currency",
+          "vwap_from",
+          "vwap_to",
+          "vwap_bars",
+          "computed_at"
+        ],
+        "properties": {
+          "arrival_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "arrival_px": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "arrival_reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "avg_px": {
+            "type": "number",
+            "format": "double"
+          },
+          "computed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "filled_qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "notional": {
+            "type": "number",
+            "format": "double",
+            "description": "`avg_px * filled_qty * contract size`, in the instrument currency"
+          },
+          "order_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "portfolio_code": {
+            "type": "string"
+          },
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "side": {
+            "type": "string"
+          },
+          "slippage_arrival_bps": {
+            "type": "number",
+            "format": "double",
+            "description": "Positive means the order paid more than the benchmark",
+            "nullable": true
+          },
+          "slippage_vwap_bps": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "strategy_code": {
+            "type": "string",
+            "nullable": true
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "vwap_bars": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "vwap_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "vwap_px": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "vwap_reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "vwap_to": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "OrderTimes": {
         "type": "object",
         "required": [
@@ -8064,6 +9098,22 @@
           "stop_limit",
           "trailing_stop"
         ]
+      },
+      "Pending": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "status": {
+            "type": "string",
+            "description": "`pending` (not measured yet) or `not_measured` (never will be)"
+          }
+        }
       },
       "PendingOrder": {
         "type": "object",
@@ -8665,6 +9715,39 @@
           },
           "product": {
             "type": "string"
+          }
+        }
+      },
+      "ReplayRange": {
+        "type": "object",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Trade time, included."
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Trade time, excluded."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Replayed": {
+        "type": "object",
+        "required": [
+          "queued"
+        ],
+        "properties": {
+          "queued": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows put in the queue. A row that was queued already is not counted."
           }
         }
       },
@@ -9465,6 +10548,70 @@
           "different_market"
         ]
       },
+      "Statement": {
+        "type": "object",
+        "required": [
+          "portfolio_id",
+          "portfolio_code",
+          "date",
+          "from",
+          "to",
+          "generated_at",
+          "summary",
+          "positions",
+          "trades",
+          "fees"
+        ],
+        "properties": {
+          "date": {
+            "type": "string",
+            "format": "date"
+          },
+          "fees": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Fee"
+            }
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "portfolio_code": {
+            "type": "string"
+          },
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Line"
+            }
+          },
+          "summary": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CurrencySummary"
+            }
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "trades": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Trade"
+            }
+          }
+        }
+      },
       "StrategyRow": {
         "type": "object",
         "required": [
@@ -9720,6 +10867,47 @@
           }
         }
       },
+      "TcaRow": {
+        "type": "object",
+        "required": [
+          "currency",
+          "orders",
+          "measured_arrival",
+          "measured_vwap"
+        ],
+        "properties": {
+          "arrival_bps": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "currency": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string",
+            "description": "`None` for a portfolio without a strategy",
+            "nullable": true
+          },
+          "measured_arrival": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "measured_vwap": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "orders": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "vwap_bps": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          }
+        }
+      },
       "TestResponse": {
         "type": "object",
         "description": "Response body for `POST .../credentials/test`.",
@@ -9793,6 +10981,62 @@
         "properties": {
           "otpauth_uri": {
             "type": "string"
+          }
+        }
+      },
+      "Trade": {
+        "type": "object",
+        "required": [
+          "at",
+          "instrument_id",
+          "symbol",
+          "side",
+          "qty",
+          "price",
+          "source",
+          "currency"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "execution_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "order_id": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "price": {
+            "type": "number",
+            "format": "double"
+          },
+          "qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "side": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "`fill`, `allocation_in`, `allocation_out` or `reported`."
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "venue": {
+            "type": "string",
+            "nullable": true
           }
         }
       },
@@ -10001,6 +11245,25 @@
             "nullable": true
           }
         }
+      },
+      "UpdateDropCopy": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "portfolio_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Omit to keep; null for every portfolio.",
+            "nullable": true
+          }
+        },
+        "additionalProperties": false
       },
       "UpdatePortfolio": {
         "type": "object",

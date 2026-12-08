@@ -9,9 +9,7 @@ use std::collections::HashSet;
 use std::fmt;
 use uuid::Uuid;
 
-pub const UNIT: f64 = 1e-8;
-
-/// Units in one whole quantity (the exact inverse of `UNIT`).
+/// Units in one whole quantity (1e-8 per unit).
 const SCALE: f64 = 1e8;
 
 /// The largest quantity, weight or fee that the split accepts.

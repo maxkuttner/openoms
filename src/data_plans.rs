@@ -260,6 +260,7 @@ pub fn unentitled(level: Option<Level>) -> bool {
 }
 
 /// The best resolved level for `product` on `venue` across every connection.
+#[cfg(test)]
 pub async fn entitlement(pool: &PgPool, product: &str, venue: &str) -> sqlx::Result<Option<Evidence>> {
     Ok(entitlements(pool).await?.remove(&(product.to_string(), venue.to_string())))
 }

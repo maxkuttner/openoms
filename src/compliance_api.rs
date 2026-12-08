@@ -13,8 +13,7 @@ use uuid::Uuid;
 use crate::app_state::AppState;
 use crate::approvals::{self, ApprovalOutcome, PendingOrder};
 use crate::auth::AuthContext;
-use crate::authz::{self, Permission};
-use crate::handlers::{forbidden, internal, ApiError};
+use crate::handlers::{internal, ApiError};
 
 const INSTRUMENT_CLASSES: [&str; 9] = ["SPOT", "FUTURE", "FORWARD", "OPTION", "SWAP", "PERPETUAL", "CFD", "BOND", "WARRANT"];
 const ASSET_CLASSES: [&str; 7] = ["EQUITY", "FX", "COMMODITY", "DEBT", "INDEX", "CRYPTO", "ALTERNATIVE"];
@@ -535,9 +534,6 @@ mod tests {
         AuthContext::machine(id, code)
     }
 
-    async fn pool() -> sqlx::PgPool {
-        crate::strategies::test_support::dev_pool().await
-    }
 
     async fn manage(pool: &sqlx::PgPool, principal: Uuid, pf: Uuid) {
         sqlx::query("INSERT INTO portfolio_person_access (portfolio_id, principal_id, access) VALUES ($1, $2, 'manage')")
@@ -609,7 +605,7 @@ mod tests {
         let edits = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM risk_event WHERE action = 'compliance_edit' AND actor_principal_id = $1")
             .bind(auth.principal_id).fetch_one(state.pool());
         let n = edits().await.unwrap();
-        put_r(&state, &auth, inst, RestrictedMode::Block, vec![]).await.unwrap();
+        let _ = put_r(&state, &auth, inst, RestrictedMode::Block, vec![]).await.unwrap();
         assert_eq!(edits().await.unwrap(), n);
         let Json(all) = list_restricted(State(state.clone())).await.unwrap();
         assert!(all.iter().any(|r| r.instrument_id == inst && r.reason.as_deref() == Some("why")));
@@ -690,10 +686,10 @@ mod tests {
             assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
             assert!(err.message.contains("base currency"), "{}", err.message);
             // Rules alone are fine without a base currency.
-            put_p(&state, &auth, pf, vec![rule(RuleKind::LongOnly, None)], None).await.unwrap();
+            let _ = put_p(&state, &auth, pf, vec![rule(RuleKind::LongOnly, None)], None).await.unwrap();
         }
         let pf = portfolio(state.pool(), Some("USD")).await;
-        put_p(&state, &auth, pf, vec![], appr(10.0, None)).await.unwrap();
+        let _ = put_p(&state, &auth, pf, vec![], appr(10.0, None)).await.unwrap();
         // Clearing the base currency is refused while the threshold exists; changing it is fine.
         let clear = |base: &str| crate::admin::UpdatePortfolio {
             code: None, name: None, status: None, base_currency: Some(base.into()), default_account_id: None,
@@ -701,9 +697,9 @@ mod tests {
         let update = |body| crate::admin::update_portfolio(State(state.clone()), Extension(auth.clone()), Path(pf), Json(body));
         assert!(update(clear("")).await.is_err());
         assert!(update(clear("  ")).await.is_err());
-        update(clear("EUR")).await.unwrap();
-        put_p(&state, &auth, pf, vec![], None).await.unwrap();
-        update(clear("")).await.unwrap();
+        let _ = update(clear("EUR")).await.unwrap();
+        let _ = put_p(&state, &auth, pf, vec![], None).await.unwrap();
+        let _ = update(clear("")).await.unwrap();
     }
 
     #[tokio::test]
@@ -712,8 +708,8 @@ mod tests {
         let (state, auth) = setup().await;
         let pf = portfolio(state.pool(), Some("USD")).await;
         let inst = crate::handlers::tests::seed_instrument(state.pool(), "CAR3").await;
-        put_p(&state, &auth, pf, vec![rule(RuleKind::LongOnly, None)], appr(10.0, None)).await.unwrap();
-        put_r(&state, &auth, inst, RestrictedMode::Block, vec![]).await.unwrap();
+        let _ = put_p(&state, &auth, pf, vec![rule(RuleKind::LongOnly, None)], appr(10.0, None)).await.unwrap();
+        let _ = put_r(&state, &auth, inst, RestrictedMode::Block, vec![]).await.unwrap();
         delete_restricted(State(state.clone()), Extension(auth.clone()), Path(inst)).await.unwrap();
         let (n, detail): (i64, Option<String>) = sqlx::query_as(
             "SELECT count(*), max(detail) FROM risk_event WHERE action = 'compliance_edit' AND actor_principal_id = $1 AND portfolio_id = $2",

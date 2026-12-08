@@ -39,6 +39,7 @@ pub struct MarkStore {
 }
 
 impl MarkStore {
+    #[cfg(test)]
     pub fn new() -> Self { Self::default() }
 
     /// A store that wakes every poke in `pokes` on every write.
@@ -98,6 +99,7 @@ impl MarkStore {
     }
 
     /// All two-sided marks.
+    #[cfg(test)]
     pub fn get_all(&self) -> HashMap<i64, Mark> {
         let mut all = self.get_all_any();
         all.retain(|_, m| m.is_two_sided());

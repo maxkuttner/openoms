@@ -68,6 +68,7 @@ pub enum Fetched {
 /// order (enabled, able to close, with a registered source) that has one wins.
 /// `Ok(false)` = nobody had it (or no source at all); `Err` only when every
 /// product tried failed.
+#[cfg(test)]
 pub async fn fetch_close(
     pool: &PgPool,
     sources: &CloseSources,

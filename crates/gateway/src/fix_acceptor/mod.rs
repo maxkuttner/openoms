@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use quickfix::{
     Acceptor, Application, ApplicationCallback, ConnectionHandler, Dictionary, FieldMap, FixSocketServerKind,
     LogFactory, MemoryMessageStoreFactory, Message, MsgFromAdminError, MsgFromAppError, QuickFixError, Session,
@@ -110,6 +111,10 @@ pub enum ClientReport {
         last_qty: Option<f64>,
         last_px: Option<f64>,
         text: Option<String>,
+        /// Tag 1, set on a drop copy report.
+        account: Option<String>,
+        /// Tag 60 (UTC, milliseconds), set on a drop copy report.
+        transact_time: Option<DateTime<Utc>>,
     },
     CancelReject {
         cl_ord_id: String,
@@ -145,10 +150,10 @@ pub struct AcceptorConfig {
     pub port: u16,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
-    /// Every session the acceptor knows, with its allowed remote addresses
-    /// (empty: any). QuickFIX has no dynamic sessions, so this list is fixed
-    /// until the acceptor is restarted.
-    pub sessions: Vec<(SessionKey, Vec<String>)>,
+    /// Every session the acceptor knows. QuickFIX has no dynamic sessions,
+    /// so this list is fixed until the acceptor is restarted. The acceptor
+    /// does not check the client IP address.
+    pub sessions: Vec<SessionKey>,
 }
 
 enum Cmd {
@@ -189,15 +194,12 @@ fn settings(cfg: &AcceptorConfig) -> Result<SessionSettings, QuickFixError> {
     d.set("ServerCertificateFile", cfg.certificate.display().to_string())?;
     d.set("ServerCertificateKeyFile", cfg.private_key.display().to_string())?;
     settings.set(None, d)?;
-    for (key, allowed) in &cfg.sessions {
+    for key in &cfg.sessions {
         let sid = oms_session_id(key)?;
         let mut s = Dictionary::new();
         s.set("BeginString", BEGIN_STRING.to_string())?;
         s.set("SenderCompID", key.target_comp_id.clone())?;
         s.set("TargetCompID", key.sender_comp_id.clone())?;
-        if !allowed.is_empty() {
-            s.set("AllowedRemoteAddresses", allowed.join(","))?;
-        }
         settings.set(Some(&sid), s)?;
     }
     Ok(settings)
@@ -261,7 +263,7 @@ impl AcceptorHandle {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<Cmd>();
         let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
-        let sessions: Vec<SessionKey> = cfg.sessions.iter().map(|(k, _)| k.clone()).collect();
+        let sessions: Vec<SessionKey> = cfg.sessions.clone();
         let known = sessions.clone();
         std::thread::Builder::new()
             .name("fix-acceptor".into())
@@ -409,7 +411,7 @@ mod tests {
             port,
             certificate: format!("{dir}/cert.pem").into(),
             private_key: format!("{dir}/key.pem").into(),
-            sessions: vec![(key(client), Vec::new())],
+            sessions: vec![key(client)],
         };
         AcceptorHandle::start(cfg, std::sync::Arc::new(Password("pw"))).expect("acceptor starts")
     }
@@ -509,6 +511,7 @@ mod tests {
                 cl_ord_id: "c1".into(), order_id: "o1".into(), exec_id: "1".into(),
                 exec_type: ExecType::New, ord_status: OrdStatus::New, symbol: "BTCUSDT".into(), side: Side::Buy,
                 order_qty: 1.0, cum_qty: 0.0, leaves_qty: 1.0, avg_px: 0.0, last_qty: None, last_px: None, text: None,
+                account: None, transact_time: None,
             })
             .unwrap();
         match seen.recv_timeout(Duration::from_secs(5)) {

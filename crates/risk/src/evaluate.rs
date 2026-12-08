@@ -321,7 +321,7 @@ pub fn evaluate_portfolio(input: &PortfolioInput) -> Result<(), Reject> {
     let Some((index, notional)) = input.candidate else {
         return Ok(());
     };
-    let Some(current) = input.positions.get(index) else {
+    let Some(_) = input.positions.get(index) else {
         return Err(Reject::new(
             "invalid_portfolio_input",
             format!("no position at index {index}"),

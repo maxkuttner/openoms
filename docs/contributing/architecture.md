@@ -36,6 +36,8 @@ Compliance runs inside the same gate (`risk_gate` in `src/order_entry.rs`), afte
 threshold is held as `pending_approval` (only at placement). `src/approvals.rs` approves, rejects and expires it,
 and it is the only place that moves a held order on, apart from cancel and kill.
 
+Every order that passes the gates gets an arrival price (`src/tca/arrival.rs`, same transaction as the order state). Approval and a stop trigger take it again. TCA reads it later.
+
 Block orders add `src/allocations/`. A block is a normal order with a plan. When it is terminal, `finalize` splits its fills once at the average price and `apply` moves the position (`positions::persist_transfer`). Placement checks each child in `risk_gate` (`gate.rs`).
 
 Execution algos add `src/algos/`. An algo parent is a local order (status `armed`, not synthetic, never routed) with a row in `algo_order`; each slice is a row in `algo_slice` (the claim: one child per parent and sequence number). A child is a normal order with `contingency = 'algo'` and `parent_order_id`, gated in `risk_gate` at `Phase::Trigger`. `run.rs` is the supervised scheduler (one pass about every 5 seconds, or on a poke), `schedule.rs` is the pure maths, `volume.rs` reads the stored bars, `child.rs` places a slice, `cancel.rs` cancels children, `view.rs` builds the `algo` block. Child fills reach the parent through `progress_algo_parent` in ingest. Lock order is parent, child, position. Children are left out of working exposure while the parent is open; the parent counts with `leaves_qty`.
@@ -98,6 +100,9 @@ Trading screens are for every user. The Admin Panel is for admins.
 | Held orders: approve, reject, timeout | `src/approvals.rs` |
 | Block orders and allocations | `src/allocations/` (`split.rs` rounding, `gate.rs` placement checks, `finalize.rs` sweep, `apply.rs` booking, `report.rs`, `api.rs`) |
 | Execution algos (TWAP, VWAP, POV) | `src/algos/` (`schedule.rs`, `volume.rs`, `place.rs`, `child.rs`, `run.rs`, `cancel.rs`, `view.rs`, `store.rs`) |
+| Execution quality (TCA) | `src/tca/` (`arrival.rs`, `vwap.rs`, `measure.rs`, `store.rs`, `sweep.rs`, `api.rs`) |
+| Statements and CSV exports | `src/statements/` (`build.rs`, `export.rs`, `api.rs`), `src/csv.rs` |
+| FIX drop copy | `src/dropcopy/` (`store.rs`, `api.rs`, `send.rs`), `crates/gateway/src/fix_acceptor/` |
 | Bracket and OCO | `src/contingency.rs` |
 | Prices and marks | `src/marks.rs`, `src/mark_router.rs` |
 | Options and futures | `src/contracts.rs`, `src/derivatives_api.rs`, `src/futures/` |

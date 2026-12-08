@@ -31,7 +31,6 @@ pub struct Strategy {
     pub sender_comp_id: String,
     pub target_comp_id: String,
     pub fix_password_hash: Option<String>,
-    pub allowed_addresses: Vec<String>,
     pub state: TradingState,
     pub rest_enabled: bool,
     pub limits: RiskLimits,
@@ -42,7 +41,7 @@ pub struct Strategy {
 }
 
 const STRATEGY_SELECT: &str = "code, portfolio_id, principal_id, sender_comp_id, target_comp_id, \
-    fix_password_hash, allowed_addresses, state, rest_enabled, \
+    fix_password_hash, state, rest_enabled, \
     max_order_quantity::double precision    AS max_order_quantity, \
     max_order_notional::double precision    AS max_order_notional, \
     max_position_quantity::double precision AS max_position_quantity, \
@@ -67,7 +66,6 @@ fn from_row(row: &sqlx::postgres::PgRow) -> Result<Strategy, sqlx::Error> {
         sender_comp_id: row.try_get("sender_comp_id")?,
         target_comp_id: row.try_get("target_comp_id")?,
         fix_password_hash: row.try_get("fix_password_hash")?,
-        allowed_addresses: row.try_get("allowed_addresses")?,
         state: parse_state(&row.try_get::<String, _>("state")?)?,
         rest_enabled: row.try_get("rest_enabled")?,
         limits: RiskLimits {
@@ -143,34 +141,49 @@ pub fn stopped_strategy(strategies: &[Strategy], principal_id: Uuid) -> Option<S
     strategies.iter().find(|s| s.principal_id == principal_id && !s.rest_enabled).map(|s| s.code.clone())
 }
 
-/// The registry as last loaded, read without a query.
+/// The registry as last loaded, read without a query. It also holds the
+/// drop copy sessions: the acceptor takes both kinds of logon from it.
 #[derive(Clone, Default)]
-pub struct RegistrySnapshot(Arc<ArcSwap<Vec<Strategy>>>);
+pub struct RegistrySnapshot {
+    strategies: Arc<ArcSwap<Vec<Strategy>>>,
+    drop_copies: Arc<ArcSwap<Vec<crate::dropcopy::store::DropCopyLogon>>>,
+}
 
 impl RegistrySnapshot {
     pub async fn reload(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
-        self.replace(load_all(pool).await?);
+        let strategies = load_all(pool).await?;
+        let drop_copies = crate::dropcopy::store::logons(pool).await?;
+        self.replace(strategies);
+        self.replace_drop_copies(drop_copies);
         Ok(())
     }
 
     pub(crate) fn replace(&self, strategies: Vec<Strategy>) {
-        self.0.store(Arc::new(strategies));
+        self.strategies.store(Arc::new(strategies));
+    }
+
+    pub(crate) fn replace_drop_copies(&self, drop_copies: Vec<crate::dropcopy::store::DropCopyLogon>) {
+        self.drop_copies.store(Arc::new(drop_copies));
     }
 
     pub fn all(&self) -> Arc<Vec<Strategy>> {
-        self.0.load_full()
+        self.strategies.load_full()
+    }
+
+    pub fn drop_copies(&self) -> Arc<Vec<crate::dropcopy::store::DropCopyLogon>> {
+        self.drop_copies.load_full()
     }
 
     pub fn by_comp_ids(&self, sender: &str, target: &str) -> Option<Strategy> {
-        self.0.load().iter().find(|s| s.sender_comp_id == sender && s.target_comp_id == target).cloned()
+        self.strategies.load().iter().find(|s| s.sender_comp_id == sender && s.target_comp_id == target).cloned()
     }
 
     pub fn by_portfolio_id(&self, portfolio_id: Uuid) -> Option<Strategy> {
-        self.0.load().iter().find(|s| s.portfolio_id == portfolio_id).cloned()
+        self.strategies.load().iter().find(|s| s.portfolio_id == portfolio_id).cloned()
     }
 
     pub fn by_code(&self, code: &str) -> Option<Strategy> {
-        self.0.load().iter().find(|s| s.code == code).cloned()
+        self.strategies.load().iter().find(|s| s.code == code).cloned()
     }
 }
 
@@ -212,7 +225,6 @@ pub(crate) mod tests {
             sender_comp_id: sender.into(),
             target_comp_id: target.into(),
             fix_password_hash: None,
-            allowed_addresses: Vec::new(),
             state: crate::domain::orders::risk::TradingState::Active,
             rest_enabled: true,
             limits: crate::domain::orders::risk::RiskLimits {

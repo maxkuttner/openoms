@@ -1303,7 +1303,6 @@ async fn submit_inner(
     if let Some(grants) = &grants {
         let facts = crate::grants::OrderFacts {
             connection: broker_connection_code.clone(),
-            broker_code: broker_code.clone(),
             instrument_class: Some(instrument_class.clone()),
             at: chrono::Utc::now(),
         };
@@ -1654,6 +1653,12 @@ async fn submit_inner(
     })?;
 
     insert_order_state(&mut tx, order_id, &state_after_submit, auth.principal_id, &broker_connection_code, &origin, &fix_cl_ord_id, link).await?;
+    // The arrival price is the market now. A held order gets it at approval, an algo parent has its own.
+    let arrival = crate::tca::arrival::price_for(state.marks().get_any(instrument_id_bigint), Utc::now());
+    if hold.is_none() && !link.algo {
+        let at = arrival;
+        crate::tca::arrival::stamp(&mut tx, order_id, at).await.map_err(|e| crate::handlers::internal("failed to store the arrival price", e))?;
+    }
     // The algo row goes in with the order: both commit, or neither.
     if let Some(mut algo) = algo {
         if hold.is_some() {
@@ -1681,7 +1686,7 @@ async fn submit_inner(
     // The exit legs of a bracket are stored with the entry, so a fast fill finds them.
     let exit_legs = match (&exits, exit_stop_placement) {
         (Some(exits), Some(stop_placement)) => {
-            crate::contingency::insert_exits(&mut tx, auth, &state_after_submit, &broker_connection_code, &origin, exits, stop_placement, natively).await?
+            crate::contingency::insert_exits(&mut tx, auth, &state_after_submit, &broker_connection_code, &origin, exits, stop_placement, natively, arrival).await?
         }
         _ => Vec::new(),
     };
@@ -1905,6 +1910,9 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
         .execute(&mut *tx)
         .await
         .map_err(|e| crate::handlers::internal("failed to update order state", e))?;
+    // The order starts to work now: the market now is the new arrival price. Stale leaves NULL.
+    let at = crate::tca::arrival::price_for(state.marks().get_any(instrument_id), Utc::now());
+    crate::tca::arrival::restamp(&mut tx, order_id, at).await.map_err(|e| crate::handlers::internal("failed to store the arrival price", e))?;
     let new_events = events.iter().map(domain_event_to_new_event).collect::<Result<Vec<_>, _>>()?;
     let appended = store
         .append_events_in_tx(&mut tx, order_id, stop.version, &new_events)
@@ -2139,6 +2147,9 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
         }
         return Ok(());
     }
+    // The leg starts to work now.
+    let at = crate::tca::arrival::price_for(state.marks().get_any(instrument_id), Utc::now());
+    crate::tca::arrival::restamp(&mut tx, order_id, at).await.map_err(|e| crate::handlers::internal("failed to store the arrival price", e))?;
     tx.commit().await.map_err(|e| crate::handlers::internal("failed to commit transaction", e))?;
     let (broker_symbol, native_id) = mapping.unwrap_or_default();
     let broker_req = BrokerOrderRequest {

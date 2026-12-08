@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(code(post_kill(&w, &trader, r#"{"scope":"all","flatten":false}"#).await), StatusCode::FORBIDDEN);
         assert_eq!(pf_state(&w, pf).await.0, "ACTIVE");
         // Their own scope works.
-        post_kill(&w, &trader, r#"{"scope":"own","flatten":false}"#).await.unwrap();
+        let _ = post_kill(&w, &trader, r#"{"scope":"own","flatten":false}"#).await.unwrap();
     }
 
     #[tokio::test]
@@ -332,7 +332,7 @@ mod tests {
         let pf = t::portfolio(&w.pool).await;
         let pm = person(&w, "pm", Some(pf)).await;
         assert_eq!(code(post_kill(&w, &pm, r#"{"scope":"all","flatten":false}"#).await), StatusCode::FORBIDDEN);
-        post_kill(&w, &pm, r#"{"scope":"managed","flatten":false}"#).await.unwrap();
+        let _ = post_kill(&w, &pm, r#"{"scope":"managed","flatten":false}"#).await.unwrap();
         assert_eq!(pf_state(&w, pf).await, ("HALTED".into(), Some("pm".into())));
     }
 
@@ -382,7 +382,7 @@ mod tests {
         let pf = t::portfolio(&w.pool).await;
         let admin = person(&w, "admin", None).await;
         let pm = person(&w, "pm", Some(pf)).await;
-        post_kill(&w, &admin, r#"{"scope":"all","flatten":false}"#).await.unwrap();
+        let _ = post_kill(&w, &admin, r#"{"scope":"all","flatten":false}"#).await.unwrap();
         let body = format!(r#"{{"portfolio_id":"{pf}"}}"#);
         assert_eq!(code(post_resume(&w, &pm, &body).await), StatusCode::FORBIDDEN);
         assert_eq!(pf_state(&w, pf).await.0, "HALTED");
@@ -409,8 +409,8 @@ mod tests {
         let (mine, other) = (t::portfolio(&w.pool).await, t::portfolio(&w.pool).await);
         let pm = person(&w, "pm", Some(mine)).await;
         let stranger = person(&w, "trader", Some(other)).await;
-        post_kill(&w, &pm, r#"{"scope":"managed","flatten":false}"#).await.unwrap();
-        post_kill(&w, &stranger, r#"{"scope":"own","flatten":false}"#).await.unwrap();
+        let _ = post_kill(&w, &pm, r#"{"scope":"managed","flatten":false}"#).await.unwrap();
+        let _ = post_kill(&w, &stranger, r#"{"scope":"own","flatten":false}"#).await.unwrap();
         let seen = status(State(w.state.clone()), Extension(pm.clone())).await.unwrap().0;
         let ids: Vec<Uuid> = seen.portfolios.iter().map(|p| p.portfolio_id).collect();
         assert_eq!(ids, vec![mine]);
@@ -467,7 +467,7 @@ mod tests {
         let pf = t::portfolio(&w.pool).await;
         let mut pm = person(&w, "pm", Some(pf)).await;
         pm.auth_method = crate::auth::AuthMethod::Local;
-        post_kill(&w, &pm, r#"{"scope":"managed","flatten":false}"#).await.unwrap();
+        let _ = post_kill(&w, &pm, r#"{"scope":"managed","flatten":false}"#).await.unwrap();
         let e = post_kill(&w, &pm, r#"{"scope":"managed","flatten":true}"#).await.unwrap_err();
         assert_eq!((e.status, e.message.as_str()), (StatusCode::FORBIDDEN, crate::authz::MFA_REQUIRED_BODY));
         let body = format!(r#"{{"portfolio_id":"{pf}"}}"#);
@@ -493,7 +493,7 @@ mod tests {
         let pf = t::portfolio(&w.pool).await;
         let admin = person(&w, "admin", None).await;
         let trader = person(&w, "trader", Some(pf)).await;
-        post_kill(&w, &admin, r#"{"scope":"all","flatten":false}"#).await.unwrap();
+        let _ = post_kill(&w, &admin, r#"{"scope":"all","flatten":false}"#).await.unwrap();
         let body = format!(r#"{{"portfolio_id":"{pf}"}}"#);
         assert_eq!(code(post_resume(&w, &trader, &body).await), StatusCode::FORBIDDEN);
         assert_eq!(pf_state(&w, pf).await.0, "HALTED");

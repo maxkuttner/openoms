@@ -96,7 +96,7 @@ pub struct CreateStrategy {
     pub max_orders_per_sec: Option<i32>,
 }
 
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
 pub struct UpdateStrategy {
     pub name: Option<String>,
     pub sender_comp_id: Option<String>,
@@ -142,6 +142,30 @@ fn addresses(list: &str) -> Vec<String> {
 fn validate_comp_ids(sender: &str, target: &str) -> Result<(), AdminError> {
     if sender.trim().is_empty() || target.trim().is_empty() {
         return Err(bad_request("sender_comp_id and target_comp_id are required"));
+    }
+    Ok(())
+}
+
+/// A drop copy session owns its CompID pair; a strategy may not take it.
+async fn refuse_drop_copy_pair(
+    conn: &mut sqlx::PgConnection,
+    code: Option<&str>,
+    sender: Option<&str>,
+    target: Option<&str>,
+) -> Result<(), AdminError> {
+    // For an update, a missing side keeps the strategy's own value.
+    let used: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM drop_copy d LEFT JOIN strategy s ON s.code = $1 \
+         WHERE d.sender_comp_id = COALESCE($2, s.sender_comp_id) AND d.target_comp_id = COALESCE($3, s.target_comp_id))",
+    )
+    .bind(code)
+    .bind(sender)
+    .bind(target)
+    .fetch_one(conn)
+    .await
+    .map_err(map_db_error)?;
+    if used {
+        return Err(AdminError::new(StatusCode::CONFLICT, "the CompIDs belong to a drop copy session"));
     }
     Ok(())
 }
@@ -261,6 +285,7 @@ pub(crate) async fn create_strategy_inner(
     validate_comp_ids(&p.sender_comp_id, &p.target_comp_id)?;
     info!(code = %p.code, %actor, "create strategy");
     let mut tx = pool.begin().await.map_err(map_db_error)?;
+    refuse_drop_copy_pair(&mut tx, None, Some(&p.sender_comp_id), Some(&p.target_comp_id)).await?;
     require_active_person(&mut tx, p.owner_principal_id).await?;
     let principal_id = match p.principal_id {
         Some(id) => id,
@@ -392,6 +417,10 @@ pub async fn update_strategy(
     Json(p): Json<UpdateStrategy>,
 ) -> Result<Json<StrategyRow>, AdminError> {
     info!(%code, "admin update strategy");
+    if p.sender_comp_id.is_some() || p.target_comp_id.is_some() {
+        let mut conn = state.pool().acquire().await.map_err(map_db_error)?;
+        refuse_drop_copy_pair(&mut conn, Some(&code), p.sender_comp_id.as_deref(), p.target_comp_id.as_deref()).await?;
+    }
     let row = sqlx::query_as::<_, StrategyRow>(&format!(
         "UPDATE strategy SET \
             name = COALESCE($2, name), \

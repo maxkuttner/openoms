@@ -183,6 +183,7 @@ impl<P: RiskDataProvider> RiskEngine<P> {
     /// `contract_size` is the instrument's notional multiplier (100 for options,
     /// 1 for equities/crypto). Quantity limits stay in native units (contracts),
     /// while notional limits see `qty * price * contract_size`.
+    #[cfg(test)]
     pub async fn check_submit(
         &mut self,
         portfolio_id: Uuid,
@@ -274,6 +275,7 @@ pub struct PgRiskDataProvider<'c> {
 
 impl<'c> PgRiskDataProvider<'c> {
     /// No marks: every position counts as unpriced.
+    #[cfg(test)]
     pub fn new(conn: &'c mut PgConnection) -> Self {
         Self { conn, marks: MarkStore::new(), exclude_order: None }
     }

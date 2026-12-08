@@ -742,7 +742,7 @@ mod tests {
         let w = world().await;
         let st = test_app_state(w.pool.clone());
         let other = other_portfolio(&w).await;
-        patch_recon(
+        let _ = patch_recon(
             State(st.clone()),
             Path(w.conn.clone()),
             Json(ReconPatch { default_portfolio_id: Some(other), eod_lookback: Some("5y".into()), intraday_poll_secs: Some(45), ..Default::default() }),
@@ -844,7 +844,7 @@ mod tests {
         crate::ingest::apply::ingest(&w.pool, &w.bus, &w.conn, VenueEvent::Fill(f), None).await.unwrap();
         let id: Uuid = sqlx::query_scalar("SELECT id FROM recon_break WHERE status = 'open'").fetch_one(&w.pool).await.unwrap();
 
-        adopt_break(State(st), Extension(auth), Path(id), Json(AdoptBody { portfolio_id: Some(w.portfolio), ..Default::default() })).await.unwrap();
+        let _ = adopt_break(State(st), Extension(auth), Path(id), Json(AdoptBody { portfolio_id: Some(w.portfolio), ..Default::default() })).await.unwrap();
 
         let events: Vec<(String, Option<chrono::DateTime<chrono::Utc>>)> =
             sqlx::query_as("SELECT event_type, occurred_at FROM order_event ORDER BY global_position")

@@ -26,6 +26,8 @@ import type { PendingOrder } from "../../approvals";
 import { hasGrant } from "../../accessGrants";
 import { useSession } from "../../shell/session";
 import type { GrantedPortfolio } from "../../access";
+import { benchmarkNote, bpsClass, bpsLabel, orderTcaPath, orderTcaView } from "../../tca";
+import type { OrderTca, TcaPending } from "../../api/types";
 import { curveNote, durationLabel, groupChildren, parentStatusLabel, progressLabel, slippageLabel } from "../../algos";
 import {
   allocationsPath, fmtNum, reportHref, type Allocation,
@@ -95,6 +97,46 @@ function AlgoDetail({ row }: { row: BlotterRow }) {
       {a.reason && <Notice tone="info">{a.reason}</Notice>}
       {a.kind === "vwap" && a.curve_source && <p className="text-xs text-muted-foreground">{curveNote(a.curve_source)}</p>}
       <p className="text-xs text-muted-foreground">Cancel on this order cancels its child orders too. Slippage is against the arrival price; positive is a cost.</p>
+    </div>
+  );
+}
+
+/** Slippage of one filled order against its arrival price and the VWAP, or why there is none. */
+function ExecutionQuality({ orderId }: { orderId: string }) {
+  const q = useQuery<OrderTca | TcaPending>({
+    queryKey: [orderTcaPath(orderId)],
+    queryFn: () => api.get<OrderTca | TcaPending>(orderTcaPath(orderId)),
+    // A pending order is measured later by the sweep.
+    refetchInterval: (query) => (query.state.data && "status" in query.state.data && query.state.data.status === "pending" ? 30_000 : false),
+  });
+  const view = q.data ? orderTcaView(q.data) : null;
+  const body = () => {
+    if (q.isError) return <p className="text-sm text-muted-foreground">Could not load the execution quality.</p>;
+    if (!view) return <Spinner />;
+    if (view.kind === "pending") return <p className="text-sm text-muted-foreground">Not measured yet. It is measured some minutes after the order ends.</p>;
+    if (view.kind === "not_measured") return <p className="text-sm text-muted-foreground">Not measured: {view.reason}.</p>;
+    const t = view.tca;
+    const items: [string, React.ReactNode][] = [
+      ["Arrival px", t.arrival_px != null ? `${t.arrival_px}${t.arrival_at ? ` at ${fmtLocal(t.arrival_at)}` : ""}` : "—"],
+      ["Arrival slippage", bpsLabel(t.slippage_arrival_bps) ? <span className={bpsClass(t.slippage_arrival_bps)}>{bpsLabel(t.slippage_arrival_bps)}</span> : `— ${benchmarkNote(t.arrival_reason)}`],
+      ["VWAP", t.vwap_px != null ? `${t.vwap_px} (${t.vwap_bars} bars)` : `— (${t.vwap_bars} bars)`],
+      ["VWAP slippage", bpsLabel(t.slippage_vwap_bps) ? <span className={bpsClass(t.slippage_vwap_bps)}>{bpsLabel(t.slippage_vwap_bps)}</span> : `— ${benchmarkNote(t.vwap_reason)}`],
+    ];
+    return (
+      <>
+        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+          {items.map(([k, v]) => (
+            <div key={k} className="contents"><dt className="text-muted-foreground">{k}</dt><dd className="num">{v}</dd></div>
+          ))}
+        </dl>
+        <p className="text-xs text-muted-foreground">Positive is a cost. Window {fmtLocal(t.vwap_from)} to {fmtLocal(t.vwap_to)}.</p>
+      </>
+    );
+  };
+  return (
+    <div className="mb-4 flex flex-col gap-2">
+      <span className="text-sm font-semibold">Execution quality</span>
+      {body()}
     </div>
   );
 }
@@ -380,6 +422,7 @@ export function TradeBlotter({
               </SheetHeader>
               <div className="px-4 pb-4">
                 {selected.algo && <AlgoDetail row={selected} />}
+                {selected.cum_qty > 0 && <ExecutionQuality orderId={selected.order_id} />}
                 {selected.is_block && (
                   <div className="mb-4 flex flex-col gap-2">
                     <div className="flex items-center justify-between">

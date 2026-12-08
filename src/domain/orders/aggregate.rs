@@ -34,6 +34,7 @@ impl OrderAggregate {
         Self { state: Some(state) }
     }
 
+    #[cfg(test)]
     pub fn rehydrate(events: &[OrderDomainEvent]) -> Result<Self, CommandRejection> {
         let mut aggregate = Self::default();
         for event in events {

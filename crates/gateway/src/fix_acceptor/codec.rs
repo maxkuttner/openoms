@@ -99,6 +99,11 @@ fn ord_status_code(s: OrdStatus) -> &'static str {
     }
 }
 
+/// A value without SOH or '=', which would split the field.
+fn field_safe(v: &str) -> String {
+    v.chars().filter(|c| *c != '\u{1}' && *c != '=').collect()
+}
+
 fn with_type(t: &str) -> Result<Message, QuickFixError> {
     let mut m = Message::new();
     m.with_header_mut(|h| {
@@ -113,15 +118,15 @@ pub fn encode(report: &ClientReport) -> Result<Message, QuickFixError> {
     match report {
         ClientReport::Exec {
             cl_ord_id, order_id, exec_id, exec_type, ord_status, symbol, side,
-            order_qty, cum_qty, leaves_qty, avg_px, last_qty, last_px, text,
+            order_qty, cum_qty, leaves_qty, avg_px, last_qty, last_px, text, account, transact_time,
         } => {
             let mut m = with_type("8")?;
-            m.set_field(11, cl_ord_id.as_str())?;
-            m.set_field(37, order_id.as_str())?;
-            m.set_field(17, exec_id.as_str())?;
+            m.set_field(11, field_safe(cl_ord_id).as_str())?;
+            m.set_field(37, field_safe(order_id).as_str())?;
+            m.set_field(17, field_safe(exec_id).as_str())?;
             m.set_field(150, exec_type_code(*exec_type))?;
             m.set_field(39, ord_status_code(*ord_status))?;
-            m.set_field(55, symbol.as_str())?;
+            m.set_field(55, field_safe(symbol).as_str())?;
             m.set_field(54, side_code(*side))?;
             m.set_field(38, order_qty.to_string())?;
             m.set_field(14, cum_qty.to_string())?;
@@ -134,7 +139,13 @@ pub fn encode(report: &ClientReport) -> Result<Message, QuickFixError> {
                 m.set_field(31, p.to_string())?;
             }
             if let Some(text) = text {
-                m.set_field(58, text.as_str())?;
+                m.set_field(58, field_safe(text).as_str())?;
+            }
+            if let Some(account) = account {
+                m.set_field(1, field_safe(account).as_str())?;
+            }
+            if let Some(at) = transact_time {
+                m.set_field(60, at.format("%Y%m%d-%H:%M:%S%.3f").to_string())?;
             }
             Ok(m)
         }
@@ -233,6 +244,8 @@ mod tests {
             last_qty: None,
             last_px: None,
             text: Some("max_order_notional: 12000 > 10000".into()),
+            account: None,
+            transact_time: None,
         };
         let m = encode(&report).unwrap();
         assert_eq!(m.with_header(|h| h.get_field(35)).as_deref(), Some("8"));
@@ -240,5 +253,63 @@ mod tests {
         assert_eq!(m.get_field(39).as_deref(), Some("8"));
         assert_eq!(m.get_field(58).as_deref(), Some("max_order_notional: 12000 > 10000"));
         assert_eq!(m.get_field(11).as_deref(), Some("c1"));
+    }
+
+    fn trade(account: Option<String>, transact_time: Option<chrono::DateTime<chrono::Utc>>) -> ClientReport {
+        ClientReport::Exec {
+            cl_ord_id: "c1".into(),
+            order_id: "o1".into(),
+            exec_id: "x1".into(),
+            exec_type: ExecType::Trade,
+            ord_status: OrdStatus::Filled,
+            symbol: "BTCUSDT".into(),
+            side: Side::Buy,
+            order_qty: 1.0,
+            cum_qty: 1.0,
+            leaves_qty: 0.0,
+            avg_px: 100.0,
+            last_qty: Some(1.0),
+            last_px: Some(100.0),
+            text: None,
+            account,
+            transact_time,
+        }
+    }
+
+    #[test]
+    fn an_exec_with_account_and_time_carries_tags_1_and_60() {
+        use chrono::TimeZone;
+        let at = chrono::Utc.with_ymd_and_hms(2026, 12, 8, 9, 5, 7).unwrap() + chrono::Duration::milliseconds(42);
+        let m = encode(&trade(Some("P1".into()), Some(at))).unwrap();
+        assert_eq!(m.get_field(1).as_deref(), Some("P1"));
+        assert_eq!(m.get_field(60).as_deref(), Some("20261208-09:05:07.042"));
+    }
+
+    #[test]
+    fn soh_and_equals_are_stripped_from_the_account() {
+        let m = encode(&trade(Some("P=1\u{1}35=D".into()), None)).unwrap();
+        assert_eq!(m.get_field(1).as_deref(), Some("P135D"));
+    }
+
+    #[test]
+    fn soh_and_equals_are_stripped_from_the_text_fields() {
+        let mut r = trade(None, None);
+        if let ClientReport::Exec { cl_ord_id, order_id, exec_id, symbol, text, .. } = &mut r {
+            *cl_ord_id = "c=1\u{1}35=D".into();
+            *order_id = "o=1\u{1}".into();
+            *exec_id = "x=1\u{1}".into();
+            *symbol = "BT=C\u{1}".into();
+            *text = Some("a=b\u{1}c".into());
+        }
+        let m = encode(&r).unwrap();
+        let get = |t| m.get_field(t).unwrap();
+        assert_eq!((get(11).as_str(), get(37).as_str(), get(17).as_str(), get(55).as_str(), get(58).as_str()), ("c135D", "o1", "x1", "BTC", "abc"));
+    }
+
+    #[test]
+    fn an_exec_without_them_encodes_as_before() {
+        let m = encode(&trade(None, None)).unwrap();
+        assert_eq!(m.get_field(1), None);
+        assert_eq!(m.get_field(60), None);
     }
 }

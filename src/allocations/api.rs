@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Extension, Path, Query, State},
-    http::{header, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::apply::{apply, load_block, ApplyError};
 use super::plan::load_plan;
-use super::report::{self, Report};
+use super::report;
 use super::split::{in_range, to_units};
 use crate::app_state::AppState;
 use crate::auth::AuthContext;
@@ -149,9 +149,9 @@ pub async fn create_allocations(
         ApplyError::NotTerminal => err409("the order is not finished"),
         ApplyError::NothingFilled => err422("order has no filled quantity to allocate"),
         ApplyError::NoPrice => err422("order has no fill price"),
-        ApplyError::Over { .. } => err422("over-allocation: would exceed the filled quantity"),
+        ApplyError::Over => err422("over-allocation: would exceed the filled quantity"),
         ApplyError::BadPart => err422("invalid split"),
-        ApplyError::ShortStaging { .. } => err422("the block portfolio holds less than the split"),
+        ApplyError::ShortStaging => err422("the block portfolio holds less than the split"),
         ApplyError::Db(e) => internal("failed to allocate", e),
     })?;
     tx.commit().await.map_err(|e| internal("commit", e))?;
@@ -221,7 +221,7 @@ pub struct ReportQuery {
 }
 
 /// An unknown order answers like an order the caller may not see.
-async fn require_view(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn require_view(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Result<(), ApiError> {
     let known: bool = query_scalar("SELECT EXISTS (SELECT 1 FROM order_state WHERE order_id = $1)")
         .bind(order_id)
         .fetch_one(state.pool())
@@ -266,12 +266,8 @@ pub async fn allocation_report(
         .map_err(|e| internal("failed to build report", e))?
         .ok_or_else(forbidden)?;
     if csv {
-        let disposition = format!("attachment; filename=\"allocation-{order_id}.csv\"");
-        let headers = [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
-            (header::CONTENT_DISPOSITION, disposition),
-        ];
-        Ok((headers, report::to_csv(&report)).into_response())
+        let e = crate::csv::Export { kind: "allocation_report", portfolio_id: None, from: None, to: None, rows: report.legs.len() };
+        crate::csv::download(state.pool(), &auth.principal_code, e, &format!("allocation-{order_id}.csv"), report::to_csv(&report)).await
     } else {
         Ok(Json(report).into_response())
     }

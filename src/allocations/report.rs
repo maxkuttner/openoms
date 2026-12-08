@@ -4,7 +4,7 @@ use serde::Serialize;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::split::{from_units, to_units};
+use crate::csv::{line, num, text, units_total};
 
 #[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct CurrencyAmount {
@@ -153,25 +153,6 @@ pub async fn build(conn: &mut PgConnection, order_id: Uuid, viewable: &[Uuid]) -
     }))
 }
 
-/// A number with at most 8 decimals and no float noise.
-fn num(x: f64) -> String {
-    if !x.is_finite() {
-        return String::new();
-    }
-    let r = (x * 1e8).round() / 1e8;
-    if r == 0.0 { "0".into() } else { r.to_string() }
-}
-
-/// One text cell. A leading `= + - @` is neutralized, then the cell is quoted if it needs it.
-fn text(s: &str) -> String {
-    let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
-    if guarded.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", guarded.replace('"', "\"\""))
-    } else {
-        guarded
-    }
-}
-
 /// Rows of one label: the numbers sit on the first row, one row per fee currency.
 fn push_rows(out: &mut String, label: &str, nums: [String; 4], fees: &[CurrencyAmount]) {
     let blank = [String::new(), String::new(), String::new(), String::new()];
@@ -181,7 +162,7 @@ fn push_rows(out: &mut String, label: &str, nums: [String; 4], fees: &[CurrencyA
     for f in fees {
         let n = if first { &nums } else { &blank };
         let (cur, amt) = if f.currency.is_empty() { (String::new(), String::new()) } else { (text(&f.currency), num(f.amount)) };
-        out.push_str(&format!("{},{},{},{},{},{},{}\n", text(label), n[0], n[1], n[2], n[3], cur, amt));
+        out.push_str(&line(&[text(label), n[0].clone(), n[1].clone(), n[2].clone(), n[3].clone(), cur, amt]));
         first = false;
     }
 }
@@ -198,8 +179,7 @@ pub fn to_csv(r: &Report) -> String {
     }
 
     // Quantities add up in integer units, so the total has no float noise.
-    let units: i128 = r.legs.iter().map(|l| to_units(l.qty)).sum();
-    let qty = from_units(units);
+    let qty = units_total(r.legs.iter().map(|l| l.qty));
     let notional: f64 = r.legs.iter().map(|l| l.notional).sum();
     let price = if qty > 0.0 { notional / qty } else { 0.0 };
     let weight: f64 = r.legs.iter().map(|l| l.weight).sum();
@@ -249,6 +229,26 @@ mod tests {
     }
 
     #[test]
+    fn allocation_csv_is_unchanged() {
+        let r = report(
+            vec![
+                leg("A", 1.0, 6.0, 100.0, vec![amt("EUR", 0.1), amt("USD", 0.6)]),
+                leg("B", 1.0, 4.0, 100.0, vec![amt("USD", 0.4)]),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            to_csv(&r),
+            "portfolio,weight,qty,price,notional,fee_currency,fee\nA,1,6,100,600,EUR,0.1\nA,,,,,USD,0.6\nB,1,4,100,400,USD,0.4\nTOTAL,2,10,100,1000,EUR,0.1\nTOTAL,,,,,USD,1\n"
+        );
+        let r = report(vec![leg("A", 1.0, 1.0, 1.0, vec![])], vec![amt("BTC", 0.00001)]);
+        assert_eq!(
+            to_csv(&r),
+            "portfolio,weight,qty,price,notional,fee_currency,fee\nA,1,1,1,1,,\nUNSPLIT,,,,,BTC,0.00001\nTOTAL,1,1,1,1,,\n"
+        );
+    }
+
+    #[test]
     fn csv_has_header_leg_rows_and_total() {
         let r = report(
             vec![
@@ -266,32 +266,6 @@ mod tests {
         assert_eq!(lines[4], "TOTAL,2,10,100,1000,EUR,0.1");
         assert_eq!(lines[5], "TOTAL,,,,,USD,1");
         assert_eq!(lines.len(), 6);
-    }
-
-    #[test]
-    fn csv_quotes_commas_and_neutralizes_formulas() {
-        let r = report(
-            vec![
-                leg("a,\"b\"", 1.0, 1.0, 1.0, vec![]),
-                leg("=SUM(A1)", 1.0, 1.0, 1.0, vec![]),
-                leg("@x", 1.0, 1.0, 1.0, vec![]),
-                leg("two\nlines", 1.0, 1.0, 1.0, vec![amt("-1", -0.5)]),
-            ],
-            vec![],
-        );
-        let csv = to_csv(&r);
-        assert!(csv.contains("\"a,\"\"b\"\"\",1,1,1,1,,\n"), "{csv}");
-        assert!(csv.contains("\n'=SUM(A1),1,"), "{csv}");
-        assert!(csv.contains("\n'@x,1,"), "{csv}");
-        assert!(csv.contains("\"two\nlines\",1,1,1,1,'-1,-0.5\n"), "{csv}");
-    }
-
-    #[test]
-    fn csv_guards_tab_and_cr_and_blanks_non_finite_numbers() {
-        let r = report(vec![leg("\tx", 1.0, f64::INFINITY, 1.0, vec![])], vec![]);
-        let csv = to_csv(&r);
-        assert!(csv.contains("\n'\tx,1,,1,"), "{csv}");
-        assert!(!csv.contains("inf"), "{csv}");
     }
 
     #[test]

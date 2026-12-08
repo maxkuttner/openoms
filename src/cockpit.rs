@@ -129,13 +129,6 @@ mod tests {
     // empty embed, CI and every release build a populated one. So each test asserts
     // the behaviour of the build it is actually running in, and CI runs both.
 
-    /// Reads a response body to bytes for equality checks in tests below.
-    async fn body_bytes(resp: Response) -> Vec<u8> {
-        axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .expect("body readable")
-            .to_vec()
-    }
 
     #[test]
     fn a_source_build_says_where_the_dev_ui_is() {

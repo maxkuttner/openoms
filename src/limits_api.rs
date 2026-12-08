@@ -143,7 +143,7 @@ pub struct PutPortfolioLimits {
 }
 
 /// Tell a missing field (None) from an explicit null (Some(None)).
-fn nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -465,7 +465,7 @@ mod tests {
 
         let pm = user(&pool, "pm").await;
         grant(&pool, &pm, p).await;
-        put_pf(&pool, &pm, p, limits_body(Some(100.0))).await.unwrap();
+        let _ = put_pf(&pool, &pm, p, limits_body(Some(100.0))).await.unwrap();
         let mut b = limits_body(Some(250.0));
         b.breach_action = Some("HALTED".into());
         let after = put_pf(&pool, &pm, p, b).await.unwrap().0;
@@ -513,10 +513,10 @@ mod tests {
         let pm = user(&pool, "pm").await;
         let p = portfolio(&pool).await;
         grant(&pool, &pm, p).await;
-        put_pf(&pool, &pm, p, limits_body(Some(100.0))).await.unwrap();
+        let _ = put_pf(&pool, &pm, p, limits_body(Some(100.0))).await.unwrap();
         let mut keep: PutPortfolioLimits = serde_json::from_str(r#"{"max_open_orders": 7}"#).unwrap();
         keep.breach_action = None;
-        put_pf(&pool, &pm, p, keep).await.unwrap();
+        let _ = put_pf(&pool, &pm, p, keep).await.unwrap();
         assert_eq!(column(&pool, p).await, Some(100.0));
         let clear: PutPortfolioLimits = serde_json::from_str(r#"{"max_daily_loss": null}"#).unwrap();
         let after = put_pf(&pool, &pm, p, clear).await.unwrap().0;

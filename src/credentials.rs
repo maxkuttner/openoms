@@ -11,10 +11,6 @@ use sqlx::PgPool;
 use crate::secrets::{self, MasterKey};
 use gateway::credentials::{BrokerCredentials, Shown};
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(tag = "kind")]
 pub enum FeedCredentials {

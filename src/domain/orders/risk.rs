@@ -53,6 +53,7 @@ pub fn check_trading_state(
 /// Numeric limits only. `limit_price` values the candidate when present;
 /// `price` values a market order and the projected position when supplied.
 /// `multiplier` is applied exactly once.
+#[cfg(test)]
 pub fn check_limit(
     side: OrderSide,
     quantity: f64,
@@ -82,6 +83,7 @@ pub fn check_limit(
 
 /// Price-band only. `None` limit price passes (market orders have no price to
 /// band-check).
+#[cfg(test)]
 pub fn check_price_band(
     limit_price: Option<f64>,
     reference: f64,

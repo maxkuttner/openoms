@@ -294,7 +294,7 @@ mod tests {
         let order_id = Uuid::new_v4();
         let bus = EventBus::new();
         let mut rx = bus.subscribe_order();
-        let result = AppendResult { last_version: 2, appended: 2, global_positions: vec![10, 11] };
+        let result = AppendResult { global_positions: vec![10, 11] };
 
         publish_appended(&bus, order_id, &[ev("order_partially_filled"), ev("order_filled")], &result);
 

@@ -3418,6 +3418,7 @@ dependencies = [
  "mime_guess",
  "openidconnect",
  "p256",
+ "quickfix",
  "rand 0.8.6",
  "rdkafka",
  "reqwest 0.12.28",

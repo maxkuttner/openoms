@@ -14,10 +14,7 @@ pub enum PlanStatus {
 
 #[derive(Debug, Clone)]
 pub struct Plan {
-    pub order_id: Uuid,
-    pub mode: Mode,
     pub status: PlanStatus,
-    pub reason: Option<String>,
     /// In `position` order.
     pub legs: Vec<Leg>,
 }
@@ -65,12 +62,13 @@ pub async fn load_plan_locked(conn: &mut PgConnection, order_id: Uuid) -> Result
 }
 
 async fn load(conn: &mut PgConnection, order_id: Uuid, lock: &str) -> Result<Option<Plan>, sqlx::Error> {
-    let head = sqlx::query(&format!("SELECT mode, status, reason FROM allocation_plan WHERE order_id = $1{lock}"))
+    let head = sqlx::query(&format!("SELECT mode, status FROM allocation_plan WHERE order_id = $1{lock}"))
         .bind(order_id)
         .fetch_optional(&mut *conn)
         .await?;
     let Some(head) = head else { return Ok(None) };
     let mode: String = head.get("mode");
+    Mode::parse(&mode).ok_or_else(|| sqlx::Error::Decode(format!("bad plan mode {mode}").into()))?;
     let status: String = head.get("status");
     let rows = sqlx::query(
         "SELECT portfolio_id, weight::float8 AS weight, residual FROM allocation_plan_leg \
@@ -84,15 +82,12 @@ async fn load(conn: &mut PgConnection, order_id: Uuid, lock: &str) -> Result<Opt
         .map(|r| Leg { portfolio_id: r.get("portfolio_id"), weight: r.get("weight"), residual: r.get("residual") })
         .collect();
     Ok(Some(Plan {
-        order_id,
-        mode: Mode::parse(&mode).ok_or_else(|| sqlx::Error::Decode(format!("bad plan mode {mode}").into()))?,
         status: match status.as_str() {
             "pending" => PlanStatus::Pending,
             "done" => PlanStatus::Done,
             "failed" => PlanStatus::Failed,
             other => return Err(sqlx::Error::Decode(format!("bad plan status {other}").into())),
         },
-        reason: head.get("reason"),
         legs,
     }))
 }
@@ -144,9 +139,7 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         save_plan(&mut conn, order, Mode::Percent, &legs, Uuid::new_v4()).await.unwrap();
         let plan = load_plan(&mut conn, order).await.unwrap().unwrap();
-        assert_eq!(plan.mode, Mode::Percent);
         assert_eq!(plan.status, PlanStatus::Pending);
-        assert_eq!(plan.reason, None);
         let got: Vec<_> = plan.legs.iter().map(|l| (l.portfolio_id, l.weight, l.residual)).collect();
         assert_eq!(got, vec![(p[2], 0.5, false), (p[0], 0.25, false), (p[1], 0.25, true)]);
         let locked = load_plan_locked(&mut conn, order).await.unwrap().unwrap();
