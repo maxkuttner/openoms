@@ -5,6 +5,35 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.36.0 (2026-12-08)
+
+### Feat
+
+- **dropcopy**: send every execution over the FIX acceptor
+- **web**: TCA, statements and drop copy admin pages
+- **statements**: csv exports for statements, trades, fees with an audit row
+- **dropcopy**: session table, queue trigger and admin API (migration 0097)
+- **tca**: per-order and per-strategy slippage store, sweep and API
+- **statements**: daily portfolio statement from the position input list
+- **tca**: slippage, interval VWAP and weighted aggregation
+- **tca**: store an arrival price on every order (migration 0096)
+
+### Fix
+
+- **dropcopy**: drop the unenforced address list, sanitise fields, safer delete
+- **tca**: one arrival reason, drop state-dependent sweep test
+- **web**: reset loaded statement, edit logout toast, tca range check
+- **statements**: plain rows in trade and fee csv
+- **dropcopy**: symmetric CompID check, restart only on session change
+- **statements**: list allocation and reported fees, one snapshot
+- **tca**: store unmeasurable orders, not_measured status
+- **tca**: skip zero-price and zero-volume bars
+- **tca**: mid at stop trigger, stamp released exit legs
+
+### Refactor
+
+- **csv**: share the csv helpers of the allocation report
+
 ## v0.35.0 (2026-12-08)
 
 ### Feat
