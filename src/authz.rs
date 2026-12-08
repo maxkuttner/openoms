@@ -19,6 +19,7 @@ pub enum Permission {
     OrdersCreate,
     OrdersCancelOwn,
     OrdersCancelAny,
+    OrdersApprove,
     PositionsView,
     LimitsView,
     LimitsManage,
@@ -37,6 +38,7 @@ impl Permission {
             Permission::OrdersCreate => "orders.create",
             Permission::OrdersCancelOwn => "orders.cancel_own",
             Permission::OrdersCancelAny => "orders.cancel_any",
+            Permission::OrdersApprove => "orders.approve",
             Permission::PositionsView => "positions.view",
             Permission::LimitsView => "limits.view",
             Permission::LimitsManage => "limits.manage",
@@ -317,6 +319,7 @@ mod tests {
         assert_eq!(Permission::OrdersCreate.as_str(), "orders.create");
         assert_eq!(Permission::OrdersCancelOwn.as_str(), "orders.cancel_own");
         assert_eq!(Permission::OrdersCancelAny.as_str(), "orders.cancel_any");
+        assert_eq!(Permission::OrdersApprove.as_str(), "orders.approve");
         assert_eq!(Permission::PositionsView.as_str(), "positions.view");
         assert_eq!(Permission::LimitsView.as_str(), "limits.view");
         assert_eq!(Permission::LimitsManage.as_str(), "limits.manage");

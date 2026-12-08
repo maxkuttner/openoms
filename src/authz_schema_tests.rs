@@ -277,3 +277,14 @@ async fn auth_redesign_schema() {
             .unwrap();
     assert_eq!(auth_method, "oidc");
 }
+
+#[tokio::test]
+#[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+async fn only_the_pm_role_may_approve_orders() {
+    let pool = migrated_db().await;
+    let roles: Vec<String> = sqlx::query_scalar("SELECT role_code FROM oms.role_permission WHERE permission = 'orders.approve'")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(roles, ["pm"]);
+}

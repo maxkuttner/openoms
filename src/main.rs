@@ -13,6 +13,7 @@ mod portfolio_risk;
 mod risk_api;
 mod risk_kill;
 mod risk_watch;
+mod approvals;
 mod positions;
 mod fees;
 mod ingest;
@@ -1680,6 +1681,8 @@ async fn serve() {
     tokio::spawn(expiry::run(state.pool().clone()));
     // Trips a portfolio's state when its day loss reaches the limit.
     tokio::spawn(risk_watch::supervise(state.clone(), state.event_bus().risk_poke().clone()));
+    // Cancels held orders that nobody decided on in time.
+    tokio::spawn(approvals::supervise(state.clone()));
     tokio::spawn(stop_watch::supervise(state.clone(), state.event_bus().stop_poke().clone()));
     // Cancels siblings at venues and sends released bracket exits, after the fill that asked for them.
     tokio::spawn(contingency::supervise(state.clone()));

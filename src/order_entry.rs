@@ -760,7 +760,7 @@ pub fn route_failure(err: &BrokerError) -> RouteFailure {
 /// The connector's limit-rule exceptions. Takes the connector code
 /// (`broker_connection.broker_code`, for example `IBKR_TWS`).
 /// The connection code (`IBKR_TWS-PAPER`) names no connector.
-fn venue_rules(broker_code: &str) -> risk::VenueRules {
+pub(crate) fn venue_rules(broker_code: &str) -> risk::VenueRules {
     gateway::connectors::by_code(broker_code).map_or_else(risk::VenueRules::default, |c| risk::VenueRules {
         band_exempt: c.manifest().price_band_exempt,
         per_currency_notional: c.manifest().per_currency_notional,
@@ -871,7 +871,7 @@ fn placement_in(native: &[gateway::runtime::OrderType], order_type: OrderType) -
 /// The value price of a trailing stop: the fresh two-sided mark.
 /// It has no price of its own. No fresh mark refuses it, except on a band-exempt venue.
 /// Any other order type needs none here.
-fn trailing_price(marks: &crate::marks::MarkStore, cmd: &SubmitOrder, instrument_id: i64, band_exempt: bool) -> Result<Option<f64>, RiskRejection> {
+pub(crate) fn trailing_price(marks: &crate::marks::MarkStore, cmd: &SubmitOrder, instrument_id: i64, band_exempt: bool) -> Result<Option<f64>, RiskRejection> {
     if cmd.order_type != OrderType::TrailingStop {
         return Ok(None);
     }
@@ -1033,7 +1033,7 @@ pub(crate) fn compliance_blocked(rule_id: &str, message: &str) -> RiskRejection 
 pub(crate) const COMPLIANCE_BLOCKED: &str = "compliance_blocked";
 
 /// Why a held order was canceled at its gate. A compliance block leads the reason.
-fn gate_refusal(prefix: &str, rejection: &RiskRejection) -> String {
+pub(crate) fn gate_refusal(prefix: &str, rejection: &RiskRejection) -> String {
     if rejection.code == COMPLIANCE_BLOCKED {
         rejection.message.clone()
     } else {
@@ -1842,7 +1842,7 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
 /// Sends an order the OMS held (a triggered stop, a released exit leg) and tells the operator when
 /// the venue gives no clear answer. The order is then `submitted` and recon settles it.
 #[allow(clippy::too_many_arguments)]
-async fn send_held(
+pub(crate) async fn send_held(
     state: &AppState,
     auth: &AuthContext,
     order_id: Uuid,
@@ -3440,7 +3440,7 @@ pub(crate) mod tests {
     }
     // ── Compliance gate ──────────────────────────────────────────────────────
 
-    async fn restrict(pool: &sqlx::PgPool, inst: i64) {
+    pub(crate) async fn restrict(pool: &sqlx::PgPool, inst: i64) {
         sqlx::query("INSERT INTO restricted_instrument (instrument_id, mode) VALUES ($1, 'BLOCK') ON CONFLICT DO NOTHING")
             .bind(inst).execute(pool).await.unwrap();
     }
@@ -3450,11 +3450,11 @@ pub(crate) mod tests {
             .bind(pf).bind(inst.to_string()).bind(qty).execute(pool).await.unwrap();
     }
 
-    fn buy_limit(pf: Uuid, inst: i64) -> SubmitOrderRequest {
+    pub(crate) fn buy_limit(pf: Uuid, inst: i64) -> SubmitOrderRequest {
         stop_request(pf, inst, serde_json::json!({ "side": "buy", "order_type": "limit", "limit_price": 100.0, "stop_price": null }))
     }
 
-    async fn event_types(pool: &sqlx::PgPool, order_id: &str) -> Vec<String> {
+    pub(crate) async fn event_types(pool: &sqlx::PgPool, order_id: &str) -> Vec<String> {
         sqlx::query_scalar("SELECT event_type FROM order_event WHERE order_id = $1::uuid ORDER BY version")
             .bind(order_id).fetch_all(pool).await.unwrap()
     }
@@ -3584,14 +3584,14 @@ pub(crate) mod tests {
     // ── Approval hold ────────────────────────────────────────────────────────
 
     /// An approval threshold. The portfolio gets the test instruments' currency as its base, so orders can be valued.
-    async fn set_threshold(pool: &sqlx::PgPool, pf: Uuid, threshold: f64) {
+    pub(crate) async fn set_threshold(pool: &sqlx::PgPool, pf: Uuid, threshold: f64) {
         sqlx::query("UPDATE portfolio SET base_currency = (SELECT code FROM currency ORDER BY code LIMIT 1) WHERE id = $1").bind(pf).execute(pool).await.unwrap();
         sqlx::query("INSERT INTO portfolio_approval (portfolio_id, threshold_notional) VALUES ($1, $2)")
             .bind(pf).bind(threshold).execute(pool).await.unwrap();
     }
 
     /// The order a buy limit of 1 at 100 makes: notional 100 in the base currency.
-    async fn held_order(state: &AppState, me: &AuthContext, pf: Uuid, inst: i64) -> String {
+    pub(crate) async fn held_order(state: &AppState, me: &AuthContext, pf: Uuid, inst: i64) -> String {
         set_threshold(state.pool(), pf, 50.0).await;
         let req = buy_limit(pf, inst);
         let id = req.order_id.clone();
