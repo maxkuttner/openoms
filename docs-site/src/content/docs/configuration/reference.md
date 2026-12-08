@@ -62,6 +62,10 @@ credential can drop the database — so those commands prompt for it or take it 
   To serve other machines, bind to an address they can reach (`0.0.0.0:3001`), and put
   HTTPS in front (see [Sign-in and users](/configuration/login/#https-beyond-localhost)).
 
+## `[fix_acceptor]`
+
+`port`, `certificate` and `private_key` set the TLS port where strategies and [FIX drop copy](/integrations/drop-copy/) sessions log on. Set all three, or no acceptor runs.
+
 ## `[auth]`
 
 How people sign in. Local accounts work with no configuration; everything here is optional.
