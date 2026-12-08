@@ -1796,20 +1796,8 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
     let Some((account_id, instrument_id)) = head else { return Ok(TriggerOutcome::AlreadyDone) };
     let account_id = Uuid::parse_str(&account_id).map_err(|e| crate::handlers::internal("bad account id", e))?;
     let instrument_id: i64 = instrument_id.parse().map_err(|e| crate::handlers::internal("bad instrument id", e))?;
-    let AccountRoute { broker_code, environment, external_account_ref, .. } = account_route(&pool, account_id).await?;
-    let (quote_currency, contract_size, instrument_class, asset_class): (String, f64, String, Option<String>) =
-        sqlx::query_as("SELECT currency, contract_size::double precision, instrument_class, asset_class FROM instrument WHERE id = $1")
-            .bind(instrument_id)
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| crate::handlers::internal("failed to load instrument", e))?;
-    let mapping: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT broker_symbol, native_id FROM broker_instrument WHERE instrument_id = $1 AND broker_code = $2 AND is_tradeable = true")
-            .bind(instrument_id)
-            .bind(&broker_code)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| crate::handlers::internal("failed to load broker instrument", e))?;
+    let SendFacts { route: AccountRoute { broker_code, environment, external_account_ref, .. }, quote_currency, contract_size, instrument_class, asset_class, mapping, .. } =
+        send_facts(&pool, account_id, instrument_id).await?;
     // No adapter: do not fire. The stop stays armed and the next pass tries again.
     if mapping.is_some() && state.registry().get(&broker_code, &environment).is_none() {
         return Ok(TriggerOutcome::Unavailable);
@@ -1871,18 +1859,10 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
                 asset_class: asset_class.as_deref().unwrap_or_default(),
                 grouped: false,
             };
-            match risk_gate(&mut tx, state, &auth, portfolio_id, &cmd, &Origin::Api, facts).await {
-                Ok(verdict) => {
-                    // The trigger phase never holds.
-                    debug_assert!(!matches!(verdict, Verdict::Hold { .. }));
-                    None
-                }
-                Err(RiskCheckError::Rejected(rejection)) => {
-                    warn!(order_id = %order_id, code = %rejection.code, "triggered stop refused by risk");
-                    Some(gate_refusal("stop not sent", &rejection))
-                }
-                Err(RiskCheckError::Data(e)) => return Err(crate::handlers::internal("failed to evaluate pre-trade risk", e)),
-            }
+            gate_trigger(&mut tx, state, &auth, portfolio_id, &cmd, facts).await?.map(|rejection| {
+                warn!(order_id = %order_id, code = %rejection.code, "triggered stop refused by risk");
+                gate_refusal("stop not sent", &rejection)
+            })
         }
     };
 
@@ -1949,10 +1929,71 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
     Ok(send_held(state, &auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol, alerts::STOP_NOT_SENT).await)
 }
 
-/// Sends an order the OMS held (a triggered stop, a released exit leg) and tells the operator when
+/// What a send needs from other tables: the route, the instrument facts and the venue symbol.
+pub(crate) struct SendFacts {
+    pub route: AccountRoute,
+    pub quote_currency: String,
+    pub contract_size: f64,
+    pub instrument_class: String,
+    pub asset_class: Option<String>,
+    pub lot_size: Option<f64>,
+    /// The venue symbol and native id. `None` if the instrument has no tradeable mapping on the route.
+    pub mapping: Option<(String, Option<String>)>,
+}
+
+/// Reads `SendFacts`. Call it before a transaction starts: it uses other connections.
+pub(crate) async fn send_facts(pool: &sqlx::PgPool, account_id: Uuid, instrument_id: i64) -> Result<SendFacts, ApiError> {
+    let route = account_route(pool, account_id).await?;
+    let (quote_currency, contract_size, instrument_class, asset_class, lot_size): (String, f64, String, Option<String>, Option<f64>) =
+        sqlx::query_as("SELECT currency, contract_size::double precision, instrument_class, asset_class, lot_size::double precision FROM instrument WHERE id = $1")
+            .bind(instrument_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to load instrument", e))?;
+    let mapping: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT broker_symbol, native_id FROM broker_instrument WHERE instrument_id = $1 AND broker_code = $2 AND is_tradeable = true")
+            .bind(instrument_id)
+            .bind(&route.broker_code)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to load broker instrument", e))?;
+    Ok(SendFacts { route, quote_currency, contract_size, instrument_class, asset_class, lot_size, mapping })
+}
+
+/// The risk gate for an order the OMS sends on its own (a triggered stop, an exit leg, an algo child).
+/// `Some(rejection)` is a refusal. The trigger phase never holds.
+pub(crate) async fn gate_trigger(
+    tx: &mut sqlx::PgConnection,
+    state: &AppState,
+    auth: &AuthContext,
+    portfolio_id: Uuid,
+    cmd: &SubmitOrder,
+    facts: GateFacts<'_>,
+) -> Result<Option<RiskRejection>, ApiError> {
+    match risk_gate(tx, state, auth, portfolio_id, cmd, &Origin::Api, facts).await {
+        Ok(verdict) => {
+            debug_assert!(!matches!(verdict, Verdict::Hold { .. }));
+            Ok(None)
+        }
+        Err(RiskCheckError::Rejected(rejection)) => Ok(Some(rejection)),
+        Err(RiskCheckError::Data(e)) => Err(crate::handlers::internal("failed to evaluate pre-trade risk", e)),
+    }
+}
+
+/// How a send of a stored order ended.
+pub(crate) enum Delivery {
+    /// The venue took it, or a fill or cancel closed the order first.
+    Taken,
+    /// The venue refused it. The reject is booked. The text is the reason.
+    Refused(String),
+    /// No clear answer. The order is `submitted`, one alert is raised and recon settles it.
+    Unconfirmed,
+}
+
+/// Sends an order the OMS held (a triggered stop, a released exit leg, an algo child) and tells the operator when
 /// the venue gives no clear answer. The order is then `submitted` and recon settles it.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_held(
+pub(crate) async fn deliver(
     state: &AppState,
     auth: &AuthContext,
     order_id: Uuid,
@@ -1962,13 +2003,13 @@ pub(crate) async fn send_held(
     broker_req: &BrokerOrderRequest,
     broker_symbol: &str,
     alert_kind: &'static str,
-) -> TriggerOutcome {
+) -> Delivery {
     let pool = state.pool();
     let routed = tokio::time::timeout(STOP_ROUTE_TIMEOUT, route_stored(state, auth, order_id, broker_code, environment, broker_req, broker_symbol)).await;
     let why = match routed {
-        Ok(Ok(Routing::Taken(..))) => return TriggerOutcome::Routed(order_id),
+        Ok(Ok(Routing::Taken(..))) => return Delivery::Taken,
         // The venue refused it and the reject is booked: the order shows `rejected` with the reason.
-        Ok(Ok(Routing::Rejected(_))) => return TriggerOutcome::Routed(order_id),
+        Ok(Ok(Routing::Rejected(err))) => return Delivery::Refused(err.message),
         Ok(Ok(Routing::Unknown(err))) | Ok(Err(err)) => err.message,
         Err(_) => format!("no answer from the venue in {} s", STOP_ROUTE_TIMEOUT.as_secs()),
     };
@@ -1984,7 +2025,26 @@ pub(crate) async fn send_held(
     if let Err(e) = alerts::raise(pool, alert).await {
         error!(order_id = %order_id, error = %e, "cannot raise the alert");
     }
-    TriggerOutcome::Unsettled
+    Delivery::Unconfirmed
+}
+
+/// `deliver`, as a trigger outcome.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_held(
+    state: &AppState,
+    auth: &AuthContext,
+    order_id: Uuid,
+    portfolio_id: Uuid,
+    instrument_id: i64,
+    route: (&str, &str),
+    broker_req: &BrokerOrderRequest,
+    broker_symbol: &str,
+    alert_kind: &'static str,
+) -> TriggerOutcome {
+    match deliver(state, auth, order_id, portfolio_id, instrument_id, route, broker_req, broker_symbol, alert_kind).await {
+        Delivery::Taken | Delivery::Refused(_) => TriggerOutcome::Routed(order_id),
+        Delivery::Unconfirmed => TriggerOutcome::Unsettled,
+    }
 }
 
 /// Sends an exit leg of a bracket that was released: the entry has filled and the leg is sized.
@@ -2001,20 +2061,8 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
     let Some((account_id, instrument_id)) = head else { return Ok(()) };
     let account_id = Uuid::parse_str(&account_id).map_err(|e| crate::handlers::internal("bad account id", e))?;
     let instrument_id: i64 = instrument_id.parse().map_err(|e| crate::handlers::internal("bad instrument id", e))?;
-    let AccountRoute { broker_code, environment, external_account_ref, .. } = account_route(&pool, account_id).await?;
-    let (quote_currency, contract_size, instrument_class, asset_class): (String, f64, String, Option<String>) =
-        sqlx::query_as("SELECT currency, contract_size::double precision, instrument_class, asset_class FROM instrument WHERE id = $1")
-            .bind(instrument_id)
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| crate::handlers::internal("failed to load instrument", e))?;
-    let mapping: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT broker_symbol, native_id FROM broker_instrument WHERE instrument_id = $1 AND broker_code = $2 AND is_tradeable = true")
-            .bind(instrument_id)
-            .bind(&broker_code)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| crate::handlers::internal("failed to load broker instrument", e))?;
+    let SendFacts { route: AccountRoute { broker_code, environment, external_account_ref, .. }, quote_currency, contract_size, instrument_class, asset_class, mapping, .. } =
+        send_facts(&pool, account_id, instrument_id).await?;
 
     let mut tx = pool.begin().await.map_err(|e| crate::handlers::internal("failed to start transaction", e))?;
     let row = sqlx::query(&format!("SELECT {STATE_COLUMNS}, principal_id, external_order_id FROM order_state WHERE order_id = $1 FOR UPDATE"))
@@ -2068,18 +2116,10 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
                 asset_class: asset_class.as_deref().unwrap_or_default(),
                 grouped: false,
             };
-            match risk_gate(&mut tx, state, &auth, portfolio_id, &cmd, &Origin::Api, facts).await {
-                Ok(verdict) => {
-                    // The trigger phase never holds.
-                    debug_assert!(!matches!(verdict, Verdict::Hold { .. }));
-                    None
-                }
-                Err(RiskCheckError::Rejected(rejection)) => {
-                    warn!(order_id = %order_id, code = %rejection.code, "released exit leg refused by risk");
-                    Some(gate_refusal("exit not sent", &rejection))
-                }
-                Err(RiskCheckError::Data(e)) => return Err(crate::handlers::internal("failed to evaluate pre-trade risk", e)),
-            }
+            gate_trigger(&mut tx, state, &auth, portfolio_id, &cmd, facts).await?.map(|rejection| {
+                warn!(order_id = %order_id, code = %rejection.code, "released exit leg refused by risk");
+                gate_refusal("exit not sent", &rejection)
+            })
         }
     };
     if let Some(reason) = refusal {
