@@ -26,6 +26,7 @@ export const ORDER_STATUS_TONE: Record<string, Tone> = {
   partially_filled: "buy",
   routed: "info",
   submitted: "muted",
+  armed: "warn",
   canceled: "warn",
   rejected: "sell",
   expired: "warn",

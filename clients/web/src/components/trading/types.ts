@@ -1,5 +1,27 @@
 export type Side = "buy" | "sell";
-export type OrderType = "market" | "limit";
+export type OrderType = "market" | "limit" | "stop" | "stop_limit" | "trailing_stop";
+/** How an order type reaches the market on a venue. Mirrors order_entry::Placement. */
+export type Placement = "native" | "synthetic" | "refused";
+
+/** The ticket's Advanced fields. Strings, as typed. */
+export interface AdvancedState {
+  stopPrice: string;
+  trailMode: "amount" | "percent";
+  trailValue: string;
+  takeProfit: string;
+  stopLoss: string;
+  oco: boolean;
+  /** The second order of an OCO pair: same side and size, one price. */
+  ocoType: "limit" | "stop";
+  ocoPrice: string;
+}
+
+export const EMPTY_ADVANCED: AdvancedState = {
+  stopPrice: "", trailMode: "amount", trailValue: "",
+  takeProfit: "", stopLoss: "", oco: false, ocoType: "limit", ocoPrice: "",
+};
+
+export type VenueInfo = VenueOption;
 export type TimeInForce = "day" | "gtc" | "ioc" | "fok";
 
 // Mirrors src/handlers.rs's MarkRow. A field is null when that half of the

@@ -1,5 +1,5 @@
 import { api, ApiError } from "./client";
-import type { Side, OrderType, TimeInForce } from "../components/trading/types";
+import { submitBody, type SubmitBodyParams } from "../components/trading/advanced";
 
 // GET /orders/{id}, of which only the status is used here. Mirrors
 // OrderAggregateState in src/domain/orders/state.rs.
@@ -17,18 +17,7 @@ export const RECORDED_NOT_ROUTED =
   "The order was RECORDED but NOT routed to the broker — nothing was sent to the venue. " +
   "Cancel it in the blotter to clear it.";
 
-export type SubmitOrderParams = {
-  orderId: string;
-  clientOrderId: string;
-  portfolioId: string;
-  accountId?: string;
-  instrumentId: string;
-  side: Side;
-  quantity: number;
-  orderType: OrderType;
-  timeInForce: TimeInForce;
-  limitPrice?: number;
-};
+export type SubmitOrderParams = SubmitBodyParams;
 
 // Every shape POST /orders/submit's response can resolve to. This is exactly
 // the branching OrderTicket.tsx's confirmSubmit used to do inline — moved
@@ -66,18 +55,7 @@ async function classifyReplay(orderId: string): Promise<SubmitOutcome> {
 
 export async function submitOrder(params: SubmitOrderParams): Promise<SubmitOutcome> {
   try {
-    await api.post("/orders/submit", {
-      order_id: params.orderId,
-      client_order_id: params.clientOrderId,
-      portfolio_id: params.portfolioId,
-      instrument_id: params.instrumentId,
-      side: params.side,
-      quantity: params.quantity,
-      order_type: params.orderType,
-      time_in_force: params.timeInForce,
-      limit_price: params.orderType === "limit" ? params.limitPrice : undefined,
-      account_id: params.accountId,
-    });
+    await api.post("/orders/submit", submitBody(params));
     return { kind: "sent" };
   } catch (err) {
     if (err instanceof ApiError) {

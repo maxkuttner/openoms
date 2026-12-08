@@ -41,6 +41,12 @@ function notifyError(err: unknown) {
   toast.error(message);
 }
 
+// The rows do not carry the synthetic flag. An armed order and a trailing
+// stop are always held by the OMS.
+function isSynthetic(o: BlotterRow) {
+  return o.status === "armed" || o.order_type === "trailing_stop";
+}
+
 function TipText({ cell }: { cell: Cell }) {
   if (!cell.tooltip) return <>{cell.text}</>;
   return (
@@ -256,7 +262,12 @@ export function TradeBlotter({
                       </div>
                     </TableCell>
                     <TableCell><SideBadge side={o.side} /></TableCell>
-                    <TableCell>{o.order_type}</TableCell>
+                    <TableCell>
+                      <div className="flex flex-col items-start">
+                        {o.order_type}
+                        {isSynthetic(o) && <Pill className="num" tone="warn">synthetic</Pill>}
+                      </div>
+                    </TableCell>
                     <TableCell>{isCancelling ? <Pill>cancelling…</Pill> : <OrderStatus status={o.status} />}</TableCell>
                     <TableCell className={numeric}>{o.original_qty}</TableCell>
                     <TableCell className={numeric}>{o.cum_qty}</TableCell>
