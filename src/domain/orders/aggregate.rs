@@ -150,6 +150,23 @@ impl OrderAggregate {
                     status_after: OrderStatus::Submitted,
                 }])
             }
+            OrderCommand::ReleaseLeg(cmd) => {
+                let state = invariants::require_existing_order(&self.state)?;
+                if cmd.quantity <= 0.0 {
+                    return Err(CommandRejection::new(RejectionCode::InvalidQuantity, "a released leg needs a positive quantity"));
+                }
+                Ok(vec![OrderDomainEvent {
+                    event_id: metadata.event_id,
+                    event_type: OrderEventType::LegReleased,
+                    order_id: cmd.order_id,
+                    timestamp: metadata.timestamp,
+                    actor: metadata.actor,
+                    occurred_at: metadata.occurred_at,
+                    payload: OrderEventPayload::LegReleased { quantity: cmd.quantity, hold: cmd.hold },
+                    version: state.version + 1,
+                    status_after: if cmd.hold { OrderStatus::Armed } else { OrderStatus::Submitted },
+                }])
+            }
             OrderCommand::RouteOrder(cmd) => {
                 let state = invariants::require_existing_order(&self.state)?;
                 let next_version = state.version + 1;
@@ -614,6 +631,17 @@ impl OrderAggregate {
                 })?;
                 // The stop price stays for history.
                 state.order_type = OrderType::Market;
+                state.status = event.status_after;
+                state.version = event.version;
+            }
+            OrderEventPayload::LegReleased { quantity, hold } => {
+                let state = self.state.as_mut().ok_or_else(|| {
+                    CommandRejection::new(RejectionCode::OrderNotFound, "cannot release a leg before submit")
+                })?;
+                state.original_qty = *quantity;
+                state.leaves_qty = *quantity;
+                // Only a leg the OMS keeps holding stays synthetic.
+                state.synthetic = *hold;
                 state.status = event.status_after;
                 state.version = event.version;
             }

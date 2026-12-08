@@ -23,6 +23,8 @@ use crate::handlers::ApiError;
 pub const ROLL_DUE: &str = "ROLL_DUE";
 pub const DAILY_LOSS: &str = "DAILY_LOSS";
 pub const STOP_NOT_SENT: &str = "STOP_NOT_SENT";
+/// Both legs of an OCO pair or both exits of a bracket have filled.
+pub const OCO_DOUBLE_FILL: &str = "OCO_DOUBLE_FILL";
 
 /// Where a raised alert is announced. Set once at boot; unset (tests, CLI), raising
 /// still writes the row and the Kafka bridge still publishes it.

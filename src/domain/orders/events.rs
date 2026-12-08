@@ -24,6 +24,7 @@ pub enum OrderEventType {
     StopArmed,
     StopMoved,
     StopTriggered,
+    LegReleased,
 }
 
 impl OrderEventType {
@@ -46,6 +47,7 @@ impl OrderEventType {
             Self::StopArmed => "stop_armed",
             Self::StopMoved => "stop_moved",
             Self::StopTriggered => "stop_triggered",
+            Self::LegReleased => "leg_released",
         }
     }
 }
@@ -89,6 +91,11 @@ pub enum OrderEventPayload {
     /// The mark crossed the stop. The order is now a market order.
     StopTriggered {
         at_price: f64,
+    },
+    /// A held bracket exit leg takes its size from the entry's fills.
+    LegReleased {
+        quantity: f64,
+        hold: bool,
     },
     OrderRejected {
         reason: String,

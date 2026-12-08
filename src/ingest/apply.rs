@@ -27,7 +27,7 @@ use crate::event_store::{AppendResult, EventStoreError, NewOrderEvent, OrderEven
 use crate::execution::load_state;
 use crate::fees::{book_fee, FeeBooked, FeeCharge};
 use crate::handlers::domain_event_to_new_event;
-use crate::order_entry::{insert_order_state, Origin};
+use crate::order_entry::{insert_order_state, Link, Origin};
 use crate::positions;
 
 const EPS: f64 = 1e-9;
@@ -76,6 +76,8 @@ struct Booked {
     appended: AppendResult,
     position: Option<(Uuid, String)>,
     fee: Option<FeeCharge>,
+    /// What the booking leaves for its group, after the commit.
+    followup: Box<crate::contingency::Followup>,
 }
 
 /// What `ingest` did with one event.
@@ -146,8 +148,9 @@ async fn ingest_as(
     for attempt in 1..=MAX_ATTEMPTS {
         match attempt_once(pool, connection, &broker, account, &event, &policy, instruments, forced.is_some()).await? {
             Attempt::Done(decision, booked) => {
-                for b in booked {
+                for mut b in booked {
                     publish(bus, &b);
+                    std::mem::take(&mut *b.followup).send(pool, bus).await;
                     if let Some(fee) = b.fee {
                         book_fill_fee(pool, bus, b.order_id, fee, connection).await;
                     }
@@ -182,7 +185,7 @@ async fn fill_gap(pool: &PgPool, connection: &str, account: Uuid, o: &VenueOrder
     let booked: Option<f64> = sqlx::query_scalar(
         "SELECT o.cum_qty::float8 FROM order_state o WHERE o.broker_connection_code = $1 \
          AND (o.order_id = $4 OR (o.account_id = $2 AND o.external_order_id = $3 AND o.venue_trade_id IS NULL)) \
-         AND NOT EXISTS (SELECT 1 FROM order_state leg WHERE leg.parent_order_id = o.order_id) \
+         AND NOT EXISTS (SELECT 1 FROM order_state leg WHERE leg.parent_order_id = o.order_id AND leg.contingency IS NULL) \
          ORDER BY o.order_id = $4 DESC NULLS LAST LIMIT 1",
     )
     .bind(connection)
@@ -369,9 +372,9 @@ pub async fn load_lookup(
     Ok(Lookup { by_client_uuid, by_venue_id, fill_seen, open_break, unmatched_leg })
 }
 
-/// Whether the order is the parent of leg orders (a futures roll).
+/// Whether the order is the parent of leg orders (a futures roll; a bracket or OCO member is not).
 async fn is_parent(conn: &mut PgConnection, order_id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM order_state WHERE parent_order_id = $1)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM order_state WHERE parent_order_id = $1 AND contingency IS NULL)")
         .bind(order_id)
         .fetch_one(&mut *conn)
         .await
@@ -392,7 +395,7 @@ async fn leg_order(
     f: &VenueFill,
 ) -> Result<Option<KnownOrder>, sqlx::Error> {
     Ok(sqlx::query(&format!(
-        "{KNOWN_SQL} WHERE parent_order_id = $1 AND side = $3 AND EXISTS ( \
+        "{KNOWN_SQL} WHERE parent_order_id = $1 AND contingency IS NULL AND side = $3 AND EXISTS ( \
            SELECT 1 FROM broker_instrument bi JOIN broker_connection bc ON bc.broker_code = bi.broker_code \
            WHERE bc.code = $2 AND bi.instrument_id = order_state.instrument_id::bigint AND bi.broker_symbol = $4) \
          ORDER BY client_order_id LIMIT 1"
@@ -474,6 +477,7 @@ async fn attempt_once(
         }
         Decision::Apply { order_id } | Decision::Grow { order_id, .. } => {
             let order_id = *order_id;
+            crate::contingency::lock_group(&mut tx, order_id).await?;
             let Some(state) = load_state(&mut tx, order_id).await.map_err(|e| IngestError::Other(e.to_string()))? else {
                 return Err(IngestError::Other(format!("order {order_id} vanished")));
             };
@@ -595,7 +599,7 @@ async fn close_legs(
         return Ok(Some(Vec::new()));
     }
     let legs: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT order_id FROM order_state WHERE parent_order_id = $1 \
+        "SELECT order_id FROM order_state WHERE parent_order_id = $1 AND contingency IS NULL \
          AND status NOT IN ('filled', 'canceled', 'rejected', 'expired') ORDER BY client_order_id FOR UPDATE",
     )
     .bind(parent)
@@ -627,6 +631,8 @@ async fn close_legs(
     Ok(Some(booked))
 }
 
+// One value per booking, so the size does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Progress {
     Booked(Booked),
     Unchanged,
@@ -646,14 +652,15 @@ async fn progress_parent(
     ctx: &Ctx<'_>,
     leg: Uuid,
 ) -> Result<Progress, IngestError> {
-    let parent: Option<Uuid> = sqlx::query_scalar("SELECT parent_order_id FROM order_state WHERE order_id = $1")
+    let parent: Option<Uuid> = sqlx::query_scalar("SELECT parent_order_id FROM order_state WHERE order_id = $1 AND contingency IS NULL")
         .bind(leg)
-        .fetch_one(&mut **tx)
-        .await?;
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten();
     let Some(parent) = parent else { return Ok(Progress::Unchanged) };
     let legs: Vec<(String, f64, f64, Option<f64>)> = sqlx::query_as(
         "SELECT side, original_qty::float8, cum_qty::float8, avg_px::float8 FROM order_state \
-         WHERE parent_order_id = $1 ORDER BY client_order_id",
+         WHERE parent_order_id = $1 AND contingency IS NULL ORDER BY client_order_id",
     )
     .bind(parent)
     .fetch_all(&mut **tx)
@@ -691,6 +698,7 @@ async fn progress_parent(
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum BookOutcome {
     Booked(Booked),
     /// The order's version moved under us.
@@ -846,7 +854,7 @@ async fn book(
 
     match principal {
         Some(principal) => {
-            insert_order_state(tx, order_id, &state, principal, ctx.connection, &Origin::External, &None, None)
+            insert_order_state(tx, order_id, &state, principal, ctx.connection, &Origin::External, &None, Link::default())
                 .await
                 .map_err(|e| IngestError::Other(e.message))?;
             let (venue_cum, venue_created) = match &events[0].payload {
@@ -954,8 +962,12 @@ async fn book(
             }
         }
     }
+    let followup = crate::contingency::on_booked(&mut *tx, &state, any_fill)
+        .await
+        .map_err(|e| IngestError::Other(e.to_string()))?;
     info!(%order_id, status = state.status.as_str(), connection = ctx.connection, "ingest: booked");
     Ok(BookOutcome::Booked(Booked {
+        followup: Box::new(followup),
         order_id,
         new_events,
         appended,

@@ -22,6 +22,7 @@ pub const ORDER_LANE_CAPACITY: usize = 1024;
 pub const PRICE_LANE_CAPACITY: usize = 4096;
 pub const AUTH_LANE_CAPACITY: usize = 256;
 pub const ALERT_LANE_CAPACITY: usize = 256;
+const CONTINGENCY_CAPACITY: usize = 256;
 
 /// An alert was raised on a portfolio. Sockets that may view that portfolio's
 /// alerts get an `alerts` notice and refetch `GET /alerts`.
@@ -69,6 +70,8 @@ pub struct EventBus {
     risk_poke: crate::risk_watch::Poke,
     /// Wakes the stop watcher (the mark store holds the same one).
     stop_poke: crate::risk_watch::Poke,
+    /// Work that bookings leave for after their commit (see `contingency`).
+    contingency: broadcast::Sender<crate::contingency::Work>,
 }
 
 impl EventBus {
@@ -77,7 +80,8 @@ impl EventBus {
         let (price, _) = broadcast::channel(PRICE_LANE_CAPACITY);
         let (auth, _) = broadcast::channel(AUTH_LANE_CAPACITY);
         let (alert, _) = broadcast::channel(ALERT_LANE_CAPACITY);
-        Self { order, price, auth, alert, risk_poke: Default::default(), stop_poke: Default::default() }
+        let (contingency, _) = broadcast::channel(CONTINGENCY_CAPACITY);
+        Self { order, price, auth, alert, risk_poke: Default::default(), stop_poke: Default::default(), contingency }
     }
 
     pub fn risk_poke(&self) -> &crate::risk_watch::Poke {
@@ -86,6 +90,14 @@ impl EventBus {
 
     pub fn stop_poke(&self) -> &crate::risk_watch::Poke {
         &self.stop_poke
+    }
+
+    pub(crate) fn publish_contingency(&self, work: crate::contingency::Work) {
+        let _ = self.contingency.send(work);
+    }
+
+    pub(crate) fn subscribe_contingency(&self) -> broadcast::Receiver<crate::contingency::Work> {
+        self.contingency.subscribe()
     }
 
     // send only errs when nobody is subscribed, which is not a failure

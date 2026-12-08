@@ -126,6 +126,7 @@ fn submit_request(portfolio: Uuid, instrument: i64) -> (Uuid, SubmitOrderRequest
         trail_amount: None,
         trail_percent: None,
         quantity: 1.0,
+        contingency: None,
     };
     (order_id, req)
 }

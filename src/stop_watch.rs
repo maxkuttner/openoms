@@ -55,7 +55,7 @@ pub async fn run(state: AppState, poke: Poke) {
 /// A mark that is stale, one-sided or older than the arming never fires (see `stops::decide`).
 pub async fn pass(state: &AppState, now: DateTime<Utc>) -> Result<usize, sqlx::Error> {
     let rows = sqlx::query(&format!(
-        "SELECT {STATE_COLUMNS} FROM order_state WHERE status = 'armed' AND synthetic ORDER BY armed_at, order_id"
+        "SELECT {STATE_COLUMNS} FROM order_state WHERE status = 'armed' AND synthetic AND NOT release_on_fill ORDER BY armed_at, order_id"
     ))
     .fetch_all(state.pool())
     .await?;

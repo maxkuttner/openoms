@@ -330,6 +330,8 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
         // Suspended and armed orders work too: both can still trade. An armed protective
         // stop counts, so in Reducing a manual close of the full position may be refused
         // until the stop is cancelled. Accepted on purpose.
+        // An exit leg of a bracket that waits for its entry (`release_on_fill`) does not count:
+        // it has no size yet. It counts from its release.
         // One snapshot: the signed position and each side's working leaves are
         // read in a single statement, so a fill moving quantity from a working
         // order into the position cannot make exposure disappear between reads.
@@ -342,6 +344,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
              FROM order_state \
              WHERE portfolio_id = $1 AND instrument_id = $2 \
                AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
+               AND NOT release_on_fill \
                AND ($3::uuid IS NULL OR order_id <> $3)",
         )
         .bind(scope.portfolio_id)
@@ -389,6 +392,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                        COUNT(*) AS orders \
                 FROM order_state \
                 WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
+                  AND NOT release_on_fill \
                   AND ($3::uuid IS NULL OR order_id <> $3) \
                 GROUP BY instrument_id), \
              k AS ( \

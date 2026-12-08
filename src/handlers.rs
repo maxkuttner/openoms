@@ -155,6 +155,23 @@ pub struct SubmitOrderRequest {
     pub trail_percent: Option<f64>,
     #[schema(example = 1.0)]
     pub quantity: f64,
+    /// Links this order to others. `bracket`: this order is the entry, and two exit legs wait for it.
+    /// `oco`: this order and `other` cancel each other when one fills.
+    #[serde(default)]
+    pub contingency: Option<ContingencyRequest>,
+}
+
+/// A bracket or an OCO pair, linked by the OMS.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContingencyRequest {
+    /// The exit legs have the opposite side and wait until the entry is filled.
+    /// The take-profit is a limit order. The stop-loss is a stop, or a stop-limit with `stop_limit` as its limit.
+    Bracket { take_profit: f64, stop_loss: f64, stop_limit: Option<f64> },
+    /// The second order. When either order fills, the other is canceled. Cancel either and both are canceled.
+    Oco {
+            other: Box<SubmitOrderRequest>,
+    },
 }
 
 impl SubmitOrderRequest {
@@ -423,8 +440,10 @@ pub struct OrderDetail {
     #[serde(flatten)]
     pub times: OrderTimes,
     pub updated_at: DateTime<Utc>,
-    /// Set on a leg of a roll: the roll's parent order (the spread order).
+    /// Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).
     pub parent_order_id: Option<Uuid>,
+    /// `bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.
+    pub contingency: Option<String>,
 }
 
 /// Get an order's current state
@@ -467,7 +486,7 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
             os.leaves_qty::double precision AS leaves_qty,
             os.cum_qty::double precision AS cum_qty,
             os.avg_px::double precision AS avg_px,
-            os.status, os.resume_to_status, os.version, os.origin, os.parent_order_id,
+            os.status, os.resume_to_status, os.version, os.origin, os.parent_order_id, os.contingency,
             os.created_at, os.updated_at, {TIMES_SELECT}
         FROM order_state os
         {TIMES_LATERAL}
@@ -515,7 +534,7 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
         armed_at: row.get("armed_at"),
     };
 
-    Ok(OrderDetail { state, times: OrderTimes::from_row(&row), updated_at: row.get("updated_at"), parent_order_id: row.get("parent_order_id") })
+    Ok(OrderDetail { state, times: OrderTimes::from_row(&row), updated_at: row.get("updated_at"), parent_order_id: row.get("parent_order_id"), contingency: row.get("contingency") })
 }
 
 /// One portfolio the caller is entitled to, with the entitlement itself.
@@ -1159,8 +1178,10 @@ pub struct BlotterRow {
     pub trade_time_estimated: bool,
     /// Venue fees booked on the order, summed per currency (never FX-converted).
     pub fees: Vec<FeeAmount>,
-    /// Set on a leg of a roll: the roll's parent order (the spread order).
+    /// Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).
     pub parent_order_id: Option<Uuid>,
+    /// `bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.
+    pub contingency: Option<String>,
 }
 
 /// Who a blotter query is allowed to see.
@@ -1196,7 +1217,7 @@ async fn load_blotter(
                 os.avg_px::double precision       AS avg_px, \
                 os.limit_price::double precision  AS limit_price, \
                 os.stop_price::double precision   AS stop_price, \
-                os.created_at, os.updated_at, os.parent_order_id, {TIMES_SELECT} \
+                os.created_at, os.updated_at, os.parent_order_id, os.contingency, {TIMES_SELECT} \
          FROM (SELECT * FROM order_state os WHERE TRUE",
     ));
     // Scope first, so it can never be widened by a filter appended after it.
@@ -1253,6 +1274,7 @@ async fn load_blotter(
         .map(|r| BlotterRow {
             fees: fees.remove(&r.get::<Uuid, _>("order_id")).unwrap_or_default(),
             parent_order_id: r.get("parent_order_id"),
+            contingency: r.get("contingency"),
             order_id: r.get("order_id"),
             client_order_id: r.get("client_order_id"),
             principal_id: r.get("principal_id"),
@@ -1917,6 +1939,7 @@ pub(crate) mod tests {
             trail_amount: None,
             trail_percent: None,
             quantity: 1.0,
+            contingency: None,
         };
 
         let auth = AuthContext::machine(principal_id, principal_code.clone());
@@ -2055,6 +2078,7 @@ pub(crate) mod tests {
             trail_amount: None,
             trail_percent: None,
             quantity: 1.0,
+            contingency: None,
         };
 
         let result = orders_submit(
@@ -2153,6 +2177,7 @@ pub(crate) mod tests {
             trail_amount: None,
             trail_percent: None,
             quantity: 1.0,
+            contingency: None,
         };
 
         let result = orders_submit(State(state), Extension(auth), Json(request)).await;

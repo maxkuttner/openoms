@@ -299,6 +299,15 @@ async fn market_label(pool: &sqlx::PgPool, contract: &ContractRef) -> Result<Str
     Ok(found.map_or_else(|| contract.market_venue.clone(), |m| m.label.clone()))
 }
 
+/// How an order links to others: a roll leg has a parent only; a bracket or OCO member also has a kind.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Link {
+    pub parent: Option<Uuid>,
+    pub contingency: Option<&'static str>,
+    /// A bracket exit leg that waits for its entry.
+    pub release_on_fill: bool,
+}
+
 /// Insert an order's state row (status and quantities as `s` has them).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_order_state(
@@ -309,7 +318,7 @@ pub(crate) async fn insert_order_state(
     broker_connection_code: &str,
     origin: &Origin,
     fix_cl_ord_id: &Option<String>,
-    parent_order_id: Option<Uuid>,
+    link: Link,
 ) -> Result<(), ApiError> {
     sqlx::query(
         r#"
@@ -341,12 +350,14 @@ pub(crate) async fn insert_order_state(
             trail_amount,
             trail_percent,
             trail_ref,
-            armed_at
+            armed_at,
+            contingency,
+            release_on_fill
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
             -- a strategy's order answers to its responsible user; anyone else's to themselves
             COALESCE((SELECT owner_principal_id FROM strategy WHERE principal_id = $3 LIMIT 1), $3),
-            $22, $23, $24, $25, $26, $27
+            $22, $23, $24, $25, $26, $27, $28, $29
         )
         "#
     )
@@ -371,12 +382,14 @@ pub(crate) async fn insert_order_state(
     .bind(broker_connection_code)
     .bind(origin.as_str())
     .bind(fix_cl_ord_id)
-    .bind(parent_order_id)
+    .bind(link.parent)
     .bind(s.synthetic)
     .bind(s.trail_amount)
     .bind(s.trail_percent)
     .bind(s.trail_ref)
     .bind(s.armed_at)
+    .bind(link.contingency)
+    .bind(link.release_on_fill)
     .execute(&mut *conn)
     .await
     .map_err(|err| ApiError {
@@ -404,7 +417,7 @@ async fn record_rejection(
     let internal = |what: &str, err: String| ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("failed to {what}: {err}") };
     let (final_state, new_events) = rejected_order(auth, order_id, cmd, format!("{}: {}", rejection.code, rejection.message))?;
     let mut tx = state.pool().begin().await.map_err(|e| internal("start transaction", e.to_string()))?;
-    insert_order_state(&mut tx, order_id, &final_state, auth.principal_id, broker_connection_code, origin, fix_cl_ord_id, None).await?;
+    insert_order_state(&mut tx, order_id, &final_state, auth.principal_id, broker_connection_code, origin, fix_cl_ord_id, Link::default()).await?;
     let appended = OrderEventStore::new(state.pool().clone())
         .append_events_in_tx(&mut tx, order_id, 0, &new_events)
         .await
@@ -924,14 +937,29 @@ pub(crate) async fn route_stored(
 }
 
 /// Validates, risk-checks, stores and routes one order. Returns its OMS order id.
-pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderRequest, origin: Origin) -> Result<Uuid, ApiError> {
-    submit_inner(state, auth, req, origin, true).await
+pub async fn submit(state: &AppState, auth: &AuthContext, mut req: SubmitOrderRequest, origin: Origin) -> Result<Uuid, ApiError> {
+    match req.contingency.take() {
+        None => submit_inner(state, auth, req, origin, true, Link::default(), None).await,
+        Some(contingency) => crate::contingency::submit_contingent(state, auth, req, contingency, origin).await,
+    }
+}
+
+/// A member of a bracket or OCO group. `exits`: the exit legs of a bracket, stored with the entry.
+pub(crate) async fn submit_linked(
+    state: &AppState,
+    auth: &AuthContext,
+    req: SubmitOrderRequest,
+    origin: Origin,
+    link: Link,
+    exits: Option<crate::contingency::Exits>,
+) -> Result<Uuid, ApiError> {
+    submit_inner(state, auth, req, origin, true, link, exits).await
 }
 
 /// A flatten order of the kill switch. The kill scope authorizes it, so the
 /// MFA and trade-grant checks are skipped. The risk gate still runs.
 pub(crate) async fn submit_kill_flatten(state: &AppState, auth: &AuthContext, req: SubmitOrderRequest) -> Result<Uuid, ApiError> {
-    submit_inner(state, auth, req, Origin::Flatten, false).await
+    submit_inner(state, auth, req, Origin::Flatten, false, Link::default(), None).await
 }
 
 /// What the risk gate needs besides the order: facts the caller already read.
@@ -1011,7 +1039,15 @@ pub(crate) async fn risk_gate(
     risk
 }
 
-async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequest, origin: Origin, check_trade: bool) -> Result<Uuid, ApiError> {
+async fn submit_inner(
+    state: &AppState,
+    auth: &AuthContext,
+    req: SubmitOrderRequest,
+    origin: Origin,
+    check_trade: bool,
+    link: Link,
+    exits: Option<crate::contingency::Exits>,
+) -> Result<Uuid, ApiError> {
     info!(?req, principal_id = %auth.principal_id, "submit order received");
     if check_trade {
         crate::authz::require_mfa(auth)?;
@@ -1086,7 +1122,8 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
     };
 
     // Boundary to domain: put the resolved account into the pure SubmitOrder command.
-    let cmd = req.into_command(account_id.to_string(), instrument_id_bigint);
+    let mut cmd = req.into_command(account_id.to_string(), instrument_id_bigint);
+    cmd.parent_order_id = link.parent.map(|p| p.to_string());
 
     // Pre-flight: resolve the routing coordinates of the account.
     // This validates the instrument mapping before anything is committed to the event store.
@@ -1144,6 +1181,7 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
             message: format!("{broker_code} does not hold {kind} orders"),
         });
     }
+    let exit_stop_placement = exits.as_ref().map(|x| placement(&broker_code, x.stop_type()));
     let synthetic = placed == Placement::Synthetic;
     if synthetic && cmd.time_in_force != TimeInForce::Gtc {
         return Err(ApiError {
@@ -1271,6 +1309,25 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
         });
     }
 
+    // The second order of an OCO pair joins a pair whose first order is open and unfilled.
+    // The anchor row is locked, so a fill on it either comes first (this order is refused)
+    // or finds this order when it looks for its sibling.
+    if let (Some(anchor), Some(crate::contingency::OCO)) = (link.parent, link.contingency) {
+        let open: Option<(String, f64)> =
+            sqlx::query_as("SELECT status, cum_qty::float8 FROM order_state WHERE order_id = $1 FOR UPDATE")
+                .bind(anchor)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| crate::handlers::internal("failed to load the first order of the pair", e))?;
+        let usable = open.is_some_and(|(status, cum)| cum <= 0.0 && !matches!(status.as_str(), "filled" | "canceled" | "rejected" | "expired"));
+        if !usable {
+            return Err(ApiError {
+                status: StatusCode::CONFLICT,
+                message: "the first order of the pair is already filled or closed".to_string(),
+            });
+        }
+    }
+
     // Pre-trade risk check. It runs inside TX1 (see `risk_gate`).
     let facts = GateFacts {
         quote_currency: &quote_currency,
@@ -1340,7 +1397,14 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
         message: "missing aggregate state after submit".to_string(),
     })?;
 
-    insert_order_state(&mut tx, order_id, &state_after_submit, auth.principal_id, &broker_connection_code, &origin, &fix_cl_ord_id, None).await?;
+    insert_order_state(&mut tx, order_id, &state_after_submit, auth.principal_id, &broker_connection_code, &origin, &fix_cl_ord_id, link).await?;
+    // The exit legs of a bracket are stored with the entry, so a fast fill finds them.
+    let exit_legs = match (&exits, exit_stop_placement) {
+        (Some(exits), Some(stop_placement)) => {
+            crate::contingency::insert_exits(&mut tx, auth, &state_after_submit, &broker_connection_code, &origin, exits, stop_placement).await?
+        }
+        _ => Vec::new(),
+    };
 
 
     // Collect the events to store in order_event.
@@ -1368,6 +1432,9 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
     })?;
 
     publish_appended(state.event_bus(), order_id, &new_events, &appended);
+    for (leg_id, events, appended) in &exit_legs {
+        publish_appended(state.event_bus(), *leg_id, events, appended);
+    }
 
     if synthetic {
         info!(order_id = %order_id, "synthetic stop armed");
@@ -1516,7 +1583,7 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
 
     let store = OrderEventStore::new(pool.clone());
     if let Some(reason) = refusal {
-        let (events, appended) = cancel_locally(&store, &mut tx, stop, Some(reason.clone()), ACTOR).await?;
+        let (events, appended) = cancel_locally(&mut tx, stop, Some(reason.clone()), ACTOR).await?;
         tx.commit().await.map_err(|e| crate::handlers::internal("failed to commit transaction", e))?;
         publish_appended(state.event_bus(), order_id, &events, &appended);
         return Ok(TriggerOutcome::Canceled { reason });
@@ -1564,11 +1631,28 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
         external_account_ref,
         legs: vec![],
     };
-    let routed = tokio::time::timeout(STOP_ROUTE_TIMEOUT, route_stored(state, &auth, order_id, &broker_code, &environment, &broker_req, &broker_symbol)).await;
+    Ok(send_held(state, &auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol).await)
+}
+
+/// Sends an order the OMS held (a triggered stop, a released exit leg) and tells the operator when
+/// the venue gives no clear answer. The order is then `submitted` and recon settles it.
+#[allow(clippy::too_many_arguments)]
+async fn send_held(
+    state: &AppState,
+    auth: &AuthContext,
+    order_id: Uuid,
+    portfolio_id: Uuid,
+    instrument_id: i64,
+    (broker_code, environment): (&str, &str),
+    broker_req: &BrokerOrderRequest,
+    broker_symbol: &str,
+) -> TriggerOutcome {
+    let pool = state.pool();
+    let routed = tokio::time::timeout(STOP_ROUTE_TIMEOUT, route_stored(state, auth, order_id, broker_code, environment, broker_req, broker_symbol)).await;
     let why = match routed {
-        Ok(Ok(Routing::Taken(..))) => return Ok(TriggerOutcome::Routed(order_id)),
+        Ok(Ok(Routing::Taken(..))) => return TriggerOutcome::Routed(order_id),
         // The venue refused it and the reject is booked: the order shows `rejected` with the reason.
-        Ok(Ok(Routing::Rejected(_))) => return Ok(TriggerOutcome::Routed(order_id)),
+        Ok(Ok(Routing::Rejected(_))) => return TriggerOutcome::Routed(order_id),
         Ok(Ok(Routing::Unknown(err))) | Ok(Err(err)) => err.message,
         Err(_) => format!("no answer from the venue in {} s", STOP_ROUTE_TIMEOUT.as_secs()),
     };
@@ -1581,10 +1665,132 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
         dedupe_key: format!("stop_not_sent:{order_id}"),
         payload: serde_json::json!({ "order_id": order_id, "reason": why }),
     };
-    if let Err(e) = alerts::raise(&pool, alert).await {
+    if let Err(e) = alerts::raise(pool, alert).await {
         error!(order_id = %order_id, error = %e, "cannot raise the stop alert");
     }
-    Ok(TriggerOutcome::Unsettled)
+    TriggerOutcome::Unsettled
+}
+
+/// Sends an exit leg of a bracket that was released: the entry has filled and the leg is sized.
+/// The risk gate runs again, valued at the leg's own price. A refusal cancels the leg, tells the operator
+/// (the position is then unprotected) and sends nothing. A leg that is not `submitted` any more is left alone.
+pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(), ApiError> {
+    const ACTOR: &str = "contingency";
+    let pool = state.pool().clone();
+    let head: Option<(String, String)> = sqlx::query_as("SELECT account_id::text, instrument_id FROM order_state WHERE order_id = $1")
+        .bind(order_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| crate::handlers::internal("failed to load order state", e))?;
+    let Some((account_id, instrument_id)) = head else { return Ok(()) };
+    let account_id = Uuid::parse_str(&account_id).map_err(|e| crate::handlers::internal("bad account id", e))?;
+    let instrument_id: i64 = instrument_id.parse().map_err(|e| crate::handlers::internal("bad instrument id", e))?;
+    let AccountRoute { broker_code, environment, external_account_ref, .. } = account_route(&pool, account_id).await?;
+    let (quote_currency, contract_size): (String, f64) =
+        sqlx::query_as("SELECT currency, contract_size::double precision FROM instrument WHERE id = $1")
+            .bind(instrument_id)
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to load instrument", e))?;
+    let mapping: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT broker_symbol, native_id FROM broker_instrument WHERE instrument_id = $1 AND broker_code = $2 AND is_tradeable = true")
+            .bind(instrument_id)
+            .bind(&broker_code)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to load broker instrument", e))?;
+
+    let mut tx = pool.begin().await.map_err(|e| crate::handlers::internal("failed to start transaction", e))?;
+    let row = sqlx::query(&format!("SELECT {STATE_COLUMNS}, principal_id, external_order_id FROM order_state WHERE order_id = $1 FOR UPDATE"))
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| crate::handlers::internal("failed to load order state", e))?;
+    let Some(row) = row else { return Ok(()) };
+    let leg = state_from_row(&row)?;
+    if leg.status != OrderStatus::Submitted || row.get::<Option<String>, _>("external_order_id").is_some() {
+        return Ok(());
+    }
+    let auth = AuthContext {
+        principal_id: row.get("principal_id"),
+        principal_code: ACTOR.to_string(),
+        auth_method: crate::auth::AuthMethod::ApiKey,
+        mfa: false,
+    };
+    let portfolio_id = Uuid::parse_str(&leg.portfolio_id).map_err(|e| crate::handlers::internal("bad portfolio id", e))?;
+
+    let refusal = match &mapping {
+        None => Some(format!("exit not sent: no tradeable mapping for the instrument on {broker_code}")),
+        Some(_) => {
+            let cmd = SubmitOrder {
+                order_id: leg.order_id.clone(),
+                client_order_id: leg.client_order_id.clone(),
+                portfolio_id: leg.portfolio_id.clone(),
+                account_id: leg.account_id.clone(),
+                instrument_id: leg.instrument_id.clone(),
+                side: leg.side,
+                order_type: leg.order_type,
+                time_in_force: leg.time_in_force,
+                limit_price: leg.limit_price,
+                stop_price: leg.stop_price,
+                trail_amount: None,
+                trail_percent: None,
+                quantity: leg.leaves_qty,
+                parent_order_id: None,
+                spread_price: false,
+            };
+            let facts = GateFacts {
+                quote_currency: &quote_currency,
+                rules: venue_rules(&broker_code),
+                contract_size,
+                strategy_mark: state.marks().get(instrument_id),
+                price: Ok(leg.limit_price.or(leg.stop_price)),
+                // The leg is working exposure. It must not count against itself.
+                exclude_order: Some(order_id),
+            };
+            match risk_gate(&mut tx, state, &auth, portfolio_id, &cmd, &Origin::Api, facts).await {
+                Ok(()) => None,
+                Err(RiskCheckError::Rejected(rejection)) => {
+                    warn!(order_id = %order_id, code = %rejection.code, "released exit leg refused by risk");
+                    Some(format!("exit not sent: {}", rejection.message))
+                }
+                Err(RiskCheckError::Data(e)) => return Err(crate::handlers::internal("failed to evaluate pre-trade risk", e)),
+            }
+        }
+    };
+    if let Some(reason) = refusal {
+        let (events, appended) = cancel_locally(&mut tx, leg, Some(reason.clone()), ACTOR).await?;
+        tx.commit().await.map_err(|e| crate::handlers::internal("failed to commit transaction", e))?;
+        publish_appended(state.event_bus(), order_id, &events, &appended);
+        let alert = alerts::NewAlert {
+            kind: alerts::STOP_NOT_SENT,
+            portfolio_id,
+            instrument_id: Some(instrument_id),
+            dedupe_key: format!("stop_not_sent:{order_id}"),
+            payload: serde_json::json!({ "order_id": order_id, "reason": reason }),
+        };
+        if let Err(e) = alerts::raise(&pool, alert).await {
+            error!(order_id = %order_id, error = %e, "cannot raise the exit alert");
+        }
+        return Ok(());
+    }
+    tx.commit().await.map_err(|e| crate::handlers::internal("failed to commit transaction", e))?;
+    let (broker_symbol, native_id) = mapping.unwrap_or_default();
+    let broker_req = BrokerOrderRequest {
+        order_id: order_id.to_string(),
+        symbol: broker_symbol.clone(),
+        native_id,
+        quantity: leg.leaves_qty,
+        side: leg.side.as_str().to_string(),
+        order_type: leg.order_type.as_str().to_string(),
+        time_in_force: leg.time_in_force.as_str().to_string(),
+        limit_price: leg.limit_price,
+        stop_price: leg.stop_price,
+        external_account_ref,
+        legs: vec![],
+    };
+    send_held(state, &auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol).await;
+    Ok(())
 }
 
 /// Cancels one order. The caller needs `orders.cancel_any` in its portfolio,
@@ -1598,7 +1804,25 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
 }
 
 /// The cancel itself. Kill path only: grant and MFA checks are skipped.
+/// Cancelling a leg of an OCO pair cancels the other leg too.
 pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
+    let outcome = cancel_one(app_state, auth, order_id, reason.clone()).await?;
+    let partners = crate::contingency::oco_partners(app_state.pool(), order_id)
+        .await
+        .map_err(|e| crate::handlers::internal("failed to load the OCO partner", e))?;
+    for partner in partners {
+        match cancel_one(app_state, auth, partner, reason.clone()).await {
+            Ok(_) => {}
+            // Closed meanwhile (an anchor's cancel closes its second order): done.
+            Err(e) if e.status == StatusCode::UNPROCESSABLE_ENTITY => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(outcome)
+}
+
+/// One order's cancel, with its legs. An order that is at a venue gets a cancel request there.
+pub(crate) async fn cancel_one(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
     let pool = app_state.pool().clone();
 
     // Start the transaction.
@@ -1633,7 +1857,8 @@ pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, ord
             external_order_id,
             broker_connection_code,
             origin,
-            parent_order_id
+            parent_order_id,
+            contingency
         FROM order_state
         WHERE order_id = $1
         "#
@@ -1659,7 +1884,8 @@ pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, ord
 
     // A leg of a roll is canceled with its roll.
     // The venue holds one order for the roll, not one per leg.
-    if row.get::<Option<Uuid>, _>("parent_order_id").is_some() {
+    // A leg of a bracket or an OCO pair has a `contingency` and can be canceled itself.
+    if row.get::<Option<Uuid>, _>("parent_order_id").is_some() && row.get::<Option<String>, _>("contingency").is_none() {
         return Err(ApiError {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message: "cancel the roll, not a leg".to_string(),
@@ -1732,8 +1958,7 @@ pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, ord
     // No external_order_id: the order never reached a broker. Cancel it locally, with no race.
     // Cancel the leg orders under this parent order in the same transaction.
     let actor = actor_for(auth);
-    let store = OrderEventStore::new(pool.clone());
-    let mut published = vec![(order_id, cancel_locally(&store, &mut tx, state_from_row(&row)?, reason.clone(), &actor).await?)];
+    let mut published = vec![(order_id, cancel_locally(&mut tx, state_from_row(&row)?, reason.clone(), &actor).await?)];
     let legs = sqlx::query(&format!(
         "SELECT {STATE_COLUMNS} FROM order_state \
          WHERE parent_order_id = $1 AND status NOT IN ('filled', 'canceled', 'rejected', 'expired') \
@@ -1745,7 +1970,7 @@ pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, ord
     .map_err(|e| crate::handlers::internal("failed to load leg orders", e))?;
     for leg in &legs {
         let leg_id: Uuid = leg.get("order_id");
-        published.push((leg_id, cancel_locally(&store, &mut tx, state_from_row(leg)?, reason.clone(), &actor).await?));
+        published.push((leg_id, cancel_locally(&mut tx, state_from_row(leg)?, reason.clone(), &actor).await?));
     }
 
     tx.commit().await.map_err(|err| ApiError {
@@ -1763,9 +1988,8 @@ pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, ord
 
 /// Cancels an order that never reached a broker, inside `tx`.
 /// It writes the state update and the event. The caller publishes after commit.
-async fn cancel_locally(
-    store: &OrderEventStore,
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+pub(crate) async fn cancel_locally(
+    tx: &mut sqlx::PgConnection,
     state: OrderAggregateState,
     reason: Option<String>,
     actor: &str,
@@ -1816,7 +2040,7 @@ async fn cancel_locally(
     .bind(state.version)
     .bind(chrono::Utc::now())
     .bind(expected_version)
-    .execute(&mut **tx)
+    .execute(&mut *tx)
     .await
     .map_err(|err| ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -1831,8 +2055,7 @@ async fn cancel_locally(
     }
 
     let new_events = events.iter().map(domain_event_to_new_event).collect::<Result<Vec<_>, _>>()?;
-    let appended = store
-        .append_events_in_tx(tx, order_id, expected_version, &new_events)
+    let appended = OrderEventStore::append_on(tx, order_id, expected_version, &new_events)
         .await
         .map_err(|err| {
             error!(error = ?err, order_id = %order_id, "failed to append order audit event");
@@ -1948,7 +2171,7 @@ pub(crate) mod tests {
             };
             let id = Uuid::parse_str(&state.order_id).unwrap();
             let mut conn = pool.acquire().await.unwrap();
-            insert_order_state(&mut conn, id, &state, principal, &connection, &Origin::Api, &None, None).await.unwrap();
+            insert_order_state(&mut conn, id, &state, principal, &connection, &Origin::Api, &None, Link::default()).await.unwrap();
             let row = sqlx::query(&format!("SELECT {STATE_COLUMNS} FROM order_state WHERE order_id = $1")).bind(id).fetch_one(&pool).await.unwrap();
             states.push((state, state_from_row(&row).unwrap()));
         }

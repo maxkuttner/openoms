@@ -996,3 +996,31 @@ async fn a_leg_fill_racing_a_parent_cancel_completes() {
         assert!(near == "filled" || near == "canceled", "{near}");
     }
 }
+
+/// A bracket entry is not a roll parent: its fill books on it, and releases its exit.
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn a_bracket_entry_fill_books_on_the_entry_and_releases_its_exit() {
+    let w = world().await;
+    let entry = Uuid::new_v4();
+    let exit = Uuid::new_v4();
+    insert_order(&w, entry, &entry.to_string(), w.instrument, "buy", Some("v-entry"), None).await;
+    insert_order(&w, exit, &exit.to_string(), w.instrument, "sell", None, Some(entry)).await;
+    sqlx::query(
+        "UPDATE order_state SET order_type = 'limit', limit_price = 110, time_in_force = 'gtc', status = 'armed', \
+         contingency = 'bracket', release_on_fill = true WHERE order_id = $1",
+    )
+    .bind(exit)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let mut work = w.bus.subscribe_contingency();
+    let d = ingest(&w.pool, &w.bus, &w.conn, fill("e1", "v-entry", Some(&entry.to_string()), 4.0), None).await.unwrap().decision;
+    assert_eq!(d, Decision::Apply { order_id: entry });
+    let entry_row: (String, f64) = sqlx::query_as("SELECT status, cum_qty::float8 FROM order_state WHERE order_id = $1").bind(entry).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(entry_row, ("filled".to_string(), 4.0));
+    assert_eq!(position(&w).await, 4.0);
+    let exit_row: (String, bool) = sqlx::query_as("SELECT status, release_on_fill FROM order_state WHERE order_id = $1").bind(exit).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(exit_row, ("submitted".to_string(), false));
+    assert_eq!(work.try_recv().unwrap().released, vec![exit]);
+}

@@ -159,6 +159,7 @@ async fn apply_once(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let event_store = OrderEventStore::new(pool.clone());
     let mut tx = pool.begin().await?;
+    crate::contingency::lock_group(&mut tx, order_id).await?;
 
     let state = match load_state(&mut tx, order_id).await? {
         Some(s) => s,
@@ -325,9 +326,15 @@ async fn apply_once(
         }
     }
 
+    // A fill cancels the siblings of its order. A closed entry releases or cancels its exit legs.
+    let followup = crate::contingency::on_booked(&mut tx, &new_state, any_fill).await?;
+
     tx.commit().await?;
 
     info!(order_id = %order_id, status = new_state.status.as_str(), "execution report applied");
+    if let Some(bus) = bus {
+        followup.send(pool, bus).await;
+    }
 
     if let Some(bus) = bus {
         publish_appended(bus, order_id, &new_events, &appended);

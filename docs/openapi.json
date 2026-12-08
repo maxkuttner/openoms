@@ -5167,6 +5167,11 @@
           "client_order_id": {
             "type": "string"
           },
+          "contingency": {
+            "type": "string",
+            "description": "`bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.",
+            "nullable": true
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -5218,7 +5223,7 @@
           "parent_order_id": {
             "type": "string",
             "format": "uuid",
-            "description": "Set on a leg of a roll: the roll's parent order (the spread order).",
+            "description": "Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).",
             "nullable": true
           },
           "placed_at": {
@@ -5492,6 +5497,63 @@
           "broker_code": {
             "type": "string"
           }
+        }
+      },
+      "ContingencyRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The exit legs have the opposite side and wait until the entry is filled.\nThe take-profit is a limit order. The stop-loss is a stop, or a stop-limit with `stop_limit` as its limit.",
+            "required": [
+              "take_profit",
+              "stop_loss",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "bracket"
+                ]
+              },
+              "stop_limit": {
+                "type": "number",
+                "format": "double",
+                "nullable": true
+              },
+              "stop_loss": {
+                "type": "number",
+                "format": "double"
+              },
+              "take_profit": {
+                "type": "number",
+                "format": "double"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The second order. When either order fills, the other is canceled. Cancel either and both are canceled.",
+            "required": [
+              "other",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "oco"
+                ]
+              },
+              "other": {
+                "$ref": "#/components/schemas/SubmitOrderRequest"
+              }
+            }
+          }
+        ],
+        "description": "A bracket or an OCO pair, linked by the OMS.",
+        "discriminator": {
+          "propertyName": "kind"
         }
       },
       "Contract": {
@@ -6948,10 +7010,15 @@
               "updated_at"
             ],
             "properties": {
+              "contingency": {
+                "type": "string",
+                "description": "`bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.",
+                "nullable": true
+              },
               "parent_order_id": {
                 "type": "string",
                 "format": "uuid",
-                "description": "Set on a leg of a roll: the roll's parent order (the spread order).",
+                "description": "Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).",
                 "nullable": true
               },
               "updated_at": {
@@ -8293,6 +8360,14 @@
             "type": "string",
             "description": "Your own reference string, echoed back on updates.",
             "example": "my-ref-001"
+          },
+          "contingency": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ContingencyRequest"
+              }
+            ],
+            "nullable": true
           },
           "instrument_id": {
             "type": "string",

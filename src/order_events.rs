@@ -127,6 +127,9 @@ pub fn summarize(event: &OrderDomainEvent) -> String {
             Some(previous) => format!("stop moved {previous} \u{2192} {new}"),
             None => format!("stop set to {new}"),
         },
+        OrderEventPayload::LegReleased { quantity, hold } => {
+            format!("exit released at {quantity}{}", if *hold { ": held by the OMS until the stop triggers" } else { ": sent to the venue" })
+        }
         OrderEventPayload::StopTriggered { at_price } => format!("stop triggered at {at_price}: sent as a market order"),
         OrderEventPayload::StopArmed { .. } => "armed: held by the OMS until the stop triggers".to_string(),
         OrderEventPayload::OrderRejected { reason } => format!("rejected: {reason}"),

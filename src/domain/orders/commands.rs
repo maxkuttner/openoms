@@ -143,6 +143,7 @@ pub enum OrderCommand {
     ArmOrder(ArmOrder),
     MoveStop(MoveStop),
     TriggerStop(TriggerStop),
+    ReleaseLeg(ReleaseLeg),
 }
 
 /// A trailing stop ratchets: its new stop price and the best price behind it.
@@ -158,6 +159,15 @@ pub struct MoveStop {
 pub struct TriggerStop {
     pub order_id: String,
     pub at_price: f64,
+}
+
+/// A held exit leg of a bracket is released, sized to what the entry filled.
+/// `hold`: the OMS keeps holding it (a synthetic stop); else it goes to the venue.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReleaseLeg {
+    pub order_id: String,
+    pub quantity: f64,
+    pub hold: bool,
 }
 
 /// The OMS takes a submitted synthetic stop into its own hold.

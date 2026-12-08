@@ -236,6 +236,7 @@ pub(crate) async fn flatten_positions(state: &AppState, plan: &FlattenPlan<'_>) 
             trail_amount: None,
             trail_percent: None,
             quantity,
+            contingency: None,
         };
         let sent_order = if plan.kill {
             order_entry::submit_kill_flatten(state, plan.who, req).await

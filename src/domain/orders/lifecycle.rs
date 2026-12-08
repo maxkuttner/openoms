@@ -17,6 +17,7 @@ pub enum CommandKind {
     ArmOrder,
     MoveStop,
     TriggerStop,
+    ReleaseLeg,
 }
 
 impl CommandKind {
@@ -35,6 +36,7 @@ impl CommandKind {
             Self::ArmOrder => "arm_order",
             Self::MoveStop => "move_stop",
             Self::TriggerStop => "trigger_stop",
+            Self::ReleaseLeg => "release_leg",
         }
     }
 }
@@ -55,6 +57,7 @@ impl OrderCommand {
             OrderCommand::ArmOrder(_) => CommandKind::ArmOrder,
             OrderCommand::MoveStop(_) => CommandKind::MoveStop,
             OrderCommand::TriggerStop(_) => CommandKind::TriggerStop,
+            OrderCommand::ReleaseLeg(_) => CommandKind::ReleaseLeg,
         }
     }
 }
@@ -92,7 +95,7 @@ pub fn allowed_kinds_for_status(status: OrderStatus) -> &'static [CommandKind] {
             RecordLegsFilled,
         ],
         // The OMS holds an armed stop: no venue report reaches it.
-        Armed => &[CancelOrder, MoveStop, TriggerStop],
+        Armed => &[CancelOrder, MoveStop, TriggerStop, ReleaseLeg],
         Filled | Rejected | Canceled | Expired => &[],
     }
 }
