@@ -658,14 +658,35 @@ mod tests {
         assert_eq!(place(&w, 2, 1.0).await, Sent::Waits);
     }
 
-    // Relies on Task 6: a child fill must lower the parent's `leaves_qty`. Until then the parent keeps 10.
     #[tokio::test]
-    #[ignore = "needs Task 6"]
-    async fn needs_task_6_a_child_fill_between_two_slices() {
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_child_fill_between_two_slices() {
         let w = world("AC22").await;
         let Sent::Sent(child) = place(&w, 1, 4.0).await else { panic!("not sent") };
-        // The child fills in full. Task 6 books it on the parent: leaves 10 -> 6.
-        sqlx::query("UPDATE order_state SET status = 'filled', leaves_qty = 0, cum_qty = 4 WHERE order_id = $1").bind(child).execute(w.state.pool()).await.unwrap();
+        // The child fills in full through the ingest path: the parent leaves go 10 -> 6.
+        let (conn, account_ref, symbol): (String, Option<String>, String) = sqlx::query_as(
+            "SELECT o.broker_connection_code, a.external_account_ref, i.symbol FROM order_state o \
+             JOIN account a ON a.id = o.account_id JOIN instrument i ON i.id::text = o.instrument_id WHERE o.order_id = $1",
+        )
+        .bind(child)
+        .fetch_one(w.state.pool())
+        .await
+        .unwrap();
+        let fill = gateway::venue_event::VenueFill {
+            exec_id: format!("x-{child}"),
+            venue_order_id: "v-ac22".into(),
+            client_order_id: Some(child.to_string()),
+            account_ref: account_ref.unwrap_or_default(),
+            symbol,
+            buy: true,
+            qty: 4.0,
+            price: 101.0,
+            fee: None,
+            executed_at: None,
+        };
+        crate::ingest::apply::ingest(w.state.pool(), w.state.event_bus(), &conn, gateway::venue_event::VenueEvent::Fill(fill), None).await.unwrap();
+        let leaves: f64 = sqlx::query_scalar("SELECT leaves_qty::float8 FROM order_state WHERE order_id = $1").bind(w.parent).fetch_one(w.state.pool()).await.unwrap();
+        assert_eq!(leaves, 6.0);
         assert!(matches!(place(&w, 2, 7.0).await, Sent::Sent(_)));
         let qty: f64 = sqlx::query_scalar("SELECT qty FROM algo_slice WHERE order_id = $1 AND seq = 2").bind(w.parent).fetch_one(w.state.pool()).await.unwrap();
         assert_eq!(qty, 6.0);

@@ -146,6 +146,14 @@ pub(crate) async fn lock_group(
     tx: &mut sqlx::PgConnection,
     order_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // An algo child: its parent first, as `place_slice` takes them.
+    sqlx::query(
+        "SELECT p.order_id FROM order_state me JOIN order_state p ON p.order_id = me.parent_order_id \
+         WHERE me.order_id = $1 AND me.contingency = 'algo' FOR UPDATE OF p",
+    )
+    .bind(order_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "SELECT o.order_id FROM order_state o JOIN order_state me ON me.order_id = $1 \
          WHERE o.order_id = me.order_id \

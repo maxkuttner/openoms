@@ -5424,6 +5424,96 @@
           }
         }
       },
+      "AlgoView": {
+        "type": "object",
+        "description": "The algo block of an order view. The numbers are read when asked, not stored.",
+        "required": [
+          "kind",
+          "state",
+          "start_at",
+          "end_at",
+          "slice_secs",
+          "complete_at_end",
+          "arrival_px",
+          "progress",
+          "filled_qty",
+          "working_qty",
+          "slices_sent"
+        ],
+        "properties": {
+          "arrival_px": {
+            "type": "number",
+            "format": "double",
+            "description": "The price when the algo was placed (or approved). Slippage is measured against it."
+          },
+          "avg_px": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "complete_at_end": {
+            "type": "boolean"
+          },
+          "curve_source": {
+            "type": "string",
+            "nullable": true
+          },
+          "end_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "filled_qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`twap`, `vwap` or `pov`."
+          },
+          "participation": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "progress": {
+            "type": "number",
+            "format": "double",
+            "description": "Filled quantity over order quantity, 0 to 1."
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "slice_secs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "slices_sent": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Slices sent as a child order (refused slices are not counted)."
+          },
+          "slippage_bps": {
+            "type": "number",
+            "format": "double",
+            "description": "Cost against the arrival price in bps (positive is a cost). `None` until a fill.",
+            "nullable": true
+          },
+          "start_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending_approval`, `running`, `done`, `ended` or `canceled`."
+          },
+          "working_qty": {
+            "type": "number",
+            "format": "double",
+            "description": "Quantity left on the open child orders."
+          }
+        }
+      },
       "Allocation": {
         "type": "object",
         "required": [
@@ -5888,6 +5978,14 @@
             "type": "string",
             "format": "uuid"
           },
+          "algo": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AlgoView"
+              }
+            ],
+            "nullable": true
+          },
           "avg_px": {
             "type": "number",
             "format": "double",
@@ -5969,7 +6067,7 @@
           "parent_order_id": {
             "type": "string",
             "format": "uuid",
-            "description": "Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).",
+            "description": "Set on a leg of a roll (the spread order), a bracket exit (the entry), the second order of an OCO pair (the first) or a child order of an algo parent.",
             "nullable": true
           },
           "placed_at": {
@@ -7781,6 +7879,14 @@
               "updated_at"
             ],
             "properties": {
+              "algo": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/AlgoView"
+                  }
+                ],
+                "nullable": true
+              },
               "contingency": {
                 "type": "string",
                 "description": "`bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.",
@@ -7789,7 +7895,7 @@
               "parent_order_id": {
                 "type": "string",
                 "format": "uuid",
-                "description": "Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).",
+                "description": "Set on a leg of a roll (the spread order), a bracket exit (the entry), the second order of an OCO pair (the first) or a child order of an algo parent.",
                 "nullable": true
               },
               "updated_at": {

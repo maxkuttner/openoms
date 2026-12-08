@@ -257,7 +257,7 @@ mod first_run_tests;
         local_auth_api::methods,
     ),
     components(schemas(
-        SubmitOrderRequest, handlers::ContingencyRequest, handlers::AlgoRequest, handlers::AllocationRequest, handlers::AllocationLegRequest, CancelOrder, OrderSide, OrderType, TimeInForce, OrderAggregateState, handlers::OrderDetail, handlers::OrderTimes,
+        SubmitOrderRequest, handlers::ContingencyRequest, handlers::AlgoRequest, handlers::AllocationRequest, handlers::AllocationLegRequest, CancelOrder, OrderSide, OrderType, TimeInForce, OrderAggregateState, handlers::OrderDetail, handlers::OrderTimes, algos::view::AlgoView,
         crate::domain::orders::state::OrderStatus,
         crate::positions::Position, crate::positions::Marked,
         bars::BarsResponse, bars::BarRow,
