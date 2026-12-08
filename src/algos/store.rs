@@ -247,11 +247,14 @@ pub async fn next_seq(conn: &mut PgConnection, order_id: Uuid) -> Result<i32, sq
         .await
 }
 
-/// How many of the last `n` slices were refused.
+/// How many of the last `n` slices were refused: marked on the slice, or their child ended `rejected`.
+/// The second part comes from the order, so it does not depend on a write after the commit.
 pub async fn recent_refusals(conn: &mut PgConnection, order_id: Uuid, n: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT count(*) FROM (SELECT refused FROM algo_slice WHERE order_id = $1 ORDER BY seq DESC LIMIT $2) last \
-         WHERE refused IS NOT NULL",
+        "SELECT count(*) FROM (SELECT s.refused, o.status FROM algo_slice s \
+           LEFT JOIN order_state o ON o.order_id = s.child_order_id \
+           WHERE s.order_id = $1 ORDER BY s.seq DESC LIMIT $2) last \
+         WHERE refused IS NOT NULL OR status = 'rejected'",
     )
     .bind(order_id)
     .bind(n)
