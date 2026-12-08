@@ -8745,7 +8745,8 @@
         "type": "object",
         "required": [
           "broker_code",
-          "eligible"
+          "eligible",
+          "native_order_types"
         ],
         "properties": {
           "account_id": {
@@ -8766,6 +8767,13 @@
           "environment": {
             "type": "string",
             "nullable": true
+          },
+          "native_order_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The order types the venue holds itself."
           },
           "reason": {
             "type": "string",

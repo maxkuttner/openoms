@@ -143,7 +143,7 @@ pub async fn check_portfolio_limits<P: RiskDataProvider>(
         limits.max_gross_exposure = None;
         limits.max_net_exposure = None;
     }
-    let order_price = cmd.limit_price.or(price).or(snapshot.candidate_price);
+    let order_price = order_price(cmd, price).or(snapshot.candidate_price);
     if limits.max_gross_exposure.is_some() || limits.max_net_exposure.is_some() {
         if snapshot.unpriced || order_price.is_none() {
             return Err(reject("no_price_for_exposure", "a position or the order has no price"));
@@ -159,6 +159,11 @@ pub async fn check_portfolio_limits<P: RiskDataProvider>(
         candidate_reduces: is_reducing(cmd.side, cmd.quantity, exposure.position_qty),
     })
     .map_err(RiskCheckError::Rejected)
+}
+
+/// The price that values an order: its limit, else its stop, else the mark.
+fn order_price(cmd: &SubmitOrder, mark: Option<f64>) -> Option<f64> {
+    cmd.limit_price.or(cmd.stop_price).or(mark)
 }
 
 pub struct RiskEngine<P> {
@@ -181,7 +186,7 @@ impl<P: RiskDataProvider> RiskEngine<P> {
         cmd: &SubmitOrder,
         contract_size: f64,
     ) -> Result<(), RiskCheckError> {
-        self.check_submit_at(portfolio_id, cmd, contract_size, cmd.limit_price).await
+        self.check_submit_at(portfolio_id, cmd, contract_size, order_price(cmd, None)).await
     }
 
     /// `check_submit` valuing the order at `price` (a market order's mark, or a
@@ -587,6 +592,24 @@ mod tests {
         match err {
             RiskCheckError::Rejected(r) => assert_eq!(r.code, "max_position_quantity"),
             other => panic!("expected rejection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_price_is_the_risk_reference_price() {
+        // A sell stop at 100 x 10 is $1000 and breaches a $500 cap. Without a price the check is skipped.
+        let limits = RiskLimits { max_order_notional: Some(500.0), ..NO_LIMITS };
+        let mut cmd = submit(OrderSide::Sell, 10.0, None);
+        cmd.order_type = OrderType::Stop;
+        cmd.stop_price = Some(100.0);
+        let provider = StubProvider {
+            config: config(TradingState::Active, limits),
+            exposure: Exposure { position_qty: 0.0, working_buy_qty: 0.0, working_sell_qty: 0.0 },
+            ..Default::default()
+        };
+        match run(provider, &cmd).await.unwrap_err() {
+            RiskCheckError::Rejected(r) => assert_eq!(r.code, "max_order_notional"),
+            other => panic!("expected notional rejection, got {other:?}"),
         }
     }
 

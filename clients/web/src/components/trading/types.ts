@@ -33,6 +33,7 @@ export interface VenueOption {
   account_id: string | null;
   eligible: boolean;
   reason: string | null;
+  native_order_types: string[];
 }
 
 // Mirrors src/admin.rs's InstrumentSummary (GET /instruments).

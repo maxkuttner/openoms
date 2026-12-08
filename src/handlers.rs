@@ -717,6 +717,18 @@ pub struct VenueOption {
     pub account_id: Option<Uuid>,
     pub eligible: bool,
     pub reason: Option<String>,
+    /// The order types the venue holds itself.
+    pub native_order_types: Vec<String>,
+}
+
+/// The order types a broker holds itself, as the API names them.
+fn native_order_types(broker_code: &str) -> Vec<String> {
+    gateway::connectors::by_code(broker_code)
+        .map(|c| c.manifest().native_order_types)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| serde_json::to_value(t).ok()?.as_str().map(str::to_string))
+        .collect()
 }
 
 #[derive(serde::Deserialize, utoipa::IntoParams)]
@@ -776,6 +788,7 @@ pub async fn get_portfolio_venues(
             let is_tradeable = v.mapped_tradeable.unwrap_or(true);
             let (eligible, reason) = classify_venue(is_tradeable, v.connection_status.as_deref(), true);
             VenueOption {
+                native_order_types: native_order_types(&v.broker_code),
                 broker_code: v.broker_code.clone(),
                 environment: v.environment.clone(),
                 broker_connection_code: Some(v.connection_code.clone()),
@@ -1616,6 +1629,12 @@ pub(crate) mod tests {
 
     /// User text echoed into an error (e.g. a symbol) may start with '{';
     /// it must never be labelled JSON just because of that.
+    #[test]
+    fn venue_lists_its_native_order_types() {
+        assert_eq!(native_order_types("BINANCE"), ["market", "limit"]);
+        assert!(native_order_types("NO_SUCH_BROKER").is_empty());
+    }
+
     #[test]
     fn a_plain_message_starting_with_a_brace_is_not_json() {
         let r = ApiError { status: StatusCode::UNPROCESSABLE_ENTITY, message: r#"{"x":1} is not tradeable on V"#.into() }

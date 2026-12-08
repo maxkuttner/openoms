@@ -17,7 +17,7 @@ use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::domain::orders::aggregate::{EventMetadata, OrderAggregate};
 use crate::domain::orders::commands::{CancelOrder, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, SubmitOrder};
-use crate::domain::orders::state::{OrderAggregateState, OrderStatus, TimeInForce};
+use crate::domain::orders::state::{OrderAggregateState, OrderStatus, OrderType, TimeInForce};
 use crate::event_bus::publish_appended;
 use crate::event_store::{NewOrderEvent, OrderEventStore};
 use crate::handlers::{
@@ -766,6 +766,38 @@ pub(crate) fn connector_trades(broker_code: &str, instrument_class: &str) -> Res
     Ok(())
 }
 
+/// How an order type reaches the market.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    /// The venue holds the order itself.
+    Native,
+    /// The OMS holds the order and sends a market or limit order when it triggers.
+    // Not returned until the synthetic path exists.
+    #[allow(dead_code)]
+    Synthetic,
+    /// No path can take the order.
+    Refused,
+}
+
+/// Market and limit: always Native. Stop-limit: Native or Refused.
+/// Stop: Native, else Synthetic once the synthetic path lands (Refused until then).
+/// An unknown connector lists no native types.
+pub fn placement(broker_code: &str, order_type: OrderType) -> Placement {
+    use gateway::runtime::OrderType as Venue;
+    let wanted = match order_type {
+        OrderType::Market | OrderType::Limit => return Placement::Native,
+        OrderType::Stop => Venue::Stop,
+        OrderType::StopLimit => Venue::StopLimit,
+    };
+    let native = gateway::connectors::by_code(broker_code).is_some_and(|c| c.manifest().native_order_types.contains(&wanted));
+    if native {
+        Placement::Native
+    } else {
+        Placement::Refused
+    }
+}
+
 /// How the broker call for a stored, `submitted` order went.
 pub(crate) enum Routing {
     /// The venue took the order under this id. Carries the result of persisting the route.
@@ -986,6 +1018,12 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
     }
 
     connector_trades(&broker_code, &instrument_class)?;
+    if placement(&broker_code, cmd.order_type) == Placement::Refused {
+        return Err(ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: format!("{broker_code} does not hold stop orders"),
+        });
+    }
 
     // Options route to Alpaca as single-leg contract orders. These accept only a `day` time-in-force.
     // Reject any other value up front with a clear message.
@@ -1506,6 +1544,32 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
 
+    #[test]
+    fn placement_native_when_manifest_lists_it() {
+        // Binance lists only market and limit today; a stop needs a connector that lists it.
+        assert_eq!(placement("BINANCE", OrderType::Limit), Placement::Native);
+        assert_eq!(placement("BINANCE", OrderType::Market), Placement::Native);
+    }
+
+    #[test]
+    fn placement_refuses_what_no_path_can_take() {
+        for broker in ["BINANCE", "IBKR", "NO_SUCH_BROKER"] {
+            assert_eq!(placement(broker, OrderType::StopLimit), Placement::Refused);
+            // No synthetic path yet: a plain stop is refused too.
+            assert_eq!(placement(broker, OrderType::Stop), Placement::Refused);
+        }
+    }
+
+    #[test]
+    fn placement_market_and_limit_are_native_everywhere() {
+        for c in gateway::connectors::all() {
+            let code = c.manifest().code;
+            assert_eq!(placement(code, OrderType::Market), Placement::Native, "{code}");
+            assert_eq!(placement(code, OrderType::Limit), Placement::Native, "{code}");
+        }
+        assert_eq!(placement("NO_SUCH_BROKER", OrderType::Limit), Placement::Native);
+    }
+
     /// Against a disposable DB: a stop row keeps its stop price, a limit row has none.
     #[tokio::test]
     #[ignore]
@@ -2020,6 +2084,43 @@ pub(crate) mod tests {
         let mut tx = pool.begin().await.unwrap();
         crate::grants::store::set_for_portfolio(&mut tx, &crate::groups_api::tests::admin(), pf, grants).await.unwrap();
         tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn stop_on_unsupported_venue_is_422_and_leaves_no_order() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let pf = crate::groups_api::tests::portfolio(&pool).await;
+        let me = g_trader(&pool, pf).await;
+        let inst = g_instrument(&pool, "GSTOP").await;
+        let conn = g_connection(&pool, "BINANCE").await;
+        g_list(&pool, inst, "BINANCE").await;
+        grant_venues(&pool, pf, &[&conn]).await;
+        g_defaults(&pool, &[crate::access_grants::GrantKey::Orders]).await;
+        for (order_type, limit) in [("stop", None), ("stop_limit", Some(95.0))] {
+            let req: SubmitOrderRequest = serde_json::from_value(serde_json::json!({
+                "order_id": Uuid::new_v4().to_string(),
+                "client_order_id": "stop",
+                "portfolio_id": pf.to_string(),
+                "instrument_id": inst.to_string(),
+                "side": "sell",
+                "order_type": order_type,
+                "time_in_force": "gtc",
+                "stop_price": 100.0,
+                "limit_price": limit,
+                "quantity": 1.0,
+            }))
+            .unwrap();
+            let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+            assert_eq!((e.status, e.message.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "BINANCE does not hold stop orders"));
+        }
+        assert!(g_order_conn(&pool, pf).await.is_empty());
+        let events: i64 = sqlx::query_scalar("SELECT count(*) FROM order_event")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
     }
 
     #[tokio::test]
