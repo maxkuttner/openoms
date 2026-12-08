@@ -147,7 +147,7 @@ async fn load_position(
             COALESCE(SUM(leaves_qty), 0)::double precision AS working_sell \
          FROM order_state \
          WHERE portfolio_id = $1 AND instrument_id = $2 AND side = 'sell' \
-           AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
+           AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval') \
            AND NOT release_on_fill \
            AND ($3::uuid IS NULL OR order_id <> $3) \
            AND ($4::uuid IS NULL OR contingency IS NULL OR (parent_order_id IS DISTINCT FROM $4 AND order_id <> $4))",

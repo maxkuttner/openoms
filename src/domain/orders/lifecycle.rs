@@ -18,6 +18,9 @@ pub enum CommandKind {
     MoveStop,
     TriggerStop,
     ReleaseLeg,
+    HoldForApproval,
+    ApproveOrder,
+    RejectApproval,
 }
 
 impl CommandKind {
@@ -37,6 +40,9 @@ impl CommandKind {
             Self::MoveStop => "move_stop",
             Self::TriggerStop => "trigger_stop",
             Self::ReleaseLeg => "release_leg",
+            Self::HoldForApproval => "hold_for_approval",
+            Self::ApproveOrder => "approve_order",
+            Self::RejectApproval => "reject_approval",
         }
     }
 }
@@ -58,6 +64,9 @@ impl OrderCommand {
             OrderCommand::MoveStop(_) => CommandKind::MoveStop,
             OrderCommand::TriggerStop(_) => CommandKind::TriggerStop,
             OrderCommand::ReleaseLeg(_) => CommandKind::ReleaseLeg,
+            OrderCommand::HoldForApproval(_) => CommandKind::HoldForApproval,
+            OrderCommand::ApproveOrder(_) => CommandKind::ApproveOrder,
+            OrderCommand::RejectApproval(_) => CommandKind::RejectApproval,
         }
     }
 }
@@ -72,6 +81,7 @@ pub fn allowed_kinds_for_status(status: OrderStatus) -> &'static [CommandKind] {
         Submitted => &[
             RouteOrder,
             ArmOrder,
+            HoldForApproval,
             ReplaceOrder,
             CancelOrder,
             SuspendOrder,
@@ -96,6 +106,8 @@ pub fn allowed_kinds_for_status(status: OrderStatus) -> &'static [CommandKind] {
         ],
         // The OMS holds an armed stop: no venue report reaches it.
         Armed => &[CancelOrder, MoveStop, TriggerStop, ReleaseLeg],
+        // Held for a second person: not at a venue, so no venue report reaches it.
+        PendingApproval => &[CancelOrder, ApproveOrder, RejectApproval],
         Filled | Rejected | Canceled | Expired => &[],
     }
 }
@@ -202,5 +214,23 @@ mod tests {
                 .expect_err("terminal should reject cancel");
             assert_eq!(err.code, RejectionCode::InvalidStateTransition);
         }
+    }
+
+    #[test]
+    fn pending_approval_allows_only_cancel_approve_and_reject() {
+        let allowed = allowed_kinds_for_status(OrderStatus::PendingApproval);
+        assert_eq!(allowed, &[CommandKind::CancelOrder, CommandKind::ApproveOrder, CommandKind::RejectApproval]);
+    }
+
+    #[test]
+    fn a_pending_order_is_not_terminal() {
+        assert!(!OrderStatus::PendingApproval.is_terminal());
+        assert_eq!(OrderStatus::PendingApproval.as_str(), "pending_approval");
+    }
+
+    #[test]
+    fn only_a_submitted_order_can_be_held() {
+        assert!(ensure_command_allowed(Some(OrderStatus::Submitted), CommandKind::HoldForApproval).is_ok());
+        assert!(ensure_command_allowed(Some(OrderStatus::Routed), CommandKind::HoldForApproval).is_err());
     }
 }

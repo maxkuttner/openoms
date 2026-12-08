@@ -343,7 +343,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                 COALESCE(SUM(CASE WHEN side = 'sell' THEN leaves_qty ELSE 0 END), 0)::double precision AS working_sell_qty \
              FROM order_state \
              WHERE portfolio_id = $1 AND instrument_id = $2 \
-               AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
+               AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval') \
                AND NOT release_on_fill \
                AND ($3::uuid IS NULL OR order_id <> $3)",
         )
@@ -391,7 +391,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                        SUM(CASE WHEN side = 'sell' THEN leaves_qty ELSE 0 END)::float8 AS sell, \
                        COUNT(*) AS orders \
                 FROM order_state \
-                WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
+                WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval') \
                   AND NOT release_on_fill \
                   AND ($3::uuid IS NULL OR order_id <> $3) \
                 GROUP BY instrument_id), \

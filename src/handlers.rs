@@ -1432,6 +1432,7 @@ pub(crate) fn parse_order_status(value: String) -> Result<OrderStatus, ApiError>
         "expired" => Ok(OrderStatus::Expired),
         "suspended" => Ok(OrderStatus::Suspended),
         "armed" => Ok(OrderStatus::Armed),
+        "pending_approval" => Ok(OrderStatus::PendingApproval),
         _ => Err(ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("invalid order_state status: {}", value),

@@ -1475,6 +1475,27 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_bracket_entry_over_the_threshold_is_blocked() {
+        let w = world("CT20").await;
+        sqlx::query("INSERT INTO portfolio_approval (portfolio_id, threshold_notional) VALUES ($1, 50)")
+            .bind(w.pf)
+            .execute(w.state.pool())
+            .await
+            .unwrap();
+        let mut body = limit(&w, serde_json::json!({}));
+        body["contingency"] = serde_json::json!({ "kind": "bracket", "take_profit": 110.0, "stop_loss": 90.0 });
+        let req: SubmitOrderRequest = serde_json::from_value(body).unwrap();
+        let e = submit(&w.state, &w.me, req, Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("compliance_blocked"), "{}", e.message);
+        let held: i64 = sqlx::query_scalar("SELECT count(*) FROM order_state WHERE status = 'pending_approval'")
+            .fetch_one(w.state.pool())
+            .await
+            .unwrap();
+        assert_eq!(held, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
     async fn a_released_exit_reaches_the_compliance_gate() {
         let w = world("CT19").await;
         let mut rx = w.state.event_bus().subscribe_contingency();

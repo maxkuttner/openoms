@@ -336,7 +336,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     let (net_now, closing): (f64, f64) = sqlx::query_as(
         "SELECT COALESCE((SELECT net_qty::float8 FROM position WHERE portfolio_id = $1 AND instrument_id = $2), 0)::float8, \
                 COALESCE((SELECT SUM(leaves_qty)::float8 FROM order_state WHERE portfolio_id = $1 AND instrument_id = $2 \
-                          AND side = $3 AND NOT release_on_fill AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed')), 0)::float8",
+                          AND side = $3 AND NOT release_on_fill AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval')), 0)::float8",
     )
     .bind(pf)
     .bind(from.id.to_string())
@@ -364,7 +364,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         let l = legs[i].0;
         let price = leg_price(state, l.id);
         let risk = RiskEngine::new(PgRiskDataProvider::with_marks(&mut tx, state.marks().clone())).check_submit_at(pf, cmd, l.contract_size, price).await;
-        // Compliance runs last, as in the order gate. A roll leg is part of a group and never waits for approval.
+        // Compliance runs last, as in the order gate. A roll leg is grouped, so it is blocked, never held.
         let verdict = match risk {
             Ok(()) => {
                 let ctx = crate::compliance::Ctx {

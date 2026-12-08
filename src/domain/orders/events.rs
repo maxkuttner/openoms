@@ -26,6 +26,9 @@ pub enum OrderEventType {
     StopTriggered,
     LegReleased,
     ComplianceChecked,
+    ApprovalRequested,
+    ApprovalGranted,
+    ApprovalRejected,
 }
 
 impl OrderEventType {
@@ -50,6 +53,9 @@ impl OrderEventType {
             Self::StopTriggered => "stop_triggered",
             Self::LegReleased => "leg_released",
             Self::ComplianceChecked => "compliance_checked",
+            Self::ApprovalRequested => "approval_requested",
+            Self::ApprovalGranted => "approval_granted",
+            Self::ApprovalRejected => "approval_rejected",
         }
     }
 }
@@ -104,6 +110,18 @@ pub enum OrderEventPayload {
     ComplianceChecked {
         decision: String,
         rules: Vec<String>,
+    },
+    /// The order waits for a second person until `expires_at`.
+    ApprovalRequested {
+        reason: String,
+        expires_at: DateTime<Utc>,
+    },
+    ApprovalGranted {
+        approver: String,
+    },
+    ApprovalRejected {
+        approver: String,
+        reason: String,
     },
     OrderRejected {
         reason: String,

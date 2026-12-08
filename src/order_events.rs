@@ -136,6 +136,9 @@ pub fn summarize(event: &OrderDomainEvent) -> String {
             Some(reason) => format!("compliance: held for approval ({reason})"),
             None => format!("compliance: {decision} ({})", rules.join(", ")),
         },
+        OrderEventPayload::ApprovalRequested { reason, .. } => format!("held for approval: {reason}"),
+        OrderEventPayload::ApprovalGranted { approver } => format!("approved by {approver}"),
+        OrderEventPayload::ApprovalRejected { approver, reason } => format!("approval rejected by {approver}: {reason}"),
         OrderEventPayload::OrderRejected { reason } => format!("rejected: {reason}"),
         OrderEventPayload::OrderRouted {
             venue,
@@ -734,6 +737,25 @@ mod tests {
             OrderStatus::Submitted,
         );
         assert_eq!(summarize(&held), "compliance: held for approval (above threshold)");
+    }
+
+    #[test]
+    fn approval_events_have_readable_summaries() {
+        let at = chrono::Utc::now();
+        let req = event(
+            OrderEventPayload::ApprovalRequested { reason: "above threshold".to_string(), expires_at: at },
+            OrderEventType::ApprovalRequested,
+            OrderStatus::PendingApproval,
+        );
+        assert_eq!(summarize(&req), "held for approval: above threshold");
+        let granted = event(OrderEventPayload::ApprovalGranted { approver: "bob".to_string() }, OrderEventType::ApprovalGranted, OrderStatus::Submitted);
+        assert_eq!(summarize(&granted), "approved by bob");
+        let rejected = event(
+            OrderEventPayload::ApprovalRejected { approver: "bob".to_string(), reason: "too big".to_string() },
+            OrderEventType::ApprovalRejected,
+            OrderStatus::PendingApproval,
+        );
+        assert_eq!(summarize(&rejected), "approval rejected by bob: too big");
     }
 
     #[test]

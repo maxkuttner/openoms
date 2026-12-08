@@ -17,7 +17,7 @@ use crate::alerts;
 use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::domain::orders::aggregate::{EventMetadata, OrderAggregate};
-use crate::domain::orders::commands::{ArmOrder, CancelOrder, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, SubmitOrder, TriggerStop};
+use crate::domain::orders::commands::{ArmOrder, CancelOrder, HoldForApproval, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, SubmitOrder, TriggerStop};
 use crate::domain::orders::events::{OrderDomainEvent, OrderEventPayload, OrderEventType};
 use crate::domain::orders::state::{OrderAggregateState, OrderStatus, OrderType, TimeInForce};
 use crate::event_bus::publish_appended;
@@ -469,7 +469,7 @@ pub(crate) fn submitted_order(auth: &AuthContext, cmd: SubmitOrder) -> Result<(O
 }
 
 /// A `compliance_checked` event for an order that is already submitted in `applied`.
-fn compliance_event(auth: &AuthContext, order_id: &str, version: i64, rules: Vec<String>) -> OrderDomainEvent {
+fn compliance_event(auth: &AuthContext, order_id: &str, version: i64, decision: String, rules: Vec<String>) -> OrderDomainEvent {
     OrderDomainEvent {
         event_id: Uuid::new_v4().to_string(),
         event_type: OrderEventType::ComplianceChecked,
@@ -477,7 +477,7 @@ fn compliance_event(auth: &AuthContext, order_id: &str, version: i64, rules: Vec
         timestamp: Utc::now(),
         actor: actor_for(auth),
         occurred_at: None,
-        payload: OrderEventPayload::ComplianceChecked { decision: "pass".to_string(), rules },
+        payload: OrderEventPayload::ComplianceChecked { decision, rules },
         version,
         status_after: OrderStatus::Submitted,
     }
@@ -494,7 +494,7 @@ pub(crate) fn submitted_checked(auth: &AuthContext, cmd: SubmitOrder, checked: V
     }
     if !checked.is_empty() {
         let version = applied.state.as_ref().map_or(1, |s| s.version + 1);
-        let event = compliance_event(auth, &order_id, version, checked);
+        let event = compliance_event(auth, &order_id, version, "pass".to_string(), checked);
         applied.apply(&event).map_err(|e| crate::handlers::internal("failed to apply domain event", e))?;
         events.push(event);
     }
@@ -1468,14 +1468,9 @@ async fn submit_inner(
         grouped: link.parent.is_some() || link.contingency.is_some() || exits.is_some(),
     };
     let risk = risk_gate(&mut tx, state, auth, portfolio_id, &cmd, &origin, facts).await;
-    // A hold needs the approval flow. Until it exists, an order that would wait is refused.
-    let risk = match risk {
-        Ok(Verdict::Hold { reason }) => Err(RiskCheckError::Rejected(compliance_blocked("approval_unavailable", &reason))),
-        other => other,
-    };
-    let checked = match risk {
-        Ok(Verdict::Pass { checked }) => checked,
-        Ok(Verdict::Hold { .. }) => Vec::new(),
+    let (checked, hold) = match risk {
+        Ok(Verdict::Pass { checked }) => (checked, None),
+        Ok(Verdict::Hold { reason }) => (Vec::new(), Some(reason)),
         Err(RiskCheckError::Rejected(rejection)) => {
             // Release this transaction's locks, then keep the refusal on record.
             drop(tx);
@@ -1517,13 +1512,40 @@ async fn submit_inner(
     // A rule that applied leaves a record, next to the submit.
     if !checked.is_empty() {
         let version = applied.state.as_ref().map_or(1, |s| s.version + 1);
-        let event = compliance_event(auth, &order_id.to_string(), version, checked);
+        let event = compliance_event(auth, &order_id.to_string(), version, "pass".to_string(), checked);
         applied.apply(&event).map_err(|err| crate::handlers::internal("failed to apply domain event", err))?;
         events.push(event);
     }
 
+    // A hold stores the order and goes no further: no arming, no routing, until it is approved.
+    let mut approval = None;
+    if let Some(reason) = &hold {
+        let minutes: i32 = sqlx::query_scalar("SELECT expires_after_minutes FROM portfolio_approval WHERE portfolio_id = $1")
+            .bind(portfolio_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to load the approval settings", e))?;
+        let expires_at = Utc::now() + chrono::Duration::minutes(i64::from(minutes));
+        let version = applied.state.as_ref().map_or(1, |s| s.version + 1);
+        let checked = compliance_event(auth, &order_id.to_string(), version, format!("hold: {reason}"), Vec::new());
+        applied.apply(&checked).map_err(|err| crate::handlers::internal("failed to apply domain event", err))?;
+        let metadata = EventMetadata { event_id: Uuid::new_v4().to_string(), timestamp: Utc::now(), actor: actor_for(auth), occurred_at: None };
+        let held = applied
+            .decide(
+                OrderCommand::HoldForApproval(HoldForApproval { order_id: order_id.to_string(), reason: reason.clone(), expires_at }),
+                metadata,
+            )
+            .map_err(map_rejection_to_api_error)?;
+        for event in &held {
+            applied.apply(event).map_err(|err| crate::handlers::internal("failed to apply domain event", err))?;
+        }
+        events.push(checked);
+        events.extend(held);
+        approval = Some((reason.clone(), expires_at));
+    }
+
     // A synthetic stop goes straight to `armed`. The OMS holds it and never routes it here.
-    if synthetic {
+    if synthetic && hold.is_none() {
         let metadata = EventMetadata { event_id: Uuid::new_v4().to_string(), timestamp: Utc::now(), actor: actor_for(auth), occurred_at: None };
         let armed = applied
             .decide(OrderCommand::ArmOrder(ArmOrder { order_id: order_id.to_string() }), metadata)
@@ -1542,6 +1564,15 @@ async fn submit_inner(
     })?;
 
     insert_order_state(&mut tx, order_id, &state_after_submit, auth.principal_id, &broker_connection_code, &origin, &fix_cl_ord_id, link).await?;
+    if let Some((reason, expires_at)) = &approval {
+        sqlx::query("UPDATE order_state SET approval_reason = $2, approval_expires_at = $3 WHERE order_id = $1")
+            .bind(order_id)
+            .bind(reason)
+            .bind(expires_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to store the approval hold", e))?;
+    }
     // The exit legs of a bracket are stored with the entry, so a fast fill finds them.
     let exit_legs = match (&exits, exit_stop_placement) {
         (Some(exits), Some(stop_placement)) => {
@@ -1580,6 +1611,10 @@ async fn submit_inner(
         publish_appended(state.event_bus(), *leg_id, events, appended);
     }
 
+    if hold.is_some() {
+        info!(order_id = %order_id, "order held for approval");
+        return Ok(order_id);
+    }
     if synthetic {
         info!(order_id = %order_id, "synthetic stop armed");
         return Ok(order_id);
@@ -3544,5 +3579,146 @@ pub(crate) mod tests {
         crate::risk_kill::tighten(&state, pf, crate::domain::orders::risk::TradingState::Halted, "pm").await.unwrap();
         let e = submit(&state, &me, buy_limit(pf, inst), Origin::Api).await.unwrap_err();
         assert!(e.message.contains("trading_halted") && !e.message.contains("compliance"), "{}", e.message);
+    }
+
+    // ── Approval hold ────────────────────────────────────────────────────────
+
+    /// An approval threshold. The portfolio gets the test instruments' currency as its base, so orders can be valued.
+    async fn set_threshold(pool: &sqlx::PgPool, pf: Uuid, threshold: f64) {
+        sqlx::query("UPDATE portfolio SET base_currency = (SELECT code FROM currency ORDER BY code LIMIT 1) WHERE id = $1").bind(pf).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO portfolio_approval (portfolio_id, threshold_notional) VALUES ($1, $2)")
+            .bind(pf).bind(threshold).execute(pool).await.unwrap();
+    }
+
+    /// The order a buy limit of 1 at 100 makes: notional 100 in the base currency.
+    async fn held_order(state: &AppState, me: &AuthContext, pf: Uuid, inst: i64) -> String {
+        set_threshold(state.pool(), pf, 50.0).await;
+        let req = buy_limit(pf, inst);
+        let id = req.order_id.clone();
+        submit(state, me, req, Origin::Api).await.unwrap();
+        id
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn an_order_over_the_threshold_is_held_and_not_routed() {
+        let (state, me, pf, inst, venue) = synthetic_world("AP1").await;
+        let pool = state.pool().clone();
+        let id = held_order(&state, &me, pf, inst).await;
+        let (status, external, reason, expires): (String, Option<String>, Option<String>, Option<chrono::DateTime<Utc>>) =
+            sqlx::query_as("SELECT status, external_order_id, approval_reason, approval_expires_at FROM order_state WHERE order_id = $1::uuid")
+                .bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!((status.as_str(), external), ("pending_approval", None));
+        assert!(reason.unwrap().contains("approval threshold"));
+        let minutes = (expires.unwrap() - Utc::now()).num_minutes();
+        assert!((1438..=1440).contains(&minutes), "{minutes}");
+        assert_eq!(event_types(&pool, &id).await, ["order_submitted", "compliance_checked", "approval_requested"]);
+        let version: i64 = sqlx::query_scalar("SELECT version FROM order_state WHERE order_id = $1::uuid").bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!(version, 3);
+        assert_eq!(venue.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn an_order_at_the_threshold_routes() {
+        let (state, me, pf, inst, _) = synthetic_world("AP2").await;
+        set_threshold(state.pool(), pf, 100.0).await;
+        let req = buy_limit(pf, inst);
+        let id = req.order_id.clone();
+        submit(&state, &me, req, Origin::Api).await.unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM order_state WHERE order_id = $1::uuid").bind(&id).fetch_one(state.pool()).await.unwrap();
+        assert_ne!(status, "pending_approval");
+        assert!(!event_types(state.pool(), &id).await.contains(&"approval_requested".to_string()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_pending_order_counts_as_open_for_the_order_cap() {
+        let (state, me, pf, inst, _) = synthetic_world("AP3").await;
+        sqlx::query("INSERT INTO portfolio_limit (portfolio_id, max_open_orders) VALUES ($1, 1)").bind(pf).execute(state.pool()).await.unwrap();
+        held_order(&state, &me, pf, inst).await;
+        let e = submit(&state, &me, buy_limit(pf, inst), Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+        assert!(e.message.contains("open orders") || e.message.contains("max_open"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_pending_order_counts_as_working_exposure() {
+        let (state, me, pf, inst, _) = synthetic_world("AP4").await;
+        // Gross limit of 150: one held buy of 100 fits, a second does not.
+        sqlx::query("INSERT INTO portfolio_limit (portfolio_id, max_gross_exposure) VALUES ($1, 150)").bind(pf).execute(state.pool()).await.unwrap();
+        held_order(&state, &me, pf, inst).await;
+        let e = submit(&state, &me, buy_limit(pf, inst), Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+        assert!(e.message.contains("exposure"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn the_submitter_can_cancel_a_pending_order_locally() {
+        let (state, me, pf, inst, venue) = synthetic_world("AP5").await;
+        let id = held_order(&state, &me, pf, inst).await;
+        let outcome = cancel_one(&state, &me, Uuid::parse_str(&id).unwrap(), Some("changed my mind".into())).await.unwrap();
+        assert!(matches!(outcome, CancelOutcome::Canceled));
+        let status: String = sqlx::query_scalar("SELECT status FROM order_state WHERE order_id = $1::uuid").bind(&id).fetch_one(state.pool()).await.unwrap();
+        assert_eq!(status, "canceled");
+        assert_eq!(venue.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_cancel_racing_another_cancel_gets_a_version_conflict() {
+        let (state, me, pf, inst, _) = synthetic_world("AP6").await;
+        let id = Uuid::parse_str(&held_order(&state, &me, pf, inst).await).unwrap();
+        let row = sqlx::query(&format!("SELECT {STATE_COLUMNS} FROM order_state WHERE order_id = $1")).bind(id).fetch_one(state.pool()).await.unwrap();
+        let stale = state_from_row(&row).unwrap();
+        let mut tx = state.pool().begin().await.unwrap();
+        cancel_locally(&mut tx, stale.clone(), None, "a").await.unwrap();
+        // The second canceler read the row before the first one wrote it.
+        let e = cancel_locally(&mut tx, stale, None, "b").await.unwrap_err();
+        assert_eq!(e.status, StatusCode::CONFLICT, "{}", e.message);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_pending_synthetic_stop_is_held() {
+        let (state, me, pf, inst, venue) = synthetic_world("AP7").await;
+        set_threshold(state.pool(), pf, 50.0).await;
+        // Sell stop of 1 at 100, valued at the stop price.
+        let req = stop_request(pf, inst, serde_json::json!({ "limit_price": null }));
+        let id = req.order_id.clone();
+        submit(&state, &me, req, Origin::Api).await.unwrap();
+        let (status, _, external, armed_at) = stop_row(state.pool(), &id).await;
+        assert_eq!((status.as_str(), external), ("pending_approval", None));
+        assert!(armed_at.is_none());
+        assert_eq!(event_types(state.pool(), &id).await, ["order_submitted", "compliance_checked", "approval_requested"]);
+        assert_eq!(venue.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_strategy_order_over_the_threshold_is_blocked_not_held() {
+        let (state, _, _, inst, _) = synthetic_world("AP8").await;
+        let pool = state.pool().clone();
+        let code = test_support::seed_strategy(&pool).await;
+        let (spf, service): (Uuid, Uuid) = sqlx::query_as("SELECT portfolio_id, principal_id FROM strategy WHERE code = $1")
+            .bind(&code).fetch_one(&pool).await.unwrap();
+        let account = test_support::seed_account(&pool, spf).await;
+        let conn: String = sqlx::query_scalar("SELECT broker_connection_code FROM account WHERE id = $1").bind(account).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, is_tradeable) VALUES ($1, $2, 'ASYM', true)")
+            .bind(inst).bind(&conn).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO strategy_connection (strategy_code, broker_code, account_id) VALUES ($1, $2, $3)")
+            .bind(&code).bind(&conn).bind(account).execute(&pool).await.unwrap();
+        state.strategies().reload(&pool).await.unwrap();
+        state.marks().set(inst, 0.9, 1.1, None, "TEST", false);
+        set_threshold(&pool, spf, 0.5).await;
+        let auth = AuthContext::machine(service, "svc".into());
+        let req = request(spf, "ASYM", &conn);
+        let id = req.order_id.clone();
+        let e = submit(&state, &auth, req, Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("compliance_blocked"), "{}", e.message);
+        let status: String = sqlx::query_scalar("SELECT status FROM order_state WHERE order_id = $1::uuid").bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!(status, "rejected");
     }
 }

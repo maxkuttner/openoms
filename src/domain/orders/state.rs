@@ -73,6 +73,8 @@ pub enum OrderStatus {
     Suspended,
     /// A synthetic stop: open, held by the OMS, not at a venue.
     Armed,
+    /// Held for a second person: stored, not routed, open.
+    PendingApproval,
 }
 
 impl OrderStatus {
@@ -87,6 +89,7 @@ impl OrderStatus {
             Self::Expired => "expired",
             Self::Suspended => "suspended",
             Self::Armed => "armed",
+            Self::PendingApproval => "pending_approval",
         }
     }
 }

@@ -24,7 +24,7 @@ use crate::strategies::session;
 const FLATTEN_BAND_PCT: f64 = 5.0;
 
 /// Orders that still work.
-const OPEN: &str = "('submitted', 'routed', 'partially_filled', 'suspended', 'armed')";
+const OPEN: &str = "('submitted', 'routed', 'partially_filled', 'suspended', 'armed', 'pending_approval')";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KillScope {
@@ -588,6 +588,24 @@ mod tests {
             .await
             .unwrap();
         assert!(reason.contains("kill switch"), "{reason}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn kill_cancels_pending_orders() {
+        let w = world().await;
+        let pf = t::portfolio(&w.pool).await;
+        let trader = person(&w, "trader", None).await;
+        let held = order(&w, pf, trader.principal_id, "API").await;
+        sqlx::query("UPDATE order_state SET status = 'pending_approval', external_order_id = NULL WHERE order_id = $1")
+            .bind(held)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let admin = person(&w, "admin", None).await;
+        let report = kill(&w.state, &admin, KillScope::All, false).await.unwrap();
+        assert_eq!((status(&w, held).await.as_str(), report.cancelled), ("canceled", 1));
+        assert!(report.cancel_failures.is_empty(), "{:?}", report.cancel_failures);
     }
 
     #[tokio::test]
