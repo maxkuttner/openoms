@@ -181,7 +181,6 @@ async fn apply_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::database::config;
 
     /// Full round trip against a real server: applying twice must be a no-op the
     /// second time, regardless of how much was already applied before this test ran
@@ -190,13 +189,12 @@ mod tests {
     /// exact migration count is pinned separately by `embeds_every_migration` in
     /// `assets.rs` — and idempotency cannot be tested without Postgres.
     ///
-    /// Run with: cargo test -- --ignored
-    /// Requires: a live Postgres reachable via the usual POSTGRES_* config.
+    /// Uses only OMS_TEST_DATABASE_URL, never the .env database.
     #[tokio::test]
-    #[ignore = "needs a live Postgres; run with --ignored"]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn applying_twice_is_a_no_op() {
-        let cfg = config::resolve(config::PostgresOverrides::default());
-        let pool = sqlx::PgPool::connect(&cfg.url()).await.expect("connect");
+        let url = std::env::var("OMS_TEST_DATABASE_URL").expect("set OMS_TEST_DATABASE_URL to a disposable database");
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
 
         ensure_tracking(&pool).await.expect("tracking table");
         apply_all(&pool).await.expect("first apply");
