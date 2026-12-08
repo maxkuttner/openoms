@@ -578,22 +578,39 @@ pub struct Held {
 /// The positions of one portfolio just before `cutoff`, keyed by instrument id.
 /// It runs the replay list and folds the inputs with a trade time before `cutoff`.
 /// The list is ordered by trade time first, so these inputs are a prefix of it.
+/// The statement uses [`as_of_many`]. This is the one-cutoff form.
+#[allow(dead_code)]
 pub async fn as_of(
     conn: &mut PgConnection,
     portfolio_id: Uuid,
     cutoff: DateTime<Utc>,
 ) -> Result<HashMap<String, Held>, sqlx::Error> {
+    Ok(as_of_many(conn, portfolio_id, &[cutoff]).await?.remove(0))
+}
+
+/// Like [`as_of`] for several cutoffs. It runs the replay list once and folds one prefix per cutoff,
+/// so all results come from the same rows. The result has one map per cutoff, in order.
+pub async fn as_of_many(
+    conn: &mut PgConnection,
+    portfolio_id: Uuid,
+    cutoffs: &[DateTime<Utc>],
+) -> Result<Vec<HashMap<String, Held>>, sqlx::Error> {
     let rows = sqlx::query(&replay_sql())
         .bind(portfolio_id)
         .bind(None::<String>)
         .fetch_all(&mut *conn)
         .await?;
-    let n = rows.partition_point(|r| r.get::<DateTime<Utc>, _>("trade_at") < cutoff);
-    Ok(replay(&rows[..n])
-        .into_iter()
-        .filter_map(|((_, instrument_id), r)| {
-            let m = r.math?;
-            Some((instrument_id, Held { net_qty: m.net_qty, avg_cost: m.avg_cost, realized_pnl: m.realized_pnl }))
+    Ok(cutoffs
+        .iter()
+        .map(|cutoff| {
+            let n = rows.partition_point(|r| r.get::<DateTime<Utc>, _>("trade_at") < *cutoff);
+            replay(&rows[..n])
+                .into_iter()
+                .filter_map(|((_, instrument_id), r)| {
+                    let m = r.math?;
+                    Some((instrument_id, Held { net_qty: m.net_qty, avg_cost: m.avg_cost, realized_pnl: m.realized_pnl }))
+                })
+                .collect()
         })
         .collect())
 }
@@ -1618,6 +1635,29 @@ pub(crate) mod tests {
             let h = before_second[&b.instrument];
             assert!((h.net_qty - 1.99).abs() < EPS && h.realized_pnl == 0.0, "{h:?}");
             assert!(before_all.is_empty());
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a live Postgres; run with --ignored"]
+        async fn two_prefixes_of_one_replay_equal_two_as_of_calls() {
+            let pool = test_pool().await;
+            let b = book(&pool).await;
+            fill(&pool, &b, OrderSide::Buy, "p1", 2.0, 100.0, t(1)).await;
+            fill(&pool, &b, OrderSide::Sell, "p2", 1.0, 110.0, t(5)).await;
+            fill(&pool, &b, OrderSide::Buy, "p3", 3.0, 90.0, t(9)).await;
+            let cuts = [t(3), t(7), t(20)];
+            let mut conn = pool.acquire().await.unwrap();
+            let many = as_of_many(&mut conn, b.portfolio, &cuts).await.unwrap();
+            let mut single = Vec::new();
+            for c in cuts {
+                single.push(as_of(&mut conn, b.portfolio, c).await.unwrap());
+            }
+            drop(conn);
+            drop_book(&pool, &b).await;
+            assert_eq!(many, single);
+            assert!((many[0][&b.instrument].net_qty - 2.0).abs() < EPS);
+            assert!((many[1][&b.instrument].realized_pnl - 10.0).abs() < EPS);
+            assert!((many[2][&b.instrument].net_qty - 4.0).abs() < EPS);
         }
 
         #[tokio::test]

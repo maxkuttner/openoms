@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::Serialize;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 use crate::positions::{self, Held, InstrumentClass};
@@ -45,6 +45,7 @@ pub struct Line {
     /// The close used for the opening position.
     pub open_close_px: Option<f64>,
     pub open_close_date: Option<NaiveDate>,
+    pub open_close_kind: Option<String>,
     /// The close used for the closing position.
     pub close_px: Option<f64>,
     pub close_date: Option<NaiveDate>,
@@ -76,7 +77,8 @@ pub struct Trade {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct Fee {
     pub at: DateTime<Utc>,
-    pub order_id: Uuid,
+    /// `None` for a reported fill.
+    pub order_id: Option<Uuid>,
     pub instrument_id: String,
     pub symbol: String,
     pub amount: f64,
@@ -85,6 +87,11 @@ pub struct Fee {
     /// `quote`, `base` or `other`.
     pub effect: String,
     pub fee_id: String,
+    /// `order`, `allocation_in`, `allocation_out` or `reported`.
+    /// An allocation fee share moves a quote fee between two portfolios: `in` is +, `out` is -.
+    pub source: String,
+    /// False for an `other` fee: it is shown but it does not change quantity or realized P&L.
+    pub moves_pnl: bool,
 }
 
 /// One instrument currency. Nothing is added across currencies.
@@ -149,21 +156,23 @@ pub async fn build(
     date: NaiveDate,
     now: DateTime<Utc>,
 ) -> Result<Option<Statement>, sqlx::Error> {
+    let (from, to) = day_bounds(date);
+    // One snapshot for every read below, so a booking in between cannot split the statement.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
     let Some(portfolio_code) = sqlx::query_scalar::<_, String>("SELECT code FROM portfolio WHERE id = $1")
         .bind(portfolio_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?
     else {
         return Ok(None);
     };
-    let (from, to) = day_bounds(date);
-    let mut conn = pool.acquire().await?;
-    let open = positions::as_of(&mut conn, portfolio_id, from).await?;
-    let close = positions::as_of(&mut conn, portfolio_id, to).await?;
-    drop(conn);
+    let mut prefixes = positions::as_of_many(&mut tx, portfolio_id, &[from, to]).await?;
+    let close = prefixes.pop().expect("two prefixes");
+    let open = prefixes.pop().expect("two prefixes");
 
-    let mut trades = load_trades(pool, portfolio_id, from, to).await?;
-    let mut fees = load_fees(pool, portfolio_id, from, to).await?;
+    let mut trades = load_trades(&mut tx, portfolio_id, from, to).await?;
+    let mut fees = load_fees(&mut tx, portfolio_id, from, to).await?;
 
     // Every instrument held at either end, traded that day, or with a realized change.
     let realized = |m: &HashMap<String, Held>, id: &str| m.get(id).unwrap_or(&FLAT).realized_pnl;
@@ -177,9 +186,9 @@ pub async fn build(
     ids.extend(fees.iter().map(|f| f.instrument_id.clone()));
 
     let numeric: Vec<i64> = ids.iter().filter_map(|i| i.parse().ok()).collect();
-    let info = load_info(pool, &numeric).await?;
-    let close_prices = load_closes(pool, &numeric, date).await?;
-    let open_prices = load_closes(pool, &numeric, date - Duration::days(1)).await?;
+    let info = load_info(&mut tx, &numeric).await?;
+    let close_prices = load_closes(&mut tx, &numeric, date).await?;
+    let open_prices = load_closes(&mut tx, &numeric, date - Duration::days(1)).await?;
     let info_of = |id: &str| -> Info {
         match id.parse::<i64>().ok().and_then(|n| info.get(&n)) {
             Some(i) => Info { symbol: i.symbol.clone(), currency: i.currency.clone(), class: i.class, contract_size: i.contract_size },
@@ -226,6 +235,7 @@ pub async fn build(
             realized_pnl_day: day_realized,
             open_close_px: op.map(|p| p.px),
             open_close_date: op.map(|p| p.date),
+            open_close_kind: op.map(|p| p.kind.clone()),
             close_px: cp.map(|p| p.px),
             close_date: cp.map(|p| p.date),
             close_kind: cp.map(|p| p.kind.clone()),
@@ -254,6 +264,7 @@ pub async fn build(
         s.fees.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
+    tx.commit().await?;
     Ok(Some(Statement {
         portfolio_id,
         portfolio_code,
@@ -286,7 +297,7 @@ fn summary_slot_mut<'a>(m: &'a mut BTreeMap<String, CurrencySummary>, ccy: &str)
 
 /// Fills, allocation transfers and reported fills of the portfolio in `[from, to)`.
 async fn load_trades(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     portfolio_id: Uuid,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
@@ -323,7 +334,7 @@ async fn load_trades(
     .bind(from)
     .bind(to)
     .bind(MAX_ROWS as i64 + 1)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     if rows.len() > MAX_ROWS {
         return Err(sqlx::Error::Protocol(TOO_MANY_ROWS.into()));
@@ -346,54 +357,79 @@ async fn load_trades(
         .collect())
 }
 
-/// `order_fee` rows of the portfolio whose time is in `[from, to)`.
-/// A fee takes the trade time of its fill, else its booking time.
+/// The fees of the portfolio whose time is in `[from, to)`: `order_fee` rows, allocation fee shares
+/// and the fees of reported fills.
+/// An order fee takes the time the replay gives it: its fill's trade time, else its event time.
+/// A share is timed by `created_at` and a reported fee by the trade time of its fill.
+/// A share is signed like its effect on the portfolio: + for the receiver, - for the giver.
 async fn load_fees(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     portfolio_id: Uuid,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<Vec<Fee>, sqlx::Error> {
-    let fill_time = positions::fill_time_sql("of.order_id", "of.execution_id");
+    let fill_time = positions::fill_time_sql("o.order_id", "o.execution_id");
     let rows = sqlx::query(&format!(
         "SELECT * FROM ( \
-           SELECT COALESCE({fill_time}, of.booked_at) AS at, of.order_id, of.instrument_id, \
-                  of.amount::float8 AS amount, of.currency, of.effect, of.fee_id \
-           FROM order_fee of WHERE of.portfolio_id = $1 \
-         ) t WHERE at >= $2 AND at < $3 ORDER BY at, fee_id LIMIT $4"
+           SELECT COALESCE({fill_time}, ev.occurred_at, ev.created_at, o.booked_at) AS at, o.order_id, \
+                  o.instrument_id, o.amount::float8 AS amount, o.currency, o.effect, o.fee_id, \
+                  'order' AS source \
+           FROM (SELECT * FROM order_fee WHERE portfolio_id = $1 AND booked_at >= $2) o \
+           LEFT JOIN LATERAL ( \
+               SELECT e.occurred_at, e.created_at FROM order_event e \
+               WHERE e.order_id = o.order_id AND e.event_type = 'order_fee_charged' \
+                 AND e.payload_json->'payload'->>'fee_id' = o.fee_id LIMIT 1) ev ON true \
+           UNION ALL \
+           SELECT created_at, order_id, instrument_id, -amount::float8, currency, 'quote', fee_id, 'allocation_out' \
+           FROM allocation_fee WHERE from_portfolio_id = $1 AND created_at >= $2 AND created_at < $3 \
+           UNION ALL \
+           SELECT created_at, order_id, instrument_id, amount::float8, currency, 'quote', fee_id, 'allocation_in' \
+           FROM allocation_fee WHERE to_portfolio_id = $1 AND created_at >= $2 AND created_at < $3 \
+           UNION ALL \
+           SELECT rf.trade_time, NULL, rf.instrument_id::text, rf.fee::float8, COALESCE(rf.fee_asset, ''), \
+                  lower(rf.fee_effect), rf.exec_id, 'reported' \
+           FROM reported_fill rf JOIN strategy s ON s.code = rf.strategy_code \
+           WHERE rf.fee IS NOT NULL AND rf.fee_effect IS NOT NULL \
+             AND COALESCE(rf.portfolio_id, s.portfolio_id) = $1 AND rf.trade_time >= $2 AND rf.trade_time < $3 \
+         ) t WHERE at >= $2 AND at < $3 ORDER BY at, source, fee_id LIMIT $4"
     ))
     .bind(portfolio_id)
     .bind(from)
     .bind(to)
     .bind(MAX_ROWS as i64 + 1)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     if rows.len() > MAX_ROWS {
         return Err(sqlx::Error::Protocol(TOO_MANY_ROWS.into()));
     }
     Ok(rows
         .iter()
-        .map(|r| Fee {
-            at: r.get("at"),
-            order_id: r.get("order_id"),
-            instrument_id: r.get("instrument_id"),
-            symbol: String::new(),
-            amount: r.get("amount"),
-            currency: r.get("currency"),
-            effect: r.get("effect"),
-            fee_id: r.get("fee_id"),
+        .map(|r| {
+            let effect: String = r.get("effect");
+            Fee {
+                at: r.get("at"),
+                order_id: r.get("order_id"),
+                instrument_id: r.get("instrument_id"),
+                symbol: String::new(),
+                amount: r.get("amount"),
+                currency: r.get("currency"),
+                moves_pnl: effect != "other",
+                effect,
+                fee_id: r.get("fee_id"),
+                source: r.get("source"),
+            }
         })
         .collect())
 }
 
-async fn load_info(pool: &PgPool, ids: &[i64]) -> Result<HashMap<i64, Info>, sqlx::Error> {
+async fn load_info(conn: &mut PgConnection, ids: &[i64]) -> Result<HashMap<i64, Info>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT id, symbol, COALESCE(currency, 'XXX') AS currency, COALESCE(instrument_class, '') AS class, \
                 COALESCE(contract_size, 1)::float8 AS contract_size \
          FROM instrument WHERE id = ANY($1)",
     )
     .bind(ids)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     Ok(rows
         .iter()
@@ -412,7 +448,7 @@ async fn load_info(pool: &PgPool, ids: &[i64]) -> Result<HashMap<i64, Info>, sql
 }
 
 /// The latest stored close of each instrument with `session_date <= upto`, at most 7 days older.
-async fn load_closes(pool: &PgPool, ids: &[i64], upto: NaiveDate) -> Result<HashMap<i64, Close>, sqlx::Error> {
+async fn load_closes(conn: &mut PgConnection, ids: &[i64], upto: NaiveDate) -> Result<HashMap<i64, Close>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT DISTINCT ON (instrument_id) instrument_id, price::float8 AS price, session_date, kind \
          FROM daily_close WHERE instrument_id = ANY($1) AND session_date <= $2 AND session_date >= $3 \
@@ -421,7 +457,7 @@ async fn load_closes(pool: &PgPool, ids: &[i64], upto: NaiveDate) -> Result<Hash
     .bind(ids)
     .bind(upto)
     .bind(upto - Duration::days(CLOSE_MAX_AGE_DAYS))
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     Ok(rows
         .iter()
@@ -665,6 +701,80 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn fee_lists_reconcile_with_realized_pnl() {
+        let pool = test_pool().await;
+        let b = book(&pool).await;
+        let fund = new_fund(&pool).await;
+        let r = reported(&pool).await;
+        fill(&pool, &b, Buy, "g1", 4.0, 100.0, t(100)).await;
+        crate::positions::tests::db::fee(&pool, &b, Buy, "g1", 0.5, FeeEffect::Quote).await;
+        let fee_id: String = sqlx::query_scalar(
+            "SELECT payload_json->'payload'->>'fee_id' FROM order_event \
+             WHERE order_id = $1 AND event_type = 'order_fee_charged' ORDER BY global_position DESC LIMIT 1",
+        )
+        .bind(b.buy)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO order_fee (order_id, fee_id, execution_id, portfolio_id, instrument_id, amount, currency, effect) \
+             VALUES ($1, $2, 'g1', $3, $4, 0.5, 'USD', 'quote')",
+        )
+        .bind(b.buy)
+        .bind(&fee_id)
+        .bind(b.portfolio)
+        .bind(&b.instrument)
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::positions::tests::db::allocate_row_free(&pool, &b, fund, 1.0, 100.0, t(500)).await;
+        sqlx::query(
+            "INSERT INTO allocation_fee (order_id, fee_id, to_portfolio_id, from_portfolio_id, instrument_id, amount, currency, created_at) \
+             VALUES ($1, $2, $3, $4, $5, 0.25, 'USD', $6)",
+        )
+        .bind(b.buy)
+        .bind(&fee_id)
+        .bind(fund)
+        .bind(b.portfolio)
+        .bind(&b.instrument)
+        .bind(t(500))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        crate::positions::tests::db::report(&mut conn, &r, &b.instrument, "rf1", "BUY", 1.0, 100.0, t(100), Some((0.1, "Quote"))).await;
+        crate::positions::tests::db::report(&mut conn, &r, &b.instrument, "rf2", "BUY", 1.0, 100.0, t(200), Some((0.3, "Other"))).await;
+        drop(conn);
+        let block = statement(&pool, b.portfolio, 1).await;
+        let child = statement(&pool, fund, 1).await;
+        let rep = statement(&pool, r.portfolio, 1).await;
+        sqlx::query("DELETE FROM allocation_fee WHERE order_id = $1").bind(b.buy).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM allocation WHERE order_id = $1").bind(b.buy).execute(&pool).await.unwrap();
+        crate::positions::tests::db::drop_reported(&pool, &r).await;
+        sqlx::query("DELETE FROM portfolio WHERE id = $1").bind(fund).execute(&pool).await.unwrap();
+        drop_book(&pool, &b).await;
+        let moving = |s: &Statement| -> f64 { s.fees.iter().filter(|f| f.moves_pnl).map(|f| f.amount).sum() };
+        // the receiver gets +0.25, the giver -0.25 on top of its own 0.5
+        assert_eq!(child.fees.len(), 1);
+        assert_eq!((child.fees[0].source.as_str(), child.fees[0].amount), ("allocation_in", 0.25));
+        approx(child.positions[0].realized_pnl_day, -moving(&child));
+        let mut sources: Vec<_> = block.fees.iter().map(|f| (f.source.as_str(), f.amount)).collect();
+        sources.sort_by(|a, b| a.0.cmp(b.0));
+        assert_eq!(sources, vec![("allocation_out", -0.25), ("order", 0.5)]);
+        approx(block.positions[0].realized_pnl_day, -moving(&block));
+        // reported: the quote fee moves P&L, the other fee is shown and flagged
+        assert_eq!(rep.fees.len(), 2);
+        assert!(rep.fees.iter().all(|f| f.source == "reported" && f.order_id.is_none()));
+        let other = rep.fees.iter().find(|f| f.effect == "other").unwrap();
+        assert!(!other.moves_pnl);
+        approx(rep.positions[0].realized_pnl_day, -moving(&rep));
+        // the summary counts every fee, per fee currency
+        let usd: f64 = block.summary[0].fees.iter().filter(|(c, _)| c == "USD").map(|(_, a)| a).sum();
+        approx(usd, 0.25);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
     async fn a_missing_close_gives_null_not_zero() {
         let pool = test_pool().await;
         let b = book(&pool).await;
@@ -711,6 +821,7 @@ mod tests {
         drop_book(&pool, &b).await;
         let l = &s2.positions[0];
         assert_eq!((l.open_close_px, l.open_close_date), (Some(101.0), Some(day(1))));
+        assert_eq!(l.open_close_kind.as_deref(), Some("official_close"));
         assert_eq!((l.close_px, l.close_date, l.close_kind.as_deref()), (Some(104.0), Some(day(2)), Some("settlement")));
         approx(l.unrealized_open.unwrap(), 5.0);
         approx(l.unrealized_close.unwrap(), 20.0);
