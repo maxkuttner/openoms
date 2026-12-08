@@ -130,6 +130,21 @@ pub async fn check_portfolio(
     trip(state, portfolio_id, today, day_pnl).await
 }
 
+/// True when the portfolio's daily loss limit is breached right now, waiver
+/// or not. A resume asks this, to know if it must waive the limit.
+pub async fn breached_now(state: &AppState, portfolio_id: Uuid) -> Result<bool, sqlx::Error> {
+    let mut conn = state.pool().acquire().await?;
+    let risk = portfolio_risk::load(&mut conn, portfolio_id).await?;
+    drop(conn);
+    let (Some(max), Some(currency)) = (risk.limits.max_daily_loss, risk.base_currency) else { return Ok(false) };
+    let positions = crate::handlers::load_positions(state, portfolio_id)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.message))?;
+    let totals = crate::positions::totals(&positions);
+    let day_pnl = totals.currencies.iter().find(|c| c.currency == currency).map_or(0.0, |c| c.day_pnl);
+    Ok(daily_loss_breached(day_pnl, Some(max)))
+}
+
 /// Set the state for a breach. The checks above ran without a lock, so read
 /// the limit and the waiver again under the lock.
 async fn trip(

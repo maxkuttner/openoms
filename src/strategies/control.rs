@@ -9,6 +9,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::app_state::AppState;
+use crate::auth::AuthContext;
 use crate::domain::orders::state::{OrderSide, OrderType, TimeInForce};
 use crate::handlers::{ApiError, SubmitOrderRequest};
 use crate::order_entry::{self, Origin};
@@ -34,6 +35,31 @@ pub fn flatten_order(net_qty: f64, mid: f64, band_pct: f64) -> (OrderSide, f64, 
     } else {
         (OrderSide::Buy, -net_qty, mid * (100.0 + band_pct) / 100.0)
     }
+}
+
+/// Cancel each order as `who`. `check_grants` false is for the kill switch,
+/// which cancels orders its actor holds no cancel grant for.
+pub(crate) async fn cancel_each(
+    state: &AppState,
+    who: &AuthContext,
+    ids: Vec<Uuid>,
+    reason: &str,
+    check_grants: bool,
+) -> (usize, Vec<String>) {
+    let (mut cancelled, mut failures) = (0, Vec::new());
+    for order_id in ids {
+        let reason = Some(reason.to_string());
+        let done = if check_grants {
+            order_entry::cancel(state, who, order_id, reason).await
+        } else {
+            order_entry::cancel_checked(state, who, order_id, reason).await
+        };
+        match done {
+            Ok(_) => cancelled += 1,
+            Err(e) => failures.push(format!("{order_id}: {}", e.message)),
+        }
+    }
+    (cancelled, failures)
 }
 
 /// Cancel the strategy's working orders; Flatten's own orders stay when
@@ -66,12 +92,9 @@ pub async fn cancel_open(state: &AppState, strategy: &Strategy, keep_flatten: bo
             return report;
         }
     };
-    for order_id in open {
-        match order_entry::cancel(state, &auth(strategy), order_id, Some(reason.to_string())).await {
-            Ok(_) => report.cancelled += 1,
-            Err(e) => report.cancel_failures.push(format!("{order_id}: {}", e.message)),
-        }
-    }
+    let (cancelled, failures) = cancel_each(state, &auth(strategy), open, reason, true).await;
+    report.cancelled = cancelled;
+    report.cancel_failures.extend(failures);
     info!(strategy = %strategy.code, cancelled = report.cancelled, failures = report.cancel_failures.len(), %reason, "strategy: open orders cancelled");
     report
 }
@@ -116,12 +139,40 @@ pub async fn flatten(state: &AppState, code: &str) -> Result<ControlReport, ApiE
     let mut report = cancel_open(state, &strategy, false, "strategy flattened").await;
     state.fix_sessions().logout(&session_key(&strategy), "flattened");
 
+    let plan = FlattenPlan {
+        who: &auth(&strategy),
+        portfolio_id: strategy.portfolio_id,
+        band: strategy.price_band_pct,
+        md_owner: guard::md_owner(&strategy.code),
+        client_order_id: format!("flatten-{}", strategy.code),
+    };
+    let (sent, skipped) = flatten_positions(state, &plan).await?;
+    report.flatten_orders = sent;
+    report.skipped.extend(skipped);
+    Ok(report)
+}
+
+/// Who closes a portfolio's positions, and how.
+pub(crate) struct FlattenPlan<'a> {
+    pub who: &'a AuthContext,
+    pub portfolio_id: Uuid,
+    /// The price band in percent. None: no order can be priced.
+    pub band: Option<f64>,
+    pub md_owner: String,
+    pub client_order_id: String,
+}
+
+/// Close every open position of the portfolio with a limit order at the
+/// band's edge, through the normal order path. Returns the orders sent and
+/// the positions skipped, each with its reason.
+pub(crate) async fn flatten_positions(state: &AppState, plan: &FlattenPlan<'_>) -> Result<(usize, Vec<String>), ApiError> {
+    let (mut sent, mut skipped) = (0, Vec::new());
     let positions = sqlx::query(
         "SELECT p.instrument_id, p.net_qty::double precision AS net_qty, i.id, i.symbol, i.instrument_class, i.asset_class, i.venue \
          FROM position p JOIN instrument i ON i.id::text = p.instrument_id \
          WHERE p.portfolio_id = $1 AND p.net_qty <> 0",
     )
-    .bind(strategy.portfolio_id)
+    .bind(plan.portfolio_id)
     .fetch_all(state.pool())
     .await
     .map_err(|e| ApiError { status: axum::http::StatusCode::INTERNAL_SERVER_ERROR, message: format!("could not read positions: {e}") })?;
@@ -135,41 +186,41 @@ pub async fn flatten(state: &AppState, code: &str) -> Result<ControlReport, ApiE
             venue: row.get("venue"),
         };
         let net_qty: f64 = row.get("net_qty");
-        let Some(band) = strategy.price_band_pct else {
-            report.skipped.push(format!("{}: no price band set", inst.symbol));
+        let Some(band) = plan.band else {
+            skipped.push(format!("{}: no price band set", inst.symbol));
             continue;
         };
         let lookup = guard::reference_mark(
             state.marks(),
             &state.market_data().handle(),
-            &guard::md_owner(&strategy.code),
+            &plan.md_owner,
             &inst,
             guard::covered(&inst),
             guard::HOLD_FOR_MARK,
         )
         .await;
         let MarkLookup::Live(mark) = lookup else {
-            report.skipped.push(format!("{}: no reference price", inst.symbol));
+            skipped.push(format!("{}: no reference price", inst.symbol));
             continue;
         };
         let account: Option<Uuid> = sqlx::query_scalar(
             "SELECT account_id FROM order_state WHERE portfolio_id = $1 AND instrument_id = $2 AND cum_qty > 0 \
              ORDER BY updated_at DESC LIMIT 1",
         )
-        .bind(strategy.portfolio_id)
+        .bind(plan.portfolio_id)
         .bind(inst.id.to_string())
         .fetch_optional(state.pool())
         .await
         .unwrap_or(None);
         let Some(account) = account else {
-            report.skipped.push(format!("{}: no account has traded it", inst.symbol));
+            skipped.push(format!("{}: no account has traded it", inst.symbol));
             continue;
         };
         let (side, quantity, limit) = flatten_order(net_qty, mark.mid(), band);
         let req = SubmitOrderRequest {
             order_id: Uuid::new_v4().to_string(),
-            client_order_id: format!("flatten-{}", strategy.code),
-            portfolio_id: strategy.portfolio_id.to_string(),
+            client_order_id: plan.client_order_id.clone(),
+            portfolio_id: plan.portfolio_id.to_string(),
             account_id: Some(account.to_string()),
             instrument_id: Some(inst.id.to_string()),
             symbol: None,
@@ -180,12 +231,12 @@ pub async fn flatten(state: &AppState, code: &str) -> Result<ControlReport, ApiE
             limit_price: Some(limit),
             quantity,
         };
-        match order_entry::submit(state, &auth(&strategy), req, Origin::Flatten).await {
-            Ok(_) => report.flatten_orders += 1,
-            Err(e) => report.skipped.push(format!("{}: {}", inst.symbol, e.message)),
+        match order_entry::submit(state, plan.who, req, Origin::Flatten).await {
+            Ok(_) => sent += 1,
+            Err(e) => skipped.push(format!("{}: {}", inst.symbol, e.message)),
         }
     }
-    Ok(report)
+    Ok((sent, skipped))
 }
 
 /// A strategy's FIX session ended: cancel its working orders (Flatten's stay)

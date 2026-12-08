@@ -1234,10 +1234,14 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
 pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
     info!(%order_id, principal_id = %auth.principal_id, "cancel order received");
     crate::authz::require_mfa(auth)?;
+    require_order_grant(app_state.pool(), auth.principal_id, order_id, OrderAccess::Cancel).await?;
+    cancel_checked(app_state, auth, order_id, reason).await
+}
 
+/// The cancel itself. The caller has checked the right to cancel: the kill
+/// switch cancels orders its actor has no cancel grant for.
+pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
     let pool = app_state.pool().clone();
-
-    require_order_grant(&pool, auth.principal_id, order_id, OrderAccess::Cancel).await?;
 
     // Start the transaction.
     let mut tx = pool.begin().await.map_err(|err| ApiError {

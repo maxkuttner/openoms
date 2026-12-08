@@ -10,6 +10,7 @@ mod instruments_api;
 mod instruments_import;
 mod risk_engine;
 mod portfolio_risk;
+mod risk_kill;
 mod risk_watch;
 mod positions;
 mod fees;
