@@ -429,7 +429,6 @@ mod tests {
         assert!(unmeasured_reason(&pool, plain.order).await.unwrap().unwrap().contains("algo child"));
     }
 
-    /// The one test that sweeps without a filter. It checks only its own rows.
     #[tokio::test]
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn an_unfiltered_sweep_stores_a_due_order() {

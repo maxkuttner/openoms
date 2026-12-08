@@ -1503,6 +1503,18 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_bracket_cannot_wait_for_approval_so_no_held_entry_has_exit_legs() {
+        let w = world_on("ALPACA", "NA31").await;
+        crate::order_entry::tests::set_threshold(w.state.pool(), w.pf, 50.0).await;
+        let mut entry = limit(&w, serde_json::json!({}));
+        entry["contingency"] = serde_json::json!({ "kind": "bracket", "take_profit": 110.0, "stop_loss": 90.0 });
+        let req: SubmitOrderRequest = serde_json::from_value(entry).unwrap();
+        let err = submit(&w.state, &w.me, req, Origin::Api).await.unwrap_err();
+        assert!(err.message.contains("grouped orders cannot wait for approval"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
     async fn a_released_exit_is_checked_by_risk_again() {
         let w = world("CT17").await;
         let mut rx = w.state.event_bus().subscribe_contingency();

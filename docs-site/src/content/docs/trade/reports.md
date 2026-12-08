@@ -77,8 +77,7 @@ The OMS stores a reason in place of a number. The reasons you can see:
 
 | Reason | Meaning |
 |---|---|
-| No fresh price at acceptance | The quote was missing or older than 30 seconds. |
-| No arrival price recorded | The order is from before this feature. |
+| No arrival price recorded | The quote was missing or older than 30 seconds, or the order is from before this feature. |
 | No valid price | The stored price is zero, negative or not a number. |
 | Not enough volume data | Fewer than 80 % of the minutes have a bar with volume. |
 | Instrument not found | The instrument is no longer in the database. |
@@ -106,7 +105,7 @@ The notional of an order is the average price x the filled quantity x the contra
 - The OMS makes one row for each **currency**. It never mixes currencies.
 - Each number comes with two counts: the orders in the group and the orders that have the number.
   So you can see how many orders are not measured.
-- A portfolio with no strategy is in the group `(none)`.
+- A portfolio with no strategy is in the group "No strategy" (`null` in JSON, an empty cell in the CSV).
 
 The Execution quality page in the web app shows the same data.
 The order detail shows the arrival price, the VWAP, the number of bars and both slippages.
