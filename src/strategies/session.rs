@@ -308,6 +308,8 @@ fn rejected(cl_ord_id: &str, symbol: &str, side: Side, qty: f64, text: String) -
         last_qty: None,
         last_px: None,
         text: Some(text),
+        account: None,
+        transact_time: None,
     }
 }
 
@@ -480,7 +482,7 @@ async fn report_for_event(pool: &PgPool, order_id: Uuid, global_position: i64, e
         ClientReport::Exec { cl_ord_id, order_id, exec_id, exec_type, symbol, side, order_qty, cum_qty, leaves_qty, avg_px, last_qty, last_px, .. } => {
             ClientReport::Exec {
                 cl_ord_id, order_id, exec_id, exec_type, ord_status: status, symbol, side, order_qty, cum_qty, leaves_qty,
-                avg_px, last_qty, last_px, text: reason_of(&payload),
+                avg_px, last_qty, last_px, text: reason_of(&payload), account: None, transact_time: None,
             }
         }
         other => other,
@@ -628,6 +630,8 @@ pub(crate) async fn status_report(
         last_qty: last.map(|(q, _)| q),
         last_px: last.map(|(_, p)| p),
         text: None,
+        account: None,
+        transact_time: None,
     }))
 }
 

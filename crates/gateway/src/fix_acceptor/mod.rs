@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use quickfix::{
     Acceptor, Application, ApplicationCallback, ConnectionHandler, Dictionary, FieldMap, FixSocketServerKind,
     LogFactory, MemoryMessageStoreFactory, Message, MsgFromAdminError, MsgFromAppError, QuickFixError, Session,
@@ -110,6 +111,10 @@ pub enum ClientReport {
         last_qty: Option<f64>,
         last_px: Option<f64>,
         text: Option<String>,
+        /// Tag 1, set on a drop copy report.
+        account: Option<String>,
+        /// Tag 60 (UTC, milliseconds), set on a drop copy report.
+        transact_time: Option<DateTime<Utc>>,
     },
     CancelReject {
         cl_ord_id: String,
@@ -509,6 +514,7 @@ mod tests {
                 cl_ord_id: "c1".into(), order_id: "o1".into(), exec_id: "1".into(),
                 exec_type: ExecType::New, ord_status: OrdStatus::New, symbol: "BTCUSDT".into(), side: Side::Buy,
                 order_qty: 1.0, cum_qty: 0.0, leaves_qty: 1.0, avg_px: 0.0, last_qty: None, last_px: None, text: None,
+                account: None, transact_time: None,
             })
             .unwrap();
         match seen.recv_timeout(Duration::from_secs(5)) {

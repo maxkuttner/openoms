@@ -1086,6 +1086,175 @@
         ]
       }
     },
+    "/admin/drop-copy": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Drop copy sessions with their backlog",
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "description": "Every session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DropCopyRow"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Add a drop copy session",
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDropCopy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created; the password is shown once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DropCopyCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A name or a portfolio list is invalid"
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "409": {
+            "description": "Code or CompIDs already used, by a strategy too"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/drop-copy/{code}": {
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Delete a drop copy session and its queue",
+        "operationId": "remove",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Session code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DropCopyChanged"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Change a drop copy session; disabling clears its queue",
+        "operationId": "update",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Session code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDropCopy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DropCopyChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A portfolio list is invalid"
+          },
+          "403": {
+            "description": "mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/admin/feed-connections": {
       "get": {
         "tags": [
@@ -6803,6 +6972,41 @@
           }
         }
       },
+      "CreateDropCopy": {
+        "type": "object",
+        "required": [
+          "code",
+          "sender_comp_id",
+          "target_comp_id"
+        ],
+        "properties": {
+          "allowed_addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "code": {
+            "type": "string"
+          },
+          "portfolio_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Omit for every portfolio; a list is never empty.",
+            "nullable": true
+          },
+          "sender_comp_id": {
+            "type": "string"
+          },
+          "target_comp_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateKey": {
         "type": "object",
         "properties": {
@@ -7263,6 +7467,102 @@
           "venue": {
             "type": "string",
             "description": "The market's venue code, e.g. `OPRA`."
+          }
+        }
+      },
+      "DropCopyChanged": {
+        "type": "object",
+        "required": [
+          "sessions_logged_out"
+        ],
+        "properties": {
+          "session": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/DropCopyRow"
+              }
+            ],
+            "nullable": true
+          },
+          "sessions_logged_out": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "DropCopyCreated": {
+        "type": "object",
+        "required": [
+          "session",
+          "password",
+          "sessions_logged_out"
+        ],
+        "properties": {
+          "password": {
+            "type": "string",
+            "description": "Shown once; only its hash is stored."
+          },
+          "session": {
+            "$ref": "#/components/schemas/DropCopyRow"
+          },
+          "sessions_logged_out": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "DropCopyRow": {
+        "type": "object",
+        "required": [
+          "code",
+          "sender_comp_id",
+          "target_comp_id",
+          "allowed_addresses",
+          "enabled",
+          "connected",
+          "queued"
+        ],
+        "properties": {
+          "allowed_addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "code": {
+            "type": "string"
+          },
+          "connected": {
+            "type": "boolean",
+            "description": "A logon is open now."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "oldest_queued_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "portfolio_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Null: every portfolio.",
+            "nullable": true
+          },
+          "queued": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Reports waiting to be sent."
+          },
+          "sender_comp_id": {
+            "type": "string"
+          },
+          "target_comp_id": {
+            "type": "string"
           }
         }
       },
@@ -10677,6 +10977,32 @@
             "nullable": true
           }
         }
+      },
+      "UpdateDropCopy": {
+        "type": "object",
+        "properties": {
+          "allowed_addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "enabled": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "portfolio_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Omit to keep; null for every portfolio.",
+            "nullable": true
+          }
+        },
+        "additionalProperties": false
       },
       "UpdatePortfolio": {
         "type": "object",

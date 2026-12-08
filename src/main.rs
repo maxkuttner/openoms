@@ -110,6 +110,7 @@ mod market_data;
 mod order_entry;
 mod compliance;
 mod strategies;
+mod dropcopy;
 mod mark_router;
 mod feeds;
 mod preflight;
@@ -234,6 +235,10 @@ mod first_run_tests;
         strategies::admin::enable_strategy,
         strategies::admin::handover,
         strategies::admin::flatten_strategy,
+        dropcopy::api::list,
+        dropcopy::api::create,
+        dropcopy::api::update,
+        dropcopy::api::remove,
         risk_api::kill,
         risk_api::resume,
         risk_api::status,
@@ -318,6 +323,7 @@ mod first_run_tests;
         strategies::admin::StrategyRow, strategies::admin::Responsible, strategies::admin::Handover, strategies::admin::CreateStrategy, strategies::admin::UpdateStrategy,
         strategies::admin::ConnectionEntry, strategies::admin::NewPassword, strategies::admin::AcceptorRestarted,
         strategies::admin::TradeableInstrument, strategies::control::ControlReport,
+        dropcopy::api::DropCopyRow, dropcopy::api::CreateDropCopy, dropcopy::api::UpdateDropCopy, dropcopy::api::DropCopyCreated, dropcopy::api::DropCopyChanged,
     )),
     modifiers(&SecurityAddon, &MfaAddon),
     tags(
@@ -1208,6 +1214,7 @@ fn build_app(
         .route("/admin/strategies/:code/flatten", post(strategies::admin::flatten_strategy))
         .route("/admin/instruments", get(admin::list_instruments))
         .merge(compliance_api::admin_routes())
+        .merge(dropcopy::api::admin_routes())
         .merge(instruments_import::routes())
         .route("/admin/futures/sync", post(futures::sync::sync_now))
         .merge(venue_sources_api::routes())

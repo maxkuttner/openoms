@@ -113,7 +113,7 @@ pub fn encode(report: &ClientReport) -> Result<Message, QuickFixError> {
     match report {
         ClientReport::Exec {
             cl_ord_id, order_id, exec_id, exec_type, ord_status, symbol, side,
-            order_qty, cum_qty, leaves_qty, avg_px, last_qty, last_px, text,
+            order_qty, cum_qty, leaves_qty, avg_px, last_qty, last_px, text, account, transact_time,
         } => {
             let mut m = with_type("8")?;
             m.set_field(11, cl_ord_id.as_str())?;
@@ -135,6 +135,12 @@ pub fn encode(report: &ClientReport) -> Result<Message, QuickFixError> {
             }
             if let Some(text) = text {
                 m.set_field(58, text.as_str())?;
+            }
+            if let Some(account) = account {
+                m.set_field(1, account.as_str())?;
+            }
+            if let Some(at) = transact_time {
+                m.set_field(60, at.format("%Y%m%d-%H:%M:%S%.3f").to_string())?;
             }
             Ok(m)
         }
@@ -233,6 +239,8 @@ mod tests {
             last_qty: None,
             last_px: None,
             text: Some("max_order_notional: 12000 > 10000".into()),
+            account: None,
+            transact_time: None,
         };
         let m = encode(&report).unwrap();
         assert_eq!(m.with_header(|h| h.get_field(35)).as_deref(), Some("8"));
@@ -240,5 +248,42 @@ mod tests {
         assert_eq!(m.get_field(39).as_deref(), Some("8"));
         assert_eq!(m.get_field(58).as_deref(), Some("max_order_notional: 12000 > 10000"));
         assert_eq!(m.get_field(11).as_deref(), Some("c1"));
+    }
+
+    fn trade(account: Option<String>, transact_time: Option<chrono::DateTime<chrono::Utc>>) -> ClientReport {
+        ClientReport::Exec {
+            cl_ord_id: "c1".into(),
+            order_id: "o1".into(),
+            exec_id: "x1".into(),
+            exec_type: ExecType::Trade,
+            ord_status: OrdStatus::Filled,
+            symbol: "BTCUSDT".into(),
+            side: Side::Buy,
+            order_qty: 1.0,
+            cum_qty: 1.0,
+            leaves_qty: 0.0,
+            avg_px: 100.0,
+            last_qty: Some(1.0),
+            last_px: Some(100.0),
+            text: None,
+            account,
+            transact_time,
+        }
+    }
+
+    #[test]
+    fn an_exec_with_account_and_time_carries_tags_1_and_60() {
+        use chrono::TimeZone;
+        let at = chrono::Utc.with_ymd_and_hms(2026, 12, 8, 9, 5, 7).unwrap() + chrono::Duration::milliseconds(42);
+        let m = encode(&trade(Some("P1".into()), Some(at))).unwrap();
+        assert_eq!(m.get_field(1).as_deref(), Some("P1"));
+        assert_eq!(m.get_field(60).as_deref(), Some("20261208-09:05:07.042"));
+    }
+
+    #[test]
+    fn an_exec_without_them_encodes_as_before() {
+        let m = encode(&trade(None, None)).unwrap();
+        assert_eq!(m.get_field(1), None);
+        assert_eq!(m.get_field(60), None);
     }
 }

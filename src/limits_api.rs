@@ -143,7 +143,7 @@ pub struct PutPortfolioLimits {
 }
 
 /// Tell a missing field (None) from an explicit null (Some(None)).
-fn nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
