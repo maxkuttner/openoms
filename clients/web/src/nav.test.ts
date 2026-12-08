@@ -6,7 +6,7 @@ import {
 
 test("trade group is Trade entry, Strategies, API", () =>
   assert.deepEqual(TRADE_GROUP.pages.map((p) => [p.title, p.path]), [["Trade entry", "/"], ["Strategies", "/strategies"], ["API", "/api"]]));
-test("main pages", () => assert.deepEqual(MAIN_PAGES.map((p) => p.path), ["/portfolios", "/orders", "/jobs", "/events"]));
+test("main pages", () => assert.deepEqual(MAIN_PAGES.map((p) => p.path), ["/portfolios", "/orders", "/allocations", "/jobs", "/events"]));
 test("admin group deep-links each admin tab's first page", () =>
   assert.deepEqual(ADMIN_GROUP.pages.map((p) => [p.title, p.path]), [
     ["Organisation", "/admin/users"], ["Trading", "/admin/portfolios"], ["Connectivity", "/admin/broker-connections"], ["Reconciliation", "/admin/breaks"], ["Security", "/admin/sign-in"],
@@ -71,7 +71,7 @@ test("only_admins_see_the_compliance_nav_entry", () => {
 
 test("approvals is listed only for approvers", () => {
   assert.ok(!sidebarFor(false).pages.some((p) => p.path === "/approvals"));
-  assert.deepEqual(sidebarFor(false, true).pages.map((p) => p.path), ["/portfolios", "/orders", "/approvals", "/jobs", "/events"]);
+  assert.deepEqual(sidebarFor(false, true).pages.map((p) => p.path), ["/portfolios", "/orders", "/approvals", "/allocations", "/jobs", "/events"]);
   assert.ok(!commandItems(true).some((p) => p.path === "/approvals"));
   assert.ok(commandItems(false, true).some((p) => p.path === "/approvals"));
   assert.equal(pageFor("/approvals")?.title, "Approvals");

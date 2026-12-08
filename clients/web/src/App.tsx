@@ -12,6 +12,7 @@ import { PortfoliosPage as TradingPortfoliosPage } from "./pages/trading/Portfol
 import { StrategiesPage as ReportedStrategiesPage } from "./pages/trading/Strategies";
 import { ApiKeysPage } from "./pages/trading/Api";
 import { OrdersPage } from "./pages/trading/Orders";
+import { AllocationsPage } from "./pages/trading/Allocations";
 import { ApprovalsPage } from "./pages/trading/Approvals";
 import { JobsPage } from "./pages/Jobs";
 import { EventsPage } from "./pages/Events";
@@ -62,6 +63,7 @@ export function App() {
         <Route path="api" element={<ApiKeysPage />} />
         <Route path="portfolios" element={<Portfolios />} />
         <Route path="orders" element={<Orders />} />
+        <Route path="allocations" element={<AllocationsPage />} />
         <Route path="approvals" element={<Approvals />} />
         <Route path="jobs" element={<JobsPage />} />
         <Route path="events" element={<EventsPage />} />

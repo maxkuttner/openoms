@@ -21,6 +21,7 @@ export const TRADE_GROUP: NavGroup = {
 export const MAIN_PAGES: Page[] = [
   { id: "portfolios", title: "Portfolios", path: "/portfolios" },
   { id: "orders", title: "Orders", path: "/orders" },
+  { id: "allocations", title: "Allocations", path: "/allocations" },
   { id: "jobs", title: "Jobs", path: "/jobs" },
   { id: "events", title: "Events", path: "/events" },
 ];
