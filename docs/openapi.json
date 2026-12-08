@@ -6289,9 +6289,13 @@
         "type": "object",
         "required": [
           "principal_id",
+          "code",
           "halted_at"
         ],
         "properties": {
+          "code": {
+            "type": "string"
+          },
           "halted_at": {
             "type": "string",
             "format": "date-time"
@@ -7731,7 +7735,8 @@
         "required": [
           "portfolios",
           "halted_principals",
-          "events"
+          "events",
+          "kill_scopes"
         ],
         "properties": {
           "events": {
@@ -7745,6 +7750,13 @@
             "items": {
               "$ref": "#/components/schemas/HaltedPrincipal"
             }
+          },
+          "kill_scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Kill scopes the caller may use: a subset of own, managed, all."
           },
           "portfolios": {
             "type": "array",

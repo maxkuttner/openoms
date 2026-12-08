@@ -6,15 +6,15 @@ import { Spinner } from "../common";
 import { Pill } from "../status";
 import { useResume, useRiskStatus } from "../../api/hooks";
 import { useSession } from "../../shell/session";
-import { killScopes } from "../../risk";
+import { killScopes, mayResumeHalt } from "../../risk";
 
 /** Halted portfolios and people with Resume, and the last risk events. */
 export function RiskStatus() {
   const { me } = useSession();
   const status = useRiskStatus();
   const resume = useResume();
-  const mayResume = killScopes(me).length > 0;
   const s = status.data;
+  const scopes = killScopes(s);
   if (!s) return <Spinner />;
   const halted = s.portfolios.filter((p) => p.state !== "ACTIVE");
   const nothing = halted.length === 0 && s.halted_principals.length === 0;
@@ -32,7 +32,7 @@ export function RiskStatus() {
                 <TableCell>Portfolio {p.code}</TableCell>
                 <TableCell><Pill tone="sell">{p.state}</Pill></TableCell>
                 <TableCell className="text-right">
-                  {mayResume && (
+                  {mayResumeHalt(scopes, p.state_scope) && (
                     <Button size="xs" variant="secondary" disabled={resume.isPending}
                       onClick={() => resume.mutate({ portfolio_id: p.portfolio_id })}>Resume</Button>
                   )}
@@ -41,10 +41,10 @@ export function RiskStatus() {
             ))}
             {s.halted_principals.map((h) => (
               <TableRow key={h.principal_id}>
-                <TableCell>{h.principal_id === me.principal_id ? "You" : `Person ${h.principal_id.slice(0, 8)}`}</TableCell>
+                <TableCell>{h.principal_id === me.principal_id ? "You" : h.code}</TableCell>
                 <TableCell><Pill tone="sell">HALTED</Pill></TableCell>
                 <TableCell className="text-right">
-                  {mayResume && (
+                  {scopes.length > 0 && (
                     <Button size="xs" variant="secondary" disabled={resume.isPending}
                       onClick={() => resume.mutate({ principal_id: h.principal_id })}>Resume</Button>
                   )}
@@ -84,10 +84,9 @@ export function RiskStatus() {
 
 /** Top-bar button that opens the status; shows how many halts there are. */
 export function RiskStatusButton() {
-  const { me } = useSession();
   const [open, setOpen] = useState(false);
   const status = useRiskStatus();
-  if (killScopes(me).length === 0) return null;
+  if (killScopes(status.data).length === 0) return null;
   const count = (status.data?.portfolios.filter((p) => p.state !== "ACTIVE").length ?? 0) + (status.data?.halted_principals.length ?? 0);
   return (
     <>

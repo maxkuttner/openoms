@@ -1,7 +1,6 @@
 // Pure helpers for the kill switch: who may use which scope, and the texts.
 // The server enforces all of it; this only decides what to offer.
 
-import type { Me } from "./access.ts";
 import type { KillScope } from "./api/types.ts";
 
 export const SCOPE_LABEL: Record<KillScope, string> = {
@@ -10,15 +9,17 @@ export const SCOPE_LABEL: Record<KillScope, string> = {
   all: "Everything (all users)",
 };
 
-/** Scopes the session may kill: admin all, pm own and managed, trader own, viewer none. */
-export function killScopes(me: Pick<Me, "role" | "portfolios"> | null | undefined): KillScope[] {
-  if (!me) return [];
-  if (me.role === "admin") return ["own", "managed", "all"];
-  const list = me.portfolios ?? [];
-  // can_allocate marks a pm; can_trade marks a role that may place orders.
-  if (list.some((p) => p.can_allocate)) return ["own", "managed"];
-  if (list.some((p) => p.can_trade)) return ["own"];
-  return [];
+/** Scopes the caller may kill: the server decides and sends them with the status. */
+export function killScopes(status: { kill_scopes?: KillScope[] } | null | undefined): KillScope[] {
+  return status?.kill_scopes ?? [];
+}
+
+/** Whether to offer Resume on a halt. A halt set with a wider scope than the caller's widest stays hidden. */
+export function mayResumeHalt(scopes: KillScope[], stateScope: string | null): boolean {
+  if (scopes.length === 0) return false;
+  if (stateScope === "admin") return scopes.includes("all");
+  if (stateScope === "pm") return scopes.includes("managed") || scopes.includes("all");
+  return true;
 }
 
 /** A kill of your own orders cannot flatten: positions belong to portfolios. */
@@ -32,12 +33,11 @@ export function killSummary(scope: KillScope, flatten: boolean): string {
   return flatten ? `${base} Then close all positions with market orders.` : base;
 }
 
-/** A readable text for a failed risk call. 403 usually means the 2FA step is missing. */
-export function riskErrorText(status: number, message: string): string {
+/** A readable text for a failed risk call. Only an `mfa_required` body means a missing 2FA sign-in. */
+export function riskErrorText(status: number, message: string, what: "kill" | "resume"): string {
   if (status === 403) {
-    return message.includes("mfa_required")
-      ? "Sign in with 2FA to do this."
-      : "You are not allowed to do this. Flatten and resume need a 2FA sign-in.";
+    if (message.includes("mfa_required")) return "Sign in with 2FA to do this.";
+    return what === "resume" ? "You may not resume this halt." : "You may not kill this scope.";
   }
   return `${status}: ${message}`;
 }

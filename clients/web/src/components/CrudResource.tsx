@@ -14,7 +14,7 @@ import { useList, useApiMutation } from "../api/hooks";
 import { InstrumentSelect } from "./InstrumentSelect";
 import { useLifecycle } from "./Lifecycle";
 import type { Resource } from "../lifecycle";
-import { initialFormValues } from "../crud";
+import { changedOnly, initialFormValues } from "../crud";
 
 export type Field = {
   name: string;
@@ -143,7 +143,11 @@ export function CrudResource({
 
   const save = useApiMutation(
     (vals: Record<string, any>) => {
-      if (!isCreate && partialPut) return api.put(`${path}/${editing[idKey]}`, changedOnly(vals, fields, editing));
+      if (!isCreate && partialPut) {
+        const body = changedOnly(vals, fields, editing);
+        if (Object.keys(body).length === 0) return Promise.resolve(null); // nothing changed
+        return api.put(`${path}/${editing[idKey]}`, body);
+      }
       const body = cleanup(vals, fields, !!isCreate);
       return isCreate ? api.post(path, body) : api.patch(`${path}/${editing[idKey]}`, body);
     },
@@ -259,20 +263,6 @@ function cleanup(vals: Record<string, any>, fields: Field[], isCreate: boolean):
       continue;
     }
     out[f.name] = v;
-  }
-  return out;
-}
-
-// Only the fields that differ from the row; an emptied number becomes null.
-function changedOnly(vals: Record<string, any>, fields: Field[], row: Record<string, any>): Record<string, any> {
-  const out: Record<string, any> = {};
-  for (const f of fields) {
-    if (f.inEdit === false) continue;
-    const now = vals[f.name] === "" || vals[f.name] === undefined ? null : vals[f.name];
-    const before = row[f.name] ?? null;
-    if (now === before) continue;
-    if (now === null && f.type !== "number") continue;
-    out[f.name] = now;
   }
   return out;
 }

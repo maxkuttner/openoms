@@ -8,15 +8,13 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select } from "../form";
-import { useKill } from "../../api/hooks";
+import { useKill, useRiskStatus } from "../../api/hooks";
 import type { KillReport, KillScope } from "../../api/types";
-import { useSession } from "../../shell/session";
 import { SCOPE_LABEL, flattenAllowed, killScopes, killSummary } from "../../risk";
 
 /** Red kill button in the top bar. Asks first; flatten is an explicit, unchecked box. */
 export function KillButton() {
-  const { me } = useSession();
-  const scopes = killScopes(me);
+  const scopes = killScopes(useRiskStatus().data);
   const [open, setOpen] = useState(false);
   const [scope, setScope] = useState<KillScope>("own");
   const [flatten, setFlatten] = useState(false);
@@ -53,7 +51,7 @@ export function KillButton() {
               <span className="flex flex-col">
                 <span>Also flatten positions</span>
                 <span className="text-xs text-muted-foreground">
-                  Sends market orders to close positions. Needs a 2FA sign-in. Not for "my own" scope.
+                  {flatten ? "Sends market orders to close positions. Needs a 2FA sign-in." : "Sends market orders to close positions. Not for the \"own\" scope."}
                 </span>
               </span>
             </label>

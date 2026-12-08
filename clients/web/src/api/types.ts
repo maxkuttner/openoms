@@ -433,7 +433,7 @@ export type KillReport = {
 export type ResumeRequest = { portfolio_id?: string; principal_id?: string; all?: boolean };
 
 export type RiskPortfolioState = { portfolio_id: string; code: string; state: string; state_scope: string | null };
-export type RiskHalted = { principal_id: string; halted_at: string };
+export type RiskHalted = { principal_id: string; code: string; halted_at: string };
 export type RiskEvent = {
   id: string;
   at: string;
@@ -452,4 +452,6 @@ export type RiskStatusData = {
   portfolios: RiskPortfolioState[];
   halted_principals: RiskHalted[];
   events: RiskEvent[];
+  /** Scopes the server lets this caller kill. */
+  kill_scopes: KillScope[];
 };

@@ -51,6 +51,7 @@ pub struct PortfolioStateRow {
 #[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct HaltedPrincipal {
     pub principal_id: Uuid,
+    pub code: String,
     pub halted_at: DateTime<Utc>,
 }
 
@@ -73,6 +74,8 @@ pub struct RiskStatus {
     pub portfolios: Vec<PortfolioStateRow>,
     pub halted_principals: Vec<HaltedPrincipal>,
     pub events: Vec<RiskEventRow>,
+    /// Kill scopes the caller may use: a subset of own, managed, all.
+    pub kill_scopes: Vec<String>,
 }
 
 fn bad_request(message: &str) -> ApiError {
@@ -108,6 +111,21 @@ async fn holds(state: &AppState, actor: &Actor, perm: Permission) -> Result<bool
         .await
         .map_err(|e| internal("permission check failed", e))?;
     Ok(!rows.is_empty())
+}
+
+/// The scopes the caller may kill, decided as the kill route does.
+async fn kill_scopes(state: &AppState, actor: &Actor) -> Result<Vec<String>, ApiError> {
+    let mut out = Vec::new();
+    if holds(state, actor, Permission::KillOwn).await? {
+        out.push("own".to_string());
+    }
+    if holds(state, actor, Permission::KillManaged).await? {
+        out.push("managed".to_string());
+    }
+    if actor.is_admin {
+        out.push("all".to_string());
+    }
+    Ok(out)
 }
 
 /// Stop trading: halt, cancel and (if asked) flatten.
@@ -220,11 +238,11 @@ pub async fn status(
     .map_err(fail)?;
     // A person sees their own halt and that of people on portfolios they manage.
     let halted_principals = sqlx::query_as::<_, HaltedPrincipal>(
-        "SELECT principal_id, halted_at FROM principal_halt \
-         WHERE $2 OR principal_id = $1 OR principal_id IN \
+        "SELECT h.principal_id, p.code, h.halted_at FROM principal_halt h JOIN principal p ON p.id = h.principal_id \
+         WHERE $2 OR h.principal_id = $1 OR h.principal_id IN \
            (SELECT t.principal_id FROM portfolio_access a JOIN portfolio_access t ON t.portfolio_id = a.portfolio_id \
              WHERE a.principal_id = $1 AND a.role_code = 'pm') \
-         ORDER BY halted_at",
+         ORDER BY h.halted_at",
     )
     .bind(actor.principal_id)
     .bind(actor.is_admin)
@@ -243,7 +261,8 @@ pub async fn status(
     .fetch_all(state.pool())
     .await
     .map_err(fail)?;
-    Ok(Json(RiskStatus { portfolios, halted_principals, events }))
+    let kill_scopes = kill_scopes(&state, &actor).await?;
+    Ok(Json(RiskStatus { portfolios, halted_principals, events, kill_scopes }))
 }
 
 #[cfg(test)]
@@ -315,6 +334,22 @@ mod tests {
         assert_eq!(code(post_kill(&w, &pm, r#"{"scope":"all","flatten":false}"#).await), StatusCode::FORBIDDEN);
         post_kill(&w, &pm, r#"{"scope":"managed","flatten":false}"#).await.unwrap();
         assert_eq!(pf_state(&w, pf).await, ("HALTED".into(), Some("pm".into())));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn status_lists_the_kill_scopes_of_the_caller() {
+        let w = world().await;
+        let pf = t::portfolio(&w.pool).await;
+        let mut got = Vec::new();
+        for role in ["viewer", "trader", "pm", "admin"] {
+            let who = person(&w, role, Some(pf)).await;
+            got.push(status(State(w.state.clone()), Extension(who)).await.unwrap().0.kill_scopes);
+        }
+        assert_eq!(got[0], Vec::<String>::new());
+        assert_eq!(got[1], ["own"]);
+        assert_eq!(got[2], ["own", "managed"]);
+        assert_eq!(got[3], ["own", "managed", "all"]);
     }
 
     #[tokio::test]

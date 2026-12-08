@@ -135,9 +135,9 @@ export function useVenueCheck(symbol: string, venue: string | null) {
   });
 }
 
-function notifyRiskError(err: unknown) {
-  notify({ color: "red", title: "Error", message: err instanceof ApiError ? riskErrorText(err.status, err.message) : String(err) });
-}
+// The global mfa_required prompt runs (and retries) before this; a toast shows only if it still failed.
+const notifyRiskError = (what: "kill" | "resume") => (err: unknown) =>
+  notify({ color: "red", title: "Error", message: err instanceof ApiError ? riskErrorText(err.status, err.message, what) : String(err) });
 
 /** Halts, halted people and the last risk events the caller may see. */
 export function useRiskStatus() {
@@ -149,7 +149,7 @@ export function useKill(onDone: (report: KillReport) => void) {
     invalidate: ["/risk/status", "/orders", "/portfolios"],
     success: "Kill sent",
     onDone: (r) => onDone(r as KillReport),
-    onError: notifyRiskError,
+    onError: notifyRiskError("kill"),
   });
 }
 
@@ -157,6 +157,6 @@ export function useResume() {
   return useApiMutation((req: ResumeRequest) => api.post("/risk/resume", req), {
     invalidate: ["/risk/status", "/admin/portfolio-limits"],
     success: "Resumed",
-    onError: notifyRiskError,
+    onError: notifyRiskError("resume"),
   });
 }
