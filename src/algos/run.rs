@@ -123,26 +123,6 @@ fn forget(id: Uuid) {
 
 const OPEN: &str = "status NOT IN ('filled', 'canceled', 'rejected', 'expired')";
 
-/// Cancels the open children of a parent (at the venue when they are routed).
-async fn cancel_open(state: &AppState, auth: &AuthContext, parent: Uuid, reason: &str) -> Result<(), ApiError> {
-    let kids: Vec<Uuid> = sqlx::query_scalar(&format!(
-        "SELECT order_id FROM order_state WHERE parent_order_id = $1 AND contingency = 'algo' AND {OPEN} ORDER BY order_id"
-    ))
-    .bind(parent)
-    .fetch_all(state.pool())
-    .await
-    .map_err(|e| internal("failed to read the open children", e))?;
-    for kid in kids {
-        match cancel_one(state, auth, kid, Some(reason.to_string())).await {
-            Ok(_) => {}
-            // Closed meanwhile.
-            Err(e) if e.status == StatusCode::UNPROCESSABLE_ENTITY => {}
-            Err(e) => warn!(order_id = %parent, child = %kid, error = %e.message, "algo scheduler: child not cancelled"),
-        }
-    }
-    Ok(())
-}
-
 /// What a pass knows about one algo.
 struct Job<'a> {
     state: &'a AppState,
@@ -179,7 +159,7 @@ async fn work(state: &AppState, algo: &Algo, now: DateTime<Utc>) -> Result<usize
     if let Some((end, why)) = end {
         // Children still working at a venue go first; the algo state follows.
         let auth = AuthContext::machine(sqlx::Row::get(&row, "principal_id"), ACTOR.to_string());
-        cancel_open(state, &auth, id, why).await?;
+        super::cancel::cancel_children(state, &auth, id, why).await;
         let mut conn = pool.acquire().await.map_err(|e| internal("failed to get a connection", e))?;
         store::set_state(&mut conn, id, end, None).await.map_err(|e| internal("failed to end the algo", e))?;
         forget(id);
@@ -263,7 +243,8 @@ impl Job<'_> {
     }
 
     async fn cancel_children(&self, reason: &str) -> Result<(), ApiError> {
-        cancel_open(self.state, &self.auth, self.id(), reason).await
+        super::cancel::cancel_children(self.state, &self.auth, self.id(), reason).await;
+        Ok(())
     }
 
     async fn alert(&self, kind: &'static str, key: String, payload: serde_json::Value) -> Result<(), ApiError> {

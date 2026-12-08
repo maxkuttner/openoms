@@ -39,6 +39,7 @@ pub fn flatten_order(net_qty: f64, mid: f64, band_pct: f64) -> (OrderSide, f64, 
 
 /// Cancel each order as `who`. `check_grants` false is for the kill switch,
 /// which cancels orders its actor holds no cancel grant for.
+/// A child cancel of an algo parent that failed goes in the failures.
 pub(crate) async fn cancel_each(
     state: &AppState,
     who: &AuthContext,
@@ -50,12 +51,15 @@ pub(crate) async fn cancel_each(
     for order_id in ids {
         let reason = Some(reason.to_string());
         let done = if check_grants {
-            order_entry::cancel(state, who, order_id, reason).await
+            order_entry::cancel_with_warnings(state, who, order_id, reason).await
         } else {
-            order_entry::cancel_checked(state, who, order_id, reason).await
+            order_entry::cancel_full(state, who, order_id, reason).await
         };
         match done {
-            Ok(_) => cancelled += 1,
+            Ok(done) => {
+                cancelled += 1;
+                failures.extend(done.warnings);
+            }
             Err(e) => failures.push(format!("{order_id}: {}", e.message)),
         }
     }

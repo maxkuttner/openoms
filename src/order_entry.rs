@@ -2158,23 +2158,47 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
     Ok(())
 }
 
+/// A cancel and what came with it.
+#[derive(Debug)]
+pub struct Cancelled {
+    pub outcome: CancelOutcome,
+    /// Children of an algo parent that could not be cancelled. The parent's cancel stands.
+    pub warnings: Vec<String>,
+    /// Children of an algo parent that got a cancel.
+    pub children: Vec<Uuid>,
+}
+
 /// Cancels one order. The caller needs `orders.cancel_any` in its portfolio,
 /// or `orders.cancel_own` for the caller's own order.
 /// Both need `can_trade` on the portfolio grant.
 pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
+    Ok(cancel_with_warnings(app_state, auth, order_id, reason).await?.outcome)
+}
+
+/// `cancel`, with the child cancel failures of an algo parent.
+pub async fn cancel_with_warnings(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<Cancelled, ApiError> {
     info!(%order_id, principal_id = %auth.principal_id, "cancel order received");
     crate::authz::require_mfa(auth)?;
     require_order_grant(app_state.pool(), auth.principal_id, order_id, OrderAccess::Cancel).await?;
-    cancel_checked(app_state, auth, order_id, reason).await
+    cancel_full(app_state, auth, order_id, reason).await
+}
+
+pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
+    Ok(cancel_full(app_state, auth, order_id, reason).await?.outcome)
 }
 
 /// The cancel itself. Kill path only: grant and MFA checks are skipped.
 /// Cancelling a leg of an OCO pair cancels the other leg too.
-pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
-    let outcome = cancel_one(app_state, auth, order_id, reason.clone()).await?;
-    // An algo parent is closed now (parent first). Its children at a venue get their cancel request.
-    // A failure is logged by the helper and does not undo the parent's cancel.
-    crate::algos::cancel::cancel_children(app_state, auth, order_id, reason.as_deref().unwrap_or("algo canceled")).await;
+/// An algo parent: its working children are cancelled after it, even when the parent is closed already.
+pub(crate) async fn cancel_full(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<Cancelled, ApiError> {
+    let first = cancel_one(app_state, auth, order_id, reason.clone()).await;
+    let kids = crate::algos::cancel::cancel_children(app_state, auth, order_id, reason.as_deref().unwrap_or("algo canceled")).await;
+    let outcome = match first {
+        Ok(outcome) => outcome,
+        // The parent was closed already but had working children: they are cancelled now.
+        Err(e) if e.status == StatusCode::UNPROCESSABLE_ENTITY && !kids.cancelled.is_empty() => CancelOutcome::Requested,
+        Err(e) => return Err(e),
+    };
     let partners = crate::contingency::oco_partners(app_state.pool(), order_id)
         .await
         .map_err(|e| crate::handlers::internal("failed to load the OCO partner", e))?;
@@ -2188,7 +2212,7 @@ pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, ord
             Err(e) => return Err(e),
         }
     }
-    Ok(outcome)
+    Ok(Cancelled { outcome, warnings: kids.failures, children: kids.cancelled })
 }
 
 /// One order's cancel, with its legs. An order that is at a venue gets a cancel request there.
@@ -2325,6 +2349,13 @@ pub(crate) async fn cancel_one(app_state: &AppState, auth: &AuthContext, order_i
             message: format!("broker rejected cancel: {err}"),
         })?;
 
+        // Noted in the transaction that holds the row, then committed.
+        sqlx::query("UPDATE order_state SET cancel_requested_at = now() WHERE order_id = $1")
+            .bind(order_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to note the cancel request", e))?;
+        tx.commit().await.map_err(|e| crate::handlers::internal("failed to commit transaction", e))?;
         info!(order_id = %order_id, external_order_id = %ext, "cancel requested at broker; awaiting confirmation");
         return Ok(CancelOutcome::Requested);
     }

@@ -6,11 +6,23 @@ use axum::http::StatusCode;
 use tracing::warn;
 use uuid::Uuid;
 
-/// Cancels the open children of `parent`: at the venue when a child is routed, locally when not.
-/// A child that is closed already is skipped. Returns one line per child that could not be cancelled.
-pub(crate) async fn cancel_children(state: &AppState, auth: &AuthContext, parent: Uuid, reason: &str) -> Vec<String> {
+/// What a children cancel did.
+#[derive(Debug, Default)]
+pub(crate) struct Children {
+    /// Children that got a cancel (a venue request or a local cancel).
+    pub cancelled: Vec<Uuid>,
+    /// One line per child that could not be cancelled.
+    pub failures: Vec<String>,
+}
+
+/// Cancels the open children of an algo parent: at the venue when a child is routed, locally when not.
+/// An order without an `algo_order` row has none. A child that is closed already is skipped, and so is one with a venue cancel asked for in the last minute.
+pub(crate) async fn cancel_children(state: &AppState, auth: &AuthContext, parent: Uuid, reason: &str) -> Children {
+    let mut done = Children::default();
     let kids: Result<Vec<Uuid>, _> = sqlx::query_scalar(
         "SELECT order_id FROM order_state WHERE parent_order_id = $1 AND contingency = 'algo' \
+         AND EXISTS (SELECT 1 FROM algo_order WHERE order_id = $1) \
+         AND (cancel_requested_at IS NULL OR cancel_requested_at < now() - interval '1 minute') \
          AND status NOT IN ('filled', 'canceled', 'rejected', 'expired') ORDER BY order_id",
     )
     .bind(parent)
@@ -18,21 +30,23 @@ pub(crate) async fn cancel_children(state: &AppState, auth: &AuthContext, parent
     .await;
     let kids = match kids {
         Ok(kids) => kids,
-        Err(e) => return vec![format!("{parent}: could not list the children: {e}")],
+        Err(e) => {
+            done.failures.push(format!("{parent}: could not list the children: {e}"));
+            return done;
+        }
     };
-    let mut failures = Vec::new();
     for kid in kids {
         match crate::order_entry::cancel_one(state, auth, kid, Some(reason.to_string())).await {
-            Ok(_) => {}
-            // Closed meanwhile.
+            Ok(_) => done.cancelled.push(kid),
+            // 422: the child is closed already (a fill or a cancel got there first). Nothing to do.
             Err(e) if e.status == StatusCode::UNPROCESSABLE_ENTITY => {}
             Err(e) => {
                 warn!(order_id = %parent, child = %kid, error = %e.message, "algo child not cancelled");
-                failures.push(format!("{kid}: {}", e.message));
+                done.failures.push(format!("{kid}: {}", e.message));
             }
         }
     }
-    failures
+    done
 }
 
 #[cfg(test)]
@@ -170,5 +184,62 @@ mod tests {
         kill(&w.state, &actor(&w, true), KillScope::All, false).await.unwrap();
         assert_eq!(status(&w, w.parent).await, "canceled");
         assert_eq!(venue(&w), 1 + 100);
+    }
+
+    /// Parent closed, child still routed (the venue has not confirmed).
+    async fn orphan(name: &str, parent_status: &str) -> (W, Uuid) {
+        let w = world(name).await;
+        let child = slice(&w, 1).await;
+        sqlx::query("UPDATE order_state SET status = $2 WHERE order_id = $1").bind(w.parent).bind(parent_status).execute(w.state.pool()).await.unwrap();
+        (w, child)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn kill_cancels_the_child_of_a_canceled_parent_once() {
+        let (w, child) = orphan("AX8", "canceled").await;
+        let report = kill(&w.state, &actor(&w, false), KillScope::Own, false).await.unwrap();
+        // The Own kill lists twice; the second pass sends nothing.
+        assert_eq!((venue(&w), report.cancel_failures.len()), (1 + 100, 0), "{:?}", report.cancel_failures);
+        // The venue confirms; a second kill finds nothing.
+        sqlx::query("UPDATE order_state SET status = 'canceled' WHERE order_id = $1").bind(child).execute(w.state.pool()).await.unwrap();
+        kill(&w.state, &actor(&w, false), KillScope::Own, false).await.unwrap();
+        assert_eq!(venue(&w), 1 + 100);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn kill_cancels_the_child_of_a_filled_parent() {
+        let (w, child) = orphan("AX9", "filled").await;
+        let report = kill(&w.state, &actor(&w, false), KillScope::Own, false).await.unwrap();
+        assert_eq!((venue(&w), report.cancelled), (1 + 100, 1), "{:?}", report.cancel_failures);
+        assert_eq!(status(&w, child).await, "routed");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn cancelling_a_closed_parent_still_cancels_its_children() {
+        let (w, _) = orphan("AX10", "canceled").await;
+        let done = crate::order_entry::cancel_full(&w.state, &w.me, w.parent, None).await.unwrap();
+        assert_eq!((done.children.len(), venue(&w)), (1, 1 + 100));
+        // No working child: the plain 422 stays.
+        sqlx::query("UPDATE order_state SET status = 'canceled' WHERE parent_order_id = $1").bind(w.parent).execute(w.state.pool()).await.unwrap();
+        assert!(crate::order_entry::cancel_full(&w.state, &w.me, w.parent, None).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_child_cancel_failure_is_reported() {
+        let w = world("AX11").await;
+        slice(&w, 1).await;
+        w.state.swap_registry(gateway::adapter::BrokerRegistry::new());
+        let done = crate::order_entry::cancel_full(&w.state, &w.me, w.parent, None).await.unwrap();
+        assert_eq!((status(&w, w.parent).await.as_str(), done.warnings.len()), ("canceled", 1));
+        // The kill report carries it too.
+        let w2 = world("AX12").await;
+        slice(&w2, 1).await;
+        w2.state.swap_registry(gateway::adapter::BrokerRegistry::new());
+        let report = kill(&w2.state, &actor(&w2, false), KillScope::Own, false).await.unwrap();
+        assert!(!report.cancel_failures.is_empty());
     }
 }

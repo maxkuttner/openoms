@@ -452,12 +452,19 @@ pub async fn orders_submit(
 
 
 
+/// The answer to a cancel of an algo parent when a child could not be cancelled.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct CancelWarnings {
+    pub warnings: Vec<String>,
+}
+
 /// Cancel an order
 #[utoipa::path(
     post, path = "/orders/cancel", tag = "orders",
     request_body = CancelOrder,
     responses(
         (status = 204, description = "Cancel accepted"),
+        (status = 200, description = "Algo parent cancelled; some children could not be cancelled", body = CancelWarnings),
         (status = 400, description = "Invalid UUID"),
         (status = 404, description = "Order not found"),
         (status = 409, description = "Order state version mismatch"),
@@ -473,10 +480,15 @@ pub async fn orders_cancel(
         status: StatusCode::BAD_REQUEST,
         message: "order_id must be a UUID".to_string(),
     })?;
-    let status = match crate::order_entry::cancel(&app_state, &auth, order_id, req.reason).await? {
+    let done = crate::order_entry::cancel_with_warnings(&app_state, &auth, order_id, req.reason).await?;
+    let status = match done.outcome {
         crate::order_entry::CancelOutcome::Requested => StatusCode::ACCEPTED,
         crate::order_entry::CancelOutcome::Canceled => StatusCode::NO_CONTENT,
     };
+    // Child cancels of an algo parent that failed: the parent's cancel stands, so the answer is a 200 with the list.
+    if !done.warnings.is_empty() {
+        return Ok((StatusCode::OK, Json(CancelWarnings { warnings: done.warnings })).into_response());
+    }
     Ok(Response::builder()
         .status(status)
         .body(Body::empty())

@@ -4569,6 +4569,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "Algo parent cancelled; some children could not be cancelled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelWarnings"
+                }
+              }
+            }
+          },
           "204": {
             "description": "Cancel accepted"
           },
@@ -6170,6 +6180,21 @@
           "reason": {
             "type": "string",
             "nullable": true
+          }
+        }
+      },
+      "CancelWarnings": {
+        "type": "object",
+        "description": "The answer to a cancel of an algo parent when a child could not be cancelled.",
+        "required": [
+          "warnings"
+        ],
+        "properties": {
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
