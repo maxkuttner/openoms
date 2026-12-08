@@ -1,4 +1,5 @@
 // Pure logic of the Advanced order section: placement, checks, request body.
+import type { AlgoRequest } from "../../api/types";
 import type { AdvancedState, OrderType, Placement, Side, TimeInForce, VenueInfo } from "./types";
 
 /** What the OMS sends for the second order of an OCO pair. */
@@ -136,6 +137,8 @@ export type SubmitBodyParams = OrderFields & {
   contingency?: Contingency;
   /** A block order: the plan that splits the fill. */
   allocation?: { mode: string; legs: { portfolio_id: string; weight: number; residual?: boolean }[] };
+  /** An execution algorithm: the OMS cuts the order into children over a window. */
+  algo?: AlgoRequest;
 };
 
 /** The POST /orders/submit body. Absent fields are undefined, so JSON drops them. */
@@ -156,6 +159,7 @@ export function submitBody(p: SubmitBodyParams) {
     account_id: p.accountId,
     contingency: p.contingency,
     allocation: p.allocation,
+    algo: p.algo,
   };
 }
 

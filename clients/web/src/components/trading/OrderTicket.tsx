@@ -12,7 +12,9 @@ import { FormRow } from "../common";
 import type { GrantedPortfolio } from "../../access";
 import { AdvancedOrder } from "./AdvancedOrder";
 import { AllocationPlan } from "./AllocationPlan";
+import { AlgoSection } from "./AlgoSection";
 import { allocateOffered, allocationBody, childChoices, planProblem, refusalText, type AllocationPlanValue } from "../../allocations";
+import { EMPTY_ALGO, algoBody, algoErrors, algoOffered, algoRefusalText, durationLabel, windowSecs, type AlgoForm } from "../../algos";
 import { advancedProblem, contingencyFor, effectiveTif as pickTif, orderFields, placementFor, ORDER_TYPE_LABEL } from "./advanced";
 import { EMPTY_ADVANCED, type AdvancedState, type VenueOption, type Side, type OrderType, type TimeInForce } from "./types";
 
@@ -174,6 +176,8 @@ export function OrderTicket({
   const [adv, setAdv] = useState<AdvancedState>(EMPTY_ADVANCED);
   // The block plan; null while Allocate is off.
   const [plan, setPlan] = useState<AllocationPlanValue | null>(null);
+  // The algo; kind "none" while it is off.
+  const [algo, setAlgo] = useState<AlgoForm>(EMPTY_ALGO);
   // Key of the second order of an OCO pair. Rolled with orderId.
   const [otherOrderId, setOtherOrderId] = useState(() => crypto.randomUUID());
   // The ticket's fields as they were before the first Options-tab contract came on it.
@@ -210,7 +214,11 @@ export function OrderTicket({
   const refused = placement === "refused";
   // A synthetic stop is held by the OMS and must be good till canceled.
   const ocoStopSynthetic = adv.oco && adv.ocoType === "stop" && venue !== null && placementFor(venue, "stop") === "synthetic";
-  const forcedGtc = placement === "synthetic" || ocoStopSynthetic;
+  // An algo parent is held by the OMS and stored good till canceled.
+  const algoAllowed = algoOffered(orderType, adv, plan !== null && allocateOffered(tradeable.find((p) => p.portfolio_id === portfolioId), orderType, adv));
+  const algoActive = algoAllowed && algo.kind !== "none";
+  const algoProblems = algoActive ? algoErrors(algo, Date.now()) : [];
+  const forcedGtc = placement === "synthetic" || ocoStopSynthetic || algoActive;
   const effectiveTif: TimeInForce = pickTif(orderType, tif, forcedGtc);
   const hasAccount = eligible.some((v) => v.account_id === selectedAccountId);
   const stopOnly = orderType === "stop" || orderType === "stop_limit";
@@ -232,6 +240,7 @@ export function OrderTicket({
     Number(quantity) > 0 &&
     !refused &&
     problem === null &&
+    algoProblems.length === 0 &&
     (orderType === "market" || orderType === "stop" || orderType === "trailing_stop" || Number(limitPrice) > 0);
 
   // Quantity × limit price only — there is no live quote feed wired into this
@@ -258,6 +267,7 @@ export function OrderTicket({
     setLimitPrice("");
     setAdv(EMPTY_ADVANCED);
     setPlan(null);
+    setAlgo(EMPTY_ALGO);
     setOtherOrderId(crypto.randomUUID());
     setOrderId(crypto.randomUUID());
   }
@@ -287,6 +297,7 @@ export function OrderTicket({
           time_in_force: effectiveTif,
         }),
         allocation: activePlan ? allocationBody(activePlan) : undefined,
+        algo: algoActive ? (algoBody(algo) ?? undefined) : undefined,
       });
 
       switch (outcome.kind) {
@@ -346,7 +357,7 @@ export function OrderTicket({
           reset();
           break;
         case "rejected":
-          notify({ color: "red", title: "Rejected", message: refusalText(outcome.message) });
+          notify({ color: "red", title: "Rejected", message: algoActive ? algoRefusalText(outcome.message) : refusalText(outcome.message), autoClose: algoActive ? false : undefined });
           break;
         case "broker_rejected":
           notify({
@@ -377,7 +388,7 @@ export function OrderTicket({
           });
           break;
         case "unknown_error":
-          notify({ message: refusalText(outcome.message), color: "red" });
+          notify({ message: algoActive ? algoRefusalText(outcome.message) : refusalText(outcome.message), color: "red" });
           break;
       }
     } finally {
@@ -483,9 +494,10 @@ export function OrderTicket({
         <NumberInput label="Limit price" required min={0} step={0.0001} value={limitPrice} onChange={setLimitPrice} />
       )}
 
-      <AdvancedOrder venue={venue} orderType={orderType} value={adv} onChange={setAdv} onOrderType={setOrderType} />
+      {!algoActive && <AdvancedOrder venue={venue} orderType={orderType} value={adv} onChange={setAdv} onOrderType={setOrderType} />}
       {problem && <p className="text-xs text-muted-foreground">{problem}</p>}
-      {canAllocate && (
+      {algoAllowed && <AlgoSection value={algo} onChange={setAlgo} errors={algoProblems} />}
+      {canAllocate && !algoActive && (
         <AllocationPlan portfolios={children} quantity={quantity} value={plan} onChange={setPlan} />
       )}
 
@@ -519,6 +531,7 @@ export function OrderTicket({
                 : ` · ${ORDER_TYPE_LABEL[orderType].toLowerCase()}${adv.stopPrice ? ` ${adv.stopPrice}` : ""}${orderType === "stop_limit" ? ` limit ${limitPrice}` : ""}${orderType === "trailing_stop" ? ` ${adv.trailValue}${adv.trailMode === "percent" ? "%" : ""}` : ""}${placement ? ` (${placement})` : ""}`}
             {adv.takeProfit && ` · take profit ${adv.takeProfit}, stop loss ${adv.stopLoss}`}
             {adv.oco && ` · OCO ${adv.ocoType} ${adv.ocoPrice}`}
+            {algoActive && ` · ${algo.kind.toUpperCase()}${algo.kind === "pov" ? ` ${algo.percent} %` : ""} over ${durationLabel(windowSecs(algo, Date.now()))}${algo.completeAtEnd ? ", complete at end" : ""}`}
             {activePlan && ` · block (${activePlan.mode}: ${activePlan.legs.map((l) => `${childCode(l.portfolio_id)} ${l.weight}`).join(", ")})`} · {effectiveTif} · portfolio {portfolioLabel}
             {selectedAccountId &&
               (() => {
