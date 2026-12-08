@@ -18,12 +18,12 @@ pub struct Vwap {
 }
 
 /// VWAP of (high, low, close, volume) bars over a window of `minutes`.
-/// The price of a bar is (high + low + close) / 3. A bar with a bad number is skipped.
+/// The price of a bar is (high + low + close) / 3. A bar with a bad price or no volume is skipped and does not count as covered.
 pub fn compute(bars: &[(f64, f64, f64, f64)], minutes: i64) -> Result<Vwap, String> {
     let (mut value, mut volume, mut used) = (0.0, 0.0, 0i64);
     for &(h, l, c, v) in bars {
         let typical = (h + l + c) / 3.0;
-        if !typical.is_finite() || !v.is_finite() || v < 0.0 {
+        if !typical.is_finite() || typical <= 0.0 || !v.is_finite() || v <= 0.0 {
             continue;
         }
         value += typical * v;
@@ -105,6 +105,15 @@ mod tests {
         assert!(compute(&[(1.0, 1.0, 1.0, -1.0)], 1).is_err());
         // a bad bar is skipped, the rest still count
         assert!(compute(&[(f64::NAN, 1.0, 1.0, 1.0), (2.0, 2.0, 2.0, 1.0)], 1).is_ok());
+    }
+
+    #[test]
+    fn zero_price_and_zero_volume_bars_are_not_covered() {
+        // 2 of 2 minutes would pass; the zero bars must not count
+        assert!(compute(&[(2.0, 2.0, 2.0, 1.0), (0.0, 0.0, 0.0, 5.0)], 2).is_err());
+        assert!(compute(&[(2.0, 2.0, 2.0, 1.0), (3.0, 3.0, 3.0, 0.0)], 2).is_err());
+        let v = compute(&[(2.0, 2.0, 2.0, 1.0), (0.0, 0.0, 0.0, 5.0)], 1).unwrap();
+        assert_eq!((v.px, v.bars), (2.0, 1));
     }
 
     #[test]
