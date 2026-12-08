@@ -2,8 +2,9 @@
 //! A breach sets the portfolio state, writes a `risk_event` and raises an
 //! alert. It never loosens a state and never resumes by itself.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::{NaiveDate, Utc};
 use risk::{daily_loss_breached, TradingState};
@@ -35,6 +36,33 @@ impl Poke {
     }
 }
 
+/// Run the watcher for good. A panic in `run` would end its task without a
+/// sound, and the limit would stop working. So restart it after a short wait.
+pub async fn supervise(state: AppState, poke: Poke) {
+    loop {
+        match tokio::spawn(run(state.clone(), poke.clone())).await {
+            Ok(()) => return,
+            Err(e) => error!(error = %e, "risk watch stopped; restarting in 5 s"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// True at most once a minute for each portfolio and kind. Keeps a repeating
+/// fault from filling the log.
+fn log_due(portfolio_id: Uuid, kind: &'static str) -> bool {
+    static LAST: OnceLock<Mutex<HashMap<(Uuid, &'static str), Instant>>> = OnceLock::new();
+    let mut last = LAST.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    match last.get(&(portfolio_id, kind)) {
+        Some(at) if now.duration_since(*at) < Duration::from_secs(60) => false,
+        _ => {
+            last.insert((portfolio_id, kind), now);
+            true
+        }
+    }
+}
+
 /// Wait for a poke or the tick, wait 1 s so a burst makes one pass, check
 /// every portfolio that has a daily-loss limit.
 pub async fn run(state: AppState, poke: Poke) {
@@ -58,7 +86,8 @@ pub async fn run(state: AppState, poke: Poke) {
             match check_portfolio(&state, id, today).await {
                 Ok(Some(new)) => warn!(portfolio_id = %id, state = portfolio_risk::state_str(new), "daily loss limit tripped"),
                 Ok(None) => {}
-                Err(e) => error!(portfolio_id = %id, error = %e, "risk watch: check failed"),
+                Err(e) if log_due(id, "check") => error!(portfolio_id = %id, error = %e, "risk watch: check failed"),
+                Err(_) => {}
             }
         }
     }
@@ -88,11 +117,27 @@ pub async fn check_portfolio(
         .await
         .map_err(|e| sqlx::Error::Protocol(e.message))?;
     let totals = crate::positions::totals(&positions);
-    let day_pnl = totals.currencies.iter().find(|c| c.currency == currency).map_or(0.0, |c| c.day_pnl);
+    let base = totals.currencies.iter().find(|c| c.currency == currency);
+    let day_pnl = base.map_or(0.0, |c| c.day_pnl);
+    // A position without a price or a previous close can hide a loss.
+    if base.is_some_and(|c| c.day_pnl_missing > 0 || c.unpriced > 0) && log_due(portfolio_id, "unpriced") {
+        warn!(portfolio_id = %portfolio_id, "daily loss check: some positions have no Day P&L");
+    }
     if !daily_loss_breached(day_pnl, Some(max)) {
         return Ok(None);
     }
 
+    trip(state, portfolio_id, today, day_pnl).await
+}
+
+/// Set the state for a breach. The checks above ran without a lock, so read
+/// the limit and the waiver again under the lock.
+async fn trip(
+    state: &AppState,
+    portfolio_id: Uuid,
+    today: NaiveDate,
+    day_pnl: f64,
+) -> Result<Option<TradingState>, sqlx::Error> {
     // Lock order: the portfolio row only, and nothing after it. Order entry
     // holds this row FOR SHARE first, then its other locks. So the two cannot
     // deadlock: a trip waits for orders in flight.
@@ -102,6 +147,12 @@ pub async fn check_portfolio(
         .fetch_one(&mut *tx)
         .await?;
     let current = portfolio_risk::parse_state(&row.get::<String, _>("trading_state"))?;
+    let risk = portfolio_risk::load(&mut tx, portfolio_id).await?;
+    let (Some(max), Some(currency)) = (risk.limits.max_daily_loss, risk.base_currency) else { return Ok(None) };
+    let Some(rule) = portfolio_risk::loss_rule(&mut tx, portfolio_id).await? else { return Ok(None) };
+    if rule.waived_on == Some(today) || !daily_loss_breached(day_pnl, Some(max)) {
+        return Ok(None);
+    }
     let new = current.strictest(rule.action);
     if new == current {
         return Ok(None);
@@ -310,6 +361,29 @@ mod tests {
         assert_eq!(state_of(&w).await.0, "ACTIVE");
         let tomorrow = today() + Days::days(1);
         assert_eq!(check_portfolio(&w.state, w.portfolio, tomorrow).await.unwrap(), Some(TradingState::Reducing));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_waiver_set_before_the_lock_stops_the_trip() {
+        let w = world(Some("USD"), 50.0, "REDUCING").await;
+        sqlx::query("UPDATE portfolio_limit SET loss_waived_on = $2 WHERE portfolio_id = $1")
+            .bind(w.portfolio)
+            .bind(today())
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        assert_eq!(trip(&w.state, w.portfolio, today(), -100.0).await.unwrap(), None);
+        assert_eq!(state_of(&w).await.0, "ACTIVE");
+        sqlx::query("DELETE FROM portfolio_limit WHERE portfolio_id = $1").bind(w.portfolio).execute(&w.pool).await.unwrap();
+        assert_eq!(trip(&w.state, w.portfolio, today() + Days::days(1), -100.0).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_nan_day_pnl_trips() {
+        let w = world(Some("USD"), 50.0, "REDUCING").await;
+        assert_eq!(trip(&w.state, w.portfolio, today(), f64::NAN).await.unwrap(), Some(TradingState::Reducing));
     }
 
     #[tokio::test]

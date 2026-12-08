@@ -1656,7 +1656,7 @@ async fn serve() {
     // return as a disconnect to back off from — wrong shape for a periodic job.
     tokio::spawn(expiry::run(state.pool().clone()));
     // Trips a portfolio's state when its day loss reaches the limit.
-    tokio::spawn(risk_watch::run(state.clone(), state.marks().poke().clone()));
+    tokio::spawn(risk_watch::supervise(state.clone(), state.marks().poke().clone()));
     tokio::spawn(jobs::eod_sweep::run(state.pool().clone()));
     // Reload the contract lists of viewed or held underlyings daily at 02:00 UTC.
     tokio::spawn(derivatives_api::run_daily_refresh(state.clone()));
