@@ -632,6 +632,8 @@ async fn manual_allocation_refused_when_a_plan_exists() {
     )
     .await
     .unwrap();
+    // Done, so a sweep in another test leaves it alone.
+    sqlx::query("UPDATE allocation_plan SET status = 'done' WHERE order_id = $1").bind(order_id).execute(&mut *conn).await.unwrap();
     drop(conn);
     assert_eq!(allocate(&pool, &trader, order_id, &[target]).await, Err(StatusCode::CONFLICT));
 }
@@ -662,6 +664,8 @@ async fn block_with_plan(pool: &PgPool, owner: Uuid, kids: &[Uuid]) -> Uuid {
         .await
         .unwrap();
     }
+    // Already allocated, so a sweep in another test leaves it alone.
+    sqlx::query("UPDATE allocation_plan SET status = 'done' WHERE order_id = $1").bind(order_id).execute(&mut *conn).await.unwrap();
     order_id
 }
 

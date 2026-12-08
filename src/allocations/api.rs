@@ -55,7 +55,7 @@ fn api_err(status: StatusCode, message: &str) -> ApiError {
     responses(
         (status = 200, description = "Allocated", body = [Allocation]),
         (status = 403, description = "Unknown order, no allocate grant on the block portfolio, or no order right on a target"),
-                (status = 409, description = "The order still works, or it has an allocation plan"),
+        (status = 409, description = "The order still works, or it has an allocation plan"),
         (status = 422, description = "Nothing filled, over-allocation, or invalid target"),
     ),
     security(("basic_auth" = []), ("bearer_token" = []))

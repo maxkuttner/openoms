@@ -610,6 +610,46 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn killing_a_child_of_a_routed_block_asks_the_venue_then_allocates_the_part() {
+        let w = world().await;
+        let (staging, a, b) = (t::portfolio(&w.pool).await, t::portfolio(&w.pool).await, t::portfolio(&w.pool).await);
+        let blk = block(&w, staging, &[a, b]).await;
+        sqlx::query("UPDATE order_state SET external_order_id = 'v-block' WHERE order_id = $1").bind(blk).execute(&w.pool).await.unwrap();
+        let conn: String = sqlx::query_scalar("SELECT broker_connection_code FROM order_state WHERE order_id = $1")
+            .bind(blk)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        let mut registry = gateway::adapter::BrokerRegistry::new();
+        registry.register(&conn, "PAPER", std::sync::Arc::new(Venue));
+        w.state.swap_registry(registry);
+        let pm = pm_of(&w, a).await;
+        kill(&w.state, &pm, KillScope::Managed, false).await.unwrap();
+        // The venue's report closes the order. Until then nothing is allocated.
+        assert_eq!(status(&w, blk).await, "partially_filled");
+        let bus = crate::event_bus::EventBus::new();
+        crate::allocations::finalize::finalize(&w.pool, &bus, blk).await.unwrap();
+        assert_eq!(net(&w, a).await, 0.0);
+        sqlx::query("UPDATE order_state SET status = 'canceled' WHERE order_id = $1").bind(blk).execute(&w.pool).await.unwrap();
+        crate::allocations::finalize::finalize(&w.pool, &bus, blk).await.unwrap();
+        assert_eq!((net(&w, a).await, net(&w, b).await), (2.0, 2.0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_child_flattened_before_the_allocation_still_gets_its_share() {
+        let w = world().await;
+        let (staging, a, b) = (t::portfolio(&w.pool).await, t::portfolio(&w.pool).await, t::portfolio(&w.pool).await);
+        let blk = block(&w, staging, &[a, b]).await;
+        let pm = pm_of(&w, a).await;
+        kill(&w.state, &pm, KillScope::Managed, true).await.unwrap();
+        assert_eq!(status(&w, blk).await, "canceled");
+        crate::allocations::finalize::finalize(&w.pool, &crate::event_bus::EventBus::new(), blk).await.unwrap();
+        assert_eq!((net(&w, a).await, net(&w, b).await), (2.0, 2.0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
     async fn killing_the_staging_portfolio_cancels_its_block() {
         let w = world().await;
         let (staging, a) = (t::portfolio(&w.pool).await, t::portfolio(&w.pool).await);

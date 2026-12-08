@@ -134,14 +134,16 @@ quantity to move, or a child was deleted. Then the OMS:
 - sets the plan to `failed` with a reason, and
 - raises an `ALLOCATION_FAILED` alert.
 
-The position stays on the staging portfolio. Fix the cause and move the quantity by hand
-(see below).
+The position stays on the staging portfolio. A failed plan is final: the OMS does not retry it,
+and manual allocation refuses a block that has a plan. To fix it, fix the cause, then close the
+staging position with an order on the staging portfolio and book the same trade in each child
+portfolio yourself.
 
 ### Late fills
 
 A fill can arrive after the allocation, for example from a venue correction. The OMS does not allocate it.
 It raises one `ALLOCATION_FAILED` alert with the reason `late fill not allocated`.
-Move that quantity by hand.
+Handle that quantity by hand, as for a failed plan.
 
 ## Manual allocation
 

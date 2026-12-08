@@ -192,11 +192,18 @@ pub async fn split_new_fees(pool: &PgPool, bus: &EventBus, order_id: Uuid) -> Re
 /// It finds its work in the database, so a lost poke or a restart costs nothing.
 /// One bad order does not stop the others. Returns how many orders it touched.
 pub async fn sweep(pool: &PgPool, bus: &EventBus) -> Result<usize, sqlx::Error> {
+    sweep_only(pool, bus, None).await
+}
+
+/// Like `sweep`, but only for the given orders (`None`: all). Tests use it to stay apart.
+pub async fn sweep_only(pool: &PgPool, bus: &EventBus, only: Option<&[Uuid]>) -> Result<usize, sqlx::Error> {
     let pending: Vec<Uuid> = sqlx::query_scalar(
         "SELECT p.order_id FROM allocation_plan p JOIN order_state o ON o.order_id = p.order_id \
          WHERE p.status = 'pending' AND o.status IN ('filled', 'canceled', 'rejected', 'expired') \
+           AND ($1::uuid[] IS NULL OR p.order_id = ANY($1)) \
          ORDER BY p.created_at, p.order_id",
     )
+    .bind(only)
     .fetch_all(pool)
     .await?;
     let mut touched = 0;
@@ -215,8 +222,10 @@ pub async fn sweep(pool: &PgPool, bus: &EventBus) -> Result<usize, sqlx::Error> 
         "SELECT DISTINCT p.order_id FROM allocation_plan p JOIN order_fee f ON f.order_id = p.order_id \
          WHERE p.status = 'done' AND f.effect = 'quote' AND f.amount <> 0 \
            AND EXISTS (SELECT 1 FROM allocation a WHERE a.order_id = p.order_id) \
-           AND NOT EXISTS (SELECT 1 FROM allocation_fee a WHERE a.order_id = f.order_id AND a.fee_id = f.fee_id)",
+           AND NOT EXISTS (SELECT 1 FROM allocation_fee a WHERE a.order_id = f.order_id AND a.fee_id = f.fee_id) \
+           AND ($1::uuid[] IS NULL OR p.order_id = ANY($1))",
     )
+    .bind(only)
     .fetch_all(pool)
     .await?;
     for order_id in late {
@@ -227,15 +236,20 @@ pub async fn sweep(pool: &PgPool, bus: &EventBus) -> Result<usize, sqlx::Error> 
     }
     // A fill after the allocation is not allocated by itself. Say so, once.
     // (An observed order, or a filled order the venue reopens, still takes fills.)
+    // Only plans allocated in the last 7 days: older ones are settled, and the scan stays small.
     let late: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
         "SELECT p.order_id, o.portfolio_id, o.instrument_id FROM allocation_plan p JOIN order_state o ON o.order_id = p.order_id \
-         WHERE p.status = 'done' \
+         WHERE p.status = 'done' AND p.allocated_at > now() - interval '7 days' \
+           AND ($1::uuid[] IS NULL OR p.order_id = ANY($1)) \
            AND o.cum_qty > COALESCE((SELECT sum(a.qty) FROM allocation a WHERE a.order_id = p.order_id), 0)",
     )
+    .bind(only)
     .fetch_all(pool)
     .await?;
     for (order_id, portfolio_id, instrument_id) in late {
-        alert(pool, order_id, portfolio_id, &instrument_id, "allocation_late_fill", "late fill not allocated").await?;
+        if let Err(e) = alert(pool, order_id, portfolio_id, &instrument_id, "allocation_late_fill", "late fill not allocated").await {
+            error!(%order_id, error = %e, "allocation: late fill alert failed");
+        }
     }
     Ok(touched)
 }
@@ -313,6 +327,11 @@ mod tests {
         save_plan(&mut tx, order, Mode::Weight, &legs, Uuid::new_v4()).await.unwrap();
         tx.commit().await.unwrap();
         Seed { order, staging, instrument, kids }
+    }
+
+    /// Make the block terminal. Seed everything else first: a sweep may finalize it at once.
+    async fn finish(pool: &PgPool, s: &Seed, status: &str) {
+        sqlx::query("UPDATE order_state SET status = $2 WHERE order_id = $1").bind(s.order).bind(status).execute(pool).await.unwrap();
     }
 
     async fn clean(pool: &PgPool, s: &Seed) {
@@ -434,13 +453,14 @@ mod tests {
     async fn a_sell_block_closes_the_childrens_longs() {
         let pool = test_pool().await;
         let bus = EventBus::new();
-        let s = seed(&pool, "sell", "filled", 4.0, Some(110.0), 1).await;
+        let s = seed(&pool, "sell", "partially_filled", 4.0, Some(110.0), 1).await;
         sqlx::query("INSERT INTO position (portfolio_id, instrument_id, net_qty, avg_cost, realized_pnl) VALUES ($1, $2, 10, 100, 0)")
             .bind(s.kids[0])
             .bind(&s.instrument)
             .execute(&pool)
             .await
             .unwrap();
+        finish(&pool, &s, "filled").await;
         finalize(&pool, &bus, s.order).await.unwrap();
         let kid = pos(&pool, s.kids[0], &s.instrument).await;
         let staging = pos(&pool, s.staging, &s.instrument).await;
@@ -528,8 +548,9 @@ mod tests {
     async fn failed_allocation_books_nothing_and_alerts() {
         let pool = test_pool().await;
         let bus = EventBus::new();
-        let s = seed(&pool, "buy", "filled", 7.0, Some(100.0), 3).await;
+        let s = seed(&pool, "buy", "partially_filled", 7.0, Some(100.0), 3).await;
         sqlx::query("DELETE FROM position WHERE portfolio_id = $1").bind(s.staging).execute(&pool).await.unwrap();
+        finish(&pool, &s, "filled").await;
         finalize(&pool, &bus, s.order).await.unwrap();
         finalize(&pool, &bus, s.order).await.unwrap();
         let r = rows(&pool, &s).await;
@@ -551,8 +572,9 @@ mod tests {
     async fn fees_split_to_the_total_and_move_realized_pnl() {
         let pool = test_pool().await;
         let bus = EventBus::new();
-        let s = seed(&pool, "buy", "filled", 7.0, Some(100.0), 3).await;
+        let s = seed(&pool, "buy", "partially_filled", 7.0, Some(100.0), 3).await;
         fee(&pool, &s, "f1", 3.5, "quote").await;
+        finish(&pool, &s, "filled").await;
         finalize(&pool, &bus, s.order).await.unwrap();
         let shares = fee_shares(&pool, &s).await;
         let staging = pos(&pool, s.staging, &s.instrument).await;
@@ -575,8 +597,8 @@ mod tests {
         let s = seed(&pool, "buy", "filled", 7.0, Some(100.0), 3).await;
         finalize(&pool, &bus, s.order).await.unwrap();
         fee(&pool, &s, "late", 1.0, "quote").await;
-        sweep(&pool, &bus).await.unwrap();
-        sweep(&pool, &bus).await.unwrap();
+        sweep_only(&pool, &bus, Some(&[s.order])).await.unwrap();
+        sweep_only(&pool, &bus, Some(&[s.order])).await.unwrap();
         let shares = fee_shares(&pool, &s).await;
         let staging = pos(&pool, s.staging, &s.instrument).await;
         clean(&pool, &s).await;
@@ -590,10 +612,11 @@ mod tests {
     async fn base_fee_stays_on_staging() {
         let pool = test_pool().await;
         let bus = EventBus::new();
-        let s = seed(&pool, "buy", "filled", 7.0, Some(100.0), 3).await;
+        let s = seed(&pool, "buy", "partially_filled", 7.0, Some(100.0), 3).await;
         fee(&pool, &s, "b1", 0.01, "base").await;
+        finish(&pool, &s, "filled").await;
         finalize(&pool, &bus, s.order).await.unwrap();
-        sweep(&pool, &bus).await.unwrap();
+        sweep_only(&pool, &bus, Some(&[s.order])).await.unwrap();
         let shares = fee_shares(&pool, &s).await;
         clean(&pool, &s).await;
         assert!(shares.is_empty());
@@ -607,8 +630,8 @@ mod tests {
         let s = seed(&pool, "buy", "filled", 7.0, Some(100.0), 3).await;
         finalize(&pool, &bus, s.order).await.unwrap();
         sqlx::query("UPDATE order_state SET cum_qty = 8 WHERE order_id = $1").bind(s.order).execute(&pool).await.unwrap();
-        sweep(&pool, &bus).await.unwrap();
-        sweep(&pool, &bus).await.unwrap();
+        sweep_only(&pool, &bus, Some(&[s.order])).await.unwrap();
+        sweep_only(&pool, &bus, Some(&[s.order])).await.unwrap();
         let n: i64 = sqlx::query_scalar("SELECT count(*) FROM alert WHERE dedupe_key = $1")
             .bind(format!("allocation_late_fill:{}", s.order))
             .fetch_one(&pool)
