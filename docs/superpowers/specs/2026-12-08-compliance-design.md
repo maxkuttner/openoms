@@ -50,6 +50,7 @@ what may be traded, where, and who must agree.
    Cancel is local (the submitter may withdraw). Kill cancels it.
 8. **Exemptions. call**
    - `Origin::Flatten` (flatten button, kill-flatten) is never held. It is closing, and the risk gate already limits it.
+   - An order that only reduces the position (`reduces_only`) is never held, so exits do not wait for a second person. It still runs LONG_ONLY and the other block rules.
    - A strategy order is **blocked** (`approval_required`), not held. No human waits on a strategy.
    - An order with a bracket or OCO link over the threshold is blocked (`approval_needs_plain_order`). Holding half a group is too complex.
    - A synthetic stop can be held. On approval it is armed, not routed.

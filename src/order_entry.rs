@@ -3170,7 +3170,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         assert!(payload.to_string().contains("Order would immediately trigger"), "{payload}");
-        let open: i64 = sqlx::query_scalar("SELECT count(*) FROM order_state WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled')")
+        let open: i64 = sqlx::query_scalar("SELECT count(*) FROM order_state WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'pending_approval')")
             .bind(pf)
             .fetch_one(&pool)
             .await

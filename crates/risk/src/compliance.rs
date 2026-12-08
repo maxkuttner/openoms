@@ -130,8 +130,8 @@ pub fn evaluate(input: &ComplianceInput) -> Decision {
         }
     }
 
-    // Only a new order can wait. Flatten never waits.
-    if let (Phase::Placement, Some(limit), false) = (input.phase, input.threshold, f.flatten) {
+    // Only a new order can wait. Flatten and closing orders never wait.
+    if let (Phase::Placement, Some(limit), false, false) = (input.phase, input.threshold, f.flatten, closes) {
         let wait = match f.notional.filter(|n| n.is_finite()) {
             None => Some("cannot value the order for approval".to_string()),
             Some(n) if n > limit => Some(format!("notional {n} is above the approval threshold {limit}")),
@@ -308,6 +308,33 @@ mod tests {
         for p in [Phase::Trigger, Phase::Approval] {
             assert!(matches!(evaluate(&held(p, 1500.0)), Decision::Pass { .. }));
         }
+    }
+
+    fn closing(mut i: ComplianceInput) -> ComplianceInput {
+        i.facts.buy = false;
+        i.facts.net_position = 10.0;
+        i.facts.quantity = 5.0;
+        i
+    }
+
+    #[test]
+    fn a_closing_order_over_the_threshold_is_not_held() {
+        assert!(matches!(evaluate(&closing(held(Phase::Placement, 1500.0))), Decision::Pass { .. }));
+    }
+
+    #[test]
+    fn a_closing_order_that_cannot_be_valued_is_not_held() {
+        let mut i = closing(held(Phase::Placement, 0.0));
+        i.facts.notional = None;
+        assert!(matches!(evaluate(&i), Decision::Pass { .. }));
+    }
+
+    #[test]
+    fn an_opening_order_is_still_held() {
+        let mut i = held(Phase::Placement, 1500.0);
+        i.facts.buy = false;
+        i.facts.net_position = 2.0;
+        assert!(matches!(evaluate(&i), Decision::Hold { .. }));
     }
 
     #[test]
