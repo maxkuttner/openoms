@@ -133,24 +133,31 @@ async fn split_fees(tx: &mut PgConnection, block: &Block, legs: &[Leg]) -> Resul
     Ok(fees.len())
 }
 
-/// Mark the plan failed and raise one alert. Runs after the booking transaction rolled back.
+/// Raise one alert for the block, once per `dedupe_key`.
+async fn alert(pool: &PgPool, block_order: Uuid, portfolio_id: Uuid, instrument_id: &str, key: &str, reason: &str) -> Result<(), sqlx::Error> {
+    alerts::raise(
+        pool,
+        NewAlert {
+            kind: alerts::ALLOCATION_FAILED,
+            portfolio_id,
+            instrument_id: instrument_id.parse().ok(),
+            dedupe_key: format!("{key}:{block_order}"),
+            payload: serde_json::json!({ "order_id": block_order, "reason": reason }),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Raise the alert first, then mark the plan failed. If the mark fails, the next sweep
+/// tries again, and the alert is deduped. So a failed plan always has its alert.
 async fn fail(pool: &PgPool, block: &Block, reason: &str) -> Result<(), sqlx::Error> {
+    alert(pool, block.order_id, block.portfolio_id, &block.instrument_id, "allocation_failed", reason).await?;
     sqlx::query("UPDATE allocation_plan SET status = 'failed', reason = $2 WHERE order_id = $1 AND status = 'pending'")
         .bind(block.order_id)
         .bind(reason)
         .execute(pool)
         .await?;
-    alerts::raise(
-        pool,
-        NewAlert {
-            kind: alerts::ALLOCATION_FAILED,
-            portfolio_id: block.portfolio_id,
-            instrument_id: block.instrument_id.parse().ok(),
-            dedupe_key: format!("allocation_failed:{}", block.order_id),
-            payload: serde_json::json!({ "order_id": block.order_id, "reason": reason }),
-        },
-    )
-    .await?;
     Ok(())
 }
 
@@ -165,7 +172,13 @@ pub async fn split_new_fees(pool: &PgPool, bus: &EventBus, order_id: Uuid) -> Re
     let n = match split_fees(&mut tx, &block, &plan.legs).await {
         Ok(n) => n,
         Err(ApplyError::Db(e)) => return Err(e),
-        Err(e) => return Err(sqlx::Error::Protocol(format!("fee split failed: {e:?}"))),
+        Err(e) => {
+            // The plan stays done. One alert says the fee needs a look.
+            drop(tx);
+            let reason = format!("fee split failed: {e:?}");
+            alert(pool, order_id, block.portfolio_id, &block.instrument_id, "allocation_fee_failed", &reason).await?;
+            return Ok(0);
+        }
     };
     tx.commit().await?;
     if n > 0 {
@@ -211,6 +224,18 @@ pub async fn sweep(pool: &PgPool, bus: &EventBus) -> Result<usize, sqlx::Error> 
             Ok(n) => touched += usize::from(n > 0),
             Err(e) => error!(%order_id, error = %e, "allocation: fee split failed"),
         }
+    }
+    // A fill after the allocation is not allocated by itself. Say so, once.
+    // (An observed order, or a filled order the venue reopens, still takes fills.)
+    let late: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT p.order_id, o.portfolio_id, o.instrument_id FROM allocation_plan p JOIN order_state o ON o.order_id = p.order_id \
+         WHERE p.status = 'done' \
+           AND o.cum_qty > COALESCE((SELECT sum(a.qty) FROM allocation a WHERE a.order_id = p.order_id), 0)",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (order_id, portfolio_id, instrument_id) in late {
+        alert(pool, order_id, portfolio_id, &instrument_id, "allocation_late_fill", "late fill not allocated").await?;
     }
     Ok(touched)
 }
@@ -294,7 +319,8 @@ mod tests {
         sqlx::query("DELETE FROM allocation_fee WHERE order_id = $1").bind(s.order).execute(pool).await.unwrap();
         sqlx::query("DELETE FROM allocation WHERE order_id = $1").bind(s.order).execute(pool).await.unwrap();
         sqlx::query("DELETE FROM allocation_plan WHERE order_id = $1").bind(s.order).execute(pool).await.unwrap();
-        sqlx::query("DELETE FROM alert WHERE dedupe_key = $1").bind(format!("allocation_failed:{}", s.order)).execute(pool).await.unwrap();
+        // Any sweep may have alerted on this block, so remove all alerts of its portfolio.
+        sqlx::query("DELETE FROM alert WHERE portfolio_id = $1").bind(s.staging).execute(pool).await.unwrap();
         for p in s.kids.iter().chain([&s.staging]) {
             sqlx::query("DELETE FROM position WHERE portfolio_id = $1").bind(p).execute(pool).await.unwrap();
             sqlx::query("DELETE FROM kafka_position_outbox WHERE portfolio_id = $1").bind(p).execute(pool).await.unwrap();
@@ -571,5 +597,27 @@ mod tests {
         let shares = fee_shares(&pool, &s).await;
         clean(&pool, &s).await;
         assert!(shares.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn a_late_fill_after_done_raises_one_alert() {
+        let pool = test_pool().await;
+        let bus = EventBus::new();
+        let s = seed(&pool, "buy", "filled", 7.0, Some(100.0), 3).await;
+        finalize(&pool, &bus, s.order).await.unwrap();
+        sqlx::query("UPDATE order_state SET cum_qty = 8 WHERE order_id = $1").bind(s.order).execute(&pool).await.unwrap();
+        sweep(&pool, &bus).await.unwrap();
+        sweep(&pool, &bus).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM alert WHERE dedupe_key = $1")
+            .bind(format!("allocation_late_fill:{}", s.order))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let r = rows(&pool, &s).await;
+        sqlx::query("DELETE FROM alert WHERE dedupe_key = $1").bind(format!("allocation_late_fill:{}", s.order)).execute(&pool).await.unwrap();
+        clean(&pool, &s).await;
+        assert_eq!(n, 1);
+        assert_eq!(r.len(), 3);
     }
 }

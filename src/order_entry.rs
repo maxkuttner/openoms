@@ -2179,6 +2179,7 @@ pub(crate) async fn cancel_one(app_state: &AppState, auth: &AuthContext, order_i
     // Cancel the leg orders under this parent order in the same transaction.
     // A leg that is at a venue is left: the partner cancel in `cancel_checked` asks the venue for it.
     let actor = actor_for(auth);
+    let had_fill = state_from_row(&row)?.cum_qty > 0.0;
     let mut published = vec![(order_id, cancel_locally(&mut tx, state_from_row(&row)?, reason.clone(), &actor).await?)];
     let legs = sqlx::query(&format!(
         "SELECT {STATE_COLUMNS} FROM order_state \
@@ -2202,7 +2203,9 @@ pub(crate) async fn cancel_one(app_state: &AppState, auth: &AuthContext, order_i
     for (id, (new_events, appended)) in &published {
         publish_appended(app_state.event_bus(), *id, new_events, appended);
     }
-    app_state.event_bus().alloc_poke().poke();
+    if had_fill {
+        app_state.event_bus().alloc_poke().poke();
+    }
 
     // return response
     Ok(CancelOutcome::Canceled)
