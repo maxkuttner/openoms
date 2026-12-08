@@ -3257,12 +3257,11 @@
         "tags": [
           "compliance"
         ],
-        "summary": "Held orders on the portfolios where the caller may approve. A caller who may approve",
-        "description": "nowhere gets 403.",
+        "summary": "Held orders on the portfolios where the caller may approve. Empty for a caller who may approve nowhere.",
         "operationId": "list_approvals",
         "responses": {
           "200": {
-            "description": "Orders waiting for a decision",
+            "description": "Orders waiting for a decision (empty for a non-approver)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3273,9 +3272,6 @@
                 }
               }
             }
-          },
-          "403": {
-            "description": "Not an approver"
           }
         },
         "security": [

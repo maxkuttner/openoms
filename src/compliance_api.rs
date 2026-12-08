@@ -199,7 +199,9 @@ pub async fn put_restricted(
         .await
         .map_err(|e| internal(ctx, e))?;
     let after = load_restricted(&mut tx, instrument_id).await?;
-    log_edit(&mut tx, &auth, "restricted", None, serde_json::json!({ "instrument_id": instrument_id, "before": before, "after": after })).await?;
+    if before != after {
+        log_edit(&mut tx, &auth, "restricted", None, serde_json::json!({ "instrument_id": instrument_id, "before": before, "after": after })).await?;
+    }
     tx.commit().await.map_err(|e| internal(ctx, e))?;
     after.map(Json).ok_or_else(|| internal(ctx, "entry missing after save"))
 }
@@ -313,11 +315,12 @@ async fn load_portfolio(conn: &mut PgConnection, portfolio_id: Uuid) -> Result<O
             let kind = match kind.as_str() {
                 "NO_INSTRUMENT_CLASS" => RuleKind::NoInstrumentClass,
                 "NO_ASSET_CLASS" => RuleKind::NoAssetClass,
-                _ => RuleKind::LongOnly,
+                "LONG_ONLY" => RuleKind::LongOnly,
+                other => return Err(internal(ctx, format!("unknown rule kind {other}"))),
             };
-            RuleBody { kind, value }
+            Ok(RuleBody { kind, value })
         })
-        .collect();
+        .collect::<Result<Vec<_>, ApiError>>()?;
     let approval: Option<(f64, i32)> =
         sqlx::query_as("SELECT threshold_notional::float8, expires_after_minutes FROM portfolio_approval WHERE portfolio_id = $1")
             .bind(portfolio_id)
@@ -457,23 +460,16 @@ pub async fn put_portfolio(
 
 // ---- approvals ----
 
-/// Held orders on the portfolios where the caller may approve. A caller who may approve
-/// nowhere gets 403.
+/// Held orders on the portfolios where the caller may approve. Empty for a caller who may approve nowhere.
 #[utoipa::path(
     get, path = "/approvals", tag = "compliance",
-    responses((status = 200, description = "Orders waiting for a decision", body = Vec<PendingOrder>), (status = 403, description = "Not an approver")),
+    responses((status = 200, description = "Orders waiting for a decision (empty for a non-approver)", body = Vec<PendingOrder>)),
     security(("bearer_token" = []))
 )]
 pub async fn list_approvals(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<Vec<PendingOrder>>, ApiError> {
-    let any = authz::visible_portfolios(state.pool(), auth.principal_id, Permission::OrdersApprove)
-        .await
-        .map_err(|e| internal("permission check failed", e))?;
-    if any.is_empty() {
-        return Err(forbidden());
-    }
     approvals::pending(state.pool(), &auth).await.map(Json)
 }
 
@@ -593,6 +589,12 @@ mod tests {
         // A second PUT replaces the groups; BLOCK takes none.
         let Json(saved) = put_r(&state, &auth, inst, RestrictedMode::Block, vec![]).await.unwrap();
         assert_eq!((saved.mode.as_str(), saved.group_ids.len()), ("BLOCK", 0));
+        // The same PUT again changes nothing and logs nothing.
+        let edits = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM risk_event WHERE action = 'compliance_edit' AND actor_principal_id = $1")
+            .bind(auth.principal_id).fetch_one(state.pool());
+        let n = edits().await.unwrap();
+        put_r(&state, &auth, inst, RestrictedMode::Block, vec![]).await.unwrap();
+        assert_eq!(edits().await.unwrap(), n);
         let Json(all) = list_restricted(State(state.clone())).await.unwrap();
         assert!(all.iter().any(|r| r.instrument_id == inst && r.reason.as_deref() == Some("why")));
         assert_eq!(put_r(&state, &auth, inst, RestrictedMode::Block, vec![g1]).await.unwrap_err().status, StatusCode::BAD_REQUEST);

@@ -748,15 +748,15 @@ async fn approvals_routes_need_orders_approve() {
 
 #[tokio::test]
 #[ignore = "requires disposable Postgres via OMS_TEST_DATABASE_URL"]
-async fn viewer_and_trader_get_403_on_approvals() {
+async fn viewer_and_trader_get_an_empty_approvals_list() {
     let pool = test_pool().await;
     let state = test_app_state(pool.clone());
     let (_, pf) = order(&pool, user(&pool, "trader", "HUMAN").await.principal_id).await;
     for (role, level) in [("viewer", "view"), ("trader", "trade")] {
         let who = user(&pool, role, "HUMAN").await;
         access(&pool, who.principal_id, pf, level).await;
-        let err = crate::compliance_api::list_approvals(State(state.clone()), Extension(who)).await.unwrap_err();
-        assert_eq!(err.status, StatusCode::FORBIDDEN, "{role}");
+        let Json(list) = crate::compliance_api::list_approvals(State(state.clone()), Extension(who)).await.unwrap();
+        assert!(list.is_empty(), "{role}");
     }
     let pm = user(&pool, "pm", "HUMAN").await;
     access(&pool, pm.principal_id, pf, "manage").await;
