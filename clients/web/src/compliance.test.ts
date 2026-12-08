@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   complianceError, portfolioBody, portfolioChanged, portfolioForm, restrictedBody, restrictedChanged, restrictionSummary,
-  instrumentLabel, ruleLabel, toggleRule, validateApproval, validateRestriction, type PortfolioCompliance, type RestrictedInstrument,
+  instrumentLabel, isStale, ruleLabel, unknownRules, toggleRule, validateApproval, validateRestriction, type PortfolioCompliance, type RestrictedInstrument,
 } from "./compliance.ts";
 
 const r = (o: Partial<RestrictedInstrument> = {}): RestrictedInstrument => ({ instrument_id: 7, mode: "BLOCK", group_ids: [], reason: null, ...o });
@@ -80,4 +80,16 @@ test("a 422 about the base currency says what to do", () => {
 test("an instrument shows its symbol and name, else its id", () => {
   assert.equal(instrumentLabel({ instrument_id: 7, symbol: "AAPL", name: "Apple" }), "AAPL · Apple");
   assert.equal(instrumentLabel({ instrument_id: 7 }), "Instrument 7");
+});
+test("a save is stale when the server settings moved since the form loaded", () => {
+  const loaded = p({ rules: [{ kind: "LONG_ONLY" }] });
+  assert.equal(isStale(loaded, p({ rules: [{ kind: "LONG_ONLY" }] })), false);
+  assert.equal(isStale(loaded, p({ rules: [] })), true);
+  assert.equal(isStale(loaded, p({ rules: [{ kind: "LONG_ONLY" }], approval: { threshold_notional: 1, expires_after_minutes: 5 } })), true);
+});
+test("unrecognised rules are listed so they can be removed", () => {
+  const odd = { kind: "NO_FOO", value: "X" };
+  assert.deepEqual(unknownRules([{ kind: "LONG_ONLY" }, { kind: "NO_ASSET_CLASS", value: "CRYPTO" }, odd]), [odd]);
+  assert.deepEqual(unknownRules([{ kind: "NO_ASSET_CLASS", value: "MARS" }]).length, 1);
+  assert.equal(portfolioBody({ ...portfolioForm(p({ rules: [odd] })), rules: toggleRule([odd], odd, false) }).rules.length, 0);
 });

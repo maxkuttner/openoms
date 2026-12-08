@@ -80,6 +80,22 @@ export function restrictedChanged(before: RestrictedInstrument, after: Restricte
 
 const ruleKey = (r: Rule) => `${r.kind}:${r.value ?? ""}`;
 
+export const KNOWN_KINDS = ["NO_INSTRUMENT_CLASS", "NO_ASSET_CLASS", "LONG_ONLY"];
+
+/** Rules this screen has no checkbox for (shown read-only, removable). */
+export function unknownRules(rules: Rule[]): Rule[] {
+  return rules.filter((r) => !KNOWN_KINDS.includes(r.kind) ||
+    (r.kind === "NO_INSTRUMENT_CLASS" && !INSTRUMENT_CLASSES.includes(r.value ?? "")) ||
+    (r.kind === "NO_ASSET_CLASS" && !ASSET_CLASSES.includes(r.value ?? "")));
+}
+
+/** Whether the server settings differ from the snapshot the form was loaded from. */
+export function isStale(loaded: PortfolioCompliance, fresh: PortfolioCompliance): boolean {
+  return portfolioChanged(loaded, portfolioForm(fresh));
+}
+
+export const STALE_MESSAGE = "Changed by someone else — reload";
+
 export function hasRule(rules: Rule[], rule: Rule): boolean {
   return rules.some((r) => ruleKey(r) === ruleKey(rule));
 }

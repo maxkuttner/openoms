@@ -12,12 +12,12 @@ import { ConfirmButton } from "../../components/ConfirmButton";
 import { MultiSelect, NumberInput, Select, TextField } from "../../components/form";
 import { InstrumentSelect } from "../../components/InstrumentSelect";
 import {
-  ASSET_CLASSES, INSTRUMENT_CLASSES, complianceError, hasRule, instrumentLabel, portfolioBody, portfolioChanged, portfolioForm, restrictedBody,
+  ASSET_CLASSES, INSTRUMENT_CLASSES, complianceError, hasRule, instrumentLabel, isStale, STALE_MESSAGE, unknownRules, portfolioBody, portfolioChanged, portfolioForm, restrictedBody,
   restrictedChanged, restrictionSummary, ruleLabel, toggleRule, validateApproval, validateRestriction,
   type PortfolioCompliance, type PortfolioForm, type RestrictedInstrument, type Rule,
 } from "../../compliance";
 
-const errText = (e: unknown) => (e instanceof ApiError ? complianceError(e.status, e.message) : String(e));
+const errText = (e: unknown) => (e instanceof ApiError ? complianceError(e.status, e.message) : e instanceof Error ? e.message : String(e));
 
 export function CompliancePage() {
   return (
@@ -138,14 +138,22 @@ function PortfolioRules() {
 
 function PortfolioPanel({ id }: { id: string }) {
   const path = `/admin/portfolios/${id}/compliance`;
-  const q = useQuery<PortfolioCompliance>({ queryKey: [path], queryFn: () => api.get<PortfolioCompliance>(path) });
+  const q = useQuery<PortfolioCompliance>({ queryKey: [path], queryFn: () => api.get<PortfolioCompliance>(path), refetchOnWindowFocus: false });
+  const [base, setBase] = useState<PortfolioCompliance | null>(null); // what the form was loaded from
   const [form, setForm] = useState<PortfolioForm | null>(null);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => { if (q.data) setForm(portfolioForm(q.data)); }, [q.data]);
+  const load = (d: PortfolioCompliance) => { setBase(d); setForm(portfolioForm(d)); setError(null); };
+  // Fill the form on the first load only; later refetches must not wipe edits.
+  useEffect(() => { if (q.data && !base) load(q.data); }, [q.data, base]);
 
   const save = useApiMutation(
-    (f: PortfolioForm) => (portfolioChanged(q.data!, f) ? api.put(path, portfolioBody(f)) : Promise.resolve(null)),
-    { invalidate: [path], success: "Saved", onDone: () => setError(null), onError: (e) => setError(errText(e)) },
+    async (f: PortfolioForm) => {
+      const fresh = await api.get<PortfolioCompliance>(path);
+      if (isStale(base!, fresh)) throw new Error(STALE_MESSAGE);
+      if (portfolioChanged(base!, f)) await api.put(path, portfolioBody(f));
+      return api.get<PortfolioCompliance>(path);
+    },
+    { invalidate: [path], success: "Saved", onDone: (d) => load(d as PortfolioCompliance), onError: (e) => setError(errText(e)) },
   );
 
   if (q.isLoading || !form) return <Spinner />;
@@ -166,6 +174,12 @@ function PortfolioPanel({ id }: { id: string }) {
           {ASSET_CLASSES.map((v) => check({ kind: "NO_ASSET_CLASS", value: v }))}
         </div>
       </FormRow>
+      {unknownRules(form.rules).map((r) => (
+        <div key={`${r.kind}${r.value ?? ""}`} className="flex items-center justify-between text-sm">
+          <span className="text-muted-foreground">Unrecognised rule: {r.kind}{r.value ? ` ${r.value}` : ""}</span>
+          <Button size="xs" variant="ghost" className="text-sell" onClick={() => setForm({ ...form, rules: toggleRule(form.rules, r, false) })}>Remove</Button>
+        </div>
+      ))}
       <label className="flex items-center gap-2 text-sm">
         <Checkbox checked={form.approval_on} onCheckedChange={(on) => setForm({ ...form, approval_on: on === true })} />
         Hold large orders for approval
@@ -181,7 +195,8 @@ function PortfolioPanel({ id }: { id: string }) {
         </div>
       )}
       {(problem || error) && <Notice>{error ?? problem}</Notice>}
-      <div className="flex justify-end">
+      <div className="flex justify-end gap-2">
+        {error === STALE_MESSAGE && <Button size="sm" variant="outline" onClick={() => q.refetch().then((r) => r.data && load(r.data))}>Reload</Button>}
         <Button size="sm" disabled={save.isPending || !!problem} onClick={() => { setError(null); save.mutate(form); }}>Save</Button>
       </div>
     </div>

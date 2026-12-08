@@ -96,9 +96,9 @@ pub struct PutRestricted {
     pub group_ids: Vec<Uuid>,
 }
 
-const RESTRICTED_SELECT: &str = "SELECT r.instrument_id, i.symbol, i.name, r.mode, r.reason, \
+const RESTRICTED_SELECT: &str = "SELECT r.instrument_id, COALESCE(i.symbol, '') AS symbol, COALESCE(i.name, '') AS name, r.mode, r.reason, \
         COALESCE(array_agg(g.group_id ORDER BY g.group_id) FILTER (WHERE g.group_id IS NOT NULL), '{}') AS group_ids \
-     FROM restricted_instrument r JOIN instrument i ON i.id = r.instrument_id \
+     FROM restricted_instrument r LEFT JOIN instrument i ON i.id = r.instrument_id \
      LEFT JOIN restricted_instrument_group g ON g.instrument_id = r.instrument_id";
 
 async fn load_restricted(conn: &mut PgConnection, instrument_id: i64) -> Result<Option<Restricted>, ApiError> {
@@ -578,6 +578,18 @@ mod tests {
         let state = crate::strategies::test_support::state(pool.clone());
         let auth = admin_ctx(&pool).await;
         (state, auth)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_TEST_DATABASE_URL"]
+    async fn a_restriction_on_a_removed_instrument_stays_listed_and_removable() {
+        let (state, auth) = setup().await;
+        let inst: i64 = 9_000_000_000_123;
+        sqlx::query("INSERT INTO restricted_instrument (instrument_id, mode) VALUES ($1, 'BLOCK')").bind(inst).execute(state.pool()).await.unwrap();
+        let Json(all) = list_restricted(State(state.clone())).await.unwrap();
+        let row = all.iter().find(|r| r.instrument_id == inst).expect("listed");
+        assert_eq!((row.symbol.as_str(), row.name.as_str()), ("", ""));
+        assert_eq!(delete_restricted(State(state.clone()), Extension(auth.clone()), Path(inst)).await.unwrap(), StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]
