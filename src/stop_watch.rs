@@ -329,6 +329,22 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_triggered_stop_gets_a_new_arrival_price() {
+        let w = world("SW20").await;
+        let ts = Utc::now() - Span::seconds(1);
+        w.state.marks().set_at(w.inst, 109.0, 111.0, ts);
+        let id = arm(&w, 1.0).await;
+        let at_placement: Option<f64> = sqlx::query_scalar("SELECT arrival_px::float8 FROM order_state WHERE order_id = $1").bind(id).fetch_one(w.state.pool()).await.unwrap();
+        assert_eq!(at_placement, Some(110.0));
+        trigger_stop(&w.state, id, 90.0).await.unwrap();
+        let (px, at): (Option<f64>, Option<chrono::DateTime<Utc>>) =
+            sqlx::query_as("SELECT arrival_px::float8, arrival_at FROM order_state WHERE order_id = $1").bind(id).fetch_one(w.state.pool()).await.unwrap();
+        assert_eq!(px, Some(90.0));
+        assert!(at.unwrap() > ts);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
     async fn trigger_twice_routes_once() {
         let w = world("SW3").await;
         let id = arm(&w, 1.0).await;

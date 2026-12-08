@@ -1653,6 +1653,11 @@ async fn submit_inner(
     })?;
 
     insert_order_state(&mut tx, order_id, &state_after_submit, auth.principal_id, &broker_connection_code, &origin, &fix_cl_ord_id, link).await?;
+    // The arrival price is the market now. A held order gets it at approval, an algo parent has its own.
+    if hold.is_none() && !link.algo {
+        let at = crate::tca::arrival::price_for(state.marks().get_any(instrument_id_bigint), Utc::now());
+        crate::tca::arrival::stamp(&mut tx, order_id, at).await.map_err(|e| crate::handlers::internal("failed to store the arrival price", e))?;
+    }
     // The algo row goes in with the order: both commit, or neither.
     if let Some(mut algo) = algo {
         if hold.is_some() {
@@ -1904,6 +1909,8 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
         .execute(&mut *tx)
         .await
         .map_err(|e| crate::handlers::internal("failed to update order state", e))?;
+    // The order starts to work now: the price that crossed the stop is the new arrival price.
+    crate::tca::arrival::restamp(&mut tx, order_id, Some((fired_at, Utc::now()))).await.map_err(|e| crate::handlers::internal("failed to store the arrival price", e))?;
     let new_events = events.iter().map(domain_event_to_new_event).collect::<Result<Vec<_>, _>>()?;
     let appended = store
         .append_events_in_tx(&mut tx, order_id, stop.version, &new_events)

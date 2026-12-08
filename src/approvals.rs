@@ -326,6 +326,11 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
         stored.push(second);
         crate::algos::store::start_approved(&mut *tx, order_id, Utc::now(), live.map_or(0.0, |l| l.0), live.map_or_else(Utc::now, |l| l.1)).await.map_err(|e| internal("failed to start the algo", e))?;
     }
+    // A plain order starts to work now. An algo parent has its own price. A stale price leaves NULL.
+    if algo.is_none() {
+        let at = crate::tca::arrival::price_for(state.marks().get_any(instrument_id), Utc::now());
+        crate::tca::arrival::restamp(&mut tx, order_id, at).await.map_err(|e| internal("failed to store the arrival price", e))?;
+    }
     log(&mut tx, Some(auth.principal_id), "approval_grant", portfolio_id, serde_json::json!({ "by": "human", "order_id": order_id }).to_string()).await?;
     tx.commit().await.map_err(|e| internal("failed to commit transaction", e))?;
     publish(state, order_id, &stored);
@@ -580,6 +585,38 @@ mod tests {
         // The test venue gives every order the same id, and a venue id belongs to one row.
         sqlx::query("UPDATE order_state SET external_order_id = order_id::text WHERE external_order_id = 'v-1'").execute(&pool).await.unwrap();
         assert_eq!(approve(&w.state, &w.pm, second).await.unwrap(), ApprovalOutcome::Routed(second));
+    }
+
+    fn micros(ago: i64) -> chrono::DateTime<Utc> {
+        chrono::DateTime::from_timestamp_micros((Utc::now() - chrono::Duration::seconds(ago)).timestamp_micros()).unwrap()
+    }
+
+    async fn arrival(w: &W, id: Uuid) -> (Option<f64>, Option<chrono::DateTime<Utc>>) {
+        sqlx::query_as("SELECT arrival_px::float8, arrival_at FROM order_state WHERE order_id = $1").bind(id).fetch_one(w.state.pool()).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn approval_stamps_the_arrival_price() {
+        let w = world("AA20").await;
+        w.state.marks().set_at(w.inst, 89.0, 91.0, micros(1));
+        let id = hold(&w).await;
+        assert_eq!(arrival(&w, id).await, (None, None));
+        let ts = micros(2);
+        w.state.marks().set_at(w.inst, 99.0, 101.0, ts);
+        approve(&w.state, &w.pm, id).await.unwrap();
+        assert_eq!(arrival(&w, id).await, (Some(100.0), Some(ts)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn approval_with_a_stale_price_still_approves_and_leaves_null() {
+        let w = world("AA21").await;
+        let id = hold(&w).await;
+        w.state.marks().set_at(w.inst, 99.0, 101.0, micros(300));
+        approve(&w.state, &w.pm, id).await.unwrap();
+        assert_eq!(arrival(&w, id).await, (None, None));
+        assert_ne!(status(&w, id).await, "pending_approval");
     }
 
     #[tokio::test]

@@ -421,6 +421,12 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
             None => order_entry::submitted_checked(auth, cmd, checked)?,
         };
         order_entry::insert_order_state(&mut tx, id, &s, auth.principal_id, conn_code, &Origin::Api, &None, order_entry::Link { parent, ..Default::default() }).await?;
+        // A leg is measured, the parent (the combo) is not. A refused leg is not.
+        if parent.is_some() && s.status != crate::domain::orders::state::OrderStatus::Rejected {
+            let leg_id = s.instrument_id.parse().map_err(|e| internal("bad instrument id", e))?;
+            let at = crate::tca::arrival::price_for(state.marks().get_any(leg_id), chrono::Utc::now());
+            crate::tca::arrival::stamp(&mut tx, id, at).await.map_err(|e| internal("failed to store the arrival price", e))?;
+        }
         stored.push((id, events));
     }
     let mut appended = Vec::with_capacity(3);
@@ -648,6 +654,31 @@ mod tests {
 
     async fn order_count(pool: &PgPool, pf: Uuid) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM order_state WHERE portfolio_id = $1").bind(pf).fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_roll_leg_gets_an_arrival_price_and_the_combo_does_not() {
+        let w = world(4.0, false).await;
+        let ts = chrono::DateTime::from_timestamp_micros((chrono::Utc::now() - chrono::Duration::seconds(1)).timestamp_micros()).unwrap();
+        w.state.marks().set_at(w.near, 5999.0, 6001.0, ts);
+        // the far leg has no mark
+        let ids = submit_roll(&w.state, &w.me, roll(&w, 4.0)).await.unwrap();
+        let get = |id: Uuid| {
+            let pool = w.pool.clone();
+            async move {
+                sqlx::query_as::<_, (Option<f64>, Option<chrono::DateTime<chrono::Utc>>)>("SELECT arrival_px::float8, arrival_at FROM order_state WHERE order_id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(get(ids.parent_order_id).await, (None, None));
+        let (near, far): ((Option<f64>, _), (Option<f64>, _)) = (get(ids.child_order_ids[0]).await, get(ids.child_order_ids[1]).await);
+        // the children are the near leg (sell) and the far leg (buy), as the test above
+        assert_eq!((near.0, near.1), (Some(6000.0), Some(ts)));
+        assert_eq!(far, (None, None));
     }
 
     #[tokio::test]

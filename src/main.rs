@@ -28,6 +28,7 @@ mod local_auth_api;
 mod auth_api;
 mod accounts;
 mod algos;
+mod tca;
 mod allocations;
 mod csv;
 mod users_api;
