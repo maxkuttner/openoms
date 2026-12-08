@@ -28,6 +28,17 @@ pub enum TradingState {
     Halted,
 }
 
+impl TradingState {
+    /// The stricter of two states: Halted, then Reducing, then Active.
+    pub fn strictest(self, other: TradingState) -> TradingState {
+        match (self, other) {
+            (Self::Halted, _) | (_, Self::Halted) => Self::Halted,
+            (Self::Reducing, _) | (_, Self::Reducing) => Self::Reducing,
+            (Self::Active, Self::Active) => Self::Active,
+        }
+    }
+}
+
 /// Per-instrument limits. Every field is optional: `None` means the check is
 /// not configured. Rate limiting is intentionally absent from the evaluator;
 /// the caller owns the clock.
@@ -111,3 +122,38 @@ impl std::fmt::Display for Reject {
 }
 
 impl std::error::Error for Reject {}
+
+/// Account-wide limits. `None` means the check is not configured. Money
+/// values are in the portfolio base currency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PortfolioLimits {
+    pub max_daily_loss: Option<f64>,
+    pub max_gross_exposure: Option<f64>,
+    pub max_net_exposure: Option<f64>,
+    pub max_open_orders: Option<u32>,
+}
+
+/// The state a daily-loss or exposure breach moves the portfolio to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreachAction {
+    Reducing,
+    Halted,
+}
+
+/// One instrument as signed money values (already x price x multiplier).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PositionNotional {
+    pub position: f64,
+    pub working_buy: f64,
+    pub working_sell: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PortfolioInput {
+    pub limits: PortfolioLimits,
+    pub positions: Vec<PositionNotional>,
+    pub open_orders: u32,
+    /// New order: index into `positions` and its signed notional.
+    pub candidate: Option<(usize, f64)>,
+}

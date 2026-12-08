@@ -119,12 +119,7 @@ fn admission_mark(mark: Option<Mark>, band_exempt: bool) -> Result<Option<Mark>,
 }
 
 fn strictest(a: TradingState, b: TradingState) -> TradingState {
-    use TradingState::*;
-    match (a, b) {
-        (Halted, _) | (_, Halted) => Halted,
-        (Reducing, _) | (_, Reducing) => Reducing,
-        (Active, Active) => Active,
-    }
+    a.strictest(b)
 }
 
 #[derive(Debug)]

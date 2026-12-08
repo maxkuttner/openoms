@@ -1,4 +1,7 @@
-use crate::{Exposure, Limits, OrderInput, Reject, RiskInput, Side, TradingState, VenueRules, USD_LIKE};
+use crate::{
+    Exposure, Limits, OrderInput, PortfolioInput, PositionNotional, Reject, RiskInput, Side,
+    TradingState, VenueRules, USD_LIKE,
+};
 
 /// Evaluate one order. Pure: no clock, no I/O, no mutation. The caller owns
 /// the rate window and any reservation bookkeeping.
@@ -263,4 +266,62 @@ fn validate_price(price: f64, code: &str, label: &str) -> Result<(), Reject> {
         ));
     }
     Ok(())
+}
+
+/// True when the day loss reaches the limit (`day_pnl <= -max`).
+pub fn daily_loss_breached(day_pnl: f64, max_daily_loss: Option<f64>) -> bool {
+    max_daily_loss.is_some_and(|max| day_pnl <= -max)
+}
+
+/// Check a new order against the account-wide limits. An order that does not
+/// raise an exposure is never refused for that exposure.
+pub fn evaluate_portfolio(input: &PortfolioInput) -> Result<(), Reject> {
+    let limits = &input.limits;
+    let Some((index, notional)) = input.candidate else {
+        return Ok(());
+    };
+
+    if let Some(max) = limits.max_open_orders {
+        if input.open_orders >= max {
+            return Err(Reject::new(
+                "max_open_orders",
+                format!("{} open orders, limit {max}", input.open_orders),
+            ));
+        }
+    }
+
+    let mut after = input.positions.clone();
+    if let Some(p) = after.get_mut(index) {
+        if notional >= 0.0 {
+            p.working_buy += notional;
+        } else {
+            p.working_sell -= notional;
+        }
+    }
+
+    if let Some(max) = limits.max_gross_exposure {
+        let (before, now) = (gross(&input.positions), gross(&after));
+        if now > max && now > before {
+            return Err(Reject::new("max_gross_exposure", format!("gross exposure {now} > {max}")));
+        }
+    }
+    if let Some(max) = limits.max_net_exposure {
+        let (before, now) = (net(&input.positions).abs(), net(&after).abs());
+        if now > max && now > before {
+            return Err(Reject::new("max_net_exposure", format!("net exposure {now} > {max}")));
+        }
+    }
+    Ok(())
+}
+
+/// Sum of the worse side of each instrument.
+fn gross(positions: &[PositionNotional]) -> f64 {
+    positions
+        .iter()
+        .map(|p| (p.position + p.working_buy).abs().max((p.position - p.working_sell).abs()))
+        .sum()
+}
+
+fn net(positions: &[PositionNotional]) -> f64 {
+    positions.iter().map(|p| p.position + p.working_buy - p.working_sell).sum()
 }

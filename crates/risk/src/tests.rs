@@ -1,6 +1,6 @@
 use crate::{
-    evaluate, require_prices, resolve_limits, Exposure, VenueRules, Limits, OrderInput, Reject, RiskInput, Side, TradingState,
-    Valuation,
+    daily_loss_breached, evaluate, evaluate_portfolio, require_prices, resolve_limits, Exposure, VenueRules, Limits, OrderInput, Reject, RiskInput, Side, TradingState,
+    Valuation, PortfolioInput, PortfolioLimits, PositionNotional,
 };
 
 fn code<T: std::fmt::Debug>(result: Result<T, Reject>) -> String {
@@ -276,4 +276,83 @@ fn evaluate_alone_still_skips_a_limit_whose_price_is_missing() {
         None,
     );
     assert!(evaluate(&input).is_ok(), "the OMS relies on this for market orders without a mark");
+}
+
+fn pos(position: f64, working_buy: f64, working_sell: f64) -> PositionNotional {
+    PositionNotional { position, working_buy, working_sell }
+}
+
+fn portfolio(limits: PortfolioLimits, positions: Vec<PositionNotional>, candidate: Option<(usize, f64)>) -> PortfolioInput {
+    PortfolioInput { limits, positions, open_orders: 0, candidate }
+}
+
+#[test]
+fn strictest_of_three_states_wins() {
+    use TradingState::*;
+    for a in [Active, Reducing, Halted] {
+        for b in [Active, Reducing, Halted] {
+            let rank = |s: TradingState| match s {
+                Active => 0,
+                Reducing => 1,
+                Halted => 2,
+            };
+            let want = if rank(a) >= rank(b) { a } else { b };
+            assert_eq!(a.strictest(b), want, "{a:?} vs {b:?}");
+        }
+    }
+}
+
+#[test]
+fn open_orders_at_the_limit_refuse_one_more() {
+    let limits = PortfolioLimits { max_open_orders: Some(3), ..Default::default() };
+    let mut input = portfolio(limits, vec![pos(0.0, 0.0, 0.0)], Some((0, 10.0)));
+    input.open_orders = 3;
+    assert_eq!(code(evaluate_portfolio(&input)), "max_open_orders");
+    input.open_orders = 2;
+    assert!(evaluate_portfolio(&input).is_ok());
+}
+
+#[test]
+fn gross_counts_working_orders_on_the_worse_side() {
+    let limits = PortfolioLimits { max_gross_exposure: Some(140.0), ..Default::default() };
+    let input = portfolio(limits, vec![pos(100.0, 50.0, 0.0)], Some((0, 1.0)));
+    assert_eq!(code(evaluate_portfolio(&input)), "max_gross_exposure");
+}
+
+#[test]
+fn net_uses_position_plus_buys_minus_sells() {
+    let mut input = portfolio(
+        PortfolioLimits { max_net_exposure: Some(60.0), ..Default::default() },
+        vec![pos(100.0, 0.0, 0.0), pos(-30.0, 0.0, 0.0)],
+        Some((0, 1.0)),
+    );
+    assert_eq!(code(evaluate_portfolio(&input)), "max_net_exposure");
+    input.limits.max_net_exposure = Some(70.0);
+    input.candidate = Some((0, 0.0));
+    assert!(evaluate_portfolio(&input).is_ok());
+}
+
+#[test]
+fn an_order_that_cuts_gross_is_never_refused() {
+    let limits = PortfolioLimits {
+        max_gross_exposure: Some(100.0),
+        max_net_exposure: Some(100.0),
+        ..Default::default()
+    };
+    let input = portfolio(limits, vec![pos(150.0, 0.0, 0.0)], Some((0, -50.0)));
+    assert!(evaluate_portfolio(&input).is_ok());
+}
+
+#[test]
+fn daily_loss_breach_is_at_or_below_minus_limit() {
+    assert!(daily_loss_breached(-100.0, Some(100.0)));
+    assert!(!daily_loss_breached(-99.99, Some(100.0)));
+    assert!(!daily_loss_breached(-1e9, None));
+}
+
+#[test]
+fn empty_limits_always_pass() {
+    let mut input = portfolio(PortfolioLimits::default(), vec![pos(1e12, 1e12, 0.0)], Some((0, 1e12)));
+    input.open_orders = 1_000_000;
+    assert!(evaluate_portfolio(&input).is_ok());
 }
