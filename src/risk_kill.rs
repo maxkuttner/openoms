@@ -42,7 +42,7 @@ pub struct Actor {
     pub is_admin: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, utoipa::ToSchema)]
 pub struct KillReport {
     pub cancelled: u32,
     /// Cancels, listings and halts that failed.
@@ -109,7 +109,7 @@ fn wider<'a>(old: Option<&'a str>, new: &'a str) -> &'a str {
 }
 
 /// Make the portfolio at least as strict as `target`. Never loosens.
-async fn tighten(state: &AppState, portfolio_id: Uuid, target: TradingState, scope: &str) -> Result<(), ApiError> {
+pub(crate) async fn tighten(state: &AppState, portfolio_id: Uuid, target: TradingState, scope: &str) -> Result<(), ApiError> {
     let fail = |e| internal("failed to set the portfolio state", e);
     let mut tx = state.pool().begin().await.map_err(fail)?;
     let (current, old) = lock_state(&mut tx, portfolio_id).await.map_err(fail)?;

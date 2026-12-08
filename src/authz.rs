@@ -23,6 +23,9 @@ pub enum Permission {
     LimitsView,
     LimitsManage,
     StrategiesManage,
+    KillOwn,
+    KillManaged,
+    Resume,
 }
 
 impl Permission {
@@ -38,6 +41,9 @@ impl Permission {
             Permission::LimitsView => "limits.view",
             Permission::LimitsManage => "limits.manage",
             Permission::StrategiesManage => "strategies.manage",
+            Permission::KillOwn => "risk.kill_own",
+            Permission::KillManaged => "risk.kill_managed",
+            Permission::Resume => "risk.resume",
         }
     }
 
@@ -315,6 +321,9 @@ mod tests {
         assert_eq!(Permission::LimitsView.as_str(), "limits.view");
         assert_eq!(Permission::LimitsManage.as_str(), "limits.manage");
         assert_eq!(Permission::StrategiesManage.as_str(), "strategies.manage");
+        assert_eq!(Permission::KillOwn.as_str(), "risk.kill_own");
+        assert_eq!(Permission::KillManaged.as_str(), "risk.kill_managed");
+        assert_eq!(Permission::Resume.as_str(), "risk.resume");
     }
 
     #[tokio::test]

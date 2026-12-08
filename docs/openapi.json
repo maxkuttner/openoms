@@ -1726,6 +1726,89 @@
         ]
       }
     },
+    "/admin/portfolio-limits": {
+      "get": {
+        "tags": [
+          "risk"
+        ],
+        "summary": "The portfolios the caller may view limits of, with their account limits.",
+        "operationId": "list_portfolio_limits",
+        "responses": {
+          "200": {
+            "description": "Limits per portfolio",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PortfolioLimits"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/portfolio-limits/{portfolio_id}": {
+      "put": {
+        "tags": [
+          "risk"
+        ],
+        "summary": "Set a portfolio's account limits, breach action and trading state. Audited.",
+        "operationId": "put_portfolio_limit",
+        "parameters": [
+          {
+            "name": "portfolio_id",
+            "in": "path",
+            "description": "Portfolio id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutPortfolioLimits"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortfolioLimits"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad limit, action or state"
+          },
+          "403": {
+            "description": "Not allowed; or mfa_required: the session has not passed MFA (sign in again with TOTP or MFA-backed SSO)"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/admin/portfolios": {
       "get": {
         "tags": [
@@ -4603,6 +4686,118 @@
         ]
       }
     },
+    "/risk/kill": {
+      "post": {
+        "tags": [
+          "risk"
+        ],
+        "summary": "Stop trading: halt, cancel and (if asked) flatten.",
+        "operationId": "kill",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KillBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Killed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KillReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad body, or flatten with scope own"
+          },
+          "403": {
+            "description": "Scope not allowed"
+          },
+          "404": {
+            "description": "No managed portfolio"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/risk/resume": {
+      "post": {
+        "tags": [
+          "risk"
+        ],
+        "summary": "Lift a halt of a portfolio, a person, or everything.",
+        "operationId": "resume",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResumeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Resumed"
+          },
+          "400": {
+            "description": "Not exactly one target"
+          },
+          "403": {
+            "description": "The kill has a wider scope than the caller"
+          },
+          "404": {
+            "description": "Portfolio not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/risk/status": {
+      "get": {
+        "tags": [
+          "risk"
+        ],
+        "summary": "States, halted people and the last 20 events the caller may see.",
+        "operationId": "status",
+        "responses": {
+          "200": {
+            "description": "Risk status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RiskStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not a person"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/strategies/securities": {
       "get": {
         "tags": [
@@ -6090,6 +6285,23 @@
           }
         }
       },
+      "HaltedPrincipal": {
+        "type": "object",
+        "required": [
+          "principal_id",
+          "halted_at"
+        ],
+        "properties": {
+          "halted_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "Handover": {
         "type": "object",
         "required": [
@@ -6302,6 +6514,70 @@
           "failed",
           "interrupted"
         ]
+      },
+      "KillBody": {
+        "type": "object",
+        "required": [
+          "scope",
+          "flatten"
+        ],
+        "properties": {
+          "flatten": {
+            "type": "boolean"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ScopeBody"
+          }
+        },
+        "additionalProperties": false
+      },
+      "KillReport": {
+        "type": "object",
+        "required": [
+          "cancelled",
+          "cancel_failures",
+          "flatten_sent",
+          "flatten_failures",
+          "halted_portfolios"
+        ],
+        "properties": {
+          "cancel_failures": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cancels, listings and halts that failed."
+          },
+          "cancelled": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "flatten_failures": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Positions that got no flatten order, each with its reason."
+          },
+          "flatten_sent": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "halted_portfolios": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "halted_principal": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          }
+        }
       },
       "ListingStatus": {
         "type": "string",
@@ -6886,6 +7162,79 @@
           }
         }
       },
+      "PortfolioLimits": {
+        "type": "object",
+        "description": "A portfolio's account-wide limits and trading state. Money limits are in\nthe portfolio base currency; null means not set.",
+        "required": [
+          "portfolio_id",
+          "code",
+          "breach_action",
+          "trading_state"
+        ],
+        "properties": {
+          "breach_action": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "max_daily_loss": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "max_gross_exposure": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "max_net_exposure": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "max_open_orders": {
+            "type": "integer",
+            "format": "int32",
+            "nullable": true
+          },
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state_scope": {
+            "type": "string",
+            "nullable": true
+          },
+          "trading_state": {
+            "type": "string"
+          }
+        }
+      },
+      "PortfolioStateRow": {
+        "type": "object",
+        "required": [
+          "portfolio_id",
+          "code",
+          "state"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string"
+          },
+          "state_scope": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
       "PortfolioTotals": {
         "type": "object",
         "description": "Portfolio totals, per currency. Amounts of different currencies are never added.\nAlso counts the open positions that have no price.",
@@ -7020,6 +7369,41 @@
             "format": "date-time"
           }
         }
+      },
+      "PutPortfolioLimits": {
+        "type": "object",
+        "description": "Omitted fields keep their value. `trading_state` may tighten the state\n(scope pm) or lift it to ACTIVE when the caller may resume.",
+        "properties": {
+          "breach_action": {
+            "type": "string",
+            "nullable": true
+          },
+          "max_daily_loss": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "max_gross_exposure": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "max_net_exposure": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "max_open_orders": {
+            "type": "integer",
+            "format": "int32",
+            "nullable": true
+          },
+          "trading_state": {
+            "type": "string",
+            "nullable": true
+          }
+        },
+        "additionalProperties": false
       },
       "RecoveryCodes": {
         "type": "object",
@@ -7213,6 +7597,80 @@
           }
         }
       },
+      "ResumeBody": {
+        "type": "object",
+        "description": "Name one target: a portfolio, a person, or `all`.",
+        "properties": {
+          "all": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          }
+        },
+        "additionalProperties": false
+      },
+      "RiskEventRow": {
+        "type": "object",
+        "required": [
+          "id",
+          "at",
+          "action",
+          "scope",
+          "flatten",
+          "cancelled"
+        ],
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actor_principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "cancelled": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "detail": {
+            "type": "string",
+            "nullable": true
+          },
+          "flatten": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "scope": {
+            "type": "string"
+          },
+          "target_principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          }
+        }
+      },
       "RiskLimit": {
         "type": "object",
         "required": [
@@ -7265,6 +7723,34 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "RiskStatus": {
+        "type": "object",
+        "required": [
+          "portfolios",
+          "halted_principals",
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RiskEventRow"
+            }
+          },
+          "halted_principals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HaltedPrincipal"
+            }
+          },
+          "portfolios": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PortfolioStateRow"
+            }
           }
         }
       },
@@ -7452,6 +7938,14 @@
             }
           }
         }
+      },
+      "ScopeBody": {
+        "type": "string",
+        "enum": [
+          "own",
+          "managed",
+          "all"
+        ]
       },
       "SetDataPlan": {
         "type": "object",
@@ -8397,6 +8891,10 @@
     {
       "name": "admin",
       "description": "Admin management of principals, portfolios, accounts, broker connections, and keys"
+    },
+    {
+      "name": "risk",
+      "description": "Kill switch, resume and portfolio risk limits"
     },
     {
       "name": "auth",

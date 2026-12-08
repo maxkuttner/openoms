@@ -4,6 +4,7 @@
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::admin::{
@@ -100,6 +101,196 @@ pub async fn put_limit(
         .map_err(|e| internal(ctx, e))?;
     tx.commit().await.map_err(|e| internal(ctx, e))?;
     Ok(Json(after))
+}
+
+/// A portfolio's account-wide limits and trading state. Money limits are in
+/// the portfolio base currency; null means not set.
+#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
+pub struct PortfolioLimits {
+    pub portfolio_id: Uuid,
+    pub code: String,
+    pub max_daily_loss: Option<f64>,
+    pub max_gross_exposure: Option<f64>,
+    pub max_net_exposure: Option<f64>,
+    pub max_open_orders: Option<i32>,
+    pub breach_action: String,
+    pub trading_state: String,
+    pub state_scope: Option<String>,
+}
+
+/// Omitted fields keep their value. `trading_state` may tighten the state
+/// (scope pm) or lift it to ACTIVE when the caller may resume.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PutPortfolioLimits {
+    pub max_daily_loss: Option<f64>,
+    pub max_gross_exposure: Option<f64>,
+    pub max_net_exposure: Option<f64>,
+    pub max_open_orders: Option<i32>,
+    pub breach_action: Option<String>,
+    pub trading_state: Option<String>,
+}
+
+const PORTFOLIO_LIMITS_SELECT: &str = "SELECT p.id AS portfolio_id, p.code, \
+        l.max_daily_loss::float8 AS max_daily_loss, \
+        l.max_gross_exposure::float8 AS max_gross_exposure, \
+        l.max_net_exposure::float8 AS max_net_exposure, \
+        l.max_open_orders, COALESCE(l.breach_action, 'REDUCING') AS breach_action, \
+        p.trading_state, p.state_scope \
+     FROM portfolio p LEFT JOIN portfolio_limit l ON l.portfolio_id = p.id";
+
+fn bad_request(message: &str) -> ApiError {
+    ApiError { status: StatusCode::BAD_REQUEST, message: message.to_string() }
+}
+
+/// A limit must be a finite number above zero.
+fn check_money(name: &str, value: Option<f64>) -> Result<(), ApiError> {
+    match value {
+        Some(v) if !v.is_finite() || v <= 0.0 => Err(bad_request(&format!("{name} must be greater than zero"))),
+        _ => Ok(()),
+    }
+}
+
+/// The portfolios the caller may view limits of, with their account limits.
+#[utoipa::path(
+    get, path = "/admin/portfolio-limits", tag = "risk",
+    responses((status = 200, description = "Limits per portfolio", body = Vec<PortfolioLimits>)),
+    security(("bearer_token" = []))
+)]
+pub async fn list_portfolio_limits(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Json<Vec<PortfolioLimits>>, ApiError> {
+    authz::require_grant(state.pool(), &auth, crate::access_grants::GrantKey::LimitsView).await?;
+    let visible = authz::visible_portfolios(state.pool(), auth.principal_id, Permission::LimitsView)
+        .await
+        .map_err(|e| internal("failed to load limits", e))?;
+    let rows = sqlx::query_as::<_, PortfolioLimits>(&format!("{PORTFOLIO_LIMITS_SELECT} WHERE p.id = ANY($1) ORDER BY p.code"))
+        .bind(visible)
+        .fetch_all(state.pool())
+        .await
+        .map_err(|e| internal("failed to load limits", e))?;
+    Ok(Json(rows))
+}
+
+/// Set a portfolio's account limits, breach action and trading state. Audited.
+#[utoipa::path(
+    put, path = "/admin/portfolio-limits/{portfolio_id}", tag = "risk",
+    params(("portfolio_id" = Uuid, Path, description = "Portfolio id")),
+    request_body = PutPortfolioLimits,
+    responses(
+        (status = 200, description = "Saved", body = PortfolioLimits),
+        (status = 400, description = "Bad limit, action or state"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("bearer_token" = []))
+)]
+pub async fn put_portfolio_limit(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(portfolio_id): Path<Uuid>,
+    Json(body): Json<PutPortfolioLimits>,
+) -> Result<Json<PortfolioLimits>, ApiError> {
+    authz::require_mfa(&auth)?;
+    authz::require(state.pool(), auth.principal_id, Permission::LimitsManage, portfolio_id).await?;
+    check_money("max_daily_loss", body.max_daily_loss)?;
+    check_money("max_gross_exposure", body.max_gross_exposure)?;
+    check_money("max_net_exposure", body.max_net_exposure)?;
+    if body.max_open_orders.is_some_and(|n| n <= 0) {
+        return Err(bad_request("max_open_orders must be greater than zero"));
+    }
+    if let Some(action) = body.breach_action.as_deref() {
+        if !matches!(action, "REDUCING" | "HALTED") {
+            return Err(bad_request("breach_action must be REDUCING or HALTED"));
+        }
+    }
+    let target = body.trading_state.as_deref().map(crate::portfolio_risk::parse_state).transpose()
+        .map_err(|_| bad_request("trading_state must be ACTIVE, REDUCING, or HALTED"))?;
+
+    let ctx = "failed to save limits";
+    let select = format!("{PORTFOLIO_LIMITS_SELECT} WHERE p.id = $1");
+    let mut tx = state.pool().begin().await.map_err(|e| internal(ctx, e))?;
+    let before = sqlx::query_as::<_, PortfolioLimits>(&select)
+        .bind(portfolio_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| internal(ctx, e))?;
+    sqlx::query(
+        "INSERT INTO portfolio_limit (portfolio_id, max_daily_loss, max_gross_exposure, max_net_exposure, max_open_orders, breach_action) \
+         VALUES ($1, $2, $3, $4, $5, COALESCE($6, 'REDUCING')) \
+         ON CONFLICT (portfolio_id) DO UPDATE SET \
+            max_daily_loss     = COALESCE($2, portfolio_limit.max_daily_loss), \
+            max_gross_exposure = COALESCE($3, portfolio_limit.max_gross_exposure), \
+            max_net_exposure   = COALESCE($4, portfolio_limit.max_net_exposure), \
+            max_open_orders    = COALESCE($5, portfolio_limit.max_open_orders), \
+            breach_action      = COALESCE($6, portfolio_limit.breach_action), \
+            updated_at = now()",
+    )
+    .bind(portfolio_id)
+    .bind(body.max_daily_loss)
+    .bind(body.max_gross_exposure)
+    .bind(body.max_net_exposure)
+    .bind(body.max_open_orders)
+    .bind(&body.breach_action)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| internal(ctx, e))?;
+    let after = sqlx::query_as::<_, PortfolioLimits>(&select)
+        .bind(portfolio_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| internal(ctx, e))?;
+    let detail = serde_json::json!({
+        "portfolio_id": portfolio_id,
+        "before": before,
+        "after": after,
+        "trading_state": body.trading_state,
+    });
+    sqlx::query("INSERT INTO audit_event (actor, action, target_principal_id, detail) VALUES ($1, 'portfolio_limits.changed', NULL, $2)")
+        .bind(&auth.principal_code)
+        .bind(detail)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| internal(ctx, e))?;
+    tx.commit().await.map_err(|e| internal(ctx, e))?;
+
+    if let Some(target) = target {
+        set_state(&state, &auth, portfolio_id, &before, target).await?;
+    }
+    let now = sqlx::query_as::<_, PortfolioLimits>(&select)
+        .bind(portfolio_id)
+        .fetch_one(state.pool())
+        .await
+        .map_err(|e| internal(ctx, e))?;
+    Ok(Json(now))
+}
+
+/// Move the state through the kill rules: tightening is a pm kill, a lift is
+/// a resume (scope checks, waiver and event included). A step from HALTED to
+/// REDUCING is not offered: resume first.
+async fn set_state(
+    state: &AppState,
+    auth: &AuthContext,
+    portfolio_id: Uuid,
+    before: &PortfolioLimits,
+    target: risk::TradingState,
+) -> Result<(), ApiError> {
+    use risk::TradingState::Active;
+    let current = crate::portfolio_risk::parse_state(&before.trading_state).map_err(|e| internal("bad state", e))?;
+    if target == current {
+        return Ok(());
+    }
+    if target == current.strictest(target) {
+        return crate::risk_kill::tighten(state, portfolio_id, target, "pm").await;
+    }
+    if target != Active {
+        return Err(bad_request("lift to ACTIVE with a resume first"));
+    }
+    let is_admin = crate::admin_bootstrap::is_active_admin(state.pool(), auth.principal_id)
+        .await
+        .map_err(|e| internal("failed to read the caller", e))?;
+    let actor = crate::risk_kill::Actor { principal_id: auth.principal_id, is_admin };
+    crate::risk_kill::resume(state, &actor, crate::risk_kill::ResumeTarget::Portfolio(portfolio_id)).await
 }
 
 #[cfg(test)]
@@ -227,5 +418,73 @@ mod tests {
         b.trading_state = Some("BOGUS".into());
         assert_eq!(put(&pool, &pm, p, "BTC", b).await.unwrap_err().status, StatusCode::BAD_REQUEST);
         assert_eq!(put(&pool, &pm, p, "BTC", body(-1.0)).await.unwrap_err().status, StatusCode::BAD_REQUEST);
+    }
+
+    fn limits_body(loss: Option<f64>) -> PutPortfolioLimits {
+        PutPortfolioLimits {
+            max_daily_loss: loss,
+            max_gross_exposure: None,
+            max_net_exposure: None,
+            max_open_orders: None,
+            breach_action: None,
+            trading_state: None,
+        }
+    }
+
+    async fn put_pf(pool: &PgPool, who: &AuthContext, p: Uuid, b: PutPortfolioLimits) -> Result<Json<PortfolioLimits>, ApiError> {
+        put_portfolio_limit(State(crate::strategies::test_support::state(pool.clone())), Extension(who.clone()), Path(p), Json(b)).await
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn portfolio_limit_put_is_audited_and_needs_limits_set() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let p = portfolio(&pool).await;
+        // A pm without the limits_set grant.
+        let id = Uuid::new_v4();
+        let code = format!("limits-nogrant-{id}");
+        sqlx::query("INSERT INTO principal (id, code, principal_type, display_name, status) VALUES ($1, $2, 'HUMAN', $2, 'ACTIVE')")
+            .bind(id).bind(&code).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO principal_role (principal_id, role_code) VALUES ($1, 'pm')").bind(id).execute(&pool).await.unwrap();
+        let plain = AuthContext::machine(id, code);
+        grant(&pool, &plain, p).await;
+        assert_eq!(put_pf(&pool, &plain, p, limits_body(Some(100.0))).await.unwrap_err().status, StatusCode::FORBIDDEN);
+
+        let pm = user(&pool, "pm").await;
+        grant(&pool, &pm, p).await;
+        put_pf(&pool, &pm, p, limits_body(Some(100.0))).await.unwrap();
+        let mut b = limits_body(Some(250.0));
+        b.breach_action = Some("HALTED".into());
+        let after = put_pf(&pool, &pm, p, b).await.unwrap().0;
+        assert_eq!((after.max_daily_loss, after.breach_action.as_str()), (Some(250.0), "HALTED"));
+        let details: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT detail FROM audit_event WHERE action = 'portfolio_limits.changed' AND actor = $1 ORDER BY id",
+        )
+        .bind(&pm.principal_code).fetch_all(&pool).await.unwrap();
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[1]["before"]["max_daily_loss"], 100.0);
+        assert_eq!(details[1]["after"]["max_daily_loss"], 250.0);
+        let listed = list_portfolio_limits(State(crate::strategies::test_support::state(pool.clone())), Extension(pm)).await.unwrap().0;
+        assert!(listed.iter().any(|r| r.portfolio_id == p && r.max_daily_loss == Some(250.0)));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn negative_limit_is_400() {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let pm = user(&pool, "pm").await;
+        let p = portfolio(&pool).await;
+        grant(&pool, &pm, p).await;
+        assert_eq!(put_pf(&pool, &pm, p, limits_body(Some(-1.0))).await.unwrap_err().status, StatusCode::BAD_REQUEST);
+        assert_eq!(put_pf(&pool, &pm, p, limits_body(Some(0.0))).await.unwrap_err().status, StatusCode::BAD_REQUEST);
+        let mut b = limits_body(None);
+        b.max_open_orders = Some(-3);
+        assert_eq!(put_pf(&pool, &pm, p, b).await.unwrap_err().status, StatusCode::BAD_REQUEST);
+        let mut b = limits_body(None);
+        b.breach_action = Some("NOPE".into());
+        assert_eq!(put_pf(&pool, &pm, p, b).await.unwrap_err().status, StatusCode::BAD_REQUEST);
+        let mut b = limits_body(None);
+        b.trading_state = Some("NOPE".into());
+        assert_eq!(put_pf(&pool, &pm, p, b).await.unwrap_err().status, StatusCode::BAD_REQUEST);
     }
 }
