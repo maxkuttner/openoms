@@ -171,7 +171,8 @@ async fn open_for_flatten(state: &AppState, actor: &Actor, portfolio_id: Uuid, s
     tx.commit().await.map_err(fail)
 }
 
-/// Open orders to cancel: the person's (Own) or those of the portfolios.
+/// Open orders to cancel: the person's (Own) or those of the portfolios,
+/// and the blocks that have one of the portfolios as a child.
 /// Legs of a roll are left out (a bracket or OCO leg is not a roll leg): cancelling the parent cancels its open legs
 /// (order_entry::cancel_checked, local path; a venue-routed roll is one order).
 async fn open_orders(state: &AppState, owner: Option<Uuid>, portfolios: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
@@ -184,9 +185,11 @@ async fn open_orders(state: &AppState, owner: Option<Uuid>, portfolios: &[Uuid])
             .fetch_all(state.pool())
             .await
         }
+        // Also the open blocks that name one of the portfolios as a child.
         None => {
             sqlx::query_scalar(&format!(
-                "SELECT order_id FROM order_state WHERE portfolio_id = ANY($1) AND status IN {OPEN} AND (parent_order_id IS NULL OR contingency IS NOT NULL)"
+                "SELECT order_id FROM order_state WHERE status IN {OPEN} AND (parent_order_id IS NULL OR contingency IS NOT NULL) \
+                 AND (portfolio_id = ANY($1) OR order_id IN (SELECT order_id FROM allocation_plan_leg WHERE portfolio_id = ANY($1)))"
             ))
             .bind(portfolios)
             .fetch_all(state.pool())
@@ -546,6 +549,103 @@ mod tests {
 
     async fn events(w: &World, action: &str) -> Vec<(Option<Uuid>, String)> {
         sqlx::query_as("SELECT actor_principal_id, scope FROM risk_event WHERE action = $1").bind(action).fetch_all(&w.pool).await.unwrap()
+    }
+
+    /// A partly filled block in `staging` with a plan over `kids`; the fill (4 at 100) sits on staging.
+    async fn block(w: &World, staging: Uuid, kids: &[Uuid]) -> Uuid {
+        let trader = person(w, "trader", None).await;
+        let id = order(w, staging, trader.principal_id, "API").await;
+        sqlx::query("UPDATE order_state SET status = 'partially_filled', cum_qty = 4, avg_px = 100 WHERE order_id = $1")
+            .bind(id)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE instrument SET lot_size = 1 WHERE id::text = '1'").execute(&w.pool).await.unwrap();
+        sqlx::query("INSERT INTO position (portfolio_id, instrument_id, net_qty, avg_cost, realized_pnl) VALUES ($1, '1', 4, 100, 0)")
+            .bind(staging)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let legs: Vec<_> = kids
+            .iter()
+            .enumerate()
+            .map(|(i, p)| crate::allocations::split::Leg { portfolio_id: *p, weight: 1.0, residual: i == 0 })
+            .collect();
+        let mut tx = w.pool.begin().await.unwrap();
+        crate::allocations::plan::save_plan(&mut tx, id, crate::allocations::split::Mode::Weight, &legs, Uuid::new_v4()).await.unwrap();
+        tx.commit().await.unwrap();
+        id
+    }
+
+    async fn net(w: &World, pf: Uuid) -> f64 {
+        sqlx::query_scalar("SELECT net_qty::float8 FROM position WHERE portfolio_id = $1 AND instrument_id = '1'")
+            .bind(pf)
+            .fetch_optional(&w.pool)
+            .await
+            .unwrap()
+            .unwrap_or(0.0)
+    }
+
+    async fn pm_of(w: &World, pf: Uuid) -> Actor {
+        person(w, "pm", Some(pf)).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn killing_a_child_cancels_the_block_and_allocates_the_part() {
+        let w = world().await;
+        let (staging, a, b) = (t::portfolio(&w.pool).await, t::portfolio(&w.pool).await, t::portfolio(&w.pool).await);
+        let blk = block(&w, staging, &[a, b]).await;
+        let pm = pm_of(&w, a).await;
+        let report = kill(&w.state, &pm, KillScope::Managed, false).await.unwrap();
+        assert_eq!(status(&w, blk).await, "canceled");
+        assert_eq!(report.cancelled, 1);
+        assert_eq!(pf_state(&w, staging).await, ("ACTIVE".into(), None));
+        crate::allocations::finalize::finalize(&w.pool, &crate::event_bus::EventBus::new(), blk).await.unwrap();
+        assert_eq!((net(&w, a).await, net(&w, b).await), (2.0, 2.0));
+        // A second kill finds nothing to cancel.
+        let again = kill(&w.state, &pm, KillScope::Managed, false).await.unwrap();
+        assert_eq!((again.cancelled, again.cancel_failures.len()), (0, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn killing_the_staging_portfolio_cancels_its_block() {
+        let w = world().await;
+        let (staging, a) = (t::portfolio(&w.pool).await, t::portfolio(&w.pool).await);
+        let blk = block(&w, staging, &[a]).await;
+        let pm = pm_of(&w, staging).await;
+        let report = kill(&w.state, &pm, KillScope::Managed, false).await.unwrap();
+        assert_eq!((status(&w, blk).await, report.cancelled), ("canceled".into(), 1));
+        assert_eq!(pf_state(&w, a).await, ("ACTIVE".into(), None));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn kill_does_not_touch_a_block_that_names_other_portfolios() {
+        let w = world().await;
+        let (staging, a, other) = (t::portfolio(&w.pool).await, t::portfolio(&w.pool).await, t::portfolio(&w.pool).await);
+        let blk = block(&w, staging, &[a]).await;
+        let pm = pm_of(&w, other).await;
+        let report = kill(&w.state, &pm, KillScope::Managed, false).await.unwrap();
+        assert_eq!((status(&w, blk).await, report.cancelled), ("partially_filled".into(), 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn kill_all_cancels_a_block_once() {
+        let w = world().await;
+        let (staging, a) = (t::portfolio(&w.pool).await, t::portfolio(&w.pool).await);
+        let blk = block(&w, staging, &[a]).await;
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM order_state WHERE status IN ('submitted', 'routed', 'partially_filled')")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        let admin = person(&w, "admin", None).await;
+        let report = kill(&w.state, &admin, KillScope::All, false).await.unwrap();
+        assert_eq!(status(&w, blk).await, "canceled");
+        assert_eq!(report.cancelled as i64, before);
+        assert!(report.cancel_failures.is_empty());
     }
 
     #[tokio::test]
