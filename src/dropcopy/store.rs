@@ -96,6 +96,13 @@ pub async fn create(
     Ok(row)
 }
 
+/// A changed session, and whether the acceptor's session set changed with it
+/// (enabled or addresses; a portfolio edit changes nothing there).
+pub struct Updated {
+    pub session: DropCopy,
+    pub session_changed: bool,
+}
+
 /// Change a session. `portfolio_ids`: `None` keeps it, `Some(None)` means
 /// every portfolio. Disabling clears the queue; narrowing the portfolios
 /// drops the queued rows of the portfolios left out.
@@ -105,8 +112,14 @@ pub async fn update(
     enabled: Option<bool>,
     addresses: Option<&[String]>,
     portfolio_ids: Option<Option<&[Uuid]>>,
-) -> Result<Option<DropCopy>, sqlx::Error> {
+) -> Result<Option<Updated>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // One change at a time. The trigger takes row locks, not this table lock,
+    // so it does not wait on it and cannot deadlock with it.
+    sqlx::query("LOCK TABLE drop_copy IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
+    let Some(before) = sqlx::query_as::<_, DropCopy>(&format!("{SELECT} WHERE code = $1")).bind(code).fetch_optional(&mut *tx).await? else {
+        return Ok(None);
+    };
     let row: Option<DropCopy> = sqlx::query_as(
         "UPDATE drop_copy SET enabled = COALESCE($2, enabled), allowed_addresses = COALESCE($3, allowed_addresses), \
             portfolio_ids = CASE WHEN $4 THEN $5 ELSE portfolio_ids END \
@@ -135,7 +148,8 @@ pub async fn update(
         .await?;
     }
     tx.commit().await?;
-    Ok(Some(row))
+    let session_changed = before.enabled != row.enabled || before.allowed_addresses != row.allowed_addresses;
+    Ok(Some(Updated { session: row, session_changed }))
 }
 
 /// The queue goes with the row.
@@ -372,5 +386,85 @@ mod tests {
         assert!(crate::strategies::verify_fix_password("s3cret", &hash));
         assert_eq!(get_by_comp_ids(&pool, &c, "OMS").await.unwrap().unwrap().code, c);
         delete(&pool, &c).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a throwaway Postgres"]
+    async fn only_a_session_set_change_is_flagged() {
+        let pool = dev_pool().await;
+        let p = portfolio(&pool).await;
+        let s = session(&pool, None).await;
+        let flag = |u: Option<Updated>| u.unwrap().session_changed;
+        assert!(!flag(update(&pool, &s.code, None, None, Some(Some(&[p]))).await.unwrap()), "portfolio edit");
+        assert!(!flag(update(&pool, &s.code, Some(true), None, None).await.unwrap()), "enabled unchanged");
+        assert!(flag(update(&pool, &s.code, None, Some(&["10.0.0.1".to_string()]), None).await.unwrap()), "addresses");
+        assert!(flag(update(&pool, &s.code, Some(false), None, None).await.unwrap()), "enabled flipped");
+        delete(&pool, &s.code).await.unwrap();
+    }
+
+    /// An event that is mid-commit and a disable do not cross: no row is
+    /// left queued for the disabled session.
+    #[tokio::test]
+    #[ignore = "needs a throwaway Postgres"]
+    async fn a_disable_waits_for_an_event_in_flight() {
+        let pool = dev_pool().await;
+        let p = portfolio(&pool).await;
+        let s = session(&pool, Some(&[p])).await;
+        let o = order(&pool, p).await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO order_event (order_id, version, event_id, event_type) VALUES ($1, 1, $2, 'order_filled')")
+            .bind(o)
+            .bind(Uuid::new_v4())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (pool2, code2) = (pool.clone(), s.code.clone());
+        let disable = tokio::spawn(async move { update(&pool2, &code2, Some(false), None, None).await.unwrap() });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!disable.is_finished(), "the disable waits for the event");
+        tx.commit().await.unwrap();
+        disable.await.unwrap();
+        assert!(queued(&pool, &s.code).await.is_empty());
+        delete(&pool, &s.code).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a throwaway Postgres"]
+    async fn a_strategy_may_not_take_a_drop_copy_pair() {
+        use crate::strategies::test_support::{create_request, state};
+        let pool = dev_pool().await;
+        let s = session(&pool, None).await;
+        let owner = user(&pool, "trader", "ACTIVE").await;
+        let mut req = create_request(portfolio(&pool).await, owner);
+        req.sender_comp_id = s.sender_comp_id.clone();
+        req.target_comp_id = s.target_comp_id.clone();
+        let err = crate::strategies::admin::create_strategy_inner(&pool, req, "test").await.unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::CONFLICT);
+
+        // An edit onto the pair is refused too, whichever side it names.
+        let code = seed_strategy(&pool).await;
+        let st = state(pool.clone());
+        let edit = |sender: Option<String>, target: Option<String>| crate::strategies::admin::UpdateStrategy {
+            sender_comp_id: sender,
+            target_comp_id: target,
+            ..Default::default()
+        };
+        let res = crate::strategies::admin::update_strategy(
+            axum::extract::State(st.clone()),
+            axum::extract::Path(code.clone()),
+            axum::Json(edit(Some(s.sender_comp_id.clone()), Some(s.target_comp_id.clone()))),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().status(), axum::http::StatusCode::CONFLICT);
+        // The strategy keeps target "OMS": naming only the sender hits the pair.
+        let res = crate::strategies::admin::update_strategy(
+            axum::extract::State(st),
+            axum::extract::Path(code.clone()),
+            axum::Json(edit(Some(s.sender_comp_id.clone()), None)),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().status(), axum::http::StatusCode::CONFLICT);
+        crate::strategies::test_support::drop_strategy(&pool, &code).await;
+        delete(&pool, &s.code).await.unwrap();
     }
 }

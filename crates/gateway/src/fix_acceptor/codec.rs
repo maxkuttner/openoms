@@ -99,6 +99,11 @@ fn ord_status_code(s: OrdStatus) -> &'static str {
     }
 }
 
+/// A value without SOH or '=', which would split the field.
+fn field_safe(v: &str) -> String {
+    v.chars().filter(|c| *c != '\u{1}' && *c != '=').collect()
+}
+
 fn with_type(t: &str) -> Result<Message, QuickFixError> {
     let mut m = Message::new();
     m.with_header_mut(|h| {
@@ -137,7 +142,7 @@ pub fn encode(report: &ClientReport) -> Result<Message, QuickFixError> {
                 m.set_field(58, text.as_str())?;
             }
             if let Some(account) = account {
-                m.set_field(1, account.as_str())?;
+                m.set_field(1, field_safe(account).as_str())?;
             }
             if let Some(at) = transact_time {
                 m.set_field(60, at.format("%Y%m%d-%H:%M:%S%.3f").to_string())?;
@@ -278,6 +283,12 @@ mod tests {
         let m = encode(&trade(Some("P1".into()), Some(at))).unwrap();
         assert_eq!(m.get_field(1).as_deref(), Some("P1"));
         assert_eq!(m.get_field(60).as_deref(), Some("20261208-09:05:07.042"));
+    }
+
+    #[test]
+    fn soh_and_equals_are_stripped_from_the_account() {
+        let m = encode(&trade(Some("P=1\u{1}35=D".into()), None)).unwrap();
+        assert_eq!(m.get_field(1).as_deref(), Some("P135D"));
     }
 
     #[test]

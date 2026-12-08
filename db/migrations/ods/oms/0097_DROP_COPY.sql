@@ -35,7 +35,10 @@ BEGIN
     SELECT d.code, NEW.global_position
     FROM order_state o
     JOIN drop_copy d ON d.enabled AND (d.portfolio_ids IS NULL OR o.portfolio_id = ANY (d.portfolio_ids))
-    WHERE o.order_id = NEW.order_id;
+    WHERE o.order_id = NEW.order_id
+    -- A row lock, so a session change waits for this event, or this event
+    -- sees the change.
+    FOR SHARE OF d;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;

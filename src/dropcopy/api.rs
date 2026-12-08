@@ -98,6 +98,25 @@ fn check_name(what: &str, v: &str) -> Result<(), ApiError> {
     if ok { Ok(()) } else { Err(bad(format!("{what} must be 1 to 32 letters, digits, '_', '-' or '.'"))) }
 }
 
+/// An IP address or a CIDR range; at most 32 entries.
+fn check_addresses(list: &[String]) -> Result<(), ApiError> {
+    let ok = |a: &str| match a.split_once('/') {
+        None => a.parse::<std::net::IpAddr>().is_ok(),
+        Some((ip, bits)) => match (ip.parse::<std::net::IpAddr>(), bits.parse::<u8>()) {
+            (Ok(std::net::IpAddr::V4(_)), Ok(b)) => b <= 32,
+            (Ok(std::net::IpAddr::V6(_)), Ok(b)) => b <= 128,
+            _ => false,
+        },
+    };
+    if list.len() > 32 {
+        return Err(bad("allowed_addresses has more than 32 entries"));
+    }
+    match list.iter().find(|a| !ok(a)) {
+        Some(a) => Err(bad(format!("allowed_addresses: {a:?} is not an IP address or CIDR range"))),
+        None => Ok(()),
+    }
+}
+
 /// A portfolio list is not empty and names portfolios that exist.
 async fn check_portfolios(state: &AppState, ids: &[Uuid]) -> Result<(), ApiError> {
     if ids.is_empty() {
@@ -164,6 +183,7 @@ pub async fn create(
     check_name("code", &p.code)?;
     check_name("sender_comp_id", &p.sender_comp_id)?;
     check_name("target_comp_id", &p.target_comp_id)?;
+    check_addresses(&p.allowed_addresses)?;
     if let Some(ids) = &p.portfolio_ids {
         check_portfolios(&state, ids).await?;
     }
@@ -197,6 +217,7 @@ pub async fn update(
     Path(code): Path<String>,
     Json(p): Json<UpdateDropCopy>,
 ) -> Result<Json<DropCopyChanged>, ApiError> {
+    check_addresses(p.allowed_addresses.as_deref().unwrap_or_default())?;
     if let Some(Some(ids)) = &p.portfolio_ids {
         check_portfolios(&state, ids).await?;
     }
@@ -211,8 +232,8 @@ pub async fn update(
     .await
     .map_err(|e| internal("failed to update the session", e))?
     .ok_or_else(|| ApiError { status: StatusCode::NOT_FOUND, message: "drop copy session not found".into() })?;
-    let sessions_logged_out = restart(&state).await?;
-    let session = rows(&state, vec![changed]).await?.pop();
+    let sessions_logged_out = if changed.session_changed { restart(&state).await? } else { 0 };
+    let session = rows(&state, vec![changed.session]).await?.pop();
     Ok(Json(DropCopyChanged { session, sessions_logged_out }))
 }
 
@@ -247,6 +268,16 @@ mod tests {
         assert_eq!(p.len(), 32);
         assert!(p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         assert_ne!(p, new_password());
+    }
+
+    #[test]
+    fn addresses_are_ips_or_cidr_ranges_up_to_32() {
+        let v = |a: &[&str]| check_addresses(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(v(&["10.0.0.1", "10.0.0.0/8", "::1", "fd00::/8"]).is_ok());
+        for bad in ["host", "10.0.0.1/33", "10.0.0.0/x", "fd00::/129", ""] {
+            assert!(v(&[bad]).is_err(), "{bad:?}");
+        }
+        assert!(v(&vec!["10.0.0.1"; 33]).is_err());
     }
 
     #[test]
