@@ -5,6 +5,28 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.31.0 (2026-12-08)
+
+### Feat
+
+- **web**: kill button, resume control and portfolio limits
+- **api**: risk kill, resume, status and portfolio limit routes
+- **risk**: scoped kill and manual resume
+- **risk**: daily loss watcher on marks and fills
+- **oms**: check portfolio state and limits on every order
+- **risk**: portfolio limits rules and portfolio risk tables
+
+### Fix
+
+- **risk**: decide reducing orders by quantity
+- **risk**: open-order cap counts flips
+- **web**: server decides kill scopes, clearer 403 messages
+- **api**: kill works without 2FA, limits can be cleared, tighten is logged
+- **risk**: kill keeps going after errors and can flatten a halted book
+- **risk**: re-check waiver under lock, supervise the watcher
+- **oms**: lock order, stale marks and flips in the portfolio gate
+- **risk**: fail closed on bad input, integer open-order cap
+
 ## v0.30.3 (2026-12-06)
 
 ### Fix
