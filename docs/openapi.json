@@ -4974,6 +4974,50 @@
         ]
       }
     },
+    "/orders/{id}/tca": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "TCA of one order",
+        "operationId": "get_order_tca",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Order ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stored result, or `{\"status\":\"pending\"}` while it is not measured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderTca"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Unknown order, or no view access on it"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/portfolios": {
       "get": {
         "tags": [
@@ -5350,6 +5394,95 @@
           }
         },
         "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/tca": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "TCA summary of the orders the caller can view",
+        "operationId": "get_tca",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "UTC date of the last fill, default 30 days before `to`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "nullable": true
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "UTC date of the last fill, included; default today",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "nullable": true
+            }
+          },
+          {
+            "name": "portfolio_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "nullable": true
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "`strategy` (default), `portfolio` or `order`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`json` (default) or `csv`",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per group and currency (`group` strategy or portfolio), or the orders (`group=order`). JSON or `text/csv`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TcaRow"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad group, format or range, or more than 20000 orders"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
           {
             "bearer_token": []
           }
@@ -8264,6 +8397,113 @@
           "pending_approval"
         ]
       },
+      "OrderTca": {
+        "type": "object",
+        "required": [
+          "order_id",
+          "portfolio_id",
+          "portfolio_code",
+          "symbol",
+          "side",
+          "filled_qty",
+          "avg_px",
+          "notional",
+          "currency",
+          "vwap_from",
+          "vwap_to",
+          "vwap_bars",
+          "computed_at"
+        ],
+        "properties": {
+          "arrival_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "arrival_px": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "arrival_reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "avg_px": {
+            "type": "number",
+            "format": "double"
+          },
+          "computed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "filled_qty": {
+            "type": "number",
+            "format": "double"
+          },
+          "notional": {
+            "type": "number",
+            "format": "double",
+            "description": "`avg_px * filled_qty * contract size`, in the instrument currency"
+          },
+          "order_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "portfolio_code": {
+            "type": "string"
+          },
+          "portfolio_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "side": {
+            "type": "string"
+          },
+          "slippage_arrival_bps": {
+            "type": "number",
+            "format": "double",
+            "description": "Positive means the order paid more than the benchmark",
+            "nullable": true
+          },
+          "slippage_vwap_bps": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "strategy_code": {
+            "type": "string",
+            "nullable": true
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "vwap_bars": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "vwap_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "vwap_px": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "vwap_reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "vwap_to": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "OrderTimes": {
         "type": "object",
         "required": [
@@ -8308,6 +8548,18 @@
           "stop_limit",
           "trailing_stop"
         ]
+      },
+      "Pending": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "Always `pending`"
+          }
+        }
       },
       "PendingOrder": {
         "type": "object",
@@ -10025,6 +10277,46 @@
               "type": "string"
             },
             "description": "Roots or contracts that could not be stored, with the reason."
+          }
+        }
+      },
+      "TcaRow": {
+        "type": "object",
+        "required": [
+          "group",
+          "currency",
+          "orders",
+          "measured_arrival",
+          "measured_vwap"
+        ],
+        "properties": {
+          "arrival_bps": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "currency": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string"
+          },
+          "measured_arrival": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "measured_vwap": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "orders": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "vwap_bps": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
           }
         }
       },

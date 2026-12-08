@@ -39,7 +39,8 @@ pub fn measure(side: OrderSide, avg_px: f64, arrival_px: Option<f64>, vwap: Resu
     Measure { slippage_arrival_bps, slippage_vwap_bps, arrival_reason, vwap_reason }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, utoipa::ToSchema)]
+#[schema(as = TcaRow)]
 pub struct Row {
     pub group: String,
     pub currency: String,

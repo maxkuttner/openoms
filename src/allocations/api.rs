@@ -221,7 +221,7 @@ pub struct ReportQuery {
 }
 
 /// An unknown order answers like an order the caller may not see.
-async fn require_view(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn require_view(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Result<(), ApiError> {
     let known: bool = query_scalar("SELECT EXISTS (SELECT 1 FROM order_state WHERE order_id = $1)")
         .bind(order_id)
         .fetch_one(state.pool())

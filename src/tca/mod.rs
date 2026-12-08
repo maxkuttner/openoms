@@ -1,7 +1,7 @@
 //! Post-trade cost analysis.
+pub mod api;
 pub mod arrival;
-// Not called until the TCA sweep exists; remove the allows then.
-#[allow(dead_code)]
 pub mod measure;
-#[allow(dead_code)]
+pub mod store;
+pub mod sweep;
 pub mod vwap;

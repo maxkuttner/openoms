@@ -153,6 +153,8 @@ mod first_run_tests;
         allocations::api::create_allocations,
         allocations::api::list_allocations,
         allocations::api::allocation_report,
+        tca::api::get_order_tca,
+        tca::api::get_tca,
         allocations::api::list_blocks,
         handlers::get_orders_blotter,
         order_events::get_order_events,
@@ -267,6 +269,7 @@ mod first_run_tests;
         crate::positions::PortfolioTotals, crate::positions::CurrencyTotals,
         statements::build::Statement, statements::build::Line, statements::build::Trade, statements::build::Fee, statements::build::CurrencySummary,
         handlers::VenueOption,
+        tca::store::OrderTca, tca::measure::Row, tca::api::Pending,
         Allocation, CreateAllocations, AllocationSplit, BlockSummary, Report, ReportLeg, CurrencyAmount, BlotterRow, crate::fees::FeeAmount,
         order_events::OrderEventView,
         handlers::GrantedPortfolio,
@@ -1048,6 +1051,8 @@ fn build_app(
             post(allocations::api::create_allocations).get(allocations::api::list_allocations),
         )
         .route("/orders/:id/allocation-report", get(allocations::api::allocation_report))
+        .route("/orders/:id/tca", get(tca::api::get_order_tca))
+        .route("/tca", get(tca::api::get_tca))
         .route("/allocations", get(allocations::api::list_blocks))
         .route("/instruments", get(instruments_api::list_instruments_for_trader))
         .route("/instruments/:id/derivatives", get(derivatives_api::get_derivatives))
@@ -1717,6 +1722,7 @@ async fn serve() {
     tokio::spawn(contingency::supervise(state.clone()));
     // Moves a finished block order's fills to its child portfolios, once.
     tokio::spawn(allocations::finalize::supervise(state.clone(), state.event_bus().alloc_poke().clone()));
+    tca::sweep::supervise(state.clone());
     // Works each running algo parent over its window: one child order per slice.
     tokio::spawn(algos::run::supervise(state.clone(), state.event_bus().algo_poke().clone()));
     tokio::spawn(jobs::eod_sweep::run(state.pool().clone()));

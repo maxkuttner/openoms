@@ -1077,3 +1077,184 @@ async fn today_and_a_bad_date_are_refused() {
     }
     assert_eq!(statement_request(&pool, &me, mine, Some(&yesterday.to_string())).await, Ok(()));
 }
+
+// --- TCA ------------------------------------------------------------------
+
+mod tca {
+    use super::*;
+    use crate::tca::api::{get_order_tca, get_tca, TcaQuery};
+    use axum::response::IntoResponse;
+
+    /// A stored result for `order` (the instrument text is the symbol).
+    async fn stored(pool: &PgPool, order_id: Uuid, symbol: &str, currency: &str, arrival_bps: Option<f64>) {
+        sqlx::query(
+            "INSERT INTO order_tca (order_id, portfolio_id, instrument_id, side, filled_qty, avg_px, notional, currency, \
+                    vwap_from, vwap_to, slippage_arrival_bps) \
+             SELECT order_id, portfolio_id, $2, 'buy', 1, 100, 100, $3, now(), now(), $4 FROM order_state WHERE order_id = $1",
+        )
+        .bind(order_id)
+        .bind(symbol)
+        .bind(currency)
+        .bind(arrival_bps)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn order_call(pool: &PgPool, auth: &AuthContext, id: Uuid) -> Result<serde_json::Value, StatusCode> {
+        let res = get_order_tca(State(test_app_state(pool.clone())), Extension(auth.clone()), Path(id)).await.map_err(|e| e.status)?;
+        Ok(serde_json::from_slice(&body_of(res).await.1).unwrap())
+    }
+
+    async fn body_of(res: axum::response::Response) -> (String, Vec<u8>) {
+        let ctype = res.headers()[axum::http::header::CONTENT_TYPE].to_str().unwrap().to_string();
+        (ctype, axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec())
+    }
+
+    async fn summary(pool: &PgPool, auth: &AuthContext, group: &str, format: Option<&str>, range: (Option<&str>, Option<&str>)) -> Result<(String, String), StatusCode> {
+        let date = |d: Option<&str>| d.map(|d| d.parse().unwrap());
+        let q = TcaQuery {
+            from: date(range.0),
+            to: date(range.1),
+            portfolio_id: None,
+            group: Some(group.to_string()),
+            format: format.map(String::from),
+        };
+        let res = get_tca(State(test_app_state(pool.clone())), Extension(auth.clone()), Query(q)).await.map_err(|e| e.status)?;
+        let (ctype, body) = body_of(res.into_response()).await;
+        Ok((ctype, String::from_utf8(body).unwrap()))
+    }
+
+    async fn json(pool: &PgPool, auth: &AuthContext, group: &str) -> Vec<serde_json::Value> {
+        let (_, body) = summary(pool, auth, group, None, (None, None)).await.unwrap();
+        serde_json::from_str(&body).unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn tca_order_needs_view_access_on_the_order() {
+        let pool = test_pool().await;
+        let owner = user(&pool, "trader", "HUMAN").await;
+        let (order_id, pf) = order(&pool, owner.principal_id).await;
+        grant(&pool, owner.principal_id, pf, true).await;
+        let stranger = user(&pool, "viewer", "HUMAN").await;
+        assert_eq!(order_call(&pool, &stranger, order_id).await, Err(StatusCode::FORBIDDEN));
+        // an unknown order answers the same
+        assert_eq!(order_call(&pool, &stranger, Uuid::new_v4()).await, Err(StatusCode::FORBIDDEN));
+        let pending = order_call(&pool, &owner, order_id).await.unwrap();
+        assert_eq!(pending["status"], "pending");
+        stored(&pool, order_id, "AAA", "USD", Some(12.5)).await;
+        let done = order_call(&pool, &owner, order_id).await.unwrap();
+        assert_eq!((done["symbol"].as_str(), done["slippage_arrival_bps"].as_f64()), (Some("AAA"), Some(12.5)));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn tca_summary_lists_only_viewable_portfolios() {
+        let pool = test_pool().await;
+        let owner = user(&pool, "trader", "HUMAN").await;
+        let (mine, mine_pf) = order(&pool, owner.principal_id).await;
+        let (theirs, _) = order(&pool, owner.principal_id).await;
+        stored(&pool, mine, "AAA", "USD", Some(10.0)).await;
+        stored(&pool, theirs, "BBB", "USD", Some(50.0)).await;
+        let viewer = user(&pool, "viewer", "HUMAN").await;
+        grant(&pool, viewer.principal_id, mine_pf, false).await;
+        let rows = json(&pool, &viewer, "order").await;
+        assert_eq!(rows.iter().map(|r| r["order_id"].as_str().unwrap()).collect::<Vec<_>>(), vec![mine.to_string()]);
+        let by_portfolio = json(&pool, &viewer, "portfolio").await;
+        assert_eq!(by_portfolio.len(), 1);
+        assert_eq!(by_portfolio[0]["arrival_bps"], 10.0);
+        // a viewer with no grant sees nothing
+        let nobody = user(&pool, "viewer", "HUMAN").await;
+        assert!(json(&pool, &nobody, "strategy").await.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn group_strategy_uses_the_strategy_of_the_portfolio_and_none_otherwise() {
+        let pool = test_pool().await;
+        let owner = user(&pool, "trader", "HUMAN").await;
+        let service = user(&pool, "strategy", "STRATEGY").await;
+        let (with, with_pf) = order(&pool, owner.principal_id).await;
+        let (without, without_pf) = order(&pool, owner.principal_id).await;
+        let code = format!("tca-{}", Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO strategy (code, name, portfolio_id, owner_principal_id, principal_id, sender_comp_id, target_comp_id) \
+             VALUES ($1, $1, $2, $3, $4, $1, 'OMS')",
+        )
+        .bind(&code)
+        .bind(with_pf)
+        .bind(owner.principal_id)
+        .bind(service.principal_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        stored(&pool, with, "AAA", "USD", Some(10.0)).await;
+        stored(&pool, without, "BBB", "USD", Some(30.0)).await;
+        let viewer = user(&pool, "viewer", "HUMAN").await;
+        grant(&pool, viewer.principal_id, with_pf, false).await;
+        grant(&pool, viewer.principal_id, without_pf, false).await;
+        let rows = json(&pool, &viewer, "strategy").await;
+        let by: std::collections::BTreeMap<_, _> = rows.iter().map(|r| (r["group"].as_str().unwrap().to_string(), r["arrival_bps"].as_f64())).collect();
+        assert_eq!(by.get(&code), Some(&Some(10.0)));
+        assert_eq!(by.get("(none)"), Some(&Some(30.0)));
+        assert_eq!(by.len(), 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn summary_never_mixes_currencies() {
+        let pool = test_pool().await;
+        let owner = user(&pool, "trader", "HUMAN").await;
+        let (a, pf) = order(&pool, owner.principal_id).await;
+        let b = seed_order_in(&pool, owner.principal_id, pf).await;
+        stored(&pool, a, "AAA", "USD", Some(10.0)).await;
+        stored(&pool, b, "BBB", "EUR", Some(30.0)).await;
+        let viewer = user(&pool, "viewer", "HUMAN").await;
+        grant(&pool, viewer.principal_id, pf, false).await;
+        let rows = json(&pool, &viewer, "portfolio").await;
+        let got: Vec<_> = rows.iter().map(|r| (r["currency"].as_str().unwrap(), r["arrival_bps"].as_f64().unwrap())).collect();
+        assert_eq!(got, vec![("EUR", 30.0), ("USD", 10.0)]);
+    }
+
+    /// Another order in the same portfolio.
+    async fn seed_order_in(pool: &PgPool, owner: Uuid, portfolio: Uuid) -> Uuid {
+        let (other, _) = order(pool, owner).await;
+        sqlx::query("UPDATE order_state SET portfolio_id = $2 WHERE order_id = $1").bind(other).bind(portfolio).execute(pool).await.unwrap();
+        other
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn tca_csv_has_a_header_and_guards_cells() {
+        let pool = test_pool().await;
+        let owner = user(&pool, "trader", "HUMAN").await;
+        let (id, pf) = order(&pool, owner.principal_id).await;
+        stored(&pool, id, "=1+1", "USD", None).await;
+        let viewer = user(&pool, "viewer", "HUMAN").await;
+        grant(&pool, viewer.principal_id, pf, false).await;
+        let (ctype, body) = summary(&pool, &viewer, "order", Some("csv"), (None, None)).await.unwrap();
+        assert_eq!(ctype, "text/csv; charset=utf-8");
+        let lines: Vec<_> = body.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("order_id,portfolio,strategy,symbol,"));
+        assert!(lines[1].contains(",'=1+1,"));
+        let (_, body) = summary(&pool, &viewer, "portfolio", Some("csv"), (None, None)).await.unwrap();
+        assert_eq!(body.lines().next(), Some("group,currency,orders,measured_arrival,measured_vwap,arrival_bps,vwap_bps"));
+        assert_eq!(body.lines().count(), 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn bad_group_or_range_is_400() {
+        let pool = test_pool().await;
+        let u = user(&pool, "viewer", "HUMAN").await;
+        let bad = Err(StatusCode::BAD_REQUEST);
+        assert_eq!(summary(&pool, &u, "desk", None, (None, None)).await, bad);
+        assert_eq!(summary(&pool, &u, "order", Some("xml"), (None, None)).await, bad);
+        assert_eq!(summary(&pool, &u, "order", None, (Some("2026-01-01"), Some("2027-01-02"))).await, bad);
+        assert_eq!(summary(&pool, &u, "order", None, (Some("2026-02-01"), Some("2026-01-01"))).await, bad);
+        // 366 days is the most
+        assert!(summary(&pool, &u, "order", None, (Some("2026-01-01"), Some("2026-12-31"))).await.is_ok());
+    }
+}
