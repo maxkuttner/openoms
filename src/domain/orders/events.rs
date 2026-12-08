@@ -22,6 +22,8 @@ pub enum OrderEventType {
     OrderObserved,
     OrderLegsFilled,
     StopArmed,
+    StopMoved,
+    StopTriggered,
 }
 
 impl OrderEventType {
@@ -42,6 +44,8 @@ impl OrderEventType {
             Self::OrderObserved => "order_observed",
             Self::OrderLegsFilled => "order_legs_filled",
             Self::StopArmed => "stop_armed",
+            Self::StopMoved => "stop_moved",
+            Self::StopTriggered => "stop_triggered",
         }
     }
 }
@@ -75,6 +79,16 @@ pub enum OrderEventPayload {
     /// The OMS holds the stop from this moment.
     StopArmed {
         armed_at: DateTime<Utc>,
+    },
+    /// A trailing stop ratcheted. `previous` is None on the first move.
+    StopMoved {
+        previous: Option<f64>,
+        new: f64,
+        trail_ref: f64,
+    },
+    /// The mark crossed the stop. The order is now a market order.
+    StopTriggered {
+        at_price: f64,
     },
     OrderRejected {
         reason: String,

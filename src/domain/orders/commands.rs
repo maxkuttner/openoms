@@ -141,6 +141,23 @@ pub enum OrderCommand {
     ObserveOrder(ObserveOrder),
     RecordLegsFilled(RecordLegsFilled),
     ArmOrder(ArmOrder),
+    MoveStop(MoveStop),
+    TriggerStop(TriggerStop),
+}
+
+/// A trailing stop ratchets: its new stop price and the best price behind it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MoveStop {
+    pub order_id: String,
+    pub stop_price: f64,
+    pub trail_ref: f64,
+}
+
+/// The mark crossed the stop: the order turns into a market order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TriggerStop {
+    pub order_id: String,
+    pub at_price: f64,
 }
 
 /// The OMS takes a submitted synthetic stop into its own hold.

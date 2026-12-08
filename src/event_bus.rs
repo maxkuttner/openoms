@@ -67,6 +67,8 @@ pub struct EventBus {
     alert: broadcast::Sender<AlertRaised>,
     /// Wakes the daily-loss watcher (new fills; the mark store holds the same one).
     risk_poke: crate::risk_watch::Poke,
+    /// Wakes the stop watcher (the mark store holds the same one).
+    stop_poke: crate::risk_watch::Poke,
 }
 
 impl EventBus {
@@ -75,11 +77,15 @@ impl EventBus {
         let (price, _) = broadcast::channel(PRICE_LANE_CAPACITY);
         let (auth, _) = broadcast::channel(AUTH_LANE_CAPACITY);
         let (alert, _) = broadcast::channel(ALERT_LANE_CAPACITY);
-        Self { order, price, auth, alert, risk_poke: Default::default() }
+        Self { order, price, auth, alert, risk_poke: Default::default(), stop_poke: Default::default() }
     }
 
     pub fn risk_poke(&self) -> &crate::risk_watch::Poke {
         &self.risk_poke
+    }
+
+    pub fn stop_poke(&self) -> &crate::risk_watch::Poke {
+        &self.stop_poke
     }
 
     // send only errs when nobody is subscribed, which is not a failure

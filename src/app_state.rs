@@ -150,7 +150,7 @@ impl AppState {
         market_data: Arc<MarketDataGateway>,
         session_config: crate::sessions::SessionConfig,
     ) -> Self {
-        let marks = MarkStore::with_poke(event_bus.risk_poke().clone());
+        let marks = MarkStore::with_pokes(vec![event_bus.risk_poke().clone(), event_bus.stop_poke().clone()]);
         let venue_policy = crate::mark_router::PolicyHandle::new();
         let live_bars = crate::live_bars::LiveBars::new(market_data.live(), Some(pool.clone()), venue_policy.clone());
         let market_owners = crate::market_stream::Owners::new(market_data.handle(), crate::market_stream::VIEW_GRACE);

@@ -16,7 +16,7 @@ use gateway::routing::ContractRef;
 use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::domain::orders::aggregate::{EventMetadata, OrderAggregate};
-use crate::domain::orders::commands::{ArmOrder, CancelOrder, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, SubmitOrder};
+use crate::domain::orders::commands::{ArmOrder, CancelOrder, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, SubmitOrder, TriggerStop};
 use crate::domain::orders::state::{OrderAggregateState, OrderStatus, OrderType, TimeInForce};
 use crate::event_bus::publish_appended;
 use crate::event_store::{NewOrderEvent, OrderEventStore};
@@ -933,6 +933,81 @@ pub(crate) async fn submit_kill_flatten(state: &AppState, auth: &AuthContext, re
     submit_inner(state, auth, req, Origin::Flatten, false).await
 }
 
+/// What the risk gate needs besides the order: facts the caller already read.
+pub(crate) struct GateFacts<'a> {
+    pub quote_currency: &'a str,
+    pub rules: risk::VenueRules,
+    pub contract_size: f64,
+    /// A strategy portfolio: the reference mark.
+    pub strategy_mark: Option<crate::marks::Mark>,
+    /// Any other portfolio: the price that values the order, or why there is none.
+    pub price: Result<Option<f64>, RiskRejection>,
+}
+
+/// The pre-trade gate: principal halt, strategy rules, portfolio state and limits.
+/// Run it inside the order's transaction. It takes the portfolio row `FOR SHARE`,
+/// then the advisory lock, then the `risk_limits` row.
+pub(crate) async fn risk_gate(
+    tx: &mut sqlx::PgConnection,
+    state: &AppState,
+    auth: &AuthContext,
+    portfolio_id: Uuid,
+    cmd: &SubmitOrder,
+    origin: &Origin,
+    facts: GateFacts<'_>,
+) -> Result<(), RiskCheckError> {
+    let GateFacts { quote_currency, rules, contract_size, strategy_mark, price } = facts;
+    let strategy = state.strategies().by_portfolio_id(portfolio_id);
+    // The FOR UPDATE lock on the risk_limits row serializes concurrent submits
+    // for the same portfolio and instrument scope until this transaction commits.
+    // Read the strategy row now and lock it, whatever the earlier snapshot said.
+    // Its state may have changed since then, for example by a Kill.
+    // The lock serializes its submits and its session-end cancels.
+    // A portfolio that the snapshot missed still belongs to the strategy.
+    // A halted person sends nothing, except a flatten (it only reduces).
+    // A strategy's halt is its own state, so skip it.
+    let halted = if strategy.is_some() || matches!(origin, Origin::Flatten) {
+        Ok(false)
+    } else {
+        crate::portfolio_risk::principal_halted(&mut *tx, auth.principal_id).await
+    };
+    let risk = match halted {
+        Ok(true) => Err(RiskCheckError::Rejected(RiskRejection {
+            code: "principal_halted".into(),
+            message: "you are halted: resume first".into(),
+        })),
+        Err(e) => Err(RiskCheckError::Data(e)),
+        Ok(false) => match strategies::by_portfolio(&mut *tx, portfolio_id).await {
+            Ok(Some(locked)) => {
+                let gates = (|| {
+                    if strategy.is_none() {
+                        return Err(RiskRejection {
+                            code: "strategy_registry".into(),
+                            message: "the strategy registry is not loaded; retry".into(),
+                        });
+                    }
+                    guard::may_trade(&locked, auth.principal_id)?;
+                    guard::session_gate(origin, state.fix_sessions().is_live(&locked.code))
+                })();
+                match gates {
+                    Ok(()) => guard::check(&mut *tx, &locked, cmd, quote_currency, rules, strategy_mark, contract_size, state.marks()).await,
+                    Err(rejection) => Err(RiskCheckError::Rejected(rejection)),
+                }
+            }
+            Ok(None) => match price {
+                Ok(price) => {
+                    RiskEngine::new(PgRiskDataProvider::with_marks(&mut *tx, state.marks().clone()))
+                        .check_submit_at(portfolio_id, cmd, contract_size, crate::risk_engine::order_price(cmd, price))
+                        .await
+                }
+                Err(rejection) => Err(RiskCheckError::Rejected(rejection)),
+            },
+            Err(e) => Err(RiskCheckError::Data(e)),
+        },
+    };
+    risk
+}
+
 async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequest, origin: Origin, check_trade: bool) -> Result<Uuid, ApiError> {
     info!(?req, principal_id = %auth.principal_id, "submit order received");
     if check_trade {
@@ -1193,54 +1268,15 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
         });
     }
 
-    // Pre-trade risk check. It runs inside TX1.
-    // The FOR UPDATE lock on the risk_limits row serializes concurrent submits
-    // for the same portfolio and instrument scope until this transaction commits.
-    // Read the strategy row now and lock it, whatever the earlier snapshot said.
-    // Its state may have changed since then, for example by a Kill.
-    // The lock serializes its submits and its session-end cancels.
-    // A portfolio that the snapshot missed still belongs to the strategy.
-    // A halted person sends nothing, except a flatten (it only reduces).
-    // A strategy's halt is its own state, so skip it.
-    let halted = if strategy.is_some() || matches!(origin, Origin::Flatten) {
-        Ok(false)
-    } else {
-        crate::portfolio_risk::principal_halted(&mut tx, auth.principal_id).await
+    // Pre-trade risk check. It runs inside TX1 (see `risk_gate`).
+    let facts = GateFacts {
+        quote_currency: &quote_currency,
+        rules,
+        contract_size,
+        strategy_mark: mark,
+        price: trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt),
     };
-    let risk = match halted {
-        Ok(true) => Err(RiskCheckError::Rejected(RiskRejection {
-            code: "principal_halted".into(),
-            message: "you are halted: resume first".into(),
-        })),
-        Err(e) => Err(RiskCheckError::Data(e)),
-        Ok(false) => match strategies::by_portfolio(&mut tx, portfolio_id).await {
-            Ok(Some(locked)) => {
-                let gates = (|| {
-                    if strategy.is_none() {
-                        return Err(RiskRejection {
-                            code: "strategy_registry".into(),
-                            message: "the strategy registry is not loaded; retry".into(),
-                        });
-                    }
-                    guard::may_trade(&locked, auth.principal_id)?;
-                    guard::session_gate(&origin, state.fix_sessions().is_live(&locked.code))
-                })();
-                match gates {
-                    Ok(()) => guard::check(&mut tx, &locked, &cmd, &quote_currency, rules, mark, contract_size, state.marks()).await,
-                    Err(rejection) => Err(RiskCheckError::Rejected(rejection)),
-                }
-            }
-            Ok(None) => match trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt) {
-                Ok(price) => {
-                    RiskEngine::new(PgRiskDataProvider::with_marks(&mut *tx, state.marks().clone()))
-                        .check_submit_at(portfolio_id, &cmd, contract_size, crate::risk_engine::order_price(&cmd, price))
-                        .await
-                }
-                Err(rejection) => Err(RiskCheckError::Rejected(rejection)),
-            },
-            Err(e) => Err(RiskCheckError::Data(e)),
-        },
-    };
+    let risk = risk_gate(&mut tx, state, auth, portfolio_id, &cmd, &origin, facts).await;
     match risk {
         Ok(()) => {}
         Err(RiskCheckError::Rejected(rejection)) => {
@@ -1356,6 +1392,157 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
     }
 
     Ok(order_id)
+}
+
+/// What a trigger did.
+#[derive(Debug, PartialEq)]
+pub(crate) enum TriggerOutcome {
+    /// The order went to the broker as a market order.
+    Routed(Uuid),
+    /// The risk gate refused it. The stop is canceled with this reason.
+    Canceled { reason: String },
+    /// The order is no longer armed: a cancel, a kill or another pass got there first.
+    AlreadyDone,
+}
+
+/// Turns an armed stop into a market order and sends it. `fired_at` is the mark that crossed the stop.
+/// The order row is locked, and the order must still be `armed` under that lock, so it goes out once.
+/// The risk gate runs again, valued at `fired_at`. A refusal cancels the stop and sends nothing.
+pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64) -> Result<TriggerOutcome, ApiError> {
+    const ACTOR: &str = "stop_watch";
+    let pool = state.pool().clone();
+    let mut tx = pool.begin().await.map_err(|e| crate::handlers::internal("failed to start transaction", e))?;
+    let row = sqlx::query(&format!(
+        "SELECT {STATE_COLUMNS}, principal_id FROM order_state WHERE order_id = $1 FOR UPDATE"
+    ))
+    .bind(order_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| crate::handlers::internal("failed to load order state", e))?;
+    let Some(row) = row else { return Ok(TriggerOutcome::AlreadyDone) };
+    let stop = state_from_row(&row)?;
+    if stop.status != OrderStatus::Armed {
+        return Ok(TriggerOutcome::AlreadyDone);
+    }
+    let auth = AuthContext {
+        principal_id: row.get("principal_id"),
+        principal_code: ACTOR.to_string(),
+        auth_method: crate::auth::AuthMethod::ApiKey,
+        mfa: false,
+    };
+    let portfolio_id = Uuid::parse_str(&stop.portfolio_id).map_err(|e| crate::handlers::internal("bad portfolio id", e))?;
+    let account_id = Uuid::parse_str(&stop.account_id).map_err(|e| crate::handlers::internal("bad account id", e))?;
+    let instrument_id: i64 = stop.instrument_id.parse().map_err(|e| crate::handlers::internal("bad instrument id", e))?;
+    let AccountRoute { broker_code, environment, external_account_ref, .. } = account_route(&pool, account_id).await?;
+    let (quote_currency, contract_size): (String, f64) =
+        sqlx::query_as("SELECT currency, contract_size::double precision FROM instrument WHERE id = $1")
+            .bind(instrument_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to load instrument", e))?;
+    let (broker_symbol, native_id): (String, Option<String>) = sqlx::query_as(
+        "SELECT broker_symbol, native_id FROM broker_instrument WHERE instrument_id = $1 AND broker_code = $2 AND is_tradeable = true",
+    )
+    .bind(instrument_id)
+    .bind(&broker_code)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| crate::handlers::internal("failed to load broker instrument", e))?
+    .ok_or_else(|| crate::handlers::internal("no tradeable mapping for a triggered stop", broker_code.clone()))?;
+
+    let cmd = SubmitOrder {
+        order_id: stop.order_id.clone(),
+        client_order_id: stop.client_order_id.clone(),
+        portfolio_id: stop.portfolio_id.clone(),
+        account_id: stop.account_id.clone(),
+        instrument_id: stop.instrument_id.clone(),
+        side: stop.side,
+        order_type: OrderType::Market,
+        time_in_force: stop.time_in_force,
+        limit_price: None,
+        stop_price: None,
+        trail_amount: None,
+        trail_percent: None,
+        quantity: stop.leaves_qty,
+        parent_order_id: None,
+        spread_price: false,
+    };
+    let facts = GateFacts {
+        quote_currency: &quote_currency,
+        rules: venue_rules(&broker_code),
+        contract_size,
+        strategy_mark: state.marks().get(instrument_id),
+        price: Ok(Some(fired_at)),
+    };
+    // The stop counts as working exposure. Take it out while it is checked, or it would
+    // count against itself. The update below sets the real status; an error rolls this back.
+    sqlx::query("UPDATE order_state SET status = 'canceled' WHERE order_id = $1")
+        .bind(order_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| crate::handlers::internal("failed to update order state", e))?;
+    let risk = risk_gate(&mut tx, state, &auth, portfolio_id, &cmd, &Origin::Api, facts).await;
+
+    let store = OrderEventStore::new(pool.clone());
+    let rejection = match risk {
+        Ok(()) => None,
+        Err(RiskCheckError::Rejected(rejection)) => Some(rejection),
+        Err(RiskCheckError::Data(e)) => return Err(crate::handlers::internal("failed to evaluate pre-trade risk", e)),
+    };
+    if let Some(rejection) = rejection {
+        let reason = format!("stop not sent: {}", rejection.message);
+        warn!(order_id = %order_id, code = %rejection.code, %reason, "triggered stop refused by risk");
+        let (events, appended) = cancel_locally(&store, &mut tx, stop, Some(reason.clone()), ACTOR).await?;
+        tx.commit().await.map_err(|e| crate::handlers::internal("failed to commit transaction", e))?;
+        publish_appended(state.event_bus(), order_id, &events, &appended);
+        return Ok(TriggerOutcome::Canceled { reason });
+    }
+
+    let metadata = EventMetadata { event_id: Uuid::new_v4().to_string(), timestamp: Utc::now(), actor: ACTOR.to_string(), occurred_at: None };
+    let events = OrderAggregate::from_state(stop.clone())
+        .decide(OrderCommand::TriggerStop(TriggerStop { order_id: stop.order_id.clone(), at_price: fired_at }), metadata)
+        .map_err(map_rejection_to_api_error)?;
+    let mut applied = OrderAggregate::from_state(stop.clone());
+    for event in &events {
+        applied.apply(event).map_err(|e| crate::handlers::internal("failed to apply domain event", e))?;
+    }
+    let triggered = applied.state.ok_or_else(|| crate::handlers::internal("missing aggregate state after trigger", "no state"))?;
+    // Keeps `stop_price` for history.
+    sqlx::query("UPDATE order_state SET order_type = $2, status = $3, version = $4, updated_at = now() WHERE order_id = $1 AND version = $5")
+        .bind(order_id)
+        .bind(triggered.order_type.as_str())
+        .bind(triggered.status.as_str())
+        .bind(triggered.version)
+        .bind(stop.version)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| crate::handlers::internal("failed to update order state", e))?;
+    let new_events = events.iter().map(domain_event_to_new_event).collect::<Result<Vec<_>, _>>()?;
+    let appended = store
+        .append_events_in_tx(&mut tx, order_id, stop.version, &new_events)
+        .await
+        .map_err(|e| crate::handlers::internal("failed to append order audit event", e))?;
+    tx.commit().await.map_err(|e| crate::handlers::internal("failed to commit transaction", e))?;
+    publish_appended(state.event_bus(), order_id, &new_events, &appended);
+
+    // TX2, as for a normal submit.
+    let broker_req = BrokerOrderRequest {
+        order_id: order_id.to_string(),
+        symbol: broker_symbol.clone(),
+        native_id,
+        quantity: triggered.original_qty,
+        side: triggered.side.as_str().to_string(),
+        order_type: triggered.order_type.as_str().to_string(),
+        time_in_force: triggered.time_in_force.as_str().to_string(),
+        limit_price: None,
+        stop_price: None,
+        external_account_ref,
+        legs: vec![],
+    };
+    match route_stored(state, &auth, order_id, &broker_code, &environment, &broker_req, &broker_symbol).await? {
+        Routing::Taken(..) => Ok(TriggerOutcome::Routed(order_id)),
+        Routing::Rejected(err) | Routing::Unknown(err) => Err(err),
+    }
 }
 
 /// Cancels one order. The caller needs `orders.cancel_any` in its portfolio,
@@ -2235,12 +2422,13 @@ pub(crate) mod tests {
 
     /// A venue that counts the orders it gets.
     #[derive(Default)]
-    struct CountingVenue(std::sync::atomic::AtomicUsize);
+    pub(crate) struct CountingVenue(pub(crate) std::sync::atomic::AtomicUsize, pub(crate) std::sync::Mutex<Vec<String>>);
 
     #[async_trait::async_trait]
     impl gateway::adapter::BrokerAdapter for CountingVenue {
-        async fn submit_order(&self, _: &BrokerOrderRequest) -> Result<gateway::adapter::BrokerOrderResponse, BrokerError> {
+        async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<gateway::adapter::BrokerOrderResponse, BrokerError> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.1.lock().unwrap().push(req.order_type.clone());
             Ok(gateway::adapter::BrokerOrderResponse { external_order_id: "v-1".into() })
         }
         async fn cancel_order(&self, _: &str, _: &str) -> Result<(), BrokerError> {
@@ -2250,7 +2438,7 @@ pub(crate) mod tests {
     }
 
     /// A trader on a BYBIT portfolio (BYBIT holds no stop, so a stop there is synthetic).
-    async fn synthetic_world(suffix: &str) -> (AppState, AuthContext, Uuid, i64, Arc<CountingVenue>) {
+    pub(crate) async fn synthetic_world(suffix: &str) -> (AppState, AuthContext, Uuid, i64, Arc<CountingVenue>) {
         let pool = crate::authz_schema_tests::migrated_db().await;
         let state = test_support::state(pool.clone());
         let pf = crate::groups_api::tests::portfolio(&pool).await;
@@ -2267,7 +2455,7 @@ pub(crate) mod tests {
         (state, me, pf, inst, venue)
     }
 
-    fn stop_request(pf: Uuid, inst: i64, extra: serde_json::Value) -> SubmitOrderRequest {
+    pub(crate) fn stop_request(pf: Uuid, inst: i64, extra: serde_json::Value) -> SubmitOrderRequest {
         let mut body = serde_json::json!({
             "order_id": Uuid::new_v4().to_string(),
             "client_order_id": "synthetic",

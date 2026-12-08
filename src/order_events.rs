@@ -123,6 +123,11 @@ pub fn summarize(event: &OrderDomainEvent) -> String {
                 time_in_force.as_str()
             )
         }
+        OrderEventPayload::StopMoved { previous, new, .. } => match previous {
+            Some(previous) => format!("stop moved {previous} \u{2192} {new}"),
+            None => format!("stop set to {new}"),
+        },
+        OrderEventPayload::StopTriggered { at_price } => format!("stop triggered at {at_price}: sent as a market order"),
         OrderEventPayload::StopArmed { .. } => "armed: held by the OMS until the stop triggers".to_string(),
         OrderEventPayload::OrderRejected { reason } => format!("rejected: {reason}"),
         OrderEventPayload::OrderRouted {

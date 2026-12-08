@@ -34,22 +34,26 @@ pub struct MarkStore {
     /// Per instrument, the last mark of each venue session (see `valuation::session_of`).
     /// "At close" prices from this map. After-hours quotes do not change it.
     session: Arc<RwLock<HashMap<i64, (NaiveDate, Mark)>>>,
-    /// Woken on every write, so the daily-loss watcher sees a new price.
-    poke: Poke,
+    /// Woken on every write: the daily-loss watcher and the stop watcher each own one.
+    pokes: Vec<Poke>,
 }
 
 impl MarkStore {
     pub fn new() -> Self { Self::default() }
 
-    /// A store that wakes `poke` on every write.
-    pub fn with_poke(poke: Poke) -> Self { Self { poke, ..Self::default() } }
+    /// A store that wakes every poke in `pokes` on every write.
+    pub fn with_pokes(pokes: Vec<Poke>) -> Self { Self { pokes, ..Self::default() } }
 
-    pub fn poke(&self) -> &Poke { &self.poke }
+    fn poke_all(&self) {
+        for poke in &self.pokes {
+            poke.poke();
+        }
+    }
 
     #[cfg(test)]
     pub fn set_at(&self, instrument_id: i64, bid: f64, ask: f64, ts: DateTime<Utc>) {
         self.inner.write().unwrap().insert(instrument_id, Mark { bid, ask, last: None, ts, source: "TEST", delayed: false });
-        self.poke.poke();
+        self.poke_all();
     }
 
     pub fn set(
@@ -66,7 +70,7 @@ impl MarkStore {
         if let Ok(mut m) = self.inner.write() {
             m.insert(instrument_id, mark);
         }
-        self.poke.poke();
+        self.poke_all();
         mark
     }
 
@@ -128,6 +132,16 @@ impl MarkStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mark_set_pokes_both_watchers() {
+        let (a, b) = (Poke::default(), Poke::default());
+        let s = MarkStore::with_pokes(vec![a.clone(), b.clone()]);
+        s.set(1, 1.0, 2.0, None, "X", false);
+        let wait = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, a.notified()).await.is_ok());
+        assert!(tokio::time::timeout(wait, b.notified()).await.is_ok());
+    }
 
     #[test]
     fn last_only_mark_is_not_two_sided_and_reads_as_no_mark() {

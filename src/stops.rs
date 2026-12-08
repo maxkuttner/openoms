@@ -1,9 +1,6 @@
 //! Pure rules for synthetic stops: when one fires and how a trailing one
 //! moves. No I/O and no clock; the caller passes `now`.
 
-// Unused until the watcher (Task 6) calls it.
-#![allow(dead_code)]
-
 use chrono::{DateTime, Duration, Utc};
 
 use crate::domain::orders::state::OrderSide;
