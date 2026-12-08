@@ -30,10 +30,8 @@ pub const OCO_DOUBLE_FILL: &str = "OCO_DOUBLE_FILL";
 /// A block order's fills could not be moved to the child portfolios.
 pub const ALLOCATION_FAILED: &str = "ALLOCATION_FAILED";
 /// An algo ended with a rest that was not filled.
-#[allow(dead_code)]
 pub const ALGO_INCOMPLETE: &str = "ALGO_INCOMPLETE";
 /// An algo stopped placing: no volume, no mark, or repeated refusals.
-#[allow(dead_code)]
 pub const ALGO_STALLED: &str = "ALGO_STALLED";
 
 /// Where a raised alert is announced. Set once at boot; unset (tests, CLI), raising

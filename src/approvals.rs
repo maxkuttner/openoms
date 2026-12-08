@@ -331,6 +331,7 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
     publish(state, order_id, &stored);
     if algo.is_some() {
         info!(order_id = %order_id, "held algo parent approved and started");
+        state.event_bus().algo_poke().poke();
         return Ok(ApprovalOutcome::AlgoStarted(order_id));
     }
     if synthetic {

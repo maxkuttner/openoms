@@ -61,7 +61,7 @@ pub(crate) fn fresh_price(mark: Option<crate::marks::Mark>, now: DateTime<Utc>) 
 }
 
 /// A venue without a calendar row is open all day.
-fn always_open() -> VenueCalendar {
+pub(crate) fn always_open() -> VenueCalendar {
     VenueCalendar { tz: chrono_tz::UTC, open: None, close: None, holidays: Default::default(), closed: false }
 }
 

@@ -1712,6 +1712,8 @@ async fn serve() {
     tokio::spawn(contingency::supervise(state.clone()));
     // Moves a finished block order's fills to its child portfolios, once.
     tokio::spawn(allocations::finalize::supervise(state.clone(), state.event_bus().alloc_poke().clone()));
+    // Works each running algo parent over its window: one child order per slice.
+    tokio::spawn(algos::run::supervise(state.clone(), state.event_bus().algo_poke().clone()));
     tokio::spawn(jobs::eod_sweep::run(state.pool().clone()));
     // Reload the contract lists of viewed or held underlyings daily at 02:00 UTC.
     tokio::spawn(derivatives_api::run_daily_refresh(state.clone()));

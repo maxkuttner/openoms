@@ -200,6 +200,18 @@ pub async fn set_state(conn: &mut PgConnection, order_id: Uuid, state: State, re
     Ok(done.rows_affected() > 0)
 }
 
+/// Ends an algo whose parent the scheduler cancelled: `state` and `reason` replace what the cancel wrote.
+/// Works from `running` and from `canceled` (the parent cancel moves it there first).
+pub async fn finish(conn: &mut PgConnection, order_id: Uuid, state: State, reason: &str) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query("UPDATE algo_order SET state = $2, reason = $3 WHERE order_id = $1 AND state IN ('running', 'canceled')")
+        .bind(order_id)
+        .bind(state.as_str())
+        .bind(reason)
+        .execute(conn)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Claim a slice. Returns the child order id for a new claim, `None` if the slice was claimed before.
 pub async fn claim_slice(
     conn: &mut PgConnection,

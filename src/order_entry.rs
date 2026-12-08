@@ -1726,6 +1726,7 @@ async fn submit_inner(
     }
     if link.algo {
         info!(order_id = %order_id, "algo parent started");
+        state.event_bus().algo_poke().poke();
         return Ok(order_id);
     }
     if natively {

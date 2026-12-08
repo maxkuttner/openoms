@@ -72,6 +72,8 @@ pub struct EventBus {
     stop_poke: crate::risk_watch::Poke,
     /// Wakes the allocation sweep (a block order became terminal).
     alloc_poke: crate::risk_watch::Poke,
+    /// Wakes the algo scheduler (an algo parent was placed or approved, a child ended).
+    algo_poke: crate::risk_watch::Poke,
     /// Work that bookings leave for after their commit (see `contingency`).
     contingency: broadcast::Sender<crate::contingency::Work>,
 }
@@ -83,7 +85,7 @@ impl EventBus {
         let (auth, _) = broadcast::channel(AUTH_LANE_CAPACITY);
         let (alert, _) = broadcast::channel(ALERT_LANE_CAPACITY);
         let (contingency, _) = broadcast::channel(CONTINGENCY_CAPACITY);
-        Self { order, price, auth, alert, risk_poke: Default::default(), stop_poke: Default::default(), alloc_poke: Default::default(), contingency }
+        Self { order, price, auth, alert, risk_poke: Default::default(), stop_poke: Default::default(), alloc_poke: Default::default(), algo_poke: Default::default(), contingency }
     }
 
     pub fn risk_poke(&self) -> &crate::risk_watch::Poke {
@@ -96,6 +98,10 @@ impl EventBus {
 
     pub fn alloc_poke(&self) -> &crate::risk_watch::Poke {
         &self.alloc_poke
+    }
+
+    pub fn algo_poke(&self) -> &crate::risk_watch::Poke {
+        &self.algo_poke
     }
 
     pub(crate) fn publish_contingency(&self, work: crate::contingency::Work) {

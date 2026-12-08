@@ -67,6 +67,23 @@ pub async fn place_slice(
     qty: f64,
     price: Option<f64>,
 ) -> Result<Sent, ApiError> {
+    place(state, parent, seq, due_at, qty, price, false).await
+}
+
+/// Places the last slice of a window as a market child. `price` only gates the child; it is not sent.
+pub async fn place_market(state: &AppState, parent: Uuid, seq: i32, due_at: DateTime<Utc>, qty: f64, price: Option<f64>) -> Result<Sent, ApiError> {
+    place(state, parent, seq, due_at, qty, price, true).await
+}
+
+async fn place(
+    state: &AppState,
+    parent: Uuid,
+    seq: i32,
+    due_at: DateTime<Utc>,
+    qty: f64,
+    price: Option<f64>,
+    market: bool,
+) -> Result<Sent, ApiError> {
     let Some(price) = price else { return Ok(Sent::Waits) };
     let pool = state.pool().clone();
     // Everything that needs another connection is read before the transaction starts.
@@ -141,9 +158,9 @@ pub async fn place_slice(
         account_id: parent_state.account_id.clone(),
         instrument_id: parent_state.instrument_id.clone(),
         side: parent_state.side,
-        order_type: OrderType::Limit,
+        order_type: if market { OrderType::Market } else { OrderType::Limit },
         time_in_force: TimeInForce::Gtc,
-        limit_price: Some(price),
+        limit_price: (!market).then_some(price),
         stop_price: None,
         trail_amount: None,
         trail_percent: None,
@@ -305,7 +322,7 @@ async fn refusal(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::order_entry::tests::{set_threshold, stop_request, synthetic_world, CountingVenue};
     use crate::order_entry::{cancel_checked, submit};
@@ -314,17 +331,17 @@ mod tests {
     use std::sync::atomic::Ordering::SeqCst;
     use std::sync::Arc;
 
-    struct W {
-        state: AppState,
-        me: AuthContext,
-        pf: Uuid,
-        venue: Arc<CountingVenue>,
-        inst: i64,
-        parent: Uuid,
+    pub(crate) struct W {
+        pub(crate) state: AppState,
+        pub(crate) me: AuthContext,
+        pub(crate) pf: Uuid,
+        pub(crate) venue: Arc<CountingVenue>,
+        pub(crate) inst: i64,
+        pub(crate) parent: Uuid,
     }
 
     /// A buy twap parent of 10 (mark 99 / 101, arrival 100), placed on a BYBIT portfolio.
-    async fn world(suffix: &str) -> W {
+    pub(crate) async fn world(suffix: &str) -> W {
         let (state, me, pf, inst, venue) = synthetic_world(suffix).await;
         state.calendars().set_for_test(Default::default());
         state.marks().set_at(inst, 99.0, 101.0, Utc::now());
@@ -345,7 +362,7 @@ mod tests {
         place_slice(&w.state, w.parent, seq, Utc::now(), qty, Some(101.0)).await.unwrap()
     }
 
-    async fn limit(pool: &PgPool, pf: Uuid, gross: f64) {
+    pub(crate) async fn limit(pool: &PgPool, pf: Uuid, gross: f64) {
         sqlx::query("INSERT INTO portfolio_limit (portfolio_id, max_gross_exposure) VALUES ($1, $2)").bind(pf).bind(gross).execute(pool).await.unwrap();
     }
 
