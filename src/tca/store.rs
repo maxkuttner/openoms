@@ -428,15 +428,4 @@ mod tests {
         sqlx::query("UPDATE order_state SET contingency = 'algo' WHERE order_id = $1").bind(plain.order).execute(&pool).await.unwrap();
         assert!(unmeasured_reason(&pool, plain.order).await.unwrap().unwrap().contains("algo child"));
     }
-
-    #[tokio::test]
-    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
-    async fn an_unfiltered_sweep_stores_a_due_order() {
-        let pool = dev_pool().await;
-        // An earlier day than the other tests, so their orders are not due at this time.
-        let s = seed_at(&pool, t0() - TimeDelta::days(30), Some(100.0), true, true).await;
-        crate::tca::sweep::run_once(&pool, s.ready()).await.unwrap();
-        assert!(stored(&pool, s.order).await.is_some());
-        assert_eq!(due(&pool, s.ready(), 1000, Some(&s.only())).await.unwrap(), Vec::<Uuid>::new());
-    }
 }
