@@ -145,6 +145,7 @@ pub async fn flatten(state: &AppState, code: &str) -> Result<ControlReport, ApiE
         band: strategy.price_band_pct,
         md_owner: guard::md_owner(&strategy.code),
         client_order_id: format!("flatten-{}", strategy.code),
+        kill: false,
     };
     let (sent, skipped) = flatten_positions(state, &plan).await?;
     report.flatten_orders = sent;
@@ -160,6 +161,8 @@ pub(crate) struct FlattenPlan<'a> {
     pub band: Option<f64>,
     pub md_owner: String,
     pub client_order_id: String,
+    /// The kill switch sends these: its scope is the authority, not a trade grant.
+    pub kill: bool,
 }
 
 /// Close every open position of the portfolio with a limit order at the
@@ -231,7 +234,12 @@ pub(crate) async fn flatten_positions(state: &AppState, plan: &FlattenPlan<'_>) 
             limit_price: Some(limit),
             quantity,
         };
-        match order_entry::submit(state, plan.who, req, Origin::Flatten).await {
+        let sent_order = if plan.kill {
+            order_entry::submit_kill_flatten(state, plan.who, req).await
+        } else {
+            order_entry::submit(state, plan.who, req, Origin::Flatten).await
+        };
+        match sent_order {
             Ok(_) => sent += 1,
             Err(e) => skipped.push(format!("{}: {}", inst.symbol, e.message)),
         }

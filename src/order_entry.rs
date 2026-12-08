@@ -848,8 +848,20 @@ pub(crate) async fn route_stored(
 
 /// Validates, risk-checks, stores and routes one order. Returns its OMS order id.
 pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderRequest, origin: Origin) -> Result<Uuid, ApiError> {
+    submit_inner(state, auth, req, origin, true).await
+}
+
+/// A flatten order of the kill switch. The kill scope authorizes it, so the
+/// MFA and trade-grant checks are skipped. The risk gate still runs.
+pub(crate) async fn submit_kill_flatten(state: &AppState, auth: &AuthContext, req: SubmitOrderRequest) -> Result<Uuid, ApiError> {
+    submit_inner(state, auth, req, Origin::Flatten, false).await
+}
+
+async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequest, origin: Origin, check_trade: bool) -> Result<Uuid, ApiError> {
     info!(?req, principal_id = %auth.principal_id, "submit order received");
-    crate::authz::require_mfa(auth)?;
+    if check_trade {
+        crate::authz::require_mfa(auth)?;
+    }
     let pool = state.pool().clone();
     let event_store = OrderEventStore::new(pool.clone());
     let order_id = Uuid::parse_str(&req.order_id).map_err(|_| ApiError {
@@ -985,13 +997,15 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
 
     // Require orders.create on the target portfolio.
     // The role allows it, the access row has can_trade, and the person holds the `orders` grant.
-    let decision = crate::authz::check(&pool, principal_id, crate::authz::Permission::OrdersCreate, portfolio_id)
-        .await
-        .map_err(|err| crate::handlers::internal("failed to check grant", err))?;
+    if check_trade {
+        let decision = crate::authz::check(&pool, principal_id, crate::authz::Permission::OrdersCreate, portfolio_id)
+            .await
+            .map_err(|err| crate::handlers::internal("failed to check grant", err))?;
 
-    info!(?decision, portfolio_id = %portfolio_id, account_id = %account_id, "checked trade grant");
+        info!(?decision, portfolio_id = %portfolio_id, account_id = %account_id, "checked trade grant");
 
-    decision.map_err(|denied| denied.into_api("unauthorized"))?;
+        decision.map_err(|denied| denied.into_api("unauthorized"))?;
+    }
     // An option also needs the `options` grant.
     // The catalog has no combo instrument class, so OPTION is the only class to check.
     if instrument_class == "OPTION" {
@@ -1238,8 +1252,7 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
     cancel_checked(app_state, auth, order_id, reason).await
 }
 
-/// The cancel itself. The caller has checked the right to cancel: the kill
-/// switch cancels orders its actor has no cancel grant for.
+/// The cancel itself. Kill path only: grant and MFA checks are skipped.
 pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
     let pool = app_state.pool().clone();
 

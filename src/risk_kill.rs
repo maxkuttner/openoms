@@ -45,9 +45,11 @@ pub struct Actor {
 #[derive(Debug, Default)]
 pub struct KillReport {
     pub cancelled: u32,
-    /// Cancels that failed and flatten orders that were not sent.
+    /// Cancels, listings and halts that failed.
     pub cancel_failures: Vec<String>,
     pub flatten_sent: u32,
+    /// Positions that got no flatten order, each with its reason.
+    pub flatten_failures: Vec<String>,
     pub halted_portfolios: Vec<Uuid>,
     pub halted_principal: Option<Uuid>,
 }
@@ -89,28 +91,98 @@ async fn actor_auth(state: &AppState, actor: &Actor) -> Result<AuthContext, ApiE
     Ok(AuthContext::machine(actor.principal_id, code))
 }
 
-/// Make the portfolio at least as strict as `target`. Never loosens. The
-/// scope of the stricter of the old and the new setting stays.
-async fn tighten(state: &AppState, portfolio_id: Uuid, target: TradingState, scope: &str) -> Result<(), ApiError> {
-    let fail = |e| internal("failed to set the portfolio state", e);
-    let mut tx = state.pool().begin().await.map_err(fail)?;
+/// Read a portfolio's state and scope under its row lock.
+async fn lock_state(tx: &mut sqlx::PgConnection, portfolio_id: Uuid) -> Result<(TradingState, Option<String>), sqlx::Error> {
     let row = sqlx::query("SELECT trading_state, state_scope FROM portfolio WHERE id = $1 FOR UPDATE")
         .bind(portfolio_id)
         .fetch_one(&mut *tx)
-        .await
-        .map_err(fail)?;
-    let current = portfolio_risk::parse_state(&row.get::<String, _>("trading_state")).map_err(fail)?;
-    let old: Option<String> = row.get("state_scope");
-    let scope = match old.as_deref() {
-        Some(old) if rank(old) >= rank(scope) => old,
-        _ => scope,
-    };
+        .await?;
+    Ok((portfolio_risk::parse_state(&row.get::<String, _>("trading_state"))?, row.get("state_scope")))
+}
+
+/// The wider of the old scope and the new one.
+fn wider<'a>(old: Option<&'a str>, new: &'a str) -> &'a str {
+    match old {
+        Some(old) if rank(old) >= rank(new) => old,
+        _ => new,
+    }
+}
+
+/// Make the portfolio at least as strict as `target`. Never loosens.
+async fn tighten(state: &AppState, portfolio_id: Uuid, target: TradingState, scope: &str) -> Result<(), ApiError> {
+    let fail = |e| internal("failed to set the portfolio state", e);
+    let mut tx = state.pool().begin().await.map_err(fail)?;
+    let (current, old) = lock_state(&mut tx, portfolio_id).await.map_err(fail)?;
+    let scope = wider(old.as_deref(), scope);
     portfolio_risk::set_state(&mut tx, portfolio_id, current.strictest(target), Some(scope)).await.map_err(fail)?;
     tx.commit().await.map_err(fail)
 }
 
+/// Does the actor manage the portfolio (pm role there)?
+async fn manages(pool: &sqlx::PgPool, actor: &Actor, portfolio_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM portfolio_access WHERE principal_id = $1 AND portfolio_id = $2 AND role_code = 'pm')",
+    )
+    .bind(actor.principal_id)
+    .bind(portfolio_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Step a portfolio to Reducing so flatten orders pass the gate. This may
+/// loosen Halted to Reducing, so it is a resume in kind: the actor needs the
+/// right to lift the old state. The scope stays the wider of old and new.
+async fn open_for_flatten(state: &AppState, actor: &Actor, portfolio_id: Uuid, scope: &str) -> Result<(), ApiError> {
+    let fail = |e| internal("failed to set the portfolio state", e);
+    let manages = manages(state.pool(), actor, portfolio_id).await.map_err(fail)?;
+    let mut tx = state.pool().begin().await.map_err(fail)?;
+    let (current, old) = lock_state(&mut tx, portfolio_id).await.map_err(fail)?;
+    if current != TradingState::Active && !can_resume(actor, manages, old.as_deref()) {
+        return Err(forbidden());
+    }
+    portfolio_risk::set_state(&mut tx, portfolio_id, TradingState::Reducing, Some(wider(old.as_deref(), scope))).await.map_err(fail)?;
+    tx.commit().await.map_err(fail)
+}
+
+/// Open orders to cancel: the person's (Own) or those of the portfolios.
+/// Legs of a roll are left out: cancelling the parent cancels its open legs
+/// (order_entry::cancel_checked, local path; a venue-routed roll is one order).
+async fn open_orders(state: &AppState, owner: Option<Uuid>, portfolios: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+    match owner {
+        Some(principal) => {
+            sqlx::query_scalar(&format!(
+                "SELECT order_id FROM order_state WHERE principal_id = $1 AND status IN {OPEN} AND parent_order_id IS NULL"
+            ))
+            .bind(principal)
+            .fetch_all(state.pool())
+            .await
+        }
+        None => {
+            sqlx::query_scalar(&format!(
+                "SELECT order_id FROM order_state WHERE portfolio_id = ANY($1) AND status IN {OPEN} AND parent_order_id IS NULL"
+            ))
+            .bind(portfolios)
+            .fetch_all(state.pool())
+            .await
+        }
+    }
+}
+
+/// List and cancel. Errors go in the report; the kill goes on.
+async fn cancel_open(state: &AppState, who: &AuthContext, owner: Option<Uuid>, portfolios: &[Uuid], report: &mut KillReport) {
+    match open_orders(state, owner, portfolios).await {
+        Ok(ids) => {
+            let (cancelled, failures) = control::cancel_each(state, who, ids, "kill switch", false).await;
+            report.cancelled += cancelled as u32;
+            report.cancel_failures.extend(failures);
+        }
+        Err(e) => report.cancel_failures.push(format!("could not list open orders: {e}")),
+    }
+}
+
 /// Halt (or stop) portfolios or a person, cancel their open orders, and
-/// close positions when `flatten`.
+/// close positions when `flatten`. Once the halt is set, nothing aborts the
+/// kill: errors go in the report.
 pub async fn kill(state: &AppState, actor: &Actor, scope: KillScope, flatten: bool) -> Result<KillReport, ApiError> {
     if scope == KillScope::Own && flatten {
         return Err(bad_request("flatten_needs_portfolio_scope"));
@@ -122,7 +194,6 @@ pub async fn kill(state: &AppState, actor: &Actor, scope: KillScope, flatten: bo
     let mut report = KillReport::default();
     let who = actor_auth(state, actor).await?;
 
-    // 1. Halt first. Nothing new passes the gate after this.
     let (label, state_scope) = match scope {
         KillScope::Own => ("trader", ""),
         KillScope::Managed => ("pm", "pm"),
@@ -139,6 +210,36 @@ pub async fn kill(state: &AppState, actor: &Actor, scope: KillScope, flatten: bo
         .map_err(fail)?,
         KillScope::All => sqlx::query_scalar("SELECT id FROM portfolio").fetch_all(state.pool()).await.map_err(fail)?,
     };
+    if scope == KillScope::Managed && portfolios.is_empty() {
+        return Err(ApiError { status: StatusCode::NOT_FOUND, message: "no managed portfolio to kill".into() });
+    }
+    // Refuse up front when a flatten would need a right the actor lacks.
+    if flatten {
+        for id in &portfolios {
+            let manages = manages(state.pool(), actor, *id).await.map_err(fail)?;
+            let (current, old): (String, Option<String>) =
+                sqlx::query_as("SELECT trading_state, state_scope FROM portfolio WHERE id = $1").bind(id).fetch_one(state.pool()).await.map_err(fail)?;
+            if current != "ACTIVE" && !can_resume(actor, manages, old.as_deref()) {
+                return Err(forbidden());
+            }
+        }
+    }
+
+    // The audit row comes before the halt, so a halt never goes unlogged.
+    let event: Uuid = sqlx::query_scalar(
+        "INSERT INTO risk_event (actor_principal_id, action, scope, target_principal_id, flatten, detail) \
+         VALUES ($1, 'kill', $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(actor.principal_id)
+    .bind(label)
+    .bind((scope == KillScope::Own).then_some(actor.principal_id))
+    .bind(flatten)
+    .bind(format!("portfolios: {}", portfolios.iter().map(Uuid::to_string).collect::<Vec<_>>().join(",")))
+    .fetch_one(state.pool())
+    .await
+    .map_err(fail)?;
+
+    // 1. Halt first. Nothing new passes the gate after this.
     if scope == KillScope::Own {
         sqlx::query("INSERT INTO principal_halt (principal_id, halted_by) VALUES ($1, $1) ON CONFLICT DO NOTHING")
             .bind(actor.principal_id)
@@ -148,58 +249,48 @@ pub async fn kill(state: &AppState, actor: &Actor, scope: KillScope, flatten: bo
         report.halted_principal = Some(actor.principal_id);
     }
     let first = if flatten { TradingState::Reducing } else { TradingState::Halted };
+    let mut halted = Vec::new();
     for id in &portfolios {
-        tighten(state, *id, first, state_scope).await?;
+        let done = if flatten { open_for_flatten(state, actor, *id, state_scope).await } else { tighten(state, *id, first, state_scope).await };
+        match done {
+            Ok(()) => halted.push(*id),
+            Err(e) => report.cancel_failures.push(format!("halt {id}: {}", e.message)),
+        }
     }
-    report.halted_portfolios = portfolios.clone();
-    let event: Uuid = sqlx::query_scalar(
-        "INSERT INTO risk_event (actor_principal_id, action, scope, target_principal_id, flatten, detail) \
-         VALUES ($1, 'kill', $2, $3, $4, $5) RETURNING id",
-    )
-    .bind(actor.principal_id)
-    .bind(label)
-    .bind(report.halted_principal)
-    .bind(flatten)
-    .bind(format!("portfolios: {}", portfolios.iter().map(Uuid::to_string).collect::<Vec<_>>().join(",")))
-    .fetch_one(state.pool())
-    .await
-    .map_err(fail)?;
+    report.halted_portfolios = halted.clone();
 
-    // 2. Cancel. A flatten order is sent later, so nothing is kept.
-    let ids: Vec<Uuid> = if scope == KillScope::Own {
-        sqlx::query_scalar(&format!(
-            "SELECT order_id FROM order_state WHERE principal_id = $1 AND status IN {OPEN} AND parent_order_id IS NULL"
-        ))
-        .bind(actor.principal_id)
-        .fetch_all(state.pool())
-        .await
-    } else {
-        sqlx::query_scalar(&format!(
-            "SELECT order_id FROM order_state WHERE portfolio_id = ANY($1) AND status IN {OPEN} AND parent_order_id IS NULL"
-        ))
-        .bind(&portfolios)
-        .fetch_all(state.pool())
-        .await
+    // 2. Cancel. The Own pass runs again: an order past the gate when the halt
+    // landed can still be inserted after the first listing.
+    cancel_open(state, &who, (scope == KillScope::Own).then_some(actor.principal_id), &portfolios, &mut report).await;
+    if scope == KillScope::Own {
+        cancel_open(state, &who, Some(actor.principal_id), &portfolios, &mut report).await;
     }
-    .map_err(fail)?;
-    let (cancelled, failures) = control::cancel_each(state, &who, ids, "kill switch", false).await;
-    report.cancelled = cancelled as u32;
-    report.cancel_failures = failures;
 
     // 3. Flatten, then halt for good.
     if flatten {
-        for id in &portfolios {
+        for id in &halted {
+            // Cancel once more just before the flatten orders go. A small gap
+            // stays: an order already past the gate can land after this.
+            cancel_open(state, &who, None, &[*id], &mut report).await;
             flatten_portfolio(state, &who, *id, &mut report).await;
-            tighten(state, *id, TradingState::Halted, state_scope).await?;
+        }
+    }
+    if flatten {
+        for id in &halted {
+            if let Err(e) = tighten(state, *id, TradingState::Halted, state_scope).await {
+                report.cancel_failures.push(format!("halt {id}: {}", e.message));
+            }
         }
     }
 
-    sqlx::query("UPDATE risk_event SET cancelled = $2 WHERE id = $1")
+    if let Err(e) = sqlx::query("UPDATE risk_event SET cancelled = $2 WHERE id = $1")
         .bind(event)
         .bind(report.cancelled as i32)
         .execute(state.pool())
         .await
-        .map_err(fail)?;
+    {
+        tracing::error!(error = %e, "kill: cannot store the cancel count");
+    }
     Ok(report)
 }
 
@@ -214,13 +305,14 @@ async fn flatten_portfolio(state: &AppState, who: &AuthContext, portfolio_id: Uu
         band: strategy.as_ref().and_then(|s| s.price_band_pct).or(Some(FLATTEN_BAND_PCT)),
         md_owner: format!("kill:{portfolio_id}"),
         client_order_id: format!("flatten-kill-{}", &portfolio_id.simple().to_string()[..12]),
+        kill: true,
     };
     match control::flatten_positions(state, &plan).await {
         Ok((sent, skipped)) => {
             report.flatten_sent += sent as u32;
-            report.cancel_failures.extend(skipped.into_iter().map(|s| format!("flatten {portfolio_id}: {s}")));
+            report.flatten_failures.extend(skipped.into_iter().map(|s| format!("{portfolio_id}: {s}")));
         }
-        Err(e) => report.cancel_failures.push(format!("flatten {portfolio_id}: {}", e.message)),
+        Err(e) => report.flatten_failures.push(format!("{portfolio_id}: {}", e.message)),
     }
 }
 
@@ -331,7 +423,7 @@ async fn resume_principal(state: &AppState, actor: &Actor, target: Uuid) -> Resu
         "INSERT INTO risk_event (actor_principal_id, action, scope, target_principal_id) VALUES ($1, 'resume', $2, $3)",
     )
     .bind(actor.principal_id)
-    .bind(scope_label(actor, manages || target == actor.principal_id))
+    .bind(if target == actor.principal_id { "trader" } else { scope_label(actor, manages) })
     .bind(target)
     .execute(&mut *tx)
     .await
@@ -554,7 +646,75 @@ mod tests {
         // The order got past the gate (the state was Reducing). It failed at
         // routing: this test has no venue adapter.
         assert_eq!(report.flatten_sent, 0);
-        assert!(report.cancel_failures.iter().any(|f| f.contains("no adapter")), "{:?}", report.cancel_failures);
+        assert!(report.flatten_failures.iter().any(|f| f.contains("no adapter")), "{:?}", report.flatten_failures);
+    }
+
+    struct Venue;
+
+    #[async_trait::async_trait]
+    impl gateway::adapter::BrokerAdapter for Venue {
+        async fn submit_order(&self, _: &gateway::adapter::BrokerOrderRequest) -> Result<gateway::adapter::BrokerOrderResponse, gateway::adapter::BrokerError> {
+            Ok(gateway::adapter::BrokerOrderResponse { external_order_id: "v-1".into() })
+        }
+        async fn cancel_order(&self, _: &str, _: &str) -> Result<(), gateway::adapter::BrokerError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_flatten_order_is_sent_through_the_gate() {
+        let w = world().await;
+        let (_code, pf, service, _inst) = strategy_world(&w).await;
+        let conn: String = sqlx::query_scalar("SELECT broker_connection_code FROM account WHERE portfolio_id = $1 LIMIT 1")
+            .bind(pf)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        let mut registry = gateway::adapter::BrokerRegistry::new();
+        registry.register(&conn, "PAPER", std::sync::Arc::new(Venue));
+        w.state.swap_registry(registry);
+        let _ = service;
+        let pm = person(&w, "pm", Some(pf)).await;
+        let report = kill(&w.state, &pm, KillScope::Managed, true).await.unwrap();
+        assert_eq!(report.flatten_sent, 1, "{:?}", report.flatten_failures);
+        assert_eq!(pf_state(&w, pf).await, ("HALTED".into(), Some("pm".into())));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn flatten_on_a_halted_book_goes_reducing_then_halted_again() {
+        let w = world().await;
+        let (_code, pf, _service, _inst) = strategy_world(&w).await;
+        let pm = person(&w, "pm", Some(pf)).await;
+        kill(&w.state, &pm, KillScope::Managed, false).await.unwrap();
+        assert_eq!(pf_state(&w, pf).await.0, "HALTED");
+        let report = kill(&w.state, &pm, KillScope::Managed, true).await.unwrap();
+        // The flatten order reached the gate, which only Reducing opens.
+        assert!(report.flatten_failures.iter().all(|f| !f.contains("trading_halted")), "{:?}", report.flatten_failures);
+        assert_eq!(pf_state(&w, pf).await, ("HALTED".into(), Some("pm".into())));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn flatten_of_an_admin_halt_by_a_pm_is_refused_and_changes_nothing() {
+        let w = world().await;
+        let pf = t::portfolio(&w.pool).await;
+        let pm = person(&w, "pm", Some(pf)).await;
+        let admin = person(&w, "admin", None).await;
+        kill(&w.state, &admin, KillScope::All, false).await.unwrap();
+        let e = kill(&w.state, &pm, KillScope::Managed, true).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
+        assert_eq!(pf_state(&w, pf).await, ("HALTED".into(), Some("admin".into())));
+        assert_eq!(events(&w, "kill").await.len(), 1, "no event for the refused kill");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn managed_kill_without_a_managed_portfolio_is_not_found() {
+        let w = world().await;
+        let pm = person(&w, "pm", None).await;
+        assert_eq!(kill(&w.state, &pm, KillScope::Managed, false).await.unwrap_err().status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -624,6 +784,7 @@ mod tests {
         kill(&w.state, &me, KillScope::Own, false).await.unwrap();
         assert_eq!(resume(&w.state, &other, ResumeTarget::Principal(me.principal_id)).await.unwrap_err().status, StatusCode::FORBIDDEN);
         resume(&w.state, &me, ResumeTarget::Principal(me.principal_id)).await.unwrap();
+        assert_eq!(events(&w, "resume").await, vec![(Some(me.principal_id), "trader".to_string())]);
         let mut conn = w.pool.acquire().await.unwrap();
         assert!(!portfolio_risk::principal_halted(&mut conn, me.principal_id).await.unwrap());
     }
