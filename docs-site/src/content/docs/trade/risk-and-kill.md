@@ -42,7 +42,7 @@ Rules:
   limit says so, it goes to **Halted**. The OMS raises one `DAILY_LOSS` alert for each portfolio each day.
 - Exposure limits never refuse an order that lowers exposure.
 - An order that raises exposure is refused when the price is missing or older than 30 seconds.
-- Working orders count toward the open-order limit.
+- Working orders count toward the open-order limit. An order that only reduces a position is never refused by it. An order that flips the position is.
 - To clear a limit, empty the field. The API clears a limit when you send `null`.
   A field you leave out keeps its value.
 
@@ -81,7 +81,7 @@ Use **Resume** in the status panel next to the Kill button.
 - An admin resumes anything.
 - Nothing resumes by itself. Not at midnight, not when the loss recovers.
 - After you resume a portfolio that is still over its daily loss limit, the
-  limit is waived until the next UTC midnight. Without this, the portfolio would halt again at once.
+  limit is waived until the next UTC midnight, even if you change the limit in between. Without this, the portfolio would halt again at once.
 - Resume of an already active target does nothing.
 
 ## Audit log
