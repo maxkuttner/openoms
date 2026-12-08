@@ -40,6 +40,14 @@ pub enum OrderType {
     StopLimit,
 }
 
+/// A group of orders that a venue can hold as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Contingency {
+    Bracket,
+    Oco,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeInForce {

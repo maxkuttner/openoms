@@ -165,6 +165,7 @@ static MANIFEST: Manifest = Manifest {
     multi_account: true,
     instrument_classes: &["SPOT","FUTURE","OPTION"],
     native_order_types: super::MARKET_LIMIT_STOPS,
+    native_contingencies: &[crate::runtime::Contingency::Bracket, crate::runtime::Contingency::Oco],
     validate,
 };
 

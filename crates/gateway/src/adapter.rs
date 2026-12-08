@@ -43,6 +43,15 @@ pub struct BrokerLeg {
     pub ratio: u32,
 }
 
+/// A bracket or OCO group that the venue holds as one.
+/// Bracket: `orders[0]` is the entry, then the take-profit (a limit), then the stop-loss.
+/// OCO: the two orders, one limit and one stop or stop-limit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrokerGroup {
+    pub kind: crate::runtime::Contingency,
+    pub orders: Vec<BrokerOrderRequest>,
+}
+
 /// Refuses a request that has legs.
 /// A single-instrument connector calls it, so a combo never goes out as one leg's order.
 pub fn refuse_legs(req: &BrokerOrderRequest, connector: &str) -> Result<(), BrokerError> {
@@ -160,6 +169,12 @@ impl Transport {
 #[async_trait::async_trait]
 pub trait BrokerAdapter: Send + Sync {
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError>;
+    /// Sends a group as one. Returns one response per order of the group, in its order.
+    /// The venue takes all of it or none. The default refuses:
+    /// only a connector that lists the group in `native_contingencies` overrides it.
+    async fn submit_group(&self, _group: &BrokerGroup) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+        Err(BrokerError::BrokerRejected("this connector does not hold bracket or OCO groups".into()))
+    }
     /// `symbol` is the broker's symbol for the order.
     /// Venues that scope cancels by symbol (Binance) need it. Others (Alpaca) ignore it.
     async fn cancel_order(&self, external_order_id: &str, symbol: &str) -> Result<(), BrokerError>;
@@ -214,6 +229,10 @@ pub struct SplitAdapter {
 impl BrokerAdapter for SplitAdapter {
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
         self.writer.submit_order(req).await
+    }
+    /// Groups go over REST: the FIX writer has no group message.
+    async fn submit_group(&self, group: &BrokerGroup) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+        self.reader.submit_group(group).await
     }
     async fn cancel_order(&self, external_order_id: &str, symbol: &str) -> Result<(), BrokerError> {
         self.writer.cancel_order(external_order_id, symbol).await
@@ -275,5 +294,22 @@ mod tests {
         assert!(matches!(http_failure(503, "unavailable".into()), BrokerError::Network(_)));
         assert!(matches!(http_failure(429, "slow down".into()), BrokerError::Network(_)));
         assert!(matches!(http_failure(400, "bad qty".into()), BrokerError::BrokerRejected(_)));
+    }
+
+    struct Plain;
+    #[async_trait::async_trait]
+    impl BrokerAdapter for Plain {
+        async fn submit_order(&self, _: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
+            unreachable!()
+        }
+        async fn cancel_order(&self, _: &str, _: &str) -> Result<(), BrokerError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn default_submit_group_is_refused() {
+        let group = BrokerGroup { kind: crate::runtime::Contingency::Oco, orders: vec![] };
+        assert!(matches!(Plain.submit_group(&group).await, Err(BrokerError::BrokerRejected(_))));
     }
 }

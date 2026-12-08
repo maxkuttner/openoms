@@ -283,6 +283,29 @@ impl BrokerAdapter for AlpacaAdapter {
         Some(Arc::new(super::contracts::AlpacaContracts::new(self.clone())))
     }
 
+    /// One `POST /v2/orders` with `order_class` bracket or oco. The reply names the child orders.
+    async fn submit_group(&self, group: &crate::adapter::BrokerGroup) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+        let body = group_body(group)?;
+        let url = format!("{}/v2/orders", self.base_url);
+        info!(url = %url, kind = ?group.kind, "submitting order group to Alpaca");
+        let response = self
+            .client
+            .post(&url)
+            .header("APCA-API-KEY-ID", &self.api_key)
+            .header("APCA-API-SECRET-KEY", &self.api_secret)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| BrokerError::Network(e.to_string()))?;
+        if response.status().is_success() {
+            let reply: serde_json::Value = response.json().await.map_err(|e| BrokerError::Network(e.to_string()))?;
+            group_ids(group, &reply)
+        } else {
+            let status = response.status().as_u16();
+            Err(crate::adapter::http_failure(status, response.text().await.unwrap_or_default()))
+        }
+    }
+
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
         crate::adapter::refuse_legs(req, "ALPACA")?;
         let url = format!("{}/v2/orders", self.base_url);
@@ -422,6 +445,65 @@ fn order_body(req: &BrokerOrderRequest) -> Result<AlpacaOrderRequest, BrokerErro
         limit_price,
         stop_price,
     })
+}
+
+/// The body of a bracket or OCO order.
+/// A bracket is its entry with `take_profit` and `stop_loss`. An OCO is the limit order
+/// with the other order as `stop_loss`.
+fn group_body(group: &crate::adapter::BrokerGroup) -> Result<serde_json::Value, BrokerError> {
+    use crate::runtime::Contingency;
+    let (main, tp, sl) = match (group.kind, group.orders.as_slice()) {
+        (Contingency::Bracket, [entry, tp, sl]) => (entry, tp, sl),
+        (Contingency::Oco, [a, b]) => match (a.order_type.as_str(), b.order_type.as_str()) {
+            ("limit", "stop" | "stop_limit") => (a, a, b),
+            ("stop" | "stop_limit", "limit") => (b, b, a),
+            _ => return Err(BrokerError::BrokerRejected("an Alpaca OCO is one limit order and one stop order".into())),
+        },
+        _ => return Err(BrokerError::BrokerRejected("the group does not have the orders its kind needs".into())),
+    };
+    let price = |p: Option<f64>| p.map(|p| p.to_string());
+    let mut body = serde_json::to_value(order_body(main)?).map_err(|e| BrokerError::BrokerRejected(e.to_string()))?;
+    let mut stop_loss = serde_json::json!({ "stop_price": price(sl.stop_price) });
+    if sl.order_type == "stop_limit" {
+        stop_loss["limit_price"] = serde_json::json!(price(sl.limit_price));
+    }
+    if group.kind == Contingency::Oco {
+        // The venue's top order is the limit leg. Its type must stay `limit`.
+        body["type"] = "limit".into();
+    }
+    body["order_class"] = if group.kind == Contingency::Oco { "oco" } else { "bracket" }.into();
+    body["take_profit"] = serde_json::json!({ "limit_price": price(tp.limit_price) });
+    body["stop_loss"] = stop_loss;
+    Ok(body)
+}
+
+/// The venue ids of a group, one per order and in its order.
+/// The reply is the top order with its children in `legs`. A child is told apart by its type.
+fn group_ids(group: &crate::adapter::BrokerGroup, reply: &serde_json::Value) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+    use crate::runtime::Contingency;
+    let lost = || BrokerError::Network(format!("Alpaca took the group but its reply does not name every order: {reply}"));
+    let top = reply["id"].as_str().ok_or_else(lost)?;
+    let legs = reply["legs"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let leg = |is_limit: bool| {
+        legs.iter()
+            .find(|l| (l["type"].as_str() == Some("limit")) == is_limit)
+            .and_then(|l| l["id"].as_str())
+            .ok_or_else(lost)
+    };
+    // The id of each order of the group, by the order's own type.
+    let mut ids = Vec::new();
+    for (i, o) in group.orders.iter().enumerate() {
+        let is_limit = o.order_type == "limit";
+        let id = match group.kind {
+            Contingency::Bracket if i == 0 => top,
+            Contingency::Bracket => leg(is_limit)?,
+            // The limit order is the top one, the stop is its only leg.
+            Contingency::Oco if is_limit => top,
+            Contingency::Oco => leg(false)?,
+        };
+        ids.push(BrokerOrderResponse { external_order_id: id.to_string() });
+    }
+    Ok(ids)
 }
 
 /// The order type of a venue order: the types the OMS models as they are,
@@ -804,5 +886,74 @@ mod tests {
         let o = &parse_open_order_snapshot(&body, "a")[0];
         assert_eq!(o.created_at, Some("2026-11-18T14:00:00Z".parse().unwrap()));
         assert_eq!(o.ts, Some("2026-11-18T14:05:00Z".parse().unwrap()));
+    }
+
+    fn bracket_group() -> crate::adapter::BrokerGroup {
+        let entry = BrokerOrderRequest { side: "buy".into(), limit_price: Some(190.0), ..stop_req("limit", Some(190.0), None) };
+        let tp = BrokerOrderRequest { order_id: "o-tp".into(), ..stop_req("limit", Some(200.0), None) };
+        let sl = BrokerOrderRequest { order_id: "o-sl".into(), ..stop_req("stop", None, Some(180.0)) };
+        crate::adapter::BrokerGroup { kind: crate::runtime::Contingency::Bracket, orders: vec![entry, tp, sl] }
+    }
+
+    fn saved(name: &str) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(include_str!("testdata/order_bracket.json")).unwrap()[name].clone()
+    }
+
+    #[test]
+    fn bracket_body_has_take_profit_and_stop_loss() {
+        let body = group_body(&bracket_group()).unwrap();
+        assert_eq!(body["order_class"], "bracket");
+        assert_eq!((body["type"].as_str(), body["limit_price"].as_str(), body["client_order_id"].as_str()), (Some("limit"), Some("190"), Some("o-1")));
+        assert_eq!(body["take_profit"], serde_json::json!({ "limit_price": "200" }));
+        assert_eq!(body["stop_loss"], serde_json::json!({ "stop_price": "180" }));
+        let mut group = bracket_group();
+        group.orders[2] = BrokerOrderRequest { limit_price: Some(179.5), ..stop_req("stop_limit", Some(179.5), Some(180.0)) };
+        let body = group_body(&group).unwrap();
+        assert_eq!(body["stop_loss"], serde_json::json!({ "stop_price": "180", "limit_price": "179.5" }));
+    }
+
+    #[test]
+    fn oco_body_is_the_limit_leg_with_the_stop_as_stop_loss() {
+        let limit = stop_req("limit", Some(200.0), None);
+        let stop = BrokerOrderRequest { order_id: "o-2".into(), ..stop_req("stop", None, Some(180.0)) };
+        // The stop may come first: the body is the same.
+        let group = crate::adapter::BrokerGroup { kind: crate::runtime::Contingency::Oco, orders: vec![stop, limit] };
+        let body = group_body(&group).unwrap();
+        assert_eq!(body["order_class"], "oco");
+        assert_eq!((body["type"].as_str(), body["client_order_id"].as_str()), (Some("limit"), Some("o-1")));
+        assert_eq!(body["take_profit"], serde_json::json!({ "limit_price": "200" }));
+        assert_eq!(body["stop_loss"], serde_json::json!({ "stop_price": "180" }));
+        assert!(body.get("stop_price").is_none());
+    }
+
+    #[test]
+    fn a_pair_without_one_limit_and_one_stop_is_refused() {
+        let group = crate::adapter::BrokerGroup {
+            kind: crate::runtime::Contingency::Oco,
+            orders: vec![stop_req("limit", Some(1.0), None), stop_req("limit", Some(2.0), None)],
+        };
+        assert!(matches!(group_body(&group), Err(BrokerError::BrokerRejected(_))));
+    }
+
+    #[test]
+    fn bracket_ids_come_from_the_parent_and_its_legs_by_type() {
+        let ids: Vec<_> = group_ids(&bracket_group(), &saved("bracket")).unwrap().into_iter().map(|r| r.external_order_id).collect();
+        assert_eq!(ids, ["a1b2c3d4-0000-4000-8000-000000000001", "a1b2c3d4-0000-4000-8000-000000000002", "a1b2c3d4-0000-4000-8000-000000000003"]);
+    }
+
+    #[test]
+    fn oco_ids_follow_the_order_of_the_group() {
+        let limit = stop_req("limit", Some(200.0), None);
+        let stop = stop_req("stop", None, Some(180.0));
+        let group = crate::adapter::BrokerGroup { kind: crate::runtime::Contingency::Oco, orders: vec![stop, limit] };
+        let ids: Vec<_> = group_ids(&group, &saved("oco")).unwrap().into_iter().map(|r| r.external_order_id).collect();
+        assert_eq!(ids, ["b1b2c3d4-0000-4000-8000-000000000002", "b1b2c3d4-0000-4000-8000-000000000001"]);
+    }
+
+    #[test]
+    fn a_reply_without_its_legs_is_an_error() {
+        let mut body = saved("bracket");
+        body["legs"] = serde_json::json!([]);
+        assert!(group_ids(&bracket_group(), &body).is_err());
     }
 }

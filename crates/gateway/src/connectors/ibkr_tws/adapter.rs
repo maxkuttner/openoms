@@ -11,11 +11,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use chrono::{DateTime, Utc};
 use tracing::{debug, info, warn};
 
-use crate::adapter::{BrokerAdapter, BrokerError, BrokerOrderRequest, BrokerOrderResponse};
+use crate::adapter::{BrokerAdapter, BrokerError, BrokerGroup, BrokerOrderRequest, BrokerOrderResponse};
+use crate::runtime::Contingency;
 use crate::contract::{BrokerOpenOrder, BrokerOrderOutcome, BrokerOrderState};
 use crate::venue_event::{Cursor, ExecutionSource, PullHints, PullPage, VenueFill, VenueOrderStatus, VenueOrderUpdate};
 
-use super::client::{pick_local, ContractQuery, OrderKind, SecType, Side, Tif, TwsClient, TwsContract, TwsError, TwsEvent, TwsExecution, TwsLeg, TwsOrder, TwsOrderState};
+use super::client::{pick_local, ContractQuery, OrderKind, SecType, Side, Tif, TwsClient, TwsContract, TwsError, TwsEvent, TwsExecution, TwsLeg, TwsLink, TwsOrder, TwsOrderState};
 
 /// How far back `reqExecutions` reaches.
 const MAX_HISTORY_DAYS: i64 = 7;
@@ -184,6 +185,37 @@ impl IbkrTwsAdapter {
         Ok(BrokerOrderResponse { external_order_id: order_id.to_string() })
     }
 
+    fn con_id(req: &BrokerOrderRequest) -> Result<i64, BrokerError> {
+        req.native_id
+            .as_deref()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| BrokerError::BrokerRejected("instrument has no IBKR conId; import it first".into()))
+    }
+
+    /// The TWS order for a single-instrument request, with a fresh order id.
+    async fn build(&self, client: &dyn TwsClient, req: &BrokerOrderRequest, con_id: i64) -> Result<TwsOrder, BrokerError> {
+        let (action, order_type, tif) = (parse_side(&req.side)?, parse_kind(req)?, parse_tif(&req.time_in_force)?);
+        let contract = self.contract(client, con_id).await?;
+        let order_id = client.next_order_id().await.map_err(broker_error)?;
+        Ok(TwsOrder {
+            order_id,
+            con_id,
+            symbol: contract.symbol.clone(),
+            exchange: if contract.sec_type == SecType::Stk { "SMART".into() } else { contract.exchange.clone() },
+            primary_exchange: contract.primary_exchange.clone(),
+            currency: contract.currency.clone(),
+            action,
+            qty: req.quantity,
+            order_type,
+            tif,
+            order_ref: req.order_id.clone(),
+            account: req.external_account_ref.clone(),
+            sec_type: contract.sec_type,
+            legs: vec![],
+            link: Default::default(),
+        })
+    }
+
     /// A multi-leg order (a futures roll) as ONE IBKR BAG order: two combo legs
     /// by conId on the legs' exchange, the OMS parent id as the order ref, so it
     /// trades as the exchange-listed spread rather than two legged orders.
@@ -241,6 +273,7 @@ impl IbkrTwsAdapter {
             account: req.external_account_ref.clone(),
             sec_type: SecType::Bag,
             legs,
+            link: Default::default(),
         };
         let symbol = first.symbol.clone();
         self.place(client.as_ref(), order, symbol).await
@@ -310,27 +343,48 @@ impl BrokerAdapter for IbkrTwsAdapter {
             .as_deref()
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| BrokerError::BrokerRejected("instrument has no IBKR conId; import it first".into()))?;
-        let (action, order_type, tif) = (parse_side(&req.side)?, parse_kind(req)?, parse_tif(&req.time_in_force)?);
         let client = self.client()?;
-        let contract = self.contract(client.as_ref(), con_id).await?;
-        let order_id = client.next_order_id().await.map_err(broker_error)?;
-        let order = TwsOrder {
-            order_id,
-            con_id,
-            symbol: contract.symbol.clone(),
-            exchange: if contract.sec_type == SecType::Stk { "SMART".into() } else { contract.exchange.clone() },
-            primary_exchange: contract.primary_exchange.clone(),
-            currency: contract.currency.clone(),
-            action,
-            qty: req.quantity,
-            order_type,
-            tif,
-            order_ref: req.order_id.clone(),
-            account: req.external_account_ref.clone(),
-            sec_type: contract.sec_type,
-            legs: vec![],
-        };
-        self.place(client.as_ref(), order, contract.symbol.clone()).await
+        let order = self.build(client.as_ref(), req, con_id).await?;
+        let symbol = order.symbol.clone();
+        self.place(client.as_ref(), order, symbol).await
+    }
+
+    /// A bracket or OCO group as separate TWS orders that IBKR links.
+    /// Bracket children name the entry as `parentId`. An OCO pair shares one OCA group, cancel with block.
+    /// Every order is built before any is sent, and only the last one transmits.
+    async fn submit_group(&self, group: &BrokerGroup) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+        let client = self.client()?;
+        let mut orders = Vec::with_capacity(group.orders.len());
+        for req in &group.orders {
+            let con_id = Self::con_id(req)?;
+            orders.push(self.build(client.as_ref(), req, con_id).await?);
+        }
+        let entry_id = orders[0].order_id;
+        let oca = format!("oms-{}", group.orders[0].order_id);
+        let last = orders.len() - 1;
+        for (i, order) in orders.iter_mut().enumerate() {
+            order.link = TwsLink {
+                parent_id: if group.kind == Contingency::Bracket && i > 0 { entry_id } else { 0 },
+                oca_group: (group.kind == Contingency::Oco).then(|| oca.clone()),
+                hold: i != last,
+            };
+        }
+        let mut sent = Vec::with_capacity(orders.len());
+        for order in orders {
+            let id = order.order_id;
+            let symbol = order.symbol.clone();
+            match self.place(client.as_ref(), order, symbol).await {
+                Ok(resp) => sent.push((id, resp)),
+                Err(e) => {
+                    // The earlier orders were held, not transmitted. Take them back.
+                    for (id, _) in &sent {
+                        let _ = client.cancel(*id).await;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(sent.into_iter().map(|(_, r)| r).collect())
     }
 
     /// The id is an OMS order's API order id, or (adopted / from the stream)
@@ -672,11 +726,58 @@ pub(crate) mod tests {
                 account: "DU123".into(),
                 sec_type: SecType::Stk,
                 legs: vec![],
+                link: Default::default(),
             }]
         );
         // A second order takes a fresh id and reuses the cached contract.
         fake.details.lock().unwrap().clear();
         assert_eq!(adapter.submit_order(&req(Some("265598"))).await.unwrap().external_order_id, "101");
+    }
+
+    fn bracket() -> crate::adapter::BrokerGroup {
+        let entry = req(Some("265598"));
+        let tp = BrokerOrderRequest { order_id: "tp".into(), side: "sell".into(), limit_price: Some(200.0), ..req(Some("265598")) };
+        let sl = BrokerOrderRequest {
+            order_id: "sl".into(),
+            side: "sell".into(),
+            order_type: "stop".into(),
+            limit_price: None,
+            stop_price: Some(180.0),
+            ..req(Some("265598"))
+        };
+        crate::adapter::BrokerGroup { kind: crate::runtime::Contingency::Bracket, orders: vec![entry, tp, sl] }
+    }
+
+    #[tokio::test]
+    async fn bracket_children_carry_parent_id_and_last_transmits() {
+        let (fake, adapter) = rig();
+        let ids = adapter.submit_group(&bracket()).await.unwrap();
+        assert_eq!(ids.iter().map(|r| r.external_order_id.as_str()).collect::<Vec<_>>(), ["100", "101", "102"]);
+        let placed = fake.placed.lock().unwrap().clone();
+        let seen: Vec<_> = placed.iter().map(|o| (o.order_id, o.link.parent_id, o.link.hold, o.link.oca_group.clone())).collect();
+        // Only the last order transmits, which releases the whole group.
+        assert_eq!(seen, vec![(100, 0, true, None), (101, 100, true, None), (102, 100, false, None)]);
+        assert_eq!(placed[2].order_type, OrderKind::Stp(180.0));
+        assert_eq!(placed[1].action, Side::Sell);
+    }
+
+    #[tokio::test]
+    async fn an_oco_shares_one_oca_group_and_the_last_transmits() {
+        let (fake, adapter) = rig();
+        let group = crate::adapter::BrokerGroup { kind: crate::runtime::Contingency::Oco, orders: bracket().orders[1..].to_vec() };
+        adapter.submit_group(&group).await.unwrap();
+        let placed = fake.placed.lock().unwrap().clone();
+        let seen: Vec<_> = placed.iter().map(|o| (o.link.parent_id, o.link.hold, o.link.oca_group.clone())).collect();
+        assert_eq!(seen, vec![(0, true, Some("oms-tp".to_string())), (0, false, Some("oms-tp".to_string()))]);
+    }
+
+    #[tokio::test]
+    async fn a_bad_child_places_nothing() {
+        let (fake, adapter) = rig();
+        let mut group = bracket();
+        group.orders[2].stop_price = None;
+        assert!(matches!(adapter.submit_group(&group).await, Err(BrokerError::BrokerRejected(_))));
+        assert!(fake.placed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -850,6 +951,7 @@ pub(crate) mod tests {
                 account: "DU123".into(),
                 sec_type: SecType::Stk,
                 legs: vec![],
+                link: Default::default(),
             },
         };
         fake.completed.lock().unwrap().push((5, "oms-a".into(), state("Filled", "oms-a")));
@@ -1021,6 +1123,7 @@ pub(crate) mod tests {
                 account: "U1".into(),
                 sec_type: SecType::Stk,
                 legs: vec![],
+                link: Default::default(),
             },
         }
     }

@@ -274,6 +274,69 @@ fn order_params(req: &BrokerOrderRequest) -> Result<Vec<(&'static str, String)>,
     Ok(params)
 }
 
+/// The parameter names of one side of an OCO order list.
+struct OcoSide {
+    kind: &'static str,
+    price: &'static str,
+    stop_price: &'static str,
+    tif: &'static str,
+    client_id: &'static str,
+}
+
+const ABOVE: OcoSide = OcoSide { kind: "aboveType", price: "abovePrice", stop_price: "aboveStopPrice", tif: "aboveTimeInForce", client_id: "aboveClientOrderId" };
+const BELOW: OcoSide = OcoSide { kind: "belowType", price: "belowPrice", stop_price: "belowStopPrice", tif: "belowTimeInForce", client_id: "belowClientOrderId" };
+
+/// The `POST /api/v3/orderList/oco` parameters: a limit-maker order (the take-profit)
+/// and a stop-loss-limit order. The higher price is the `above` side, so a buy pair
+/// has its stop above and a sell pair has it below.
+fn oco_params(group: &crate::adapter::BrokerGroup) -> Result<Vec<(&'static str, String)>, BrokerError> {
+    let (limit, stop) = match group.orders.as_slice() {
+        [a, b] if a.order_type == "limit" && b.order_type == "stop_limit" => (a, b),
+        [a, b] if a.order_type == "stop_limit" && b.order_type == "limit" => (b, a),
+        _ => return Err(BrokerError::BrokerRejected("a Binance OCO is one limit order and one stop-limit order".into())),
+    };
+    let missing = |what: &str| BrokerError::BrokerRejected(format!("an OCO order missing {what}"));
+    let limit_px = limit.limit_price.ok_or_else(|| missing("limit_price"))?;
+    let stop_limit_px = stop.limit_price.ok_or_else(|| missing("limit_price"))?;
+    let stop_px = stop.stop_price.ok_or_else(|| missing("stop_price"))?;
+    let (limit_side, stop_side) = if limit_px > stop_px { (ABOVE, BELOW) } else { (BELOW, ABOVE) };
+    let tif = match stop.time_in_force.to_uppercase().as_str() {
+        "IOC" => "IOC",
+        "FOK" => "FOK",
+        _ => "GTC",
+    };
+    Ok(vec![
+        ("symbol", limit.symbol.clone()),
+        ("side", limit.side.to_uppercase()),
+        ("quantity", decimal(limit.quantity)),
+        (limit_side.kind, "LIMIT_MAKER".to_string()),
+        (limit_side.price, decimal(limit_px)),
+        (limit_side.client_id, limit.order_id.clone()),
+        (stop_side.kind, "STOP_LOSS_LIMIT".to_string()),
+        (stop_side.price, decimal(stop_limit_px)),
+        (stop_side.stop_price, decimal(stop_px)),
+        (stop_side.tif, tif.to_string()),
+        (stop_side.client_id, stop.order_id.clone()),
+    ])
+}
+
+/// The venue ids of an OCO reply, one per order of the group, found by the client order id we sent.
+fn oco_ids(group: &crate::adapter::BrokerGroup, reply: &serde_json::Value) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+    let listed = reply["orders"].as_array().map(Vec::as_slice).unwrap_or_default();
+    group
+        .orders
+        .iter()
+        .map(|o| {
+            listed
+                .iter()
+                .find(|l| l["clientOrderId"].as_str() == Some(o.order_id.as_str()))
+                .and_then(|l| l["orderId"].as_i64())
+                .map(|id| BrokerOrderResponse { external_order_id: id.to_string() })
+                .ok_or_else(|| BrokerError::Network(format!("Binance took the OCO but its reply does not name order {}: {reply}", o.order_id)))
+        })
+        .collect()
+}
+
 /// The order type of a venue order: the spot stop types by their OMS names,
 /// any other type as Binance names it.
 pub(crate) fn venue_order_type(binance_type: &str) -> String {
@@ -304,6 +367,22 @@ impl BrokerAdapter for BinanceAdapter {
                 .or_else(|| body["orderId"].as_str().map(|s| s.to_string()))
                 .unwrap_or_default();
             Ok(BrokerOrderResponse { external_order_id })
+        } else {
+            let status = resp.status().as_u16();
+            Err(submit_error(status, resp.text().await.unwrap_or_default()))
+        }
+    }
+
+    async fn submit_group(&self, group: &crate::adapter::BrokerGroup) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+        if group.kind != crate::runtime::Contingency::Oco {
+            return Err(BrokerError::BrokerRejected("Binance spot holds an OCO only, not a bracket".into()));
+        }
+        let params = oco_params(group)?;
+        info!(symbol = %group.orders[0].symbol, "submitting OCO to Binance");
+        let resp = self.signed(Method::POST, "/api/v3/orderList/oco", &params).await?;
+        if resp.status().is_success() {
+            let body: serde_json::Value = resp.json().await.map_err(|e| BrokerError::Network(e.to_string()))?;
+            oco_ids(group, &body)
         } else {
             let status = resp.status().as_u16();
             Err(submit_error(status, resp.text().await.unwrap_or_default()))
@@ -1078,6 +1157,59 @@ mod tests {
         let o = &parse_open_order_snapshot(&body, "a")[0];
         assert_eq!(o.created_at, Utc.timestamp_millis_opt(1700000001000).single());
         assert_eq!(o.ts, Utc.timestamp_millis_opt(1700000007000).single());
+    }
+
+    /// A sell pair: a take-profit limit at 31000 and a stop-limit that triggers at 29600.
+    fn oco_group() -> crate::adapter::BrokerGroup {
+        let stop = BrokerOrderRequest { order_id: "o-2".into(), limit_price: Some(29500.0), stop_price: Some(29600.0), ..stop_limit_req() };
+        let limit = BrokerOrderRequest { order_type: "limit".into(), limit_price: Some(31000.0), stop_price: None, ..stop_limit_req() };
+        crate::adapter::BrokerGroup { kind: crate::runtime::Contingency::Oco, orders: vec![stop, limit] }
+    }
+
+    #[test]
+    fn oco_params_pair_limit_maker_and_stop_loss_limit() {
+        let params = oco_params(&oco_group()).unwrap();
+        let get = |k: &str| params.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!((get("symbol"), get("side"), get("quantity")), (Some("BTCUSDT"), Some("SELL"), Some("0.001")));
+        // A sell's take-profit is above, its stop below.
+        assert_eq!((get("aboveType"), get("abovePrice"), get("aboveClientOrderId")), (Some("LIMIT_MAKER"), Some("31000"), Some("o-1")));
+        assert_eq!(
+            (get("belowType"), get("belowStopPrice"), get("belowPrice"), get("belowTimeInForce"), get("belowClientOrderId")),
+            (Some("STOP_LOSS_LIMIT"), Some("29600"), Some("29500"), Some("GTC"), Some("o-2"))
+        );
+    }
+
+    #[test]
+    fn a_buy_pair_puts_the_stop_above() {
+        let mut group = oco_group();
+        for o in &mut group.orders {
+            o.side = "buy".into();
+        }
+        group.orders[0].stop_price = Some(32000.0);
+        group.orders[0].limit_price = Some(32100.0);
+        group.orders[1].limit_price = Some(29000.0);
+        let params = oco_params(&group).unwrap();
+        let get = |k: &str| params.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!((get("aboveType"), get("belowType")), (Some("STOP_LOSS_LIMIT"), Some("LIMIT_MAKER")));
+    }
+
+    #[test]
+    fn a_pair_that_is_not_limit_and_stop_limit_is_refused() {
+        let mut group = oco_group();
+        group.orders[0].order_type = "limit".into();
+        assert!(matches!(oco_params(&group), Err(BrokerError::BrokerRejected(_))));
+    }
+
+    #[test]
+    fn oco_ids_are_matched_by_client_order_id() {
+        let saved: serde_json::Value = serde_json::from_str(include_str!("testdata/oco_order_list.json")).unwrap();
+        let mut group = oco_group();
+        group.orders[0].order_id = "4b6c1a52-0000-4000-8000-0000000000c2".into();
+        group.orders[1].order_id = "4b6c1a52-0000-4000-8000-0000000000c1".into();
+        let ids: Vec<_> = oco_ids(&group, &saved).unwrap().into_iter().map(|r| r.external_order_id).collect();
+        assert_eq!(ids, ["12569138901", "12569138902"]);
+        group.orders[1].order_id = "unknown".into();
+        assert!(oco_ids(&group, &saved).is_err());
     }
 }
 

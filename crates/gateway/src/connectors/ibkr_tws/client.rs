@@ -148,6 +148,17 @@ pub struct TwsLeg {
     pub buy: bool,
 }
 
+/// How an order links to others in a bracket or OCA group.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TwsLink {
+    /// The parent order id of a bracket child. 0: none.
+    pub parent_id: i32,
+    /// The OCA group of an OCO pair. Its orders cancel each other, with block.
+    pub oca_group: Option<String>,
+    /// Do not transmit yet. Only the last order of a group transmits, and that sends them all.
+    pub hold: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TwsOrder {
     pub order_id: i32,
@@ -168,6 +179,7 @@ pub struct TwsOrder {
     pub sec_type: SecType,
     /// Empty for single-instrument orders.
     pub legs: Vec<TwsLeg>,
+    pub link: TwsLink,
 }
 
 /// One order as the broker reports it: status, fills, and the order echoed back
@@ -877,6 +889,11 @@ fn to_tws_order_state(d: &OrderData, completed: bool, status: Option<(f64, f64, 
             .iter()
             .map(|l| TwsLeg { con_id: l.contract_id as i64, ratio: l.ratio, buy: l.action == LegAction::Buy })
             .collect(),
+        link: TwsLink {
+            parent_id: o.parent_id,
+            oca_group: (!o.oca_group.is_empty()).then(|| o.oca_group.clone()),
+            hold: !o.transmit,
+        },
     };
     let state = TwsOrderState {
         status: d.order_state.status.as_str().to_string(),
@@ -931,6 +948,12 @@ impl TwsClient for IbapiClient {
         };
         order.order_ref = o.order_ref.clone();
         order.account = o.account.clone();
+        order.parent_id = o.link.parent_id;
+        order.transmit = !o.link.hold;
+        if let Some(group) = &o.link.oca_group {
+            order.oca_group = group.clone();
+            order.oca_type = ibapi::orders::OcaType::CancelWithBlock;
+        }
         let contract = if o.legs.is_empty() {
             ib_contract(o.con_id, o.sec_type, &o.exchange, &o.primary_exchange, &o.currency)?
         } else {
@@ -1626,6 +1649,7 @@ mod tests {
             account: "DU1".into(),
             sec_type: SecType::Bag,
             legs: vec![TwsLeg { con_id: 11, ratio: 1, buy: false }, TwsLeg { con_id: 22, ratio: 1, buy: true }],
+            link: Default::default(),
         };
         let c = bag_contract(&o).unwrap();
         assert_eq!(c.security_type.as_str(), "BAG");

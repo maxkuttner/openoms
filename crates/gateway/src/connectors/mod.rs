@@ -84,6 +84,8 @@ pub struct Manifest {
     pub instrument_classes: &'static [&'static str],
     /// The order types the venue holds itself. The OMS never simulates one the venue lacks.
     pub native_order_types: &'static [crate::runtime::OrderType],
+    /// The groups the venue holds itself (bracket, OCO). The OMS links any other group.
+    pub native_contingencies: &'static [crate::runtime::Contingency],
     /// A save-time check of the whole credential for the connection's environment.
     /// It goes beyond each field's type. On error it returns the field to flag and the reason.
     /// Most connectors use [`no_validation`].
@@ -100,6 +102,9 @@ pub const MARKET_LIMIT_STOPS: &[crate::runtime::OrderType] = &[
     crate::runtime::OrderType::Stop,
     crate::runtime::OrderType::StopLimit,
 ];
+
+/// No native groups.
+pub const NO_GROUPS: &[crate::runtime::Contingency] = &[];
 
 /// A [`Manifest::validate`] for a connector whose fields need no cross-check.
 pub fn no_validation(_: &BrokerCredentials, _: &str) -> Result<(), (&'static str, String)> {
@@ -304,6 +309,20 @@ mod tests {
                 _ => (false, false),
             };
             assert_eq!(held, want, "{}", m.code);
+        }
+    }
+
+    #[test]
+    fn manifests_list_the_groups_the_venue_holds() {
+        use crate::runtime::Contingency::{Bracket, Oco};
+        for c in all() {
+            let m = c.manifest();
+            let want: &[_] = match m.code {
+                "IBKR_TWS" | "ALPACA" => &[Bracket, Oco],
+                "BINANCE" => &[Oco],
+                _ => &[],
+            };
+            assert_eq!(m.native_contingencies, want, "{}", m.code);
         }
     }
 
