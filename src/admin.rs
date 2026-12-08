@@ -2605,10 +2605,8 @@ mod tests {
     #[ignore = "needs a live Postgres; run with --ignored"]
     async fn put_equivalent_round_trip_saves_and_redacts_with_no_secret_value() {
         use crate::secrets::parse_master_key;
-        use crate::setup::database::config;
 
-        let cfg = config::resolve(config::PostgresOverrides::default());
-        let pool = sqlx::PgPool::connect(&cfg.url()).await.expect("connect");
+        let pool = crate::strategies::test_support::dev_pool().await;
 
         let code = "test-admin-credential-put-roundtrip";
 
