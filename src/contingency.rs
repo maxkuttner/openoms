@@ -524,6 +524,7 @@ pub(crate) fn bracket_exits(
 /// Stores the two held exit legs of a bracket in the entry's transaction.
 /// `stop_placement` is where the venue holds the stop-loss. Returns the new events to publish after the commit.
 /// `native`: the venue holds the legs. They are stored `submitted`, to be sent with the entry as a group.
+/// A native leg gets the arrival price now. The OMS legs get it when they are released.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_exits(
     tx: &mut sqlx::PgConnection,
@@ -534,6 +535,7 @@ pub(crate) async fn insert_exits(
     exits: &Exits,
     stop_placement: Placement,
     native: bool,
+    arrival: Option<(f64, chrono::DateTime<chrono::Utc>)>,
 ) -> Result<Vec<(Uuid, Vec<NewOrderEvent>, AppendResult)>, ApiError> {
     if stop_placement == Placement::Refused {
         return Err(ApiError {
@@ -629,6 +631,9 @@ pub(crate) async fn insert_exits(
             link,
         )
         .await?;
+        if native {
+            crate::tca::arrival::stamp(tx, leg_id, arrival).await.map_err(|e| internal("failed to store the arrival price", e))?;
+        }
         let appended = OrderEventStore::append_on(tx, leg_id, 0, &events)
             .await
             .map_err(|e| internal("failed to append order event", e))?;
@@ -1459,6 +1464,41 @@ mod tests {
             (qty(&w, tp).await, status(&w, tp).await.as_str().to_string()),
             (2.0, "routed".to_string())
         );
+    }
+
+    async fn arrival_of(w: &World, id: Uuid) -> Option<f64> {
+        sqlx::query_scalar("SELECT arrival_px::float8 FROM order_state WHERE order_id = $1").bind(id).fetch_one(w.state.pool()).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_released_exit_leg_gets_the_arrival_price_at_release() {
+        let w = world("CT30").await;
+        let mut rx = w.state.event_bus().subscribe_contingency();
+        let (entry, tp, sl) = bracket(&w, limit(&w, serde_json::json!({ "quantity": 2.0 }))).await;
+        // waiting legs are not measured
+        assert_eq!((arrival_of(&w, tp).await, arrival_of(&w, sl).await), (None, None));
+        w.state.marks().set_at(w.inst, 119.0, 121.0, chrono::Utc::now());
+        fill(&w, entry, 2.0).await;
+        run_work(&w, &mut rx).await;
+        // the limit leg goes to the venue now. The synthetic stop waits for its trigger.
+        assert_eq!((status(&w, tp).await.as_str(), arrival_of(&w, tp).await), ("routed", Some(120.0)));
+        assert_eq!(arrival_of(&w, sl).await, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn native_exit_legs_get_the_arrival_price_with_the_entry() {
+        let w = world_on("ALPACA", "NA30").await;
+        w.state.marks().set_at(w.inst, 99.0, 101.0, chrono::Utc::now());
+        let mut entry = limit(&w, serde_json::json!({}));
+        entry["contingency"] = serde_json::json!({ "kind": "bracket", "take_profit": 110.0, "stop_loss": 90.0 });
+        let id = place(&w, entry).await;
+        let legs: Vec<Uuid> = sqlx::query_scalar("SELECT order_id FROM order_state WHERE parent_order_id = $1").bind(id).fetch_all(w.state.pool()).await.unwrap();
+        assert_eq!(arrival_of(&w, id).await, Some(100.0));
+        for leg in legs {
+            assert_eq!(arrival_of(&w, leg).await, Some(100.0));
+        }
     }
 
     #[tokio::test]

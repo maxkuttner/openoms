@@ -336,11 +336,14 @@ mod tests {
         let id = arm(&w, 1.0).await;
         let at_placement: Option<f64> = sqlx::query_scalar("SELECT arrival_px::float8 FROM order_state WHERE order_id = $1").bind(id).fetch_one(w.state.pool()).await.unwrap();
         assert_eq!(at_placement, Some(110.0));
+        let at_trigger = Utc::now() - Span::seconds(1);
+        w.state.marks().set_at(w.inst, 89.0, 91.0, at_trigger);
         trigger_stop(&w.state, id, 90.0).await.unwrap();
         let (px, at): (Option<f64>, Option<chrono::DateTime<Utc>>) =
             sqlx::query_as("SELECT arrival_px::float8, arrival_at FROM order_state WHERE order_id = $1").bind(id).fetch_one(w.state.pool()).await.unwrap();
+        // the mid of the quote at the trigger, with the quote time
         assert_eq!(px, Some(90.0));
-        assert!(at.unwrap() > ts);
+        assert_eq!(at.unwrap().timestamp_micros(), at_trigger.timestamp_micros());
     }
 
     #[tokio::test]
