@@ -70,6 +70,7 @@ Where it does not, the OMS holds it and says so.
 - A buy stop uses the ask and a sell stop uses the bid, not the mid. It is the side you would trade on.
 - Bracket children release when the entry is fully filled (or cancelled after a partial fill, sized to the filled quantity). Not on the first partial.
 - On a venue-native OCO, both legs can still fill in a fast market. The OMS books both and raises an alert. It cannot undo a venue fill.
+- Any fill on one leg cancels its sibling. A partial take-profit fill cancels the stop-loss, so the rest of the take-profit is not protected. Use a full-size exit when that matters.
 - The poke becomes a list: the risk watcher and the stop watcher each get their own `Poke`. One `Notify` shared by two readers would lose wakeups.
 - Ratchet events are written at most once per watcher pass (about 1 s) per stop.
 - Plain `stop` on Binance is synthetic. Spot Binance has stop-loss-limit only, which maps to `stop_limit`.

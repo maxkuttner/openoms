@@ -136,6 +136,7 @@ pub(crate) async fn lock_group(
          WHERE o.order_id = me.order_id \
             OR (me.contingency = 'bracket' AND o.contingency = 'bracket' AND o.parent_order_id = me.parent_order_id) \
             OR (me.contingency = 'oco' AND o.contingency = 'oco' AND (o.order_id = me.parent_order_id OR o.parent_order_id = me.order_id)) \
+            OR (o.parent_order_id = me.order_id AND o.contingency IS NOT NULL) \
          ORDER BY o.order_id FOR UPDATE OF o",
     )
     .bind(order_id)
@@ -294,31 +295,42 @@ pub(crate) async fn release_children_in(
     Ok(())
 }
 
-/// The work after a booking's commit: venue cancels of siblings, and sends of released legs.
+/// The work after a booking's commit: cancels of siblings, and sends of released legs.
+/// A cancel marked `needs_venue_cancel: false` was done in the transaction and is skipped here.
 pub async fn after_commit(state: &AppState, cancels: Vec<SiblingCancel>, released: Vec<Uuid>) {
     for cancel in cancels.into_iter().filter(|c| c.needs_venue_cancel) {
         let Some(auth) = system_auth(state, cancel.order_id).await else {
             continue;
         };
-        match crate::order_entry::cancel_one(
-            state,
-            &auth,
-            cancel.order_id,
-            Some("sibling filled".into()),
+        let done = tokio::time::timeout(
+            VENUE_TIMEOUT,
+            crate::order_entry::cancel_one(
+                state,
+                &auth,
+                cancel.order_id,
+                Some("sibling filled".into()),
+            ),
         )
-        .await
-        {
-            Ok(_) => {}
+        .await;
+        match done {
+            Ok(Ok(_)) => {}
             // Closed meanwhile: nothing left to cancel.
-            Err(e) if e.status == axum::http::StatusCode::UNPROCESSABLE_ENTITY => {}
-            Err(e) => {
-                tracing::error!(order_id = %cancel.order_id, error = %e.message, "sibling venue cancel failed")
+            Ok(Err(e)) if e.status == axum::http::StatusCode::UNPROCESSABLE_ENTITY => {}
+            Ok(Err(e)) => {
+                tracing::error!(order_id = %cancel.order_id, error = %e.message, "sibling cancel failed")
             }
+            Err(_) => tracing::error!(order_id = %cancel.order_id, "sibling cancel timed out"),
         }
     }
     for id in released {
-        if let Err(e) = crate::order_entry::route_released(state, id).await {
-            tracing::error!(order_id = %id, error = %e.message, "released exit leg not sent");
+        match tokio::time::timeout(VENUE_TIMEOUT, crate::order_entry::route_released(state, id))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::error!(order_id = %id, error = %e.message, "released exit leg not sent")
+            }
+            Err(_) => tracing::error!(order_id = %id, "released exit leg send timed out"),
         }
     }
 }
@@ -340,36 +352,63 @@ async fn system_auth(state: &AppState, order_id: Uuid) -> Option<AuthContext> {
     })
 }
 
-/// Runs the work that bookings leave: one task for the process.
+/// One venue call ends after this, so a hung venue cannot block the queue.
+const VENUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs the work that bookings leave, and sweeps the database for work that was lost.
+/// The sweep runs at boot, every 30 s and after a lag. It reads only the database, so a `Work` item
+/// sent before this task subscribed, or dropped by a restart, is found by the boot sweep.
 pub async fn supervise(state: AppState) {
     use tokio::sync::broadcast::error::RecvError;
     let mut rx = state.event_bus().subscribe_contingency();
-    recover(&state).await;
+    let mut tick = tokio::time::interval(SWEEP_EVERY);
     loop {
-        match rx.recv().await {
-            Ok(work) => after_commit(&state, work.cancels, work.released).await,
-            Err(RecvError::Lagged(n)) => {
-                tracing::error!(
-                    missed = n,
-                    "contingency work missed; released legs are sent again at restart"
-                );
-                recover(&state).await;
-            }
-            Err(RecvError::Closed) => return,
+        tokio::select! {
+            _ = tick.tick() => sweep(&state).await,
+            got = rx.recv() => match got {
+                Ok(work) => after_commit(&state, work.cancels, work.released).await,
+                Err(RecvError::Lagged(n)) => {
+                    tracing::error!(missed = n, "contingency work missed; the sweep follows");
+                    sweep(&state).await;
+                }
+                Err(RecvError::Closed) => return,
+            },
         }
     }
 }
 
-/// Sends released legs that never reached a venue (a restart between the commit and the send).
-async fn recover(state: &AppState) {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
+/// Finds work from the database and does it. Safe to repeat.
+/// - An open leg whose sibling has filled is cancelled: at the venue when it is routed, else here.
+///   (`cancel_one` does either; the flag only says "cancel it now".)
+/// - A released leg that is `submitted` with no venue order is sent.
+pub async fn sweep(state: &AppState) {
+    let orphans: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT o.order_id FROM order_state o \
+         WHERE o.contingency IS NOT NULL AND NOT o.release_on_fill AND o.status NOT IN {TERMINAL} AND EXISTS ( \
+           SELECT 1 FROM order_state x WHERE x.contingency = o.contingency AND x.order_id <> o.order_id AND x.cum_qty > 0 AND ( \
+             (o.contingency = 'bracket' AND x.parent_order_id = o.parent_order_id) \
+             OR (o.contingency = 'oco' AND (x.order_id = o.parent_order_id OR x.parent_order_id = o.order_id)))) \
+         ORDER BY o.order_id"
+    ))
+    .fetch_all(state.pool())
+    .await
+    .unwrap_or_default();
+    let cancels = orphans
+        .into_iter()
+        .map(|order_id| SiblingCancel {
+            order_id,
+            needs_venue_cancel: true,
+        })
+        .collect();
+    let released: Vec<Uuid> = sqlx::query_scalar(
         "SELECT order_id FROM order_state WHERE contingency = 'bracket' AND NOT release_on_fill AND status = 'submitted' \
          AND external_order_id IS NULL AND NOT synthetic ORDER BY order_id",
     )
     .fetch_all(state.pool())
     .await
     .unwrap_or_default();
-    after_commit(state, Vec::new(), ids).await;
+    after_commit(state, cancels, released).await;
 }
 
 /// The open partner of an OCO leg: the anchor of a second order, the second of an anchor.
@@ -1267,6 +1306,84 @@ mod tests {
         ))
         .unwrap();
         submit(&w.state, &w.me, req, Origin::Api).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_lost_sibling_cancel_is_done_by_the_sweep() {
+        let w = world("CT18").await;
+        let (anchor, second) = pair(
+            &w,
+            limit(&w, serde_json::json!({})),
+            limit(&w, serde_json::json!({ "limit_price": 99.0 })),
+        )
+        .await;
+        // The work item is never run, as after a restart.
+        fill(&w, anchor, 1.0).await;
+        assert_eq!(cancels(&w), 0);
+        sweep(&w.state).await;
+        assert_eq!(cancels(&w), 1);
+        let _ = second;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_lost_release_is_sent_again_by_the_sweep() {
+        let w = world("CT19").await;
+        let (entry, tp, _) = bracket(&w, limit(&w, serde_json::json!({}))).await;
+        fill(&w, entry, 1.0).await;
+        assert_eq!(
+            (status(&w, tp).await.as_str(), submits(&w)),
+            ("submitted", 1)
+        );
+        sweep(&w.state).await;
+        assert_eq!((status(&w, tp).await.as_str(), submits(&w)), ("routed", 2));
+        // A second sweep sends nothing more.
+        sweep(&w.state).await;
+        assert_eq!(submits(&w), 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn cancel_of_a_mixed_pair_asks_the_venue_for_the_routed_leg() {
+        let w = world("CT20").await;
+        // An armed anchor and a routed partner.
+        let (anchor, second) = pair(
+            &w,
+            stop(&w, serde_json::json!({})),
+            limit(
+                &w,
+                serde_json::json!({ "side": "sell", "limit_price": 120.0 }),
+            ),
+        )
+        .await;
+        cancel_checked(&w.state, &w.me, anchor, None).await.unwrap();
+        assert_eq!(status(&w, anchor).await, "canceled");
+        assert_eq!(cancels(&w), 1);
+        // The routed leg stays open until the venue closes it.
+        assert_eq!(status(&w, second).await, "routed");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn cancel_racing_a_fill_on_the_other_leg_does_not_deadlock() {
+        for round in 0..8 {
+            let w = world(&format!("CT21{round}")).await;
+            let (anchor, second) = pair(
+                &w,
+                limit(&w, serde_json::json!({})),
+                stop(&w, serde_json::json!({})),
+            )
+            .await;
+            let (routed, held) = (anchor, second);
+            let (filled, canceled) = tokio::join!(
+                fill(&w, routed, 1.0),
+                cancel_checked(&w.state, &w.me, held, None)
+            );
+            let _ = (filled, canceled);
+            assert_eq!(status(&w, routed).await, "filled");
+            assert_eq!(status(&w, held).await, "canceled");
+        }
     }
 
     #[test]

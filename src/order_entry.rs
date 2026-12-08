@@ -1830,6 +1830,10 @@ pub(crate) async fn cancel_one(app_state: &AppState, auth: &AuthContext, order_i
        status: StatusCode::INTERNAL_SERVER_ERROR,
        message: format!("failed to start transaction: {:?}", err),
     })?;
+    // The group's rows, in order id order, as a booking takes them: a cancel and a fill cannot wait on each other.
+    crate::contingency::lock_group(&mut tx, order_id)
+        .await
+        .map_err(|e| crate::handlers::internal("failed to lock the order group", e))?;
 
     let row = sqlx::query(
         r#"
@@ -1957,12 +1961,13 @@ pub(crate) async fn cancel_one(app_state: &AppState, auth: &AuthContext, order_i
 
     // No external_order_id: the order never reached a broker. Cancel it locally, with no race.
     // Cancel the leg orders under this parent order in the same transaction.
+    // A leg that is at a venue is left: the partner cancel in `cancel_checked` asks the venue for it.
     let actor = actor_for(auth);
     let mut published = vec![(order_id, cancel_locally(&mut tx, state_from_row(&row)?, reason.clone(), &actor).await?)];
     let legs = sqlx::query(&format!(
         "SELECT {STATE_COLUMNS} FROM order_state \
          WHERE parent_order_id = $1 AND status NOT IN ('filled', 'canceled', 'rejected', 'expired') \
-         ORDER BY order_id FOR UPDATE"
+         AND external_order_id IS NULL ORDER BY order_id FOR UPDATE"
     ))
     .bind(order_id)
     .fetch_all(&mut *tx)
