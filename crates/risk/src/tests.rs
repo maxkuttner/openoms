@@ -436,6 +436,7 @@ fn portfolio(
         positions,
         open_orders: 0,
         candidate,
+        candidate_reduces: false,
     }
 }
 
@@ -529,8 +530,11 @@ fn a_reducing_order_bypasses_the_open_order_cap() {
     };
     let mut input = portfolio(limits, vec![pos(100.0, 0.0, 0.0)], Some((0, -100.0)));
     input.open_orders = 3;
+    assert_eq!(code(evaluate_portfolio(&input)), "max_open_orders");
+    input.candidate_reduces = true;
     assert!(evaluate_portfolio(&input).is_ok());
     input.candidate = Some((0, 10.0));
+    input.candidate_reduces = false;
     assert_eq!(code(evaluate_portfolio(&input)), "max_open_orders");
 }
 

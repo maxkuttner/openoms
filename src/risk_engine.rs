@@ -156,6 +156,7 @@ pub async fn check_portfolio_limits<P: RiskDataProvider>(
         positions: snapshot.positions,
         open_orders: snapshot.open_orders,
         candidate: Some((snapshot.candidate, notional)),
+        candidate_reduces: is_reducing(cmd.side, cmd.quantity, exposure.position_qty),
     })
     .map_err(RiskCheckError::Rejected)
 }
@@ -781,6 +782,24 @@ mod tests {
         let r = run(stub(0.0), &submit(OrderSide::Buy, 1.0, None)).await;
         assert_eq!(rejected_code(r), "max_open_orders");
         assert!(run(stub(5.0), &submit(OrderSide::Sell, 1.0, None)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn open_cap_decides_reducing_by_quantity_without_a_price() {
+        let limits = risk::PortfolioLimits { max_open_orders: Some(2), ..Default::default() };
+        let stub = || StubProvider {
+            portfolio: portfolio(TradingState::Active, limits),
+            exposure: Exposure { position_qty: 10.0, ..Default::default() },
+            snapshot: PortfolioExposure {
+                positions: vec![risk::PositionNotional::default()],
+                open_orders: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(run(stub(), &submit(OrderSide::Sell, 4.0, None)).await.is_ok());
+        let r = run(stub(), &submit(OrderSide::Sell, 15.0, None)).await;
+        assert_eq!(rejected_code(r), "max_open_orders");
     }
 
     #[tokio::test]

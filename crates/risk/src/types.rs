@@ -159,4 +159,6 @@ pub struct PortfolioInput {
     pub open_orders: u32,
     /// New order: index into `positions` and its signed notional.
     pub candidate: Option<(usize, f64)>,
+    /// The caller says the order only lowers its position (no flip), by quantity.
+    pub candidate_reduces: bool,
 }

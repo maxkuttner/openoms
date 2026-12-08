@@ -328,8 +328,7 @@ pub fn evaluate_portfolio(input: &PortfolioInput) -> Result<(), Reject> {
         ));
     };
 
-    // Reducing means opposite sign and no flip past zero.
-    let reducing = current.position * notional < 0.0 && notional.abs() <= current.position.abs();
+    let reducing = input.candidate_reduces;
     if let Some(max) = limits.max_open_orders {
         if input.open_orders >= max && !reducing {
             return Err(Reject::new(
