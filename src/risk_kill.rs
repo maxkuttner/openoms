@@ -173,13 +173,15 @@ async fn open_for_flatten(state: &AppState, actor: &Actor, portfolio_id: Uuid, s
 
 /// Open orders to cancel: the person's (Own) or those of the portfolios,
 /// and the blocks that have one of the portfolios as a child.
+/// An algo child is left out: its parent's cancel asks the venue for it, once (a second pass would ask again).
 /// Legs of a roll are left out (a bracket or OCO leg is not a roll leg): cancelling the parent cancels its open legs
 /// (order_entry::cancel_checked, local path; a venue-routed roll is one order).
 async fn open_orders(state: &AppState, owner: Option<Uuid>, portfolios: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
     match owner {
         Some(principal) => {
             sqlx::query_scalar(&format!(
-                "SELECT order_id FROM order_state WHERE principal_id = $1 AND status IN {OPEN} AND (parent_order_id IS NULL OR contingency IS NOT NULL)"
+                "SELECT order_id FROM order_state WHERE principal_id = $1 AND status IN {OPEN} AND (parent_order_id IS NULL OR contingency IS NOT NULL) \
+                 AND contingency IS DISTINCT FROM 'algo'"
             ))
             .bind(principal)
             .fetch_all(state.pool())
@@ -189,6 +191,7 @@ async fn open_orders(state: &AppState, owner: Option<Uuid>, portfolios: &[Uuid])
         None => {
             sqlx::query_scalar(&format!(
                 "SELECT order_id FROM order_state WHERE status IN {OPEN} AND (parent_order_id IS NULL OR contingency IS NOT NULL) \
+                 AND contingency IS DISTINCT FROM 'algo' \
                  AND (portfolio_id = ANY($1) OR order_id IN (SELECT order_id FROM allocation_plan_leg WHERE portfolio_id = ANY($1)))"
             ))
             .bind(portfolios)

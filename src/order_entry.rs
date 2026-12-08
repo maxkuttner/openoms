@@ -2172,6 +2172,9 @@ pub async fn cancel(app_state: &AppState, auth: &AuthContext, order_id: Uuid, re
 /// Cancelling a leg of an OCO pair cancels the other leg too.
 pub(crate) async fn cancel_checked(app_state: &AppState, auth: &AuthContext, order_id: Uuid, reason: Option<String>) -> Result<CancelOutcome, ApiError> {
     let outcome = cancel_one(app_state, auth, order_id, reason.clone()).await?;
+    // An algo parent is closed now (parent first). Its children at a venue get their cancel request.
+    // A failure is logged by the helper and does not undo the parent's cancel.
+    crate::algos::cancel::cancel_children(app_state, auth, order_id, reason.as_deref().unwrap_or("algo canceled")).await;
     let partners = crate::contingency::oco_partners(app_state.pool(), order_id)
         .await
         .map_err(|e| crate::handlers::internal("failed to load the OCO partner", e))?;
