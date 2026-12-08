@@ -824,3 +824,35 @@ async fn viewer_and_trader_get_an_empty_approvals_list() {
     access(&pool, pm.principal_id, pf, "manage").await;
     assert!(crate::compliance_api::list_approvals(State(state), Extension(pm)).await.is_ok());
 }
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; run with --ignored"]
+async fn manual_allocation_unknown_order_is_403_and_bad_targets_are_422() {
+    let pool = test_pool().await;
+    let trader = user(&pool, "trader", "HUMAN").await;
+    let target = new_portfolio(&pool).await;
+    grant(&pool, trader.principal_id, target, true).await;
+    assert_eq!(allocate(&pool, &trader, Uuid::new_v4(), &[target]).await, Err(StatusCode::FORBIDDEN));
+
+    let (order_id, source) = filled_order(&pool, trader.principal_id).await;
+    grant_allocate(&pool, trader.principal_id, source, true).await;
+    assert_eq!(allocate(&pool, &trader, order_id, &[source]).await, Err(StatusCode::UNPROCESSABLE_ENTITY));
+    let tiny = |qty| {
+        let (pool, trader) = (pool.clone(), trader.clone());
+        async move {
+            crate::allocations::api::create_allocations(
+                State(test_app_state(pool)),
+                Extension(trader),
+                Path(order_id),
+                Json(crate::allocations::api::CreateAllocations {
+                    splits: vec![crate::allocations::api::AllocationSplit { portfolio_id: target, qty }],
+                }),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.status)
+        }
+    };
+    assert_eq!(tiny(1e-10).await, Err(StatusCode::UNPROCESSABLE_ENTITY));
+    assert_eq!(tiny(f64::INFINITY).await, Err(StatusCode::UNPROCESSABLE_ENTITY));
+}

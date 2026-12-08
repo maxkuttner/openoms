@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::split::{from_units, to_units};
+use super::split::{from_units, in_range, to_units};
 use crate::domain::orders::state::{OrderSide, OrderStatus};
 
 #[derive(Debug, Clone)]
@@ -39,6 +39,8 @@ pub(crate) enum ApplyError {
     Over { left: f64 },
     /// The staging position holds less than the new parts.
     ShortStaging { have: f64 },
+    /// A part is not a finite quantity, rounds to zero units, or targets the block portfolio.
+    BadPart,
     Db(sqlx::Error),
 }
 
@@ -90,6 +92,13 @@ pub(crate) async fn apply(
     }
     let price = block.avg_px.ok_or(ApplyError::NoPrice)?;
 
+    let bad = |(portfolio, qty): &(Uuid, f64)| {
+        *portfolio == block.portfolio_id || !in_range(*qty) || *qty < 0.0 || to_units(*qty) == 0
+    };
+    if parts.iter().any(bad) {
+        return Err(ApplyError::BadPart);
+    }
+
     let mut touched: Vec<Uuid> = parts.iter().map(|p| p.0).collect();
     touched.push(block.portfolio_id);
     crate::positions::lock_positions(tx, &touched, &block.instrument_id).await?;
@@ -112,7 +121,12 @@ pub(crate) async fn apply(
             .bind(&block.instrument_id)
             .fetch_optional(&mut *tx)
             .await?;
-    let have = staging.unwrap_or(0.0).abs();
+    // The staging side must match the block side: a buy block needs a long, a sell block a short.
+    let held = match block.side {
+        OrderSide::Buy => staging.unwrap_or(0.0),
+        OrderSide::Sell => -staging.unwrap_or(0.0),
+    };
+    let have = held.max(0.0);
     if to_units(have) < new {
         return Err(ApplyError::ShortStaging { have });
     }
@@ -321,5 +335,61 @@ mod tests {
         clean(&pool, &s).await;
         assert_eq!(staging, (0.0, 7.0));
         assert_eq!(kid, (10.0, 0.0));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn a_sell_block_needs_a_short_staging_position() {
+        let pool = test_pool().await;
+        let s = seed(&pool, 10.0, 10.0, 1).await; // long staging
+        sqlx::query("UPDATE order_state SET side = 'sell' WHERE order_id = $1").bind(s.order).execute(&pool).await.unwrap();
+        let long = run(&pool, &s, &[(s.kids[0], 5.0)]).await;
+        sqlx::query("UPDATE position SET net_qty = -10 WHERE portfolio_id = $1").bind(s.staging).execute(&pool).await.unwrap();
+        let short = run(&pool, &s, &[(s.kids[0], 5.0)]).await;
+        clean(&pool, &s).await;
+        assert!(matches!(long, Err(ApplyError::ShortStaging { .. })), "{long:?}");
+        assert!(short.is_ok(), "{short:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn two_blocks_on_one_staging_book_cannot_borrow_each_others_fills() {
+        let pool = test_pool().await;
+        let a = seed(&pool, 4.0, 10.0, 1).await;
+        // a second block, same staging portfolio and instrument, with 6 filled
+        let b = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO order_state SELECT (jsonb_populate_record(NULL::order_state, to_jsonb(os) || \
+             jsonb_build_object('order_id', $2::uuid, 'client_order_id', $2::text, 'cum_qty', 6))).* \
+             FROM order_state os WHERE order_id = $1",
+        )
+        .bind(a.order)
+        .bind(b)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let over = run(&pool, &a, &[(a.kids[0], 5.0)]).await;
+        let ok = run(&pool, &a, &[(a.kids[0], 4.0)]).await;
+        sqlx::query("DELETE FROM order_state WHERE order_id = $1").bind(b).execute(&pool).await.unwrap();
+        clean(&pool, &a).await;
+        assert!(matches!(over, Err(ApplyError::Over { .. })), "{over:?}");
+        assert!(ok.is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn bad_parts_are_refused() {
+        let pool = test_pool().await;
+        let s = seed(&pool, 10.0, 10.0, 1).await;
+        for parts in [
+            vec![(s.staging, 1.0)],
+            vec![(s.kids[0], 1e-10)],
+            vec![(s.kids[0], f64::NAN)],
+            vec![(s.kids[0], 1e300)],
+        ] {
+            let out = run(&pool, &s, &parts).await;
+            assert!(matches!(out, Err(ApplyError::BadPart)), "{parts:?}: {out:?}");
+        }
+        clean(&pool, &s).await;
     }
 }

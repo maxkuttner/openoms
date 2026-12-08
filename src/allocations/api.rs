@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::apply::{apply, load_block, ApplyError};
 use super::plan::load_plan;
+use super::split::{in_range, to_units};
 use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::authz::{self, Permission};
@@ -51,9 +52,8 @@ fn api_err(status: StatusCode, message: &str) -> ApiError {
     request_body = CreateAllocations,
     responses(
         (status = 200, description = "Allocated", body = [Allocation]),
-        (status = 403, description = "No allocate grant on the block portfolio, or no order right on a target"),
-        (status = 404, description = "Order not found"),
-        (status = 409, description = "The order still works, or it has an allocation plan"),
+        (status = 403, description = "Unknown order, no allocate grant on the block portfolio, or no order right on a target"),
+                (status = 409, description = "The order still works, or it has an allocation plan"),
         (status = 422, description = "Nothing filled, over-allocation, or invalid target"),
     ),
     security(("basic_auth" = []), ("bearer_token" = []))
@@ -69,26 +69,27 @@ pub async fn create_allocations(
     let err422 = |m: &str| api_err(StatusCode::UNPROCESSABLE_ENTITY, m);
     let err409 = |m: &str| api_err(StatusCode::CONFLICT, m);
 
-    // The transaction holds the block row until the end, so two calls do not overlap.
-    let mut tx = pool.begin().await.map_err(|e| internal("tx begin", e))?;
-    let block = load_block(&mut tx, order_id)
-        .await
-        .map_err(|e| internal("failed to load order", e))?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "order not found"))?;
-
-    // Entitlement: the role may trade the block portfolio, the grant carries
-    // can_allocate there, and the caller may see the order.
+    // Access first, with no transaction open. An unknown order and an order the
+    // caller may not use answer the same 403.
     let fail = |e| internal("failed to check allocation access", e);
+    let block_portfolio: Uuid = query_scalar("SELECT portfolio_id FROM order_state WHERE order_id = $1")
+        .bind(order_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(fail)?
+        .ok_or_else(forbidden)?;
+    // The role may trade the block portfolio, the grant carries can_allocate
+    // there, and the caller may see the order.
     let can_allocate: bool = query_scalar(
         "SELECT EXISTS (SELECT 1 FROM portfolio_access \
          WHERE principal_id = $1 AND portfolio_id = $2 AND can_allocate = true)",
     )
     .bind(auth.principal_id)
-    .bind(block.portfolio_id)
+    .bind(block_portfolio)
     .fetch_one(pool)
     .await
     .map_err(fail)?;
-    let may_trade = authz::check(pool, auth.principal_id, Permission::OrdersCreate, block.portfolio_id)
+    let may_trade = authz::check(pool, auth.principal_id, Permission::OrdersCreate, block_portfolio)
         .await
         .map_err(fail)?;
     match may_trade {
@@ -108,6 +109,13 @@ pub async fn create_allocations(
         }
     }
 
+    // Then the transaction, which holds the block row until the end.
+    let mut tx = pool.begin().await.map_err(|e| internal("tx begin", e))?;
+    let block = load_block(&mut tx, order_id)
+        .await
+        .map_err(|e| internal("failed to load order", e))?
+        .ok_or_else(forbidden)?;
+
     // State: a plan owns the allocation, and an order that still works may fill more.
     if load_plan(&mut tx, order_id).await.map_err(|e| internal("failed to load plan", e))?.is_some() {
         return Err(err409("the order has an allocation plan"));
@@ -119,8 +127,11 @@ pub async fn create_allocations(
     if req.splits.is_empty() {
         return Err(err422("no splits provided"));
     }
-    if req.splits.iter().any(|s| !s.qty.is_finite() || s.qty <= 0.0) {
-        return Err(err422("split qty must be > 0"));
+    if req.splits.iter().any(|s| !in_range(s.qty) || s.qty <= 0.0 || to_units(s.qty) == 0) {
+        return Err(err422("split qty must be > 0 and at least 1e-8"));
+    }
+    if target_ids.contains(&block.portfolio_id) {
+        return Err(err422("a split cannot target the block portfolio"));
     }
     let existing: i64 = query_scalar("SELECT count(*) FROM portfolio WHERE id = ANY($1)")
         .bind(&target_ids)
@@ -137,6 +148,7 @@ pub async fn create_allocations(
         ApplyError::NothingFilled => err422("order has no filled quantity to allocate"),
         ApplyError::NoPrice => err422("order has no fill price"),
         ApplyError::Over { .. } => err422("over-allocation: would exceed the filled quantity"),
+        ApplyError::BadPart => err422("invalid split"),
         ApplyError::ShortStaging { .. } => err422("the block portfolio holds less than the split"),
         ApplyError::Db(e) => internal("failed to allocate", e),
     })?;

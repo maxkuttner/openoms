@@ -28,7 +28,7 @@ pub fn from_units(u: i128) -> f64 {
 }
 
 /// A finite number with an absolute value up to `MAX_ABS`.
-fn in_range(x: f64) -> bool {
+pub(crate) fn in_range(x: f64) -> bool {
     x.is_finite() && x.abs() <= MAX_ABS
 }
 
