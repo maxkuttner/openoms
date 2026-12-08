@@ -10,6 +10,9 @@ Send it as `Authorization: Bearer <key>`:
 
 - `POST /orders/submit`, `POST /orders/cancel`: place and cancel.
 - `GET /orders`, `GET /orders/{id}/events`: orders and their history.
+- Add an `allocation` field to `POST /orders/submit` to place a [block order](/trade/allocations/).
+- `POST /orders/{id}/allocations`: move the fills of a done order to other portfolios.
+- `GET /orders/{id}/allocation-report` (`?format=csv`) and `GET /allocations`: the allocation report.
 
 ```json
 {

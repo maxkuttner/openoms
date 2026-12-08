@@ -36,6 +36,8 @@ Compliance runs inside the same gate (`risk_gate` in `src/order_entry.rs`), afte
 threshold is held as `pending_approval` (only at placement). `src/approvals.rs` approves, rejects and expires it,
 and it is the only place that moves a held order on, apart from cancel and kill.
 
+Block orders add `src/allocations/`. A block is a normal order with a plan. When it is terminal, `finalize` splits its fills once at the average price and `apply` moves the position (`positions::persist_transfer`). Placement checks each child in `risk_gate` (`gate.rs`).
+
 The order state machine lives in `src/domain/orders/`.
 
 ## Market data
@@ -92,6 +94,7 @@ Trading screens are for every user. The Admin Panel is for admins.
 | Stop orders, trailing and the stop watcher | `src/stops.rs` (trigger rules), `src/stop_watch.rs` (the watcher), `src/order_entry.rs` (`placement`, `trigger_stop`) |
 | Compliance (restricted list, portfolio rules, approval threshold) | `crates/risk/src/compliance.rs` (pure decision), `src/compliance.rs` (facts), `src/compliance_api.rs` (admin routes) |
 | Held orders: approve, reject, timeout | `src/approvals.rs` |
+| Block orders and allocations | `src/allocations/` (`split.rs` rounding, `gate.rs` placement checks, `finalize.rs` sweep, `apply.rs` booking, `report.rs`, `api.rs`) |
 | Bracket and OCO | `src/contingency.rs` |
 | Prices and marks | `src/marks.rs`, `src/mark_router.rs` |
 | Options and futures | `src/contracts.rs`, `src/derivatives_api.rs`, `src/futures/` |
