@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { blockChildren, csvPath, plannedText, portfoliosText, reportHref, reportRows, statusText, type Report } from "./allocations.ts";
+import { csvPath, plannedText, reportHref, reportRows, statusText, type Report } from "./allocations.ts";
 
 const report: Report = {
   order_id: "o1", symbol: "BTCUSDT", side: "buy", mode: "percent", status: "done", filled_qty: 10, avg_px: 100.5,
@@ -49,12 +49,4 @@ test("failed_and_manual_reports_read_plainly", () => {
 test("csv_button_calls_the_csv_url", () => {
   assert.equal(csvPath("o1"), "/orders/o1/allocation-report?format=csv");
   assert.equal(reportHref("o1"), "/allocations?order=o1");
-});
-
-test("blotter_marks_blocks_with_their_portfolio_count", () => {
-  const m = blockChildren([{ order_id: "o1", symbol: "X", side: "buy", status: "filled", filled_qty: 1, children: 3 }]);
-  assert.equal(m.get("o1"), 3);
-  assert.equal(m.has("o2"), false);
-  assert.equal(portfoliosText(1), "1 portfolio");
-  assert.equal(portfoliosText(3), "3 portfolios");
 });

@@ -227,6 +227,28 @@ async fn trader_list_orders_shows_only_own() {
 
 #[tokio::test]
 #[ignore = "needs a live Postgres; run with --ignored"]
+async fn blotter_flags_block_orders() {
+    let pool = test_pool().await;
+    let me = user(&pool, "trader", "HUMAN").await;
+    let (block, portfolio) = order(&pool, me.principal_id).await;
+    let plain = order_in(&pool, me.principal_id, portfolio).await;
+    grant(&pool, me.principal_id, portfolio, true).await;
+    sqlx::query("INSERT INTO allocation_plan (order_id, mode, created_by) VALUES ($1, 'weight', $2)")
+        .bind(block)
+        .bind(me.principal_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let state = test_app_state(pool.clone());
+    let Json(rows) = handlers::list_orders(State(state), Extension(me.clone()), Query(no_filter())).await.expect("list orders");
+    let flag = |id: Uuid| rows.iter().find(|r| r.order_id == id).map(|r| r.is_block);
+    assert_eq!(flag(block), Some(true));
+    assert_eq!(flag(plain), Some(false));
+}
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; run with --ignored"]
 async fn viewer_list_orders_shows_all_in_portfolio() {
     let pool = test_pool().await;
     let viewer = user(&pool, "viewer", "HUMAN").await;

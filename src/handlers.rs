@@ -991,6 +991,8 @@ pub struct BlotterRow {
     pub parent_order_id: Option<Uuid>,
     /// `bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.
     pub contingency: Option<String>,
+    /// True when the order is a block order: it has an allocation plan.
+    pub is_block: bool,
 }
 
 /// Who a blotter query is allowed to see.
@@ -1027,7 +1029,8 @@ async fn load_blotter(
                 os.limit_price::double precision  AS limit_price, \
                 os.stop_price::double precision   AS stop_price, \
                 os.synthetic, cr.reason AS cancel_reason, \
-                os.created_at, os.updated_at, os.parent_order_id, os.contingency, {TIMES_SELECT} \
+                os.created_at, os.updated_at, os.parent_order_id, os.contingency, \
+                EXISTS (SELECT 1 FROM allocation_plan ap WHERE ap.order_id = os.order_id) AS is_block, {TIMES_SELECT} \
          FROM (SELECT * FROM order_state os WHERE TRUE",
     ));
     // Scope first, so it can never be widened by a filter appended after it.
@@ -1089,6 +1092,7 @@ async fn load_blotter(
             fees: fees.remove(&r.get::<Uuid, _>("order_id")).unwrap_or_default(),
             parent_order_id: r.get("parent_order_id"),
             contingency: r.get("contingency"),
+            is_block: r.get("is_block"),
             order_id: r.get("order_id"),
             client_order_id: r.get("client_order_id"),
             principal_id: r.get("principal_id"),

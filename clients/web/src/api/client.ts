@@ -81,6 +81,18 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return text ? (JSON.parse(text) as T) : (undefined as T);
 }
 
+/** GET a file as a blob. A non-2xx answer throws an ApiError, like the JSON calls. */
+async function fetchBlob(path: string): Promise<Blob> {
+  let res = await send("GET", path);
+  if (mfaPrompt && (await isMfaRequired(res)) && (await mfaPrompt())) res = await send("GET", path);
+  if (res.status === 401) {
+    goToLogin();
+    return new Promise<Blob>(() => {});
+  }
+  if (!res.ok) throw new ApiError(res.status, (await res.text().catch(() => "")) || `GET ${path} failed (${res.status})`);
+  return res.blob();
+}
+
 /**
  * Who may open the console: "admin", "pending" (account waiting for
  * approval), "change_password" (on a host-CLI password), "forbidden" (signed in, but no admin capability),
@@ -103,6 +115,7 @@ export const api = {
   put: <T>(path: string, body: unknown) => request<T>("PUT", path, body),
   patch: <T>(path: string, body: unknown) => request<T>("PATCH", path, body),
   del: (path: string) => request<void>("DELETE", path),
+  blob: fetchBlob,
 };
 
 /** Where this browser session stands, and who it is. Does not redirect. */

@@ -12,7 +12,7 @@ import { FormRow } from "../common";
 import type { GrantedPortfolio } from "../../access";
 import { AdvancedOrder } from "./AdvancedOrder";
 import { AllocationPlan } from "./AllocationPlan";
-import { allocateOffered, allocationBody, childChoices, planProblem, portfoliosText, refusalText, type AllocationPlanValue } from "../../allocations";
+import { allocateOffered, allocationBody, childChoices, planProblem, refusalText, type AllocationPlanValue } from "../../allocations";
 import { advancedProblem, contingencyFor, effectiveTif as pickTif, orderFields, placementFor, ORDER_TYPE_LABEL } from "./advanced";
 import { EMPTY_ADVANCED, type AdvancedState, type VenueOption, type Side, type OrderType, type TimeInForce } from "./types";
 
@@ -519,7 +519,7 @@ export function OrderTicket({
                 : ` · ${ORDER_TYPE_LABEL[orderType].toLowerCase()}${adv.stopPrice ? ` ${adv.stopPrice}` : ""}${orderType === "stop_limit" ? ` limit ${limitPrice}` : ""}${orderType === "trailing_stop" ? ` ${adv.trailValue}${adv.trailMode === "percent" ? "%" : ""}` : ""}${placement ? ` (${placement})` : ""}`}
             {adv.takeProfit && ` · take profit ${adv.takeProfit}, stop loss ${adv.stopLoss}`}
             {adv.oco && ` · OCO ${adv.ocoType} ${adv.ocoPrice}`}
-            {activePlan && ` · block over ${portfoliosText(activePlan.legs.length)} (${activePlan.mode}: ${activePlan.legs.map((l) => `${childCode(l.portfolio_id)} ${l.weight}`).join(", ")})`} · {effectiveTif} · portfolio {portfolioLabel}
+            {activePlan && ` · block (${activePlan.mode}: ${activePlan.legs.map((l) => `${childCode(l.portfolio_id)} ${l.weight}`).join(", ")})`} · {effectiveTif} · portfolio {portfolioLabel}
             {selectedAccountId &&
               (() => {
                 // Same defensive `eligible` check as the submit payload above

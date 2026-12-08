@@ -4,7 +4,8 @@ import { Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
-import { api, API_BASE, ApiError } from "../../api/client";
+import { toast } from "sonner";
+import { api, ApiError } from "../../api/client";
 import { Notice, Spinner } from "../../components/common";
 import { SideBadge } from "../../components/status";
 import { numeric } from "../../components/trading/table";
@@ -14,6 +15,20 @@ import {
 } from "../../allocations";
 
 const errText = (e: unknown) => (e instanceof ApiError ? `${e.status}: ${e.message}` : String(e));
+
+/** Fetch the CSV and save it. A refusal shows as a message, nothing is saved. */
+async function downloadCsv(orderId: string) {
+  try {
+    const url = URL.createObjectURL(await api.blob(csvPath(orderId)));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `allocation-report-${orderId}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    toast.error(`Could not download the report. ${errText(e)}`);
+  }
+}
 
 /** The report of one block: a row per child, the total, fees that stayed on the block. */
 export function ReportTable({ report }: { report: Report }) {
@@ -117,10 +132,8 @@ export function AllocationsPage() {
         <section className="flex flex-col gap-2 rounded-md border bg-card p-3">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold">Allocation report</h3>
-            <Button asChild size="xs" variant="outline">
-              <a href={`${API_BASE}${csvPath(orderId)}`} download={`allocation-report-${orderId}.csv`}>
-                <Download className="size-3.5" /> Download CSV
-              </a>
+            <Button size="xs" variant="outline" onClick={() => void downloadCsv(orderId)}>
+              <Download className="size-3.5" /> Download CSV
             </Button>
           </div>
           {report.isError && <Notice title="Could not load the report.">{errText(report.error)}</Notice>}

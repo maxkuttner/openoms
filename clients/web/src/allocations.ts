@@ -156,14 +156,6 @@ export const allocationsPath = (orderId: string) => `/orders/${orderId}/allocati
 /** The report page, opened on one block. */
 export const reportHref = (orderId: string) => `/allocations?order=${orderId}`;
 
-/** "3 portfolios" or "1 portfolio". */
-export const portfoliosText = (n: number) => `${n} ${n === 1 ? "portfolio" : "portfolios"}`;
-
-/** How many viewable portfolios each block has, by order id. */
-export function blockChildren(blocks: BlockSummary[]): Map<string, number> {
-  return new Map(blocks.map((b) => [b.order_id, b.children]));
-}
-
 export function statusText(status: string): string {
   switch (status) {
     case "pending": return "Waiting for the block to finish";

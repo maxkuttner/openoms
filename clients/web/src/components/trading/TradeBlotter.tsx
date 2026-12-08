@@ -25,8 +25,7 @@ import { hasGrant } from "../../accessGrants";
 import { useSession } from "../../shell/session";
 import type { GrantedPortfolio } from "../../access";
 import {
-  BLOCKS_PATH, allocationsPath, blockChildren, fmtNum, portfoliosText, reportHref,
-  type Allocation, type BlockSummary,
+  allocationsPath, fmtNum, reportHref, type Allocation,
 } from "../../allocations";
 
 // Statuses the OMS will never move on from. Mirrors the terminal check in
@@ -166,18 +165,10 @@ export function TradeBlotter({
     }
   }
 
-  // Block orders, from the allocation list. A user who cannot see it gets none marked.
-  const blocks = useQuery<BlockSummary[]>({
-    queryKey: [BLOCKS_PATH],
-    queryFn: () => api.get<BlockSummary[]>(BLOCKS_PATH),
-    refetchInterval: live ? false : 5000,
-    retry: false,
-  });
-  const blockOf = blockChildren(blocks.data ?? []);
   const allocations = useQuery<Allocation[]>({
     queryKey: ["/orders", selected?.order_id, "allocations"],
     queryFn: () => api.get<Allocation[]>(allocationsPath(selected!.order_id)),
-    enabled: selected !== null && blockOf.has(selected.order_id),
+    enabled: selected !== null && selected.is_block,
   });
   const portfolioCode = (id: string) => portfolios.find((p) => p.portfolio_id === id)?.code ?? id.slice(0, 8);
 
@@ -243,10 +234,10 @@ export function TradeBlotter({
                 <SheetDescription className="num text-xs">{selected.order_id} · {selected.portfolio_code}</SheetDescription>
               </SheetHeader>
               <div className="px-4 pb-4">
-                {blockOf.has(selected.order_id) && (
+                {selected.is_block && (
                   <div className="mb-4 flex flex-col gap-2">
                     <div className="flex items-center justify-between">
-                      <span className="text-sm font-semibold">Block · {portfoliosText(blockOf.get(selected.order_id)!)}</span>
+                      <span className="text-sm font-semibold">Block order</span>
                       <Button asChild size="xs" variant="outline"><Link to={reportHref(selected.order_id)}>Allocation report</Link></Button>
                     </div>
                     <div className="rounded-md border">
@@ -320,12 +311,7 @@ export function TradeBlotter({
                     <TableCell>
                       <div className="flex flex-col items-start">
                         {o.order_type}{o.stop_price != null && <span className="num text-muted-foreground"> @ {o.stop_price}</span>}
-                        {blockOf.has(o.order_id) && (
-                          <div className="flex items-center gap-1">
-                            <Badge variant="secondary">Block</Badge>
-                            <span className="text-xs text-muted-foreground">{portfoliosText(blockOf.get(o.order_id)!)}</span>
-                          </div>
-                        )}
+                        {o.is_block && <Badge variant="secondary">Block</Badge>}
                         {o.contingency && <Pill className="num" tone="info">{o.contingency}</Pill>}
                         {o.synthetic && <Pill className="num" tone="warn">synthetic</Pill>}
                       </div>

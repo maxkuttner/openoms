@@ -5815,7 +5815,8 @@
           "placed_is_first_seen",
           "booked_at",
           "trade_time_estimated",
-          "fees"
+          "fees",
+          "is_block"
         ],
         "properties": {
           "account_id": {
@@ -5874,6 +5875,10 @@
           "instrument_symbol": {
             "type": "string",
             "nullable": true
+          },
+          "is_block": {
+            "type": "boolean",
+            "description": "True when the order is a block order: it has an allocation plan."
           },
           "leaves_qty": {
             "type": "number",
