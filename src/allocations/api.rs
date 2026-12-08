@@ -214,6 +214,7 @@ pub async fn list_allocations(
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ReportQuery {
     /// `json` (default) or `csv`
     pub format: Option<String>,
@@ -265,13 +266,19 @@ pub async fn allocation_report(
         .map_err(|e| internal("failed to build report", e))?
         .ok_or_else(forbidden)?;
     if csv {
-        Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], report::to_csv(&report)).into_response())
+        let disposition = format!("attachment; filename=\"allocation-{order_id}.csv\"");
+        let headers = [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+        ];
+        Ok((headers, report::to_csv(&report)).into_response())
     } else {
         Ok(Json(report).into_response())
     }
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct BlocksQuery {
     /// 1 to 500, default 100
     pub limit: Option<i64>,

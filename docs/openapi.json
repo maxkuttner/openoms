@@ -3262,9 +3262,9 @@
         "parameters": [
           {
             "name": "limit",
-            "in": "path",
+            "in": "query",
             "description": "1 to 500, default 100",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "integer",
               "format": "int64",
@@ -3273,8 +3273,8 @@
           },
           {
             "name": "offset",
-            "in": "path",
-            "required": true,
+            "in": "query",
+            "required": false,
             "schema": {
               "type": "integer",
               "format": "int64",
@@ -4769,9 +4769,9 @@
           },
           {
             "name": "format",
-            "in": "path",
+            "in": "query",
             "description": "`json` (default) or `csv`",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string",
               "nullable": true

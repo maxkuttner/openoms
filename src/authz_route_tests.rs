@@ -643,7 +643,7 @@ async fn block_with_plan(pool: &PgPool, owner: Uuid, kids: &[Uuid]) -> Uuid {
     order_id
 }
 
-async fn report_call(pool: &PgPool, auth: &AuthContext, order_id: Uuid, format: Option<&str>) -> Result<(String, String), StatusCode> {
+async fn report_call(pool: &PgPool, auth: &AuthContext, order_id: Uuid, format: Option<&str>) -> Result<(String, String, Option<String>), StatusCode> {
     use axum::response::IntoResponse;
     let q = crate::allocations::api::ReportQuery { format: format.map(String::from) };
     let res = crate::allocations::api::allocation_report(
@@ -656,8 +656,9 @@ async fn report_call(pool: &PgPool, auth: &AuthContext, order_id: Uuid, format: 
     .map_err(|e| e.status)?
     .into_response();
     let ctype = res.headers()[axum::http::header::CONTENT_TYPE].to_str().unwrap().to_string();
+    let disp = res.headers().get(axum::http::header::CONTENT_DISPOSITION).map(|v| v.to_str().unwrap().to_string());
     let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
-    Ok((ctype, String::from_utf8(body.to_vec()).unwrap()))
+    Ok((ctype, String::from_utf8(body.to_vec()).unwrap(), disp))
 }
 
 #[tokio::test]
@@ -696,13 +697,15 @@ async fn report_shows_only_viewable_children_as_json_and_csv() {
     let viewer = user(&pool, "viewer", "HUMAN").await;
     grant(&pool, viewer.principal_id, portfolio_of(&pool, order_id).await, false).await;
     grant(&pool, viewer.principal_id, seen, false).await;
-    let (ctype, body) = report_call(&pool, &viewer, order_id, None).await.unwrap();
+    let (ctype, body, disp) = report_call(&pool, &viewer, order_id, None).await.unwrap();
     assert!(ctype.starts_with("application/json"), "{ctype}");
+    assert!(disp.is_none());
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["legs"].as_array().unwrap().len(), 1);
     assert_eq!(json["legs"][0]["portfolio_id"], seen.to_string());
-    let (ctype, body) = report_call(&pool, &viewer, order_id, Some("csv")).await.unwrap();
+    let (ctype, body, disp) = report_call(&pool, &viewer, order_id, Some("csv")).await.unwrap();
     assert!(ctype.starts_with("text/csv"), "{ctype}");
+    assert_eq!(disp.unwrap(), format!("attachment; filename=\"allocation-{order_id}.csv\""));
     assert!(body.starts_with("portfolio,weight,qty,price,notional,fee_currency,fee\n"), "{body}");
     assert!(body.contains(&format!("authz-alloc-{seen},50,5,100,500,,\n")), "{body}");
     assert!(!body.contains(&hidden.to_string()), "{body}");

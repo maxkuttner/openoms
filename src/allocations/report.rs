@@ -128,7 +128,11 @@ pub async fn build(conn: &mut PgConnection, order_id: Uuid, viewable: &[Uuid]) -
     let (mode, status, reason) = match plan {
         Some(p) => (p.get("mode"), p.get("status"), p.get("reason")),
         None => {
-            let booked = rows.iter().any(|r| r.get::<f64, _>("qty") > 0.0);
+            // Any booked row counts, also on portfolios the caller cannot view.
+            let booked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM allocation WHERE order_id = $1)")
+                .bind(order_id)
+                .fetch_one(&mut *conn)
+                .await?;
             ("manual".to_string(), if booked { "done" } else { "none" }.to_string(), None)
         }
     };
@@ -151,13 +155,16 @@ pub async fn build(conn: &mut PgConnection, order_id: Uuid, viewable: &[Uuid]) -
 
 /// A number with at most 8 decimals and no float noise.
 fn num(x: f64) -> String {
+    if !x.is_finite() {
+        return String::new();
+    }
     let r = (x * 1e8).round() / 1e8;
     if r == 0.0 { "0".into() } else { r.to_string() }
 }
 
 /// One text cell. A leading `= + - @` is neutralized, then the cell is quoted if it needs it.
 fn text(s: &str) -> String {
-    let guarded = if s.starts_with(['=', '+', '-', '@']) { format!("'{s}") } else { s.to_string() };
+    let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
     if guarded.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", guarded.replace('"', "\"\""))
     } else {
@@ -179,6 +186,7 @@ fn push_rows(out: &mut String, label: &str, nums: [String; 4], fees: &[CurrencyA
     }
 }
 
+/// The TOTAL row covers the legs in the report only, so the legs the caller cannot view are left out.
 pub fn to_csv(r: &Report) -> String {
     let mut out = String::from("portfolio,weight,qty,price,notional,fee_currency,fee\n");
     for l in &r.legs {
@@ -276,6 +284,14 @@ mod tests {
         assert!(csv.contains("\n'=SUM(A1),1,"), "{csv}");
         assert!(csv.contains("\n'@x,1,"), "{csv}");
         assert!(csv.contains("\"two\nlines\",1,1,1,1,'-1,-0.5\n"), "{csv}");
+    }
+
+    #[test]
+    fn csv_guards_tab_and_cr_and_blanks_non_finite_numbers() {
+        let r = report(vec![leg("\tx", 1.0, f64::INFINITY, 1.0, vec![])], vec![]);
+        let csv = to_csv(&r);
+        assert!(csv.contains("\n'\tx,1,,1,"), "{csv}");
+        assert!(!csv.contains("inf"), "{csv}");
     }
 
     #[test]
@@ -482,6 +498,17 @@ mod tests {
         assert_eq!((r.mode.as_str(), r.status.as_str()), ("manual", "done"));
         assert_eq!(r.legs.len(), 1);
         assert_eq!((r.legs[0].qty, r.legs[0].price, r.legs[0].notional, r.legs[0].weight), (5.0, 100.0, 500.0, 0.0));
+        clean(&pool, &s).await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn manual_status_is_done_even_when_the_booked_legs_are_hidden() {
+        let pool = test_pool().await;
+        let s = seed(&pool, false).await;
+        book(&pool, &s, s.kids[0], 3.0).await;
+        let r = report_of(&pool, &s, &s.kids[1..]).await;
+        assert_eq!((r.status.as_str(), r.legs.len()), ("done", 0));
         clean(&pool, &s).await;
     }
 
