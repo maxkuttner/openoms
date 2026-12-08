@@ -821,6 +821,23 @@ fn placement_in(native: &[gateway::runtime::OrderType], order_type: OrderType) -
     }
 }
 
+/// The value price of a trailing stop: the fresh two-sided mark.
+/// It has no price of its own. No fresh mark refuses it, except on a band-exempt venue.
+/// Any other order type needs none here.
+fn trailing_price(marks: &crate::marks::MarkStore, cmd: &SubmitOrder, instrument_id: i64, band_exempt: bool) -> Result<Option<f64>, RiskRejection> {
+    if cmd.order_type != OrderType::TrailingStop {
+        return Ok(None);
+    }
+    let fresh = marks.get(instrument_id).filter(|m| {
+        chrono::Utc::now().signed_duration_since(m.ts).to_std().map_or(true, |age| age <= guard::MAX_MARK_AGE)
+    });
+    match fresh {
+        Some(mark) => Ok(Some(mark.mid())),
+        None if band_exempt => Ok(None),
+        None => Err(RiskRejection { code: "no_reference_price".into(), message: format!("no reference price within {}s", guard::MAX_MARK_AGE.as_secs()) }),
+    }
+}
+
 /// How the broker call for a stored, `submitted` order went.
 pub(crate) enum Routing {
     /// The venue took the order under this id. Carries the result of persisting the route.
@@ -1213,7 +1230,14 @@ async fn submit_inner(state: &AppState, auth: &AuthContext, req: SubmitOrderRequ
                     Err(rejection) => Err(RiskCheckError::Rejected(rejection)),
                 }
             }
-            Ok(None) => RiskEngine::new(PgRiskDataProvider::with_marks(&mut *tx, state.marks().clone())).check_submit(portfolio_id, &cmd, contract_size).await,
+            Ok(None) => match trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt) {
+                Ok(price) => {
+                    RiskEngine::new(PgRiskDataProvider::with_marks(&mut *tx, state.marks().clone()))
+                        .check_submit_at(portfolio_id, &cmd, contract_size, crate::risk_engine::order_price(&cmd, price))
+                        .await
+                }
+                Err(rejection) => Err(RiskCheckError::Rejected(rejection)),
+            },
             Err(e) => Err(RiskCheckError::Data(e)),
         },
     };
@@ -2292,6 +2316,7 @@ pub(crate) mod tests {
     #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
     async fn a_trailing_stop_is_stored_armed_with_its_trail() {
         let (state, me, pf, inst, venue) = synthetic_world("SYN2").await;
+        state.marks().set_at(inst, 99.0, 101.0, Utc::now());
         let req = stop_request(pf, inst, serde_json::json!({"order_type": "trailing_stop", "stop_price": null, "trail_percent": 2.5}));
         let id = req.order_id.clone();
         submit(&state, &me, req, Origin::Api).await.unwrap();
@@ -2352,6 +2377,42 @@ pub(crate) mod tests {
         let e = submit(&state, &me, stop_request(pf, inst, serde_json::json!({})), Origin::Api).await.unwrap_err();
         assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
         assert!(e.message.contains("open orders") || e.message.contains("max_open"), "{}", e.message);
+    }
+
+    fn trailing_cmd(order_type: OrderType) -> SubmitOrder {
+        crate::domain::orders::fixtures::OrderTestData::new("o-t").submit(crate::domain::orders::state::OrderSide::Sell, order_type, TimeInForce::Gtc, None, 1.0)
+    }
+
+    #[test]
+    fn a_trailing_stop_is_valued_at_a_fresh_mark_or_refused() {
+        let marks = crate::marks::MarkStore::new();
+        let cmd = trailing_cmd(OrderType::TrailingStop);
+        let no_mark = trailing_price(&marks, &cmd, 7, false).unwrap_err();
+        assert_eq!(no_mark.code, "no_reference_price");
+        assert_eq!(trailing_price(&marks, &cmd, 7, true).unwrap(), None);
+        marks.set_at(7, 99.0, 101.0, Utc::now());
+        assert_eq!(trailing_price(&marks, &cmd, 7, false).unwrap(), Some(100.0));
+        marks.set_at(7, 99.0, 101.0, Utc::now() - chrono::Duration::seconds(60));
+        assert!(trailing_price(&marks, &cmd, 7, false).is_err());
+        assert_eq!(trailing_price(&marks, &trailing_cmd(OrderType::Market), 7, false).unwrap(), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_trailing_stop_without_a_fresh_mark_is_refused_and_with_one_is_armed() {
+        let (state, me, pf, inst, _) = synthetic_world("SYN7").await;
+        let body = serde_json::json!({"order_type": "trailing_stop", "stop_price": null, "trail_percent": 2.5});
+        let req = stop_request(pf, inst, body.clone());
+        let id = req.order_id.clone();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("no_reference_price"), "{}", e.message);
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM order_state WHERE status = 'armed'").fetch_one(state.pool()).await.unwrap();
+        assert_eq!(stored, 0, "{id}");
+        state.marks().set_at(inst, 99.0, 101.0, Utc::now());
+        let req = stop_request(pf, inst, body);
+        let id = req.order_id.clone();
+        submit(&state, &me, req, Origin::Api).await.unwrap();
+        assert_eq!(stop_row(state.pool(), &id).await.0, "armed");
     }
 
     #[tokio::test]

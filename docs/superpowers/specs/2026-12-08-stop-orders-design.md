@@ -53,6 +53,7 @@ Where it does not, the OMS holds it and says so.
     - OCO: two orders. The first is the anchor. The second has `parent_order_id` = the first.
     - A fill on one leg cancels its sibling in the same transaction that books the fill.
     - Where the venue has the group natively (`Manifest.native_contingencies`), the venue holds it. Otherwise the OMS links it.
+12. **Armed stops count as working.** An armed protective stop is working quantity. Under `REDUCING`, a manual close of the full position may be refused until the stop is cancelled. Accepted on purpose.
 11. **Roll legs keep their rule.** A leg with `contingency IS NULL` and a parent is a roll leg. It still cannot be cancelled alone.
 
 ## Approaches

@@ -319,6 +319,9 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
     }
 
     async fn exposure(&mut self, scope: &RiskScope<'_>) -> Result<Exposure, sqlx::Error> {
+        // Suspended and armed orders work too: both can still trade. An armed protective
+        // stop counts, so in Reducing a manual close of the full position may be refused
+        // until the stop is cancelled. Accepted on purpose.
         // One snapshot: the signed position and each side's working leaves are
         // read in a single statement, so a fill moving quantity from a working
         // order into the position cannot make exposure disappear between reads.
@@ -330,7 +333,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                 COALESCE(SUM(CASE WHEN side = 'sell' THEN leaves_qty ELSE 0 END), 0)::double precision AS working_sell_qty \
              FROM order_state \
              WHERE portfolio_id = $1 AND instrument_id = $2 \
-               AND status IN ('submitted', 'routed', 'partially_filled', 'armed')",
+               AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed')",
         )
         .bind(scope.portfolio_id)
         .bind(scope.instrument_id)
@@ -1042,6 +1045,24 @@ mod tests {
         assert_eq!(exposure.position_qty, 25.0);
         assert_eq!(exposure.working_buy_qty, 100.0);
         assert_eq!(exposure.working_sell_qty, 100.0);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn suspended_and_armed_orders_are_working_exposure() {
+        let pool = isolated_pool().await;
+        let fixture = seed_fixture(&pool).await;
+        seed_order(&pool, &fixture, "sell", 4.0, "suspended").await;
+        seed_order(&pool, &fixture, "sell", 2.0, "armed").await;
+        seed_order(&pool, &fixture, "buy", 7.0, "canceled").await;
+        let mut tx = pool.begin().await.expect("begin");
+        let exposure = PgRiskDataProvider::new(&mut tx)
+            .exposure(&RiskScope { portfolio_id: fixture.portfolio_id, instrument_id: &fixture.instrument_id })
+            .await
+            .expect("read exposure");
+        tx.rollback().await.expect("rollback");
+        cleanup_fixture(&pool, &fixture).await;
+        assert_eq!((exposure.working_buy_qty, exposure.working_sell_qty), (0.0, 6.0));
     }
 
     #[tokio::test]
