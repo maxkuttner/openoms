@@ -65,6 +65,8 @@ pub enum OrderKind {
     Lmt(f64),
     Stp(f64),
     StpLmt { stop: f64, limit: f64 },
+    /// An order type the OMS does not model; seen on venue orders only.
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -828,16 +830,17 @@ fn order_quantities(completed: bool, total: f64, filled_qty: f64, status: Option
 /// The order kind of a TWS order: `auxPrice` is the stop price.
 fn order_kind(o: &Order) -> OrderKind {
     match (o.order_type.as_str(), o.limit_price, o.aux_price) {
+        ("MKT", _, _) => OrderKind::Mkt,
         ("LMT", Some(limit), _) => OrderKind::Lmt(limit),
         ("STP", _, Some(stop)) => OrderKind::Stp(stop),
         ("STP LMT", Some(limit), Some(stop)) => OrderKind::StpLmt { stop, limit },
-        _ => OrderKind::Mkt,
+        _ => OrderKind::Other,
     }
 }
 
 /// The TWS order for a kind.
-fn tws_order(action: Action, qty: f64, kind: OrderKind) -> Order {
-    match kind {
+fn tws_order(action: Action, qty: f64, kind: OrderKind) -> Result<Order, TwsError> {
+    Ok(match kind {
         OrderKind::Mkt => order_builder::market_order(action, qty),
         OrderKind::Lmt(px) => order_builder::limit_order(action, qty, px),
         OrderKind::Stp(stop) => order_builder::stop(action, qty, stop),
@@ -847,7 +850,8 @@ fn tws_order(action: Action, qty: f64, kind: OrderKind) -> Order {
             aux_price: Some(stop),
             ..order_builder::market_order(action, qty)
         },
-    }
+        OrderKind::Other => return Err(TwsError::Other("cannot place an order of an unmodelled type".into())),
+    })
 }
 
 fn to_tws_order_state(d: &OrderData, completed: bool, status: Option<(f64, f64, Option<f64>)>) -> (i32, String, TwsOrderState) {
@@ -920,7 +924,7 @@ impl TwsClient for IbapiClient {
             Side::Buy => Action::Buy,
             Side::Sell => Action::Sell,
         };
-        let mut order = tws_order(action, o.qty, o.order_type);
+        let mut order = tws_order(action, o.qty, o.order_type)?;
         order.tif = match o.tif {
             Tif::Day => TimeInForce::Day,
             Tif::Gtc => TimeInForce::GoodTillCanceled,
@@ -1459,12 +1463,21 @@ mod tests {
 
     #[test]
     fn stops_build_stp_orders_with_the_stop_in_aux_price() {
-        let stp = tws_order(Action::Sell, 5.0, OrderKind::Stp(95.0));
+        let stp = tws_order(Action::Sell, 5.0, OrderKind::Stp(95.0)).unwrap();
         assert_eq!((stp.order_type.as_str(), stp.aux_price, stp.limit_price), ("STP", Some(95.0), None));
-        let lmt = tws_order(Action::Sell, 5.0, OrderKind::StpLmt { stop: 95.0, limit: 94.0 });
+        let lmt = tws_order(Action::Sell, 5.0, OrderKind::StpLmt { stop: 95.0, limit: 94.0 }).unwrap();
         assert_eq!((lmt.order_type.as_str(), lmt.aux_price, lmt.limit_price), ("STP LMT", Some(95.0), Some(94.0)));
         assert_eq!(order_kind(&stp), OrderKind::Stp(95.0));
         assert_eq!(order_kind(&lmt), OrderKind::StpLmt { stop: 95.0, limit: 94.0 });
+    }
+
+    #[test]
+    fn a_half_priced_or_unknown_order_is_not_read_as_market() {
+        let no_aux = Order { order_type: "STP".into(), aux_price: None, ..Order::default() };
+        let trail = Order { order_type: "TRAIL".into(), aux_price: Some(1.0), ..Order::default() };
+        assert_eq!((order_kind(&no_aux), order_kind(&trail)), (OrderKind::Other, OrderKind::Other));
+        assert_eq!(order_kind(&order_builder::market_order(Action::Buy, 1.0)), OrderKind::Mkt);
+        assert!(tws_order(Action::Buy, 1.0, OrderKind::Other).is_err());
     }
 
     #[test]

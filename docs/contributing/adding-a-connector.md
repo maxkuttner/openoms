@@ -35,6 +35,7 @@ Other connectors to copy:
    `native_order_types` lists the order types the venue holds itself: `MARKET_LIMIT`, `MARKET_LIMIT_STOPS`, or your own list.
    List a stop type only if the adapter sends it to the venue and parses it back from open orders and the stream.
    An order type that is not listed is refused at order entry.
+   A limit that depends on the instrument or the time in force (Alpaca: no plain stop on crypto, stops take day or gtc only) is refused in the adapter's `submit_order`.
    `exec_stream: true` means the connector runs a stream next to its adapter.
    Set `live_only` if the broker has no paper environment.
    `quotes: QuoteScope::OwnVenue` means the connector prices its own venue only.

@@ -280,6 +280,7 @@ pub(crate) fn venue_order_type(binance_type: &str) -> String {
     match binance_type {
         "STOP_LOSS_LIMIT" => "stop_limit".into(),
         "STOP_LOSS" => "stop".into(),
+        other if other.starts_with("TAKE_PROFIT") || other == "LIMIT_MAKER" => format!("unsupported:{other}"),
         other => other.into(),
     }
 }
@@ -389,8 +390,20 @@ pub(crate) fn order_lookup_params(symbol: &str, client_order_id: &str, external_
 pub(crate) fn submit_error(status: u16, body: String) -> BrokerError {
     if body.contains("\"code\":-1007") || body.contains("\"code\":-1006") {
         BrokerError::Network(body)
+    } else if status < 500 && status != 429 {
+        BrokerError::BrokerRejected(reject_reason(&body))
     } else {
         crate::adapter::http_failure(status, body)
+    }
+}
+
+/// `-2021: Order would immediately trigger.` from `{"code":-2021,"msg":"..."}`;
+/// a body that is not that shape stays as it is.
+fn reject_reason(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    match (v["code"].as_i64(), v["msg"].as_str()) {
+        (Some(code), Some(msg)) => format!("{code}: {msg}"),
+        _ => body.to_string(),
     }
 }
 
@@ -1018,7 +1031,15 @@ mod tests {
     fn stop_limit_reject_is_a_broker_rejection_not_a_network_error() {
         let body = include_str!("testdata/order_stop_limit_rejected.json");
         assert!(body.contains("-2021"));
-        assert!(matches!(submit_error(400, body.into()), BrokerError::BrokerRejected(m) if m.contains("immediately trigger")));
+        assert!(matches!(submit_error(400, body.into()), BrokerError::BrokerRejected(m) if m == "-2021: Order would immediately trigger."));
+    }
+
+    #[test]
+    fn take_profit_and_limit_maker_are_unsupported_types() {
+        for t in ["TAKE_PROFIT", "TAKE_PROFIT_LIMIT", "LIMIT_MAKER"] {
+            assert!(crate::venue_event::is_unsupported_type(&venue_order_type(t)), "{t}");
+        }
+        assert_eq!(venue_order_type("LIMIT"), "LIMIT");
     }
 
     #[test]

@@ -124,6 +124,11 @@ pub fn decide(event: &VenueEvent, account_id: Uuid, lookup: &Lookup, policy: &Co
             _ => Decision::Apply { order_id: known.order_id },
         };
     }
+    if let VenueEvent::Order(o) = event {
+        if gateway::venue_event::is_unsupported_type(&o.order_type) {
+            return Decision::Ignore;
+        }
+    }
     if policy.policy == Policy::Break {
         return Decision::Break(BreakKind::PolicyBreak);
     }
@@ -315,6 +320,14 @@ mod tests {
             decide(&order(None, 12.0), Uuid::new_v4(), &l, &adopt(None, vec![])),
             Decision::Apply { order_id: oms.order_id }
         );
+    }
+
+    #[test]
+    fn an_unknown_order_of_an_unsupported_type_is_not_adopted() {
+        let VenueEvent::Order(mut o) = order(None, 1.0) else { unreachable!() };
+        o.order_type = "unsupported:trailing_stop".into();
+        let pol = adopt(Some(Uuid::new_v4()), vec![]);
+        assert_eq!(decide(&VenueEvent::Order(o), Uuid::new_v4(), &lookup(), &pol), Decision::Ignore);
     }
 
     #[test]

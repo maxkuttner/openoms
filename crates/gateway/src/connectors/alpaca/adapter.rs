@@ -393,6 +393,18 @@ fn order_body(req: &BrokerOrderRequest) -> Result<AlpacaOrderRequest, BrokerErro
     let price = |p: Option<f64>, what: &str| {
         p.map(|p| p.to_string()).ok_or_else(|| BrokerError::BrokerRejected(format!("a {} order needs a {what}", req.order_type)))
     };
+    let is_stop = matches!(req.order_type.as_str(), "stop" | "stop_limit");
+    // Alpaca takes stops with day or gtc only.
+    if is_stop && !matches!(req.time_in_force.to_lowercase().as_str(), "day" | "gtc") {
+        return Err(BrokerError::BrokerRejected(format!(
+            "Alpaca stop orders take day or gtc, not {}",
+            req.time_in_force.to_lowercase()
+        )));
+    }
+    // Alpaca crypto has market, limit and stop_limit only; its pairs read BASE/QUOTE.
+    if req.order_type == "stop" && req.symbol.contains('/') {
+        return Err(BrokerError::BrokerRejected("Alpaca crypto has no plain stop order; use stop_limit".into()));
+    }
     let (order_type, limit_price, stop_price) = match req.order_type.as_str() {
         "market" => ("market", None, None),
         "limit" => ("limit", req.limit_price.map(|p| p.to_string()), None),
@@ -410,6 +422,15 @@ fn order_body(req: &BrokerOrderRequest) -> Result<AlpacaOrderRequest, BrokerErro
         limit_price,
         stop_price,
     })
+}
+
+/// The order type of a venue order: the types the OMS models as they are,
+/// any other (a trailing stop) as unsupported.
+pub(crate) fn venue_order_type(alpaca_type: &str) -> String {
+    match alpaca_type {
+        "market" | "limit" | "stop" | "stop_limit" => alpaca_type.into(),
+        other => format!("unsupported:{other}"),
+    }
 }
 
 /// `GET /v2/orders?status=open` as snapshot rows.
@@ -501,7 +522,7 @@ pub(crate) fn parse_open_order_snapshot(orders: &serde_json::Value, account_ref:
         .into_iter()
         .flatten()
         .filter_map(|o| {
-            let order_type = o["type"].as_str().unwrap_or("").to_string();
+            let order_type = venue_order_type(o["type"].as_str().unwrap_or(""));
             Some(VenueOrderUpdate {
                 venue_order_id: o["id"].as_str()?.to_string(),
                 client_order_id: o["client_order_id"].as_str().filter(|c| !c.is_empty()).map(str::to_string),
@@ -626,6 +647,34 @@ mod tests {
         assert!(matches!(order_body(&stop_req("stop", None, None)), Err(BrokerError::BrokerRejected(_))));
         assert!(matches!(order_body(&stop_req("stop_limit", None, Some(1.0))), Err(BrokerError::BrokerRejected(_))));
         assert!(matches!(order_body(&stop_req("trailing_stop", None, Some(1.0))), Err(BrokerError::NotConfigured(_))));
+    }
+
+    #[test]
+    fn a_stop_takes_day_or_gtc_only() {
+        for tif in ["ioc", "FOK"] {
+            for kind in ["stop", "stop_limit"] {
+                let r = BrokerOrderRequest { time_in_force: tif.into(), ..stop_req(kind, Some(1.0), Some(2.0)) };
+                assert!(matches!(order_body(&r), Err(BrokerError::BrokerRejected(m)) if m.contains("day or gtc")), "{kind} {tif}");
+            }
+        }
+        let day = BrokerOrderRequest { time_in_force: "day".into(), ..stop_req("stop", None, Some(2.0)) };
+        assert!(order_body(&day).is_ok());
+    }
+
+    #[test]
+    fn a_crypto_pair_takes_no_plain_stop() {
+        let crypto = BrokerOrderRequest { symbol: "BTC/USD".into(), ..stop_req("stop", None, Some(2.0)) };
+        assert!(matches!(order_body(&crypto), Err(BrokerError::BrokerRejected(m)) if m.contains("crypto")));
+        let limit = BrokerOrderRequest { symbol: "BTC/USD".into(), ..stop_req("stop_limit", Some(1.0), Some(2.0)) };
+        assert!(order_body(&limit).is_ok());
+    }
+
+    #[test]
+    fn a_trailing_stop_is_an_unsupported_type() {
+        let body = serde_json::json!([{ "id": "o1", "client_order_id": "c", "symbol": "AAPL", "side": "sell",
+            "type": "trailing_stop", "qty": "5", "filled_qty": "0", "stop_price": "99" }]);
+        let o = &parse_open_order_snapshot(&body, "a")[0];
+        assert_eq!((o.order_type.as_str(), o.stop_px), ("unsupported:trailing_stop", None));
     }
 
     #[test]

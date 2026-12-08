@@ -42,6 +42,7 @@ static MANIFEST: Manifest = Manifest {
     per_currency_notional: false,
     multi_account: false,
     instrument_classes: &["SPOT","OPTION"],
+    // Equity takes all four. Crypto has no plain stop, and a stop takes day or gtc only: the adapter refuses those.
     native_order_types: super::MARKET_LIMIT_STOPS,
     validate: super::no_validation,
 };

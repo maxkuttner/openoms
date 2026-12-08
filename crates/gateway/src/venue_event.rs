@@ -31,6 +31,12 @@ pub enum VenueOrderStatus {
     Expired,
 }
 
+/// An order type the OMS does not model (a trailing stop, take-profit and so on):
+/// a connector reports it as `unsupported:<venue type>`. It is not adopted.
+pub fn is_unsupported_type(order_type: &str) -> bool {
+    order_type.starts_with("unsupported")
+}
+
 /// The venue's current view of one order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VenueOrderUpdate {

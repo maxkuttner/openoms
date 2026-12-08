@@ -192,7 +192,7 @@ pub(crate) fn venue_events(data: &serde_json::Value) -> Vec<VEvent> {
             _ => warn!(?data, "Alpaca stream: fill without order id, cumulative qty, qty or price"),
         }
     }
-    let order_type = order["type"].as_str().unwrap_or("").to_string();
+    let order_type = super::adapter::venue_order_type(order["type"].as_str().unwrap_or(""));
     out.push(VEvent::Order(VenueOrderUpdate {
         venue_order_id,
         client_order_id,

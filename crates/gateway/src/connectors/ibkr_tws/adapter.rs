@@ -468,6 +468,7 @@ pub(crate) fn order_update(order_id: i32, st: &TwsOrderState) -> VenueOrderUpdat
         OrderKind::Lmt(px) => ("limit", Some(px), None),
         OrderKind::Stp(stop) => ("stop", None, Some(stop)),
         OrderKind::StpLmt { stop, limit } => ("stop_limit", Some(limit), Some(stop)),
+        OrderKind::Other => ("unsupported", None, None),
     };
     VenueOrderUpdate {
         venue_order_id: venue_order_id(st.perm_id, order_id),

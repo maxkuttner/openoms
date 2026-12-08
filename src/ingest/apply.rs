@@ -431,6 +431,9 @@ async fn attempt_once(
     }
     let decision = decide(event, account, &lookup, policy);
     debug!(connection, venue_order_id, ?decision, "ingest: decided");
+    if let (VenueEvent::Order(o), Decision::Ignore) = (event, &decision) {
+        warn!(connection, venue_order_id, order_type = %o.order_type, "ingest: venue order of an unsupported type not adopted");
+    }
     let ctx = Ctx { pool, connection, broker, account };
     let is_break = matches!(decision, Decision::AttachToBreak | Decision::Break(_));
     let outcome = match &decision {
