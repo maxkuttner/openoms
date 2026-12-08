@@ -15,6 +15,8 @@ import { adminTabFor, pageFor, sidebarFor, type NavGroup, type Page } from "../n
 import { CommandMenu } from "./CommandMenu";
 import { ConnectionDot } from "./ConnectionDot";
 import { UserMenu } from "./UserMenu";
+import { KillButton } from "../components/risk/KillButton";
+import { RiskStatusButton } from "../components/risk/RiskStatus";
 import { useSession } from "./session";
 
 const PAGE_ICONS: Record<string, typeof Shield> = {
@@ -112,6 +114,8 @@ export function Shell() {
           <Separator orientation="vertical" className="h-4" />
           <span className="font-semibold">{title}</span>
           <div className="ml-auto flex items-center gap-3 pr-1.5">
+            <RiskStatusButton />
+            <KillButton />
             {admin && <JobsIndicator />}
             <ConnectionDot />
           </div>

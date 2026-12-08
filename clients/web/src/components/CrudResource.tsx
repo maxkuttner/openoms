@@ -62,6 +62,8 @@ type Props = {
   rowFilter?: (row: any) => boolean;
   // Hide the New button (default true).
   creatable?: boolean;
+  // Edit saves with PUT and sends only changed fields; a number left empty is sent as null (clears it).
+  partialPut?: boolean;
 };
 
 type Form = { values: Record<string, any>; set: (name: string, value: unknown) => void };
@@ -109,7 +111,7 @@ function FieldInput({ field, form }: { field: Field; form: Form }) {
 }
 
 export function CrudResource({
-  title, path, idKey = "id", columns, fields, editable, deletable, rowAction, lifecycle, derive, onCreated, rowFilter, creatable = true,
+  title, path, idKey = "id", columns, fields, editable, deletable, rowAction, lifecycle, derive, onCreated, rowFilter, creatable = true, partialPut,
 }: Props) {
   const list = useList<any>(path);
   const life = useLifecycle(list.data, {
@@ -141,6 +143,7 @@ export function CrudResource({
 
   const save = useApiMutation(
     (vals: Record<string, any>) => {
+      if (!isCreate && partialPut) return api.put(`${path}/${editing[idKey]}`, changedOnly(vals, fields, editing));
       const body = cleanup(vals, fields, !!isCreate);
       return isCreate ? api.post(path, body) : api.patch(`${path}/${editing[idKey]}`, body);
     },
@@ -256,6 +259,20 @@ function cleanup(vals: Record<string, any>, fields: Field[], isCreate: boolean):
       continue;
     }
     out[f.name] = v;
+  }
+  return out;
+}
+
+// Only the fields that differ from the row; an emptied number becomes null.
+function changedOnly(vals: Record<string, any>, fields: Field[], row: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const f of fields) {
+    if (f.inEdit === false) continue;
+    const now = vals[f.name] === "" || vals[f.name] === undefined ? null : vals[f.name];
+    const before = row[f.name] ?? null;
+    if (now === before) continue;
+    if (now === null && f.type !== "number") continue;
+    out[f.name] = now;
   }
   return out;
 }
