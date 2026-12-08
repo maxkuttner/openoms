@@ -1095,8 +1095,9 @@ pub async fn submit(state: &AppState, auth: &AuthContext, req: SubmitOrderReques
     // Its state may have changed since then, for example by a Kill.
     // The lock serializes its submits and its session-end cancels.
     // A portfolio that the snapshot missed still belongs to the strategy.
-    // A halted person sends nothing. A strategy's halt is its own state, so skip it.
-    let halted = if strategy.is_some() {
+    // A halted person sends nothing, except a flatten (it only reduces).
+    // A strategy's halt is its own state, so skip it.
+    let halted = if strategy.is_some() || matches!(origin, Origin::Flatten) {
         Ok(false)
     } else {
         crate::portfolio_risk::principal_halted(&mut tx, auth.principal_id).await
@@ -2165,12 +2166,17 @@ pub(crate) mod tests {
         let e = submit(&state, &halted, g_request(pf, inst), Origin::Api).await.unwrap_err();
         assert!(e.message.contains("principal_halted"), "{}", e.message);
         let r = submit(&state, &other, g_request(pf, inst), Origin::Api).await;
-        assert!(r.is_ok() || r.as_ref().is_err_and(|e| !e.message.contains("principal_halted")), "{r:?}");
+        // A flatten still passes: it only reduces.
+        let f = submit(&state, &halted, g_request(pf, inst), Origin::Flatten).await.unwrap_err();
+        assert!(!f.message.contains("principal_halted"), "{}", f.message);
+        // The order passes risk and stops later: the test registry has no broker.
+        let e = r.unwrap_err();
+        assert!(!e.message.contains("principal_halted") && !e.message.contains("risk check"), "{}", e.message);
     }
 
     #[tokio::test]
     #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
-    async fn flatten_origin_passes_reducing_portfolio() {
+    async fn a_reducing_order_passes_a_reducing_portfolio_and_a_growing_one_does_not() {
         let pool = crate::authz_schema_tests::migrated_db().await;
         let state = test_support::state(pool.clone());
         let code = test_support::seed_strategy(&pool).await;
@@ -2195,7 +2201,7 @@ pub(crate) mod tests {
         let mut sell = request(pf, "FSYM", &conn);
         sell.side = crate::domain::orders::state::OrderSide::Sell;
         let r = submit(&state, &auth, sell, Origin::Flatten).await;
-        assert!(r.as_ref().is_ok() || r.as_ref().is_err_and(|e| !e.message.contains("trading_")), "{r:?}");
+        assert!(r.as_ref().is_err_and(|e| !e.message.contains("risk check")), "{r:?}");
 
         let e = submit(&state, &auth, request(pf, "FSYM", &conn), Origin::Flatten).await.unwrap_err();
         assert!(e.message.contains("trading_reducing"), "{}", e.message);

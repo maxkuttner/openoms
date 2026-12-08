@@ -35,6 +35,7 @@ This adds a portfolio trading state, portfolio limits, and a scoped kill switch.
 - Exposure and open-order checks run before the order. Working orders count.
   An order that does not raise gross exposure is never refused by an exposure limit.
 - Kill with flatten: set Reducing, cancel open orders, send flatten orders, then set Halted.
+- A halted person may still send a Flatten order (it only reduces). Every other order is refused (`principal_halted`).
 - Resume rights: admin any; pm for portfolios they manage (not an admin-scope kill); a trader only their own halt.
 
 ## Approaches considered

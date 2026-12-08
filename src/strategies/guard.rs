@@ -192,6 +192,10 @@ pub async fn check(
     let scope = RiskScope { portfolio_id: strategy.portfolio_id, instrument_id: &cmd.instrument_id };
     let mut provider = PgRiskDataProvider::with_marks(tx, marks.clone());
     let portfolio = provider.portfolio_risk(strategy.portfolio_id).await?;
+    // Lock order: the portfolio lock, then the risk_limits row (a roll does the same).
+    if crate::risk_engine::has_order_limits(&portfolio.limits) {
+        provider.lock_portfolio(strategy.portfolio_id).await?;
+    }
     let row = provider.risk_config(&scope).await?;
     let exposure = provider.exposure(&scope).await?;
 

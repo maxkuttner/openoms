@@ -685,6 +685,22 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_halted_person_cannot_roll() {
+        let w = world(4.0, false).await;
+        sqlx::query("INSERT INTO principal_halt (principal_id) VALUES ($1)").bind(w.me.principal_id).execute(&w.pool).await.unwrap();
+        let err = submit_roll(&w.state, &w.me, roll(&w, 4.0)).await.err().unwrap();
+        assert!(err.message.contains("[principal_halted]"), "{}", err.message);
+        let rejected: Vec<String> = sqlx::query_scalar("SELECT status FROM order_state WHERE portfolio_id = $1")
+            .bind(w.pf)
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+        assert!(w.bag.sent.lock().unwrap().is_empty(), "nothing reaches the broker");
+        assert_eq!(rejected, vec!["rejected"; 3]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
     async fn short_roll_reverses_the_children() {
         let w = world(-2.0, false).await;
         let ids = submit_roll(&w.state, &w.me, roll(&w, 2.0)).await.unwrap();

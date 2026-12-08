@@ -50,6 +50,8 @@ pub struct PortfolioExposure {
     pub open_orders: u32,
     /// An instrument with a position or working orders has no price.
     pub unpriced: bool,
+    /// Fresh mark price of the candidate instrument, for orders without a limit price.
+    pub candidate_price: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -77,6 +79,10 @@ pub trait RiskDataProvider {
     /// Current signed exposure for the scope (buys positive, sells negative).
     async fn exposure(&mut self, scope: &RiskScope<'_>) -> Result<Exposure, sqlx::Error>;
 
+    /// Serialize orders of one portfolio until the transaction ends.
+    /// Lock order: this lock first, then any `risk_limits` row lock.
+    async fn lock_portfolio(&mut self, portfolio_id: Uuid) -> Result<(), sqlx::Error>;
+
     /// State, limits and base currency of the portfolio.
     async fn portfolio_risk(&mut self, portfolio_id: Uuid) -> Result<PortfolioRisk, sqlx::Error>;
 
@@ -89,8 +95,17 @@ pub trait RiskDataProvider {
     ) -> Result<PortfolioExposure, sqlx::Error>;
 }
 
+/// True when the order cuts the position and does not cross flat.
+pub fn is_reducing(side: crate::domain::orders::state::OrderSide, quantity: f64, position_qty: f64) -> bool {
+    let sign = match side {
+        crate::domain::orders::state::OrderSide::Buy => 1.0,
+        crate::domain::orders::state::OrderSide::Sell => -1.0,
+    };
+    position_qty * sign < 0.0 && quantity <= position_qty.abs()
+}
+
 /// True when the order path has a portfolio limit to check.
-fn has_order_limits(l: &risk::PortfolioLimits) -> bool {
+pub fn has_order_limits(l: &risk::PortfolioLimits) -> bool {
     l.max_open_orders.is_some() || l.max_gross_exposure.is_some() || l.max_net_exposure.is_some()
 }
 
@@ -117,10 +132,17 @@ pub async fn check_portfolio_limits<P: RiskDataProvider>(
         crate::domain::orders::state::OrderSide::Buy => 1.0,
         crate::domain::orders::state::OrderSide::Sell => -1.0,
     };
-    if exposure.position_qty * sign < 0.0 {
+    if is_reducing(cmd.side, cmd.quantity, exposure.position_qty) {
         return Ok(());
     }
     let snapshot = provider.portfolio_exposure(portfolio_id, &cmd.instrument_id).await?;
+
+    // The pure rule treats any opposite-sign order as reducing. A flip is not.
+    if let Some(max) = portfolio.limits.max_open_orders {
+        if snapshot.open_orders >= max {
+            return Err(reject("max_open_orders", &format!("{} open orders, limit {max}", snapshot.open_orders)));
+        }
+    }
 
     // Money limits need a base currency and an instrument in it. No FX.
     let mut limits = portfolio.limits;
@@ -128,7 +150,7 @@ pub async fn check_portfolio_limits<P: RiskDataProvider>(
         limits.max_gross_exposure = None;
         limits.max_net_exposure = None;
     }
-    let order_price = cmd.limit_price.or(price);
+    let order_price = cmd.limit_price.or(price).or(snapshot.candidate_price);
     if limits.max_gross_exposure.is_some() || limits.max_net_exposure.is_some() {
         if snapshot.unpriced || order_price.is_none() {
             return Err(reject("no_price_for_exposure", "a position or the order has no price"));
@@ -184,6 +206,10 @@ impl<P: RiskDataProvider> RiskEngine<P> {
         };
 
         let portfolio = self.provider.portfolio_risk(portfolio_id).await?;
+        // Lock order: the portfolio lock, then the risk_limits row (a roll does the same).
+        if has_order_limits(&portfolio.limits) {
+            self.provider.lock_portfolio(portfolio_id).await?;
+        }
         let config = self.provider.risk_config(&scope).await?;
 
         // No risk_limits row and an open portfolio without limits: nothing to enforce.
@@ -325,16 +351,20 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
         portfolio_risk::load(&mut *self.conn, portfolio_id).await
     }
 
-    async fn portfolio_exposure(
-        &mut self,
-        portfolio_id: Uuid,
-        instrument_id: &str,
-    ) -> Result<PortfolioExposure, sqlx::Error> {
+    async fn lock_portfolio(&mut self, portfolio_id: Uuid) -> Result<(), sqlx::Error> {
         // One order at a time per portfolio, so two orders cannot both pass a limit.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("portfolio_risk:{portfolio_id}"))
             .execute(&mut *self.conn)
             .await?;
+        Ok(())
+    }
+
+    async fn portfolio_exposure(
+        &mut self,
+        portfolio_id: Uuid,
+        instrument_id: &str,
+    ) -> Result<PortfolioExposure, sqlx::Error> {
         // One statement: positions, working orders and the instrument rows.
         let rows = sqlx::query(
             "WITH w AS ( \
@@ -343,7 +373,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                        SUM(CASE WHEN side = 'sell' THEN leaves_qty ELSE 0 END)::float8 AS sell, \
                        COUNT(*) AS orders \
                 FROM order_state \
-                WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled') \
+                WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended') \
                 GROUP BY instrument_id), \
              k AS ( \
                 SELECT instrument_id FROM position WHERE portfolio_id = $1 AND net_qty <> 0 \
@@ -388,13 +418,21 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
             let active = position != 0.0 || buy != 0.0 || sell != 0.0;
             let key: Option<i64> = row.get("instrument_key");
             let size: Option<f64> = row.get("contract_size");
-            let value = in_base
-                .then(|| key.and_then(|k| self.marks.get_any(k)))
-                .flatten()
+            // A mark older than the strategy staleness rule is no price.
+            let price = key
+                .and_then(|k| self.marks.get_any(k))
+                .filter(|m| {
+                    chrono::Utc::now()
+                        .signed_duration_since(m.ts)
+                        .to_std()
+                        .map_or(true, |age| age <= crate::strategies::guard::MAX_MARK_AGE)
+                })
                 .and_then(|m| if m.is_two_sided() { Some(m.mid()) } else { m.last })
-                .filter(|p| p.is_finite())
-                .zip(size)
-                .map(|(p, size)| p * size);
+                .filter(|p| p.is_finite());
+            if is_candidate {
+                out.candidate_price = price;
+            }
+            let value = price.filter(|_| in_base).zip(size).map(|(p, size)| p * size);
             let notional = match value {
                 Some(unit) => risk::PositionNotional {
                     position: position * unit,
@@ -442,6 +480,10 @@ mod tests {
 
         async fn exposure(&mut self, _: &RiskScope<'_>) -> Result<Exposure, sqlx::Error> {
             Ok(self.exposure)
+        }
+
+        async fn lock_portfolio(&mut self, _: Uuid) -> Result<(), sqlx::Error> {
+            Ok(())
         }
 
         async fn portfolio_risk(&mut self, _: Uuid) -> Result<PortfolioRisk, sqlx::Error> {
@@ -749,6 +791,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_market_order_is_priced_at_the_mark() {
+        let limits = risk::PortfolioLimits { max_gross_exposure: Some(1000.0), ..Default::default() };
+        let stub = |candidate_price| StubProvider {
+            portfolio: portfolio(TradingState::Active, limits),
+            snapshot: PortfolioExposure {
+                positions: vec![risk::PositionNotional::default()],
+                candidate_in_base: true,
+                candidate_price,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // 20 x 100 = 2000 > 1000
+        let r = run(stub(Some(100.0)), &submit(OrderSide::Buy, 20.0, None)).await;
+        assert_eq!(rejected_code(r), "max_gross_exposure");
+        assert!(run(stub(Some(10.0)), &submit(OrderSide::Buy, 20.0, None)).await.is_ok());
+        let r = run(stub(None), &submit(OrderSide::Buy, 20.0, None)).await;
+        assert_eq!(rejected_code(r), "no_price_for_exposure");
+    }
+
+    #[tokio::test]
+    async fn an_order_that_flips_the_position_is_not_reducing() {
+        let limits = risk::PortfolioLimits { max_open_orders: Some(2), ..Default::default() };
+        let stub = || StubProvider {
+            portfolio: portfolio(TradingState::Active, limits),
+            exposure: Exposure { position_qty: 5.0, ..Default::default() },
+            snapshot: PortfolioExposure {
+                positions: vec![risk::PositionNotional { position: 5.0, ..Default::default() }],
+                open_orders: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Sell 5 flattens the position: reducing, skips the cap.
+        assert!(run(stub(), &submit(OrderSide::Sell, 5.0, Some(1.0))).await.is_ok());
+        // Sell 6 flips it: the cap applies.
+        let r = run(stub(), &submit(OrderSide::Sell, 6.0, Some(1.0))).await;
+        assert_eq!(rejected_code(r), "max_open_orders");
+    }
+
+    #[tokio::test]
     async fn money_limits_are_skipped_without_a_base_currency() {
         let limits = risk::PortfolioLimits { max_gross_exposure: Some(1.0), ..Default::default() };
         let provider = StubProvider {
@@ -937,8 +1020,11 @@ mod tests {
         seed_order(&pool, &fixture, "buy", 5.0, "submitted").await;
         seed_order(&pool, &fixture, "sell", 3.0, "routed").await;
         seed_order(&pool, &fixture, "buy", 9.0, "filled").await;
+        seed_order(&pool, &fixture, "buy", 1.0, "suspended").await;
         let marks = MarkStore::new();
         marks.set(inst, 1.9, 2.1, None, "TEST", false);
+        let stale = MarkStore::new();
+        stale.set_at(inst, 1.9, 2.1, chrono::Utc::now() - chrono::Duration::minutes(5));
 
         let mut tx = pool.begin().await.unwrap();
         let mut provider = PgRiskDataProvider::with_marks(&mut tx, marks.clone());
@@ -949,15 +1035,20 @@ mod tests {
         // No mark for the held instrument is unpriced.
         let mut bare = PgRiskDataProvider::new(&mut tx);
         let unpriced = bare.portfolio_exposure(fixture.portfolio_id, &inst.to_string()).await.unwrap();
+        // A stale mark is no price.
+        let mut old = PgRiskDataProvider::with_marks(&mut tx, stale);
+        let aged = old.portfolio_exposure(fixture.portfolio_id, &inst.to_string()).await.unwrap();
         tx.rollback().await.unwrap();
 
         assert_eq!((pr.state, pr.base_currency.as_deref()), (TradingState::Active, Some(currency.as_str())));
-        assert_eq!(snap.open_orders, 2);
+        assert_eq!(snap.open_orders, 3, "submitted, routed and suspended count");
+        assert_eq!(snap.candidate_price, Some(2.0));
         assert!(snap.candidate_in_base && !snap.unpriced);
         let n = &snap.positions[snap.candidate];
-        assert_eq!((n.position, n.working_buy, n.working_sell), (20.0, 10.0, 6.0));
+        assert_eq!((n.position, n.working_buy, n.working_sell), (20.0, 12.0, 6.0));
         assert!(!fresh.unpriced && fresh.positions.len() == 2);
         assert!(unpriced.unpriced);
+        assert!(aged.unpriced && aged.candidate_price.is_none());
     }
 
     #[tokio::test]
