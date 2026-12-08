@@ -1,4 +1,5 @@
 //! Pure pre-trade compliance rules. No I/O, no clock, no storage.
+//! Callers map a missing position to net 0. Admin has no bypass of the restricted list.
 //! Blocks run first. The hold test runs last, and only in the placement phase.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,10 +81,18 @@ pub fn evaluate(input: &ComplianceInput) -> Decision {
     let f = &input.facts;
     let mut checked = Vec::new();
 
-    // A closing order skips the restriction and the rules.
-    // Working sells may fill first, so they count against the position.
-    let sized = if f.buy { f.quantity } else { f.quantity + f.working_sell };
-    if !reduces_only(f.buy, sized, f.net_position) {
+    // Bad numbers fail closed.
+    if !(f.quantity.is_finite() && f.quantity > 0.0)
+        || !f.net_position.is_finite()
+        || !f.working_sell.is_finite()
+    {
+        return block("invalid_input", "order quantity or position is not a valid number");
+    }
+
+    // A closing order skips the restricted list and the class rules.
+    // Working sells do not count here.
+    let closes = reduces_only(f.buy, f.quantity, f.net_position);
+    if !closes {
         match input.restriction {
             Some(Restriction::Block) => {
                 return block("restricted:block", "instrument is on the restricted list");
@@ -99,23 +108,31 @@ pub fn evaluate(input: &ComplianceInput) -> Decision {
             }
             None => {}
         }
-        for rule in &input.rules {
-            let hit = match rule {
-                Rule::NoInstrumentClass(c) => *c == f.instrument_class,
-                Rule::NoAssetClass(c) => *c == f.asset_class,
-                // Working sells count: they may fill before this order.
-                Rule::LongOnly => !f.buy,
+    }
+    for rule in &input.rules {
+        let hit = match rule {
+            Rule::NoInstrumentClass(c) => !closes && *c == f.instrument_class,
+            Rule::NoAssetClass(c) => !closes && *c == f.asset_class,
+            // Long only always runs. Working sells count: they may fill first.
+            Rule::LongOnly => !f.buy && f.quantity + f.working_sell > f.net_position.max(0.0),
+        };
+        if hit {
+            let message = match rule {
+                Rule::LongOnly => {
+                    "long only: working sell orders count, cancel a working sell or stop first"
+                }
+                _ => "portfolio rule refuses this order",
             };
-            if hit {
-                return block(&rule.id(), "portfolio rule refuses this order");
-            }
+            return block(&rule.id(), message);
+        }
+        if !closes || *rule == Rule::LongOnly {
             checked.push(rule.id());
         }
     }
 
     // Only a new order can wait. Flatten never waits.
     if let (Phase::Placement, Some(limit), false) = (input.phase, input.threshold, f.flatten) {
-        match f.notional {
+        match f.notional.filter(|n| n.is_finite()) {
             None => {
                 return Decision::Hold { reason: "cannot value the order for approval".to_string() };
             }
@@ -299,6 +316,78 @@ mod tests {
         let mut i = held(Phase::Placement, 1500.0);
         i.facts.grouped = true;
         assert_eq!(block_id(evaluate(&i)), "approval_needs_plain_order");
+    }
+
+    fn sell_of_long_ten_with_working_stop() -> ComplianceInput {
+        let mut f = facts();
+        f.buy = false;
+        f.quantity = 10.0;
+        f.net_position = 10.0;
+        f.working_sell = 10.0;
+        input(f)
+    }
+
+    #[test]
+    fn a_close_passes_a_block_even_with_working_sells() {
+        let mut i = sell_of_long_ten_with_working_stop();
+        i.restriction = Some(Restriction::Block);
+        assert_eq!(evaluate(&i), Decision::Pass { checked: vec![] });
+    }
+
+    #[test]
+    fn long_only_blocks_a_close_that_working_sells_oversell() {
+        let mut i = sell_of_long_ten_with_working_stop();
+        i.rules = vec![Rule::LongOnly];
+        match evaluate(&i) {
+            Decision::Block { rule_id, message } => {
+                assert_eq!(rule_id, "rule:long_only");
+                assert!(message.contains("working sell"));
+            }
+            other => panic!("expected block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn long_only_blocks_a_sell_from_a_short() {
+        let mut f = facts();
+        f.buy = false;
+        f.quantity = 2.0;
+        f.net_position = -3.0;
+        let mut i = input(f);
+        i.rules = vec![Rule::LongOnly];
+        assert_eq!(block_id(evaluate(&i)), "rule:long_only");
+    }
+
+    #[test]
+    fn long_only_passes_a_buy_to_cover() {
+        let mut f = facts();
+        f.quantity = 2.0;
+        f.net_position = -3.0;
+        let mut i = input(f);
+        i.rules = vec![Rule::LongOnly];
+        assert!(matches!(evaluate(&i), Decision::Pass { .. }));
+    }
+
+    #[test]
+    fn bad_numbers_fail_closed() {
+        for q in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut i = input(facts());
+            i.facts.quantity = q;
+            assert_eq!(block_id(evaluate(&i)), "invalid_input");
+        }
+        let mut i = input(facts());
+        i.facts.net_position = f64::NAN;
+        assert_eq!(block_id(evaluate(&i)), "invalid_input");
+        let mut i = input(facts());
+        i.facts.working_sell = f64::INFINITY;
+        assert_eq!(block_id(evaluate(&i)), "invalid_input");
+    }
+
+    #[test]
+    fn a_non_finite_notional_is_held() {
+        let mut i = held(Phase::Placement, 0.0);
+        i.facts.notional = Some(f64::NAN);
+        assert!(matches!(evaluate(&i), Decision::Hold { .. }));
     }
 
     #[test]

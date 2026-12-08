@@ -66,6 +66,7 @@ what may be traded, where, and who must agree.
 13. **Order of checks:** halt and strategy rules, then portfolio state and limits (existing), then compliance blocks, then the hold decision.
     A risk refusal keeps its current code. Compliance runs last so no existing refusal changes.
 14. **Admin only** edits the three settings. **call** No `compliance.manage` role permission. Admins skip role permissions already.
+15. **No admin bypass of the restricted list.** Admin skips role permissions, not compliance. A missing position counts as net 0. Long only is the one rule that counts working sells, so a close can still be refused by it.
 
 ## Approaches considered
 
