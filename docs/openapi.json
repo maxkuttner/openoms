@@ -5226,7 +5226,7 @@
           "orders"
         ],
         "summary": "Fees of a portfolio over a range of days",
-        "description": "The fees with a time in the range, one row each.\nCSV adds one `TOTAL` row per currency and writes an audit row.",
+        "description": "The fees with a time in the range, one row each.\nCSV has plain rows only and writes an audit row.",
         "operationId": "export_fees",
         "parameters": [
           {
@@ -5310,7 +5310,7 @@
           "orders"
         ],
         "summary": "Trades of a portfolio over a range of days",
-        "description": "The fills, allocation transfers and reported fills with a time in the range, one row each.\nCSV adds one `TOTAL` row per currency and writes an audit row.",
+        "description": "The fills, allocation transfers and reported fills with a time in the range, one row each.\nCSV has plain rows only and writes an audit row.",
         "operationId": "export_trades",
         "parameters": [
           {

@@ -1,7 +1,5 @@
 //! CSV layouts of a statement, and trade and fee ranges. Every cell goes through `csv`.
 
-use std::collections::BTreeMap;
-
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -116,14 +114,12 @@ fn positions_csv(s: &Statement) -> String {
     out
 }
 
-/// Trades, then one `TOTAL` row per currency: the number of rows in `quantity` and the sum of
-/// `qty * price` in `price`. Sums use integer units.
+/// One row per trade and nothing else, so a sum or a pivot works. Totals are in the summary section.
 pub fn trades_csv(portfolio: &str, rows: &[Trade]) -> String {
     let mut out = head(&[
         "time_utc", "portfolio", "order_id", "instrument", "symbol", "side", "quantity", "price", "currency", "execution_id",
         "venue", "source",
     ]);
-    let mut totals: BTreeMap<&str, (usize, Vec<f64>)> = BTreeMap::new();
     for t in rows {
         out += &csv::line(&[
             time(t.at),
@@ -139,33 +135,13 @@ pub fn trades_csv(portfolio: &str, rows: &[Trade]) -> String {
             csv::text(t.venue.as_deref().unwrap_or("")),
             csv::text(&t.source),
         ]);
-        let e = totals.entry(&t.currency).or_default();
-        e.0 += 1;
-        e.1.push(t.qty * t.price);
-    }
-    for (ccy, (n, notionals)) in totals {
-        out += &csv::line(&[
-            "TOTAL".into(),
-            csv::text(portfolio),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            n.to_string(),
-            csv::num(csv::units_total(notionals)),
-            csv::text(ccy),
-            String::new(),
-            String::new(),
-            String::new(),
-        ]);
     }
     out
 }
 
-/// Fees, then one `TOTAL` row per currency. Sums use integer units.
+/// One row per fee and nothing else. Totals are in the summary section.
 pub fn fees_csv(portfolio: &str, rows: &[Fee]) -> String {
     let mut out = head(&["time_utc", "portfolio", "order_id", "instrument", "symbol", "fee_id", "amount", "currency", "effect"]);
-    let mut totals: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     for f in rows {
         out += &csv::line(&[
             time(f.at),
@@ -177,20 +153,6 @@ pub fn fees_csv(portfolio: &str, rows: &[Fee]) -> String {
             csv::num(f.amount),
             csv::text(&f.currency),
             csv::text(&f.effect),
-        ]);
-        totals.entry(&f.currency).or_default().push(f.amount);
-    }
-    for (ccy, amounts) in totals {
-        out += &csv::line(&[
-            "TOTAL".into(),
-            csv::text(portfolio),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            csv::num(csv::units_total(amounts)),
-            csv::text(ccy),
-            String::new(),
         ]);
     }
     out
@@ -338,22 +300,15 @@ mod tests {
     }
 
     #[test]
-    fn trades_csv_totals_in_integer_units() {
-        let rows: Vec<Trade> = (0..1000).map(|i| trade(i, "BTC", "USD", 1.0, 0.1)).collect();
+    fn rows_are_plain_data_with_no_total_row() {
+        let rows: Vec<Trade> = (0..3).map(|i| trade(i, "BTC", "USD", 1.0, 0.1)).collect();
         let out = trades_csv("pf", &rows);
-        let last = out.lines().last().unwrap();
-        // 1000 rows, notional exactly 100
-        assert_eq!(last, "TOTAL,pf,,,,,1000,100,USD,,,");
-        assert_eq!(out.lines().count(), 1 + 1000 + 1);
-        let fees: Vec<Fee> = (0..1000).map(|_| fee("USD", 0.1)).collect();
-        assert_eq!(fees_csv("pf", &fees).lines().last().unwrap(), "TOTAL,pf,,,,,100,USD,");
-    }
-
-    #[test]
-    fn totals_are_per_currency() {
-        let rows = vec![trade(0, "A", "EUR", 2.0, 3.0), trade(1, "B", "USD", 1.0, 5.0)];
-        let out = trades_csv("pf", &rows);
-        assert!(out.contains("\nTOTAL,pf,,,,,1,6,EUR,,,\nTOTAL,pf,,,,,1,5,USD,,,\n"));
+        assert_eq!(out.lines().count(), 4);
+        assert!(!out.contains("TOTAL"));
+        let fees: Vec<Fee> = (0..3).map(|_| fee("USD", 0.1)).collect();
+        let out = fees_csv("pf", &fees);
+        assert_eq!(out.lines().count(), 4);
+        assert!(!out.contains("TOTAL"));
     }
 
     #[test]

@@ -250,8 +250,8 @@
 - Produces (`statements::export`):
   - `pub fn statement_csv(s: &Statement, section: Section) -> String`; `Section` is `Summary | Positions | Trades | Fees` (`parse` for `summary`, `positions`, `trades`, `fees`).
   - `pub fn trades_csv(rows: &[Trade]) -> String` and `pub fn fees_csv(rows: &[Fee]) -> String`. Columns:
-    - trades: `time_utc,portfolio,order_id,instrument,symbol,side,quantity,price,currency,execution_id,venue,source`, then one `TOTAL` row per currency and side-signed quantity is not summed (only the count of rows and the notional `qty * price` sum per currency, in integer units).
-    - fees: `time_utc,portfolio,order_id,instrument,symbol,fee_id,amount,currency,effect`, then one `TOTAL` row per currency (integer units).
+    - trades: `time_utc,portfolio,order_id,instrument,symbol,side,quantity,price,currency,execution_id,venue,source`. Plain data rows only, no total row (totals are in the summary section).
+    - fees: `time_utc,portfolio,order_id,instrument,symbol,fee_id,amount,currency,effect`. Plain data rows only, no total row.
     - positions: `instrument,symbol,currency,open_qty,open_avg_cost,close_qty,close_avg_cost,realized_pnl_day,close_px,close_date,close_kind,unrealized_close,total_pnl,note` (the note is the `no_price_reason`). Time is ISO 8601 UTC with `Z`.
     - summary: `currency,realized_pnl_day,total_pnl,unpriced_lines,fee_currency,fee` (the layout of the allocation report: one row per fee currency).
   - `pub async fn range(pool, portfolio_id, from: NaiveDate, to: NaiveDate) -> Result<Range, RangeError>`: UTC dates, `to` included, at most 366 days. At most 50 000 rows (`RangeError::TooMany`). Same trade and fee queries as `build`, over a range. `build` and `range` share the query functions, so a day in a range equals the statement for that day.

@@ -152,7 +152,7 @@ async fn export_range(
 /// Trades of a portfolio over a range of days
 ///
 /// The fills, allocation transfers and reported fills with a time in the range, one row each.
-/// CSV adds one `TOTAL` row per currency and writes an audit row.
+/// CSV has plain rows only and writes an audit row.
 #[utoipa::path(
     get, path = "/portfolios/{id}/exports/trades", tag = "orders",
     params(("id" = Uuid, Path, description = "Portfolio ID"), ExportQuery),
@@ -183,7 +183,7 @@ pub async fn export_trades(
 /// Fees of a portfolio over a range of days
 ///
 /// The fees with a time in the range, one row each.
-/// CSV adds one `TOTAL` row per currency and writes an audit row.
+/// CSV has plain rows only and writes an audit row.
 #[utoipa::path(
     get, path = "/portfolios/{id}/exports/fees", tag = "orders",
     params(("id" = Uuid, Path, description = "Portfolio ID"), ExportQuery),
