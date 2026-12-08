@@ -14,6 +14,14 @@ pub struct SubmitOrder {
     pub order_type: OrderType,
     pub time_in_force: TimeInForce,
     pub limit_price: Option<f64>,
+    /// Trigger price of a stop or stop-limit order.
+    #[serde(default)]
+    pub stop_price: Option<f64>,
+    /// Trailing stop distance: exactly one of amount and percent.
+    #[serde(default)]
+    pub trail_amount: Option<f64>,
+    #[serde(default)]
+    pub trail_percent: Option<f64>,
     pub quantity: f64,
     /// The roll (or other multi-leg) order this one is a leg of.
     #[serde(default)]
@@ -106,6 +114,9 @@ pub struct ObserveOrder {
     pub order_type: OrderType,
     pub time_in_force: TimeInForce,
     pub limit_price: Option<f64>,
+    /// Trigger price of an observed stop or stop-limit order.
+    #[serde(default)]
+    pub stop_price: Option<f64>,
     pub quantity: f64,
     pub venue: String,
     pub external_order_id: String,
@@ -129,6 +140,40 @@ pub enum OrderCommand {
     ExpireOrder(ExpireOrder),
     ObserveOrder(ObserveOrder),
     RecordLegsFilled(RecordLegsFilled),
+    ArmOrder(ArmOrder),
+    MoveStop(MoveStop),
+    TriggerStop(TriggerStop),
+    ReleaseLeg(ReleaseLeg),
+}
+
+/// A trailing stop ratchets: its new stop price and the best price behind it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MoveStop {
+    pub order_id: String,
+    pub stop_price: f64,
+    pub trail_ref: f64,
+}
+
+/// The mark crossed the stop: the order turns into a market order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TriggerStop {
+    pub order_id: String,
+    pub at_price: f64,
+}
+
+/// A held exit leg of a bracket is released, sized to what the entry filled.
+/// `hold`: the OMS keeps holding it (a synthetic stop); else it goes to the venue.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReleaseLeg {
+    pub order_id: String,
+    pub quantity: f64,
+    pub hold: bool,
+}
+
+/// The OMS takes a submitted synthetic stop into its own hold.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArmOrder {
+    pub order_id: String,
 }
 
 /// How far the legs of a multi-leg (parent) order have filled, in the

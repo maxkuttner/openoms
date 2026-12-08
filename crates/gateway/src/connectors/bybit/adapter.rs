@@ -403,11 +403,13 @@ pub(crate) fn order_update_from_row(d: &serde_json::Value, account_ref: &str) ->
     let order_type = d["orderType"].as_str().unwrap_or("").to_string();
     Some(VenueOrderUpdate {
         venue_order_id: d["orderId"].as_str().filter(|i| !i.is_empty())?.to_string(),
+        parent_venue_order_id: None,
         client_order_id: d["orderLinkId"].as_str().filter(|c| !c.is_empty()).map(str::to_string),
         account_ref: account_ref.to_string(),
         symbol: d["symbol"].as_str().unwrap_or("").to_string(),
         buy: d["side"].as_str() == Some("Buy"),
         limit_px: if order_type == "Market" { None } else { num(&d["price"]).filter(|p| *p != 0.0) },
+        stop_px: None,
         order_type,
         qty: num(&d["qty"]).unwrap_or(0.0),
         status: venue_status(d)?,
@@ -711,6 +713,7 @@ mod tests {
             order_type: order_type.into(),
             time_in_force: tif.into(),
             limit_price,
+            stop_price: None,
             external_account_ref: String::new(),
             legs: vec![],
         }

@@ -14,6 +14,10 @@ pub enum CommandKind {
     ExpireOrder,
     ObserveOrder,
     RecordLegsFilled,
+    ArmOrder,
+    MoveStop,
+    TriggerStop,
+    ReleaseLeg,
 }
 
 impl CommandKind {
@@ -29,6 +33,10 @@ impl CommandKind {
             Self::ExpireOrder => "expire_order",
             Self::ObserveOrder => "observe_order",
             Self::RecordLegsFilled => "record_legs_filled",
+            Self::ArmOrder => "arm_order",
+            Self::MoveStop => "move_stop",
+            Self::TriggerStop => "trigger_stop",
+            Self::ReleaseLeg => "release_leg",
         }
     }
 }
@@ -46,6 +54,10 @@ impl OrderCommand {
             OrderCommand::ExpireOrder(_) => CommandKind::ExpireOrder,
             OrderCommand::ObserveOrder(_) => CommandKind::ObserveOrder,
             OrderCommand::RecordLegsFilled(_) => CommandKind::RecordLegsFilled,
+            OrderCommand::ArmOrder(_) => CommandKind::ArmOrder,
+            OrderCommand::MoveStop(_) => CommandKind::MoveStop,
+            OrderCommand::TriggerStop(_) => CommandKind::TriggerStop,
+            OrderCommand::ReleaseLeg(_) => CommandKind::ReleaseLeg,
         }
     }
 }
@@ -59,6 +71,7 @@ pub fn allowed_kinds_for_status(status: OrderStatus) -> &'static [CommandKind] {
     match status {
         Submitted => &[
             RouteOrder,
+            ArmOrder,
             ReplaceOrder,
             CancelOrder,
             SuspendOrder,
@@ -81,6 +94,8 @@ pub fn allowed_kinds_for_status(status: OrderStatus) -> &'static [CommandKind] {
             ExpireOrder,
             RecordLegsFilled,
         ],
+        // The OMS holds an armed stop: no venue report reaches it.
+        Armed => &[CancelOrder, MoveStop, TriggerStop, ReleaseLeg],
         Filled | Rejected | Canceled | Expired => &[],
     }
 }

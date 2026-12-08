@@ -82,11 +82,29 @@ pub struct Manifest {
     /// The `instrument.instrument_class` values that this connector can trade.
     /// Order entry refuses any other.
     pub instrument_classes: &'static [&'static str],
+    /// The order types the venue holds itself. The OMS never simulates one the venue lacks.
+    pub native_order_types: &'static [crate::runtime::OrderType],
+    /// The groups the venue holds itself (bracket, OCO). The OMS links any other group.
+    pub native_contingencies: &'static [crate::runtime::Contingency],
     /// A save-time check of the whole credential for the connection's environment.
     /// It goes beyond each field's type. On error it returns the field to flag and the reason.
     /// Most connectors use [`no_validation`].
     pub validate: fn(&BrokerCredentials, &str) -> Result<(), (&'static str, String)>,
 }
+
+/// Native order types of a venue with market and limit orders only.
+pub const MARKET_LIMIT: &[crate::runtime::OrderType] = &[crate::runtime::OrderType::Market, crate::runtime::OrderType::Limit];
+
+/// Native order types of a venue that also holds stop and stop-limit orders.
+pub const MARKET_LIMIT_STOPS: &[crate::runtime::OrderType] = &[
+    crate::runtime::OrderType::Market,
+    crate::runtime::OrderType::Limit,
+    crate::runtime::OrderType::Stop,
+    crate::runtime::OrderType::StopLimit,
+];
+
+/// No native groups.
+pub const NO_GROUPS: &[crate::runtime::Contingency] = &[];
 
 /// A [`Manifest::validate`] for a connector whose fields need no cross-check.
 pub fn no_validation(_: &BrokerCredentials, _: &str) -> Result<(), (&'static str, String)> {
@@ -276,6 +294,35 @@ mod tests {
                 (None, None) => {}
                 _ => panic!("{}: a public feed and public closes go together", m.code),
             }
+        }
+    }
+
+    #[test]
+    fn manifests_list_only_the_stops_the_venue_holds() {
+        use crate::runtime::OrderType::{Stop, StopLimit};
+        for c in all() {
+            let m = c.manifest();
+            let held = (m.native_order_types.contains(&Stop), m.native_order_types.contains(&StopLimit));
+            let want = match m.code {
+                "IBKR_TWS" | "ALPACA" => (true, true),
+                "BINANCE" => (false, true),
+                _ => (false, false),
+            };
+            assert_eq!(held, want, "{}", m.code);
+        }
+    }
+
+    #[test]
+    fn manifests_list_the_groups_the_venue_holds() {
+        use crate::runtime::Contingency::{Bracket, Oco};
+        for c in all() {
+            let m = c.manifest();
+            let want: &[_] = match m.code {
+                "IBKR_TWS" | "ALPACA" => &[Bracket, Oco],
+                "BINANCE" => &[Oco],
+                _ => &[],
+            };
+            assert_eq!(m.native_contingencies, want, "{}", m.code);
         }
     }
 

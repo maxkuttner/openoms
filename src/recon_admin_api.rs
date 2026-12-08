@@ -824,6 +824,7 @@ mod tests {
         let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
         let update = gateway::venue_event::VenueOrderUpdate {
             venue_order_id: "v1".into(),
+            parent_venue_order_id: None,
             client_order_id: None,
             account_ref: "acc".into(),
             symbol: "BTCUSDT".into(),
@@ -831,6 +832,7 @@ mod tests {
             order_type: "LIMIT".into(),
             qty: 5.0,
             limit_px: Some(100.0),
+            stop_px: None,
             status: VenueOrderStatus::Working,
             cum_qty: 0.0,
             ts: Some(at("2026-11-01T09:00:01Z")),
@@ -978,6 +980,7 @@ mod tests {
             &w.conn,
             VenueEvent::Order(gateway::venue_event::VenueOrderUpdate {
                 venue_order_id: "v-ext".into(),
+                parent_venue_order_id: None,
                 client_order_id: None,
                 account_ref: "acc".into(),
                 symbol: "BTCUSDT".into(),
@@ -985,6 +988,7 @@ mod tests {
                 order_type: "LIMIT".into(),
                 qty: 5.0,
                 limit_px: Some(100.0),
+                stop_px: None,
                 status: VenueOrderStatus::Working,
                 cum_qty: 0.0,
                 ts: None,

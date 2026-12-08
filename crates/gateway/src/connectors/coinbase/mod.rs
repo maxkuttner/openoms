@@ -33,6 +33,8 @@ static MANIFEST: Manifest = Manifest {
     per_currency_notional: false,
     multi_account: false,
     instrument_classes: &["SPOT"],
+    native_order_types: super::MARKET_LIMIT,
+    native_contingencies: super::NO_GROUPS,
     validate: super::no_validation,
 };
 

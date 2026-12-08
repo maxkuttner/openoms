@@ -328,11 +328,13 @@ pub(crate) fn order_update_from_push(o: &serde_json::Value, account_ref: &str) -
     let cum = num(&o["cumulative_quantity"]).unwrap_or(0.0);
     Some(VenueOrderUpdate {
         venue_order_id: o["order_id"].as_str().filter(|i| !i.is_empty())?.to_string(),
+        parent_venue_order_id: None,
         client_order_id: client_id(&o["client_order_id"]),
         account_ref: account_ref.to_string(),
         symbol: o["product_id"].as_str().unwrap_or("").to_string(),
         buy: o["order_side"].as_str() == Some("BUY"),
         limit_px: if order_type == "MARKET" { None } else { num(&o["limit_price"]).filter(|p| *p != 0.0) },
+        stop_px: None,
         order_type,
         qty: cum + num(&o["leaves_quantity"]).unwrap_or(0.0),
         status: venue_status(o["status"].as_str()?, o["reject_reason"].as_str().unwrap_or(""))?,
@@ -358,11 +360,13 @@ pub(crate) fn parse_open_order_snapshot(body: &serde_json::Value, account_ref: &
             let cum = num(&o["filled_size"]).unwrap_or(0.0);
             Some(VenueOrderUpdate {
                 venue_order_id: o["order_id"].as_str().filter(|i| !i.is_empty())?.to_string(),
+                parent_venue_order_id: None,
                 client_order_id: client_id(&o["client_order_id"]),
                 account_ref: account_ref.to_string(),
                 symbol: o["product_id"].as_str()?.to_string(),
                 buy: o["side"].as_str()? == "BUY",
                 limit_px: None,
+                stop_px: None,
                 order_type,
                 qty: configured_size(o).unwrap_or(cum),
                 status: venue_status(o["status"].as_str()?, "")?,
@@ -703,6 +707,7 @@ mod tests {
             order_type: order_type.into(),
             time_in_force: tif.into(),
             limit_price,
+            stop_price: None,
             external_account_ref: String::new(),
             legs: vec![],
         }

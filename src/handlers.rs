@@ -139,11 +139,39 @@ pub struct SubmitOrderRequest {
     pub side: OrderSide,
     pub order_type: OrderType,
     pub time_in_force: TimeInForce,
-    /// Required for `limit` orders; omit for `market`.
+    /// Required for `limit` and `stop_limit` orders; omit for `market` and `stop`.
     #[schema(example = json!(null))]
     pub limit_price: Option<f64>,
+    /// Trigger price. Required for `stop` and `stop_limit` orders; omit otherwise.
+    #[schema(example = json!(null))]
+    pub stop_price: Option<f64>,
+    /// Trailing stop distance in price units. A `trailing_stop` takes this or `trail_percent`.
+    #[serde(default)]
+    #[schema(example = json!(null))]
+    pub trail_amount: Option<f64>,
+    /// Trailing stop distance in percent (above 0, below 100).
+    #[serde(default)]
+    #[schema(example = json!(null))]
+    pub trail_percent: Option<f64>,
     #[schema(example = 1.0)]
     pub quantity: f64,
+    /// Links this order to others. `bracket`: this order is the entry, and two exit legs wait for it.
+    /// `oco`: this order and `other` cancel each other when one fills.
+    #[serde(default)]
+    pub contingency: Option<ContingencyRequest>,
+}
+
+/// A bracket or an OCO pair, linked by the OMS.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContingencyRequest {
+    /// The exit legs have the opposite side and wait until the entry is filled.
+    /// The take-profit is a limit order. The stop-loss is a stop, or a stop-limit with `stop_limit` as its limit.
+    Bracket { take_profit: f64, stop_loss: f64, stop_limit: Option<f64> },
+    /// The second order. When either order fills, the other is canceled. Cancel either and both are canceled.
+    Oco {
+            other: Box<SubmitOrderRequest>,
+    },
 }
 
 impl SubmitOrderRequest {
@@ -161,6 +189,9 @@ impl SubmitOrderRequest {
             order_type: self.order_type,
             time_in_force: self.time_in_force,
             limit_price: self.limit_price,
+            stop_price: self.stop_price,
+            trail_amount: self.trail_amount,
+            trail_percent: self.trail_percent,
             quantity: self.quantity,
             parent_order_id: None,
             spread_price: false,
@@ -409,8 +440,10 @@ pub struct OrderDetail {
     #[serde(flatten)]
     pub times: OrderTimes,
     pub updated_at: DateTime<Utc>,
-    /// Set on a leg of a roll: the roll's parent order (the spread order).
+    /// Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).
     pub parent_order_id: Option<Uuid>,
+    /// `bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.
+    pub contingency: Option<String>,
 }
 
 /// Get an order's current state
@@ -445,11 +478,15 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
             os.order_id, os.client_order_id, os.portfolio_id, os.account_id, os.instrument_id,
             os.side, os.order_type, os.time_in_force,
             os.limit_price::double precision AS limit_price,
+            os.stop_price::double precision AS stop_price,
+            os.synthetic, os.trail_amount::double precision AS trail_amount,
+            os.trail_percent::double precision AS trail_percent,
+            os.trail_ref::double precision AS trail_ref, os.armed_at,
             os.original_qty::double precision AS original_qty,
             os.leaves_qty::double precision AS leaves_qty,
             os.cum_qty::double precision AS cum_qty,
             os.avg_px::double precision AS avg_px,
-            os.status, os.resume_to_status, os.version, os.origin, os.parent_order_id,
+            os.status, os.resume_to_status, os.version, os.origin, os.parent_order_id, os.contingency,
             os.created_at, os.updated_at, {TIMES_SELECT}
         FROM order_state os
         {TIMES_LATERAL}
@@ -478,6 +515,7 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
         order_type: parse_order_type(row.get("order_type"))?,
         time_in_force: parse_time_in_force(row.get("time_in_force"))?,
         limit_price: row.get("limit_price"),
+        stop_price: row.get("stop_price"),
         original_qty: row.get("original_qty"),
         leaves_qty: row.get("leaves_qty"),
         cum_qty: row.get("cum_qty"),
@@ -489,9 +527,14 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
             .transpose()?,
         version: row.get("version"),
         observed: row.get::<String, _>("origin") == "EXTERNAL",
+        synthetic: row.get("synthetic"),
+        trail_amount: row.get("trail_amount"),
+        trail_percent: row.get("trail_percent"),
+        trail_ref: row.get("trail_ref"),
+        armed_at: row.get("armed_at"),
     };
 
-    Ok(OrderDetail { state, times: OrderTimes::from_row(&row), updated_at: row.get("updated_at"), parent_order_id: row.get("parent_order_id") })
+    Ok(OrderDetail { state, times: OrderTimes::from_row(&row), updated_at: row.get("updated_at"), parent_order_id: row.get("parent_order_id"), contingency: row.get("contingency") })
 }
 
 /// One portfolio the caller is entitled to, with the entitlement itself.
@@ -711,6 +754,30 @@ pub struct VenueOption {
     pub account_id: Option<Uuid>,
     pub eligible: bool,
     pub reason: Option<String>,
+    /// The order types the venue holds itself.
+    pub native_order_types: Vec<String>,
+    /// The groups (`bracket`, `oco`) the venue holds itself.
+    pub native_contingencies: Vec<String>,
+}
+
+/// The contingency groups a broker holds itself, as the API names them.
+fn native_contingencies(broker_code: &str) -> Vec<String> {
+    gateway::connectors::by_code(broker_code)
+        .map(|c| c.manifest().native_contingencies)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| serde_json::to_value(t).ok()?.as_str().map(str::to_string))
+        .collect()
+}
+
+/// The order types a broker holds itself, as the API names them.
+fn native_order_types(broker_code: &str) -> Vec<String> {
+    gateway::connectors::by_code(broker_code)
+        .map(|c| c.manifest().native_order_types)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| serde_json::to_value(t).ok()?.as_str().map(str::to_string))
+        .collect()
 }
 
 #[derive(serde::Deserialize, utoipa::IntoParams)]
@@ -770,6 +837,8 @@ pub async fn get_portfolio_venues(
             let is_tradeable = v.mapped_tradeable.unwrap_or(true);
             let (eligible, reason) = classify_venue(is_tradeable, v.connection_status.as_deref(), true);
             VenueOption {
+                native_order_types: native_order_types(&v.broker_code),
+                native_contingencies: native_contingencies(&v.broker_code),
                 broker_code: v.broker_code.clone(),
                 environment: v.environment.clone(),
                 broker_connection_code: Some(v.connection_code.clone()),
@@ -1102,6 +1171,12 @@ pub struct BlotterRow {
     pub avg_px: Option<f64>,
     /// The order's limit price; None for market orders.
     pub limit_price: Option<f64>,
+    /// The order's trigger price; None unless it is a stop or stop-limit order.
+    pub stop_price: Option<f64>,
+    /// True if the order was placed as a synthetic stop. It stays true after the trigger.
+    pub synthetic: bool,
+    /// Why the order was canceled or expired, from its latest such event; None when no reason was given.
+    pub cancel_reason: Option<String>,
     /// Same instant as `booked_at`; kept for existing clients.
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -1120,8 +1195,10 @@ pub struct BlotterRow {
     pub trade_time_estimated: bool,
     /// Venue fees booked on the order, summed per currency (never FX-converted).
     pub fees: Vec<FeeAmount>,
-    /// Set on a leg of a roll: the roll's parent order (the spread order).
+    /// Set on a leg of a roll (the spread order), a bracket exit (the entry) or the second order of an OCO pair (the first).
     pub parent_order_id: Option<Uuid>,
+    /// `bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.
+    pub contingency: Option<String>,
 }
 
 /// Who a blotter query is allowed to see.
@@ -1156,7 +1233,9 @@ async fn load_blotter(
                 os.cum_qty::double precision      AS cum_qty, \
                 os.avg_px::double precision       AS avg_px, \
                 os.limit_price::double precision  AS limit_price, \
-                os.created_at, os.updated_at, os.parent_order_id, {TIMES_SELECT} \
+                os.stop_price::double precision   AS stop_price, \
+                os.synthetic, cr.reason AS cancel_reason, \
+                os.created_at, os.updated_at, os.parent_order_id, os.contingency, {TIMES_SELECT} \
          FROM (SELECT * FROM order_state os WHERE TRUE",
     ));
     // Scope first, so it can never be widened by a filter appended after it.
@@ -1191,6 +1270,10 @@ async fn load_blotter(
     qb.push(" LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
     qb.push(format!(
         ") os {TIMES_LATERAL} \
+         LEFT JOIN LATERAL ( \
+             SELECT e.payload_json->'payload'->>'reason' AS reason FROM order_event e \
+             WHERE e.order_id = os.order_id AND e.event_type IN ('order_canceled', 'order_expired') \
+             ORDER BY e.global_position DESC LIMIT 1) cr ON os.status IN ('canceled', 'expired') \
          JOIN principal p  ON p.id  = os.principal_id \
          JOIN portfolio pf ON pf.id = os.portfolio_id \
          LEFT JOIN instrument i ON i.id::text = os.instrument_id \
@@ -1213,6 +1296,7 @@ async fn load_blotter(
         .map(|r| BlotterRow {
             fees: fees.remove(&r.get::<Uuid, _>("order_id")).unwrap_or_default(),
             parent_order_id: r.get("parent_order_id"),
+            contingency: r.get("contingency"),
             order_id: r.get("order_id"),
             client_order_id: r.get("client_order_id"),
             principal_id: r.get("principal_id"),
@@ -1232,6 +1316,9 @@ async fn load_blotter(
             cum_qty: r.get("cum_qty"),
             avg_px: r.get("avg_px"),
             limit_price: r.get("limit_price"),
+            stop_price: r.get("stop_price"),
+            synthetic: r.get("synthetic"),
+            cancel_reason: r.get("cancel_reason"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
             placed_at: r.get("placed_at"),
@@ -1309,6 +1396,9 @@ pub(crate) fn parse_order_type(value: String) -> Result<OrderType, ApiError> {
     match value.as_str() {
         "market" => Ok(OrderType::Market),
         "limit" => Ok(OrderType::Limit),
+        "stop" => Ok(OrderType::Stop),
+        "stop_limit" => Ok(OrderType::StopLimit),
+        "trailing_stop" => Ok(OrderType::TrailingStop),
         _ => Err(ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("invalid order_state order_type: {}", value),
@@ -1341,6 +1431,7 @@ pub(crate) fn parse_order_status(value: String) -> Result<OrderStatus, ApiError>
         "canceled" => Ok(OrderStatus::Canceled),
         "expired" => Ok(OrderStatus::Expired),
         "suspended" => Ok(OrderStatus::Suspended),
+        "armed" => Ok(OrderStatus::Armed),
         _ => Err(ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("invalid order_state status: {}", value),
@@ -1600,6 +1691,12 @@ pub(crate) mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         let v = r.headers().get(VERSION_HEADER).and_then(|v| v.to_str().ok());
         assert_eq!(v, Some(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn venue_lists_its_native_order_types() {
+        assert_eq!(native_order_types("BINANCE"), ["market", "limit", "stop_limit"]);
+        assert!(native_order_types("NO_SUCH_BROKER").is_empty());
     }
 
     /// User text echoed into an error (e.g. a symbol) may start with '{';
@@ -1862,7 +1959,11 @@ pub(crate) mod tests {
             order_type: OrderType::Market,
             time_in_force: TimeInForce::Day,
             limit_price: None,
+            stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity: 1.0,
+            contingency: None,
         };
 
         let auth = AuthContext::machine(principal_id, principal_code.clone());
@@ -1997,7 +2098,11 @@ pub(crate) mod tests {
             order_type: OrderType::Market,
             time_in_force: TimeInForce::Day,
             limit_price: None,
+            stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity: 1.0,
+            contingency: None,
         };
 
         let result = orders_submit(
@@ -2092,7 +2197,11 @@ pub(crate) mod tests {
             order_type: OrderType::Market,
             time_in_force: TimeInForce::Day,
             limit_price: None,
+            stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity: 1.0,
+            contingency: None,
         };
 
         let result = orders_submit(State(state), Extension(auth), Json(request)).await;
@@ -2931,6 +3040,34 @@ pub(crate) mod tests {
         .0;
 
         assert!(result.is_empty());
+    }
+
+    /// A synthetic stop that the trigger refused shows its cancel reason and
+    /// `synthetic = true` in the blotter. Needs OMS_RELOAD_TEST_DATABASE_URL.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_canceled_synthetic_stop_shows_its_reason_in_the_blotter() {
+        use crate::order_entry::tests::{stop_request, synthetic_world};
+        use crate::order_entry::{submit, trigger_stop, Origin, TriggerOutcome};
+
+        let (state, me, pf, inst, _venue) = synthetic_world("BLOTSTOP").await;
+        let mut req = stop_request(pf, inst, serde_json::json!({}));
+        req.client_order_id = "blot-stop".to_string();
+        let id = Uuid::parse_str(&req.order_id).unwrap();
+        submit(&state, &me, req, Origin::Api).await.unwrap();
+        crate::risk_kill::tighten(&state, pf, risk::TradingState::Halted, "pm").await.unwrap();
+        let TriggerOutcome::Canceled { reason } = trigger_stop(&state, id, 90.0).await.unwrap() else {
+            panic!("the halted portfolio must refuse the trigger");
+        };
+
+        let rows = load_blotter(&state, &no_filter(Some("blot-stop".to_string())), BlotterScope::All)
+            .await
+            .expect("blotter");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "canceled");
+        assert!(rows[0].synthetic, "the row keeps its synthetic flag");
+        assert_eq!(rows[0].cancel_reason.as_deref(), Some(reason.as_str()));
+        assert!(reason.starts_with("stop not sent:"), "{reason}");
     }
 }
 

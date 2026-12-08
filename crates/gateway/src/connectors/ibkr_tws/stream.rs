@@ -642,6 +642,7 @@ mod tests {
                 account: "U2".into(),
                 sec_type: SecType::Stk,
                 legs: vec![],
+                link: Default::default(),
             },
         };
         (id, order_ref.into(), st)

@@ -94,6 +94,9 @@ mod bars;
 mod live_bars;
 mod market_stream;
 mod pricing;
+mod stop_watch;
+mod contingency;
+mod stops;
 
 mod market_data;
 mod order_entry;
@@ -237,7 +240,7 @@ mod first_run_tests;
         local_auth_api::methods,
     ),
     components(schemas(
-        SubmitOrderRequest, CancelOrder, OrderSide, OrderType, TimeInForce, OrderAggregateState, handlers::OrderDetail, handlers::OrderTimes,
+        SubmitOrderRequest, handlers::ContingencyRequest, CancelOrder, OrderSide, OrderType, TimeInForce, OrderAggregateState, handlers::OrderDetail, handlers::OrderTimes,
         crate::domain::orders::state::OrderStatus,
         crate::positions::Position, crate::positions::Marked,
         bars::BarsResponse, bars::BarRow,
@@ -1675,7 +1678,10 @@ async fn serve() {
     // return as a disconnect to back off from — wrong shape for a periodic job.
     tokio::spawn(expiry::run(state.pool().clone()));
     // Trips a portfolio's state when its day loss reaches the limit.
-    tokio::spawn(risk_watch::supervise(state.clone(), state.marks().poke().clone()));
+    tokio::spawn(risk_watch::supervise(state.clone(), state.event_bus().risk_poke().clone()));
+    tokio::spawn(stop_watch::supervise(state.clone(), state.event_bus().stop_poke().clone()));
+    // Cancels siblings at venues and sends released bracket exits, after the fill that asked for them.
+    tokio::spawn(contingency::supervise(state.clone()));
     tokio::spawn(jobs::eod_sweep::run(state.pool().clone()));
     // Reload the contract lists of viewed or held underlyings daily at 02:00 UTC.
     tokio::spawn(derivatives_api::run_daily_refresh(state.clone()));

@@ -25,6 +25,11 @@ pub async fn dev_pool() -> PgPool {
 }
 
 pub fn state(pool: PgPool) -> AppState {
+    state_with_engine(pool, gateway::contract::EngineHandle::new().0)
+}
+
+/// `state`, with the engine handle of a running order engine.
+pub fn state_with_engine(pool: PgPool, engine: gateway::contract::EngineHandle) -> AppState {
     use gateway::adapter::BrokerRegistry;
     use gateway::stream_health::StreamHealthRegistry;
     AppState::new(
@@ -32,7 +37,7 @@ pub fn state(pool: PgPool) -> AppState {
         BrokerRegistry::new(),
         StreamHealthRegistry::new(),
         crate::event_bus::EventBus::new(),
-        gateway::contract::EngineHandle::new().0,
+        engine,
         Arc::new(gateway::md::MarketDataGateway::new(StreamHealthRegistry::new()).0),
         crate::sessions::SessionConfig {
             cookie_policy: crate::sessions::cookie_policy("localhost:3001", None),

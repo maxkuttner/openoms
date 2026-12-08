@@ -585,7 +585,7 @@ impl Reconciler {
                ON bi.instrument_id = os.instrument_id::bigint AND bi.broker_code = bc.broker_code \
              WHERE os.broker_connection_code = $1 AND os.account_id = $2 \
                AND os.status IN ('routed', 'partially_filled') \
-               AND os.parent_order_id IS NULL",
+               AND (os.parent_order_id IS NULL OR os.contingency IS NOT NULL)",
         )
         .bind(&self.connection)
         .bind(account_id)
@@ -624,6 +624,7 @@ impl Reconciler {
             };
             let update = VenueOrderUpdate {
                 venue_order_id: ext,
+                parent_venue_order_id: None,
                 client_order_id: Some(id),
                 account_ref: account_ref.to_string(),
                 symbol,
@@ -631,6 +632,7 @@ impl Reconciler {
                 order_type,
                 qty,
                 limit_px: None,
+                stop_px: None,
                 status,
                 cum_qty: st.executed_qty,
                 ts: None,

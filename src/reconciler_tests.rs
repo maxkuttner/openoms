@@ -289,6 +289,29 @@ async fn working_order_missing_from_snapshot_is_resolved() {
     assert_eq!((o.qty, o.cum_qty, o.buy), (5.0, 2.0, true));
 }
 
+/// An armed stop is held by the OMS. The venue never lists it and recon never asks for it.
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn an_armed_stop_is_not_resolved_as_missing() {
+    use crate::ingest::apply::tests::insert_order;
+    let w = world().await;
+    set_cursor(&w, "c0").await;
+    let id = Uuid::new_v4();
+    insert_order(&w, id, "armed-stop", w.instrument, "sell", None, None).await;
+    sqlx::query("UPDATE order_state SET status = 'armed', synthetic = true, armed_at = now(), external_order_id = NULL WHERE order_id = $1")
+        .bind(id).execute(&w.pool).await.unwrap();
+    let venue = Arc::new(AskedAtVenue::default());
+    let (engine, seen) = fake_engine(ok);
+    let (_tx, rx) = mpsc::channel(16);
+    let h = spawn_with(w.conn.clone(), Arc::new(FakeSource::default()), rx, engine, w.pool.clone(), Some(venue.clone()), None);
+    h.pull_now();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(venue.asked.lock().unwrap().is_empty(), "looked up as gone: {:?}", venue.asked.lock().unwrap());
+    assert!(seen.lock().unwrap().is_empty(), "nothing applied: {:?}", seen.lock().unwrap());
+    let status: String = sqlx::query_scalar("SELECT status FROM order_state WHERE order_id = $1").bind(id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(status, "armed");
+}
+
 /// A roll on the venue as one BAG order, matched to its parent by order ref
 /// (the parent id); its leg orders are not venue orders and are never looked
 /// up as gone from the venue.
@@ -305,6 +328,7 @@ async fn children_are_not_resolved_as_missing() {
     // IBKR lists the BAG under its permId, with the parent id as order ref.
     let bag = VenueOrderUpdate {
         venue_order_id: "P1".into(),
+        parent_venue_order_id: None,
         client_order_id: Some(parent.to_string()),
         account_ref: "acc".into(),
         symbol: "ES".into(),
@@ -312,6 +336,7 @@ async fn children_are_not_resolved_as_missing() {
         order_type: "limit".into(),
         qty: 4.0,
         limit_px: Some(1.0),
+        stop_px: None,
         status: VenueOrderStatus::Working,
         cum_qty: 0.0,
         ts: None,

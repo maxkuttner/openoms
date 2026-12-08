@@ -12,7 +12,8 @@ Open **Trade → Order entry**.
 2. In the ticket, choose the **portfolio** and **venue** (only the venues the portfolio is granted; with
    one, it is preselected), **Buy** or **Sell**, the
    **quantity**, **Market** or **Limit** (with a limit price) and the time in force
-   (Day, GTC, IOC, FOK).
+   (Day, GTC, IOC, FOK). Open **Advanced** for stop, stop-limit and trailing orders,
+   and for bracket and OCO. See [Stop orders and contingencies](/trade/stop-orders/).
 3. Submit. The order passes the portfolio's pre-trade checks (size, notional, price
    band); a rejection shows the reason.
 

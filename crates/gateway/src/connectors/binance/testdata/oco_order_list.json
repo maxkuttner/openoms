@@ -1,0 +1,44 @@
+{
+  "orderListId": 1274512,
+  "contingencyType": "OCO",
+  "listStatusType": "EXEC_STARTED",
+  "listOrderStatus": "EXECUTING",
+  "listClientOrderId": "C3wyj4WVEktd7u9aVBRXcN",
+  "transactionTime": 1665917041915,
+  "symbol": "BTCUSDT",
+  "orders": [
+    { "symbol": "BTCUSDT", "orderId": 12569138901, "clientOrderId": "4b6c1a52-0000-4000-8000-0000000000c2" },
+    { "symbol": "BTCUSDT", "orderId": 12569138902, "clientOrderId": "4b6c1a52-0000-4000-8000-0000000000c1" }
+  ],
+  "orderReports": [
+    {
+      "symbol": "BTCUSDT",
+      "orderId": 12569138901,
+      "orderListId": 1274512,
+      "clientOrderId": "4b6c1a52-0000-4000-8000-0000000000c2",
+      "transactTime": 1665917041915,
+      "price": "29500.00000000",
+      "origQty": "0.10000000",
+      "executedQty": "0.00000000",
+      "status": "NEW",
+      "timeInForce": "GTC",
+      "type": "STOP_LOSS_LIMIT",
+      "side": "SELL",
+      "stopPrice": "29600.00000000"
+    },
+    {
+      "symbol": "BTCUSDT",
+      "orderId": 12569138902,
+      "orderListId": 1274512,
+      "clientOrderId": "4b6c1a52-0000-4000-8000-0000000000c1",
+      "transactTime": 1665917041915,
+      "price": "31000.00000000",
+      "origQty": "0.10000000",
+      "executedQty": "0.00000000",
+      "status": "NEW",
+      "timeInForce": "GTC",
+      "type": "LIMIT_MAKER",
+      "side": "SELL"
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 /*
@@ -150,7 +150,17 @@ impl OrderEventStore {
 
     pub async fn append_events_in_tx(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut sqlx::PgConnection,
+        order_id: Uuid,
+        expected_version: i64,
+        events: &[NewOrderEvent],
+    ) -> Result<AppendResult, EventStoreError> {
+        Self::append_on(tx, order_id, expected_version, events).await
+    }
+
+    /// `append_events_in_tx` for a caller that holds a connection but no store.
+    pub async fn append_on(
+        tx: &mut sqlx::PgConnection,
         order_id: Uuid,
         expected_version: i64,
         events: &[NewOrderEvent],
@@ -163,9 +173,9 @@ impl OrderEventStore {
             });
         }
 
-        self.lock_order_stream(tx, order_id).await?;
+        Self::lock_order_stream(tx, order_id).await?;
 
-        let actual_version = self.current_version(tx, order_id).await?;
+        let actual_version = Self::current_version(tx, order_id).await?;
         if actual_version != expected_version {
             return Err(EventStoreError::Concurrency(ConcurrencyError {
                 expected: expected_version,
@@ -212,7 +222,7 @@ impl OrderEventStore {
             .bind(&event.causation_id)
             .bind(event.schema_version)
             .bind(event.occurred_at)
-            .fetch_one(&mut **tx)
+            .fetch_one(&mut *tx)
             .await?;
             global_positions.push(global_position);
         }
@@ -226,13 +236,12 @@ impl OrderEventStore {
 
     // function to lock all records with given order_id
     async fn lock_order_stream(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut sqlx::PgConnection,
         order_id: Uuid,
     ) -> Result<(), EventStoreError> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(order_id.to_string())
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
         Ok(())
     }
@@ -240,15 +249,14 @@ impl OrderEventStore {
     // function to return the current version given an order id and 
     // a mutable in-progress SQLx transaction
     async fn current_version(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut sqlx::PgConnection,
         order_id: Uuid,
     ) -> Result<i64, EventStoreError> {
         let version = sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(MAX(version), 0) FROM order_event WHERE order_id = $1"
         )
         .bind(order_id)
-        .fetch_one(&mut **tx)
+        .fetch_one(&mut *tx)
         .await?;
         Ok(version)
     }

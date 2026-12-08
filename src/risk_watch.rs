@@ -34,6 +34,16 @@ impl Poke {
     pub fn poke(&self) {
         self.0.notify_one();
     }
+
+    /// Wait for a poke, or until `tick` ends.
+    pub async fn wait(&self, tick: Duration) {
+        let _ = tokio::time::timeout(tick, self.0.notified()).await;
+    }
+
+    /// Take a poke that is already waiting.
+    pub async fn drain(&self) {
+        let _ = tokio::time::timeout(Duration::ZERO, self.0.notified()).await;
+    }
 }
 
 /// Run the watcher for good. A panic in `run` would end its task without a
@@ -50,7 +60,7 @@ pub async fn supervise(state: AppState, poke: Poke) {
 
 /// True at most once a minute for each portfolio and kind. Keeps a repeating
 /// fault from filling the log.
-fn log_due(portfolio_id: Uuid, kind: &'static str) -> bool {
+pub(crate) fn log_due(portfolio_id: Uuid, kind: &'static str) -> bool {
     static LAST: OnceLock<Mutex<HashMap<(Uuid, &'static str), Instant>>> = OnceLock::new();
     let mut last = LAST.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
@@ -217,8 +227,8 @@ mod tests {
 
     #[tokio::test]
     async fn mark_set_pokes_the_watcher() {
-        let marks = MarkStore::new();
-        let poke = marks.poke().clone();
+        let poke = Poke::default();
+        let marks = MarkStore::with_pokes(vec![poke.clone()]);
         marks.set(1, 99.0, 101.0, None, "TEST", false);
         tokio::time::timeout(Duration::from_millis(200), poke.0.notified()).await.expect("poked");
     }

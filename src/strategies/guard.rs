@@ -187,10 +187,11 @@ pub async fn check(
     mark: Option<Mark>,
     contract_size: f64,
     marks: &MarkStore,
+    exclude_order: Option<uuid::Uuid>,
 ) -> Result<(), crate::risk_engine::RiskCheckError> {
     use crate::risk_engine::RiskCheckError;
     let scope = RiskScope { portfolio_id: strategy.portfolio_id, instrument_id: &cmd.instrument_id };
-    let mut provider = PgRiskDataProvider::with_marks(tx, marks.clone());
+    let mut provider = PgRiskDataProvider::with_marks(tx, marks.clone()).excluding(exclude_order);
     let portfolio = provider.portfolio_risk(strategy.portfolio_id).await?;
     // Lock order: the portfolio lock, then the risk_limits row (a roll does the same).
     if crate::risk_engine::has_order_limits(&portfolio.limits) {
@@ -227,7 +228,7 @@ pub async fn check(
         limits,
         state,
         valuation: risk::Valuation {
-            order_price: mid,
+            order_price: crate::risk_engine::order_price(cmd, mid),
             position_price: mid,
             reference_price: mid,
         },
@@ -310,13 +311,16 @@ mod tests {
             order_type: crate::domain::orders::state::OrderType::Limit,
             time_in_force: crate::domain::orders::state::TimeInForce::Day,
             limit_price: Some(10.0),
+            stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity: 1.0,
             parent_order_id: None,
             spread_price: false,
         };
         let run = |pool: sqlx::PgPool, s: Strategy, cmd: crate::domain::orders::commands::SubmitOrder| async move {
             let mut tx = pool.begin().await.unwrap();
-            check(&mut tx, &s, &cmd, "USD", risk::VenueRules::default(), None, 1.0, &MarkStore::new()).await
+            check(&mut tx, &s, &cmd, "USD", risk::VenueRules::default(), None, 1.0, &MarkStore::new(), None).await
         };
         assert!(run(pool.clone(), s.clone(), cmd.clone()).await.is_ok());
         let mut conn = pool.acquire().await.unwrap();
@@ -325,6 +329,49 @@ mod tests {
         match run(pool.clone(), s.clone(), cmd).await {
             Err(RiskCheckError::Rejected(r)) => assert_eq!(r.code, "trading_halted"),
             other => panic!("expected trading_halted, got {other:?}"),
+        }
+        crate::strategies::test_support::drop_strategy(&pool, &code).await;
+    }
+
+    /// A buy stop far above the mark is valued at its stop price, not the mark.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_strategy_stop_is_valued_at_its_stop_price() {
+        use crate::domain::orders::state::{OrderType, TimeInForce};
+        use crate::risk_engine::RiskCheckError;
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = crate::strategies::test_support::state(pool.clone());
+        let code = crate::strategies::test_support::seed_strategy(&pool).await;
+        state.strategies().reload(&pool).await.unwrap();
+        let mut s = state.strategies().by_code(&code).unwrap();
+        s.limits.max_order_notional = Some(500.0);
+        let marks = MarkStore::new();
+        marks.set(7, 99.0, 101.0, None, "TEST", false);
+        let mark = marks.get(7);
+        let cmd = crate::domain::orders::commands::SubmitOrder {
+            order_id: Uuid::new_v4().to_string(),
+            client_order_id: "c-1".into(),
+            portfolio_id: s.portfolio_id.to_string(),
+            account_id: Uuid::new_v4().to_string(),
+            instrument_id: "7".into(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Stop,
+            time_in_force: TimeInForce::Day,
+            limit_price: None,
+            stop_price: Some(200.0),
+            trail_amount: None,
+            trail_percent: None,
+            quantity: 3.0,
+            parent_order_id: None,
+            spread_price: false,
+        };
+        // 3 x mark 100 = 300 passes; 3 x stop 200 = 600 breaches the 500 cap.
+        let mut tx = pool.begin().await.unwrap();
+        let r = check(&mut tx, &s, &cmd, "USD", risk::VenueRules::default(), mark, 1.0, &marks, None).await;
+        tx.rollback().await.unwrap();
+        match r {
+            Err(RiskCheckError::Rejected(r)) => assert_eq!(r.code, "max_order_notional"),
+            other => panic!("expected max_order_notional, got {other:?}"),
         }
         crate::strategies::test_support::drop_strategy(&pool, &code).await;
     }

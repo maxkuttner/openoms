@@ -57,6 +57,8 @@ struct AlpacaOrderRequest {
     time_in_force: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit_price: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_price: Option<String>,
 }
 
 /// An Alpaca API key pair.
@@ -281,29 +283,34 @@ impl BrokerAdapter for AlpacaAdapter {
         Some(Arc::new(super::contracts::AlpacaContracts::new(self.clone())))
     }
 
+    /// One `POST /v2/orders` with `order_class` bracket or oco. The reply names the child orders.
+    async fn submit_group(&self, group: &crate::adapter::BrokerGroup) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+        let body = group_body(group)?;
+        let url = format!("{}/v2/orders", self.base_url);
+        info!(url = %url, kind = ?group.kind, "submitting order group to Alpaca");
+        let response = self
+            .client
+            .post(&url)
+            .header("APCA-API-KEY-ID", &self.api_key)
+            .header("APCA-API-SECRET-KEY", &self.api_secret)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| BrokerError::Network(e.to_string()))?;
+        if response.status().is_success() {
+            let reply: serde_json::Value = response.json().await.map_err(|e| BrokerError::Network(e.to_string()))?;
+            group_ids(group, &reply)
+        } else {
+            let status = response.status().as_u16();
+            Err(crate::adapter::http_failure(status, response.text().await.unwrap_or_default()))
+        }
+    }
+
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
         crate::adapter::refuse_legs(req, "ALPACA")?;
         let url = format!("{}/v2/orders", self.base_url);
 
-        let (order_type_str, final_limit_price) = match req.order_type.as_str() {
-            "market" => ("market", None),
-            "limit" => ("limit", req.limit_price.map(|p| p.to_string())),
-            other => return Err(BrokerError::NotConfigured(format!("unsupported order type: {other}"))),
-        };
-
-        // Alpaca's `symbol` field accepts the ticker OR the asset_id; prefer the
-        // immutable native_id (asset UUID) when present, falling back to the ticker.
-        let routing_symbol = req.native_id.clone().unwrap_or_else(|| req.symbol.clone());
-
-        let alpaca_order = AlpacaOrderRequest {
-            client_order_id: req.order_id.clone(),
-            symbol: routing_symbol,
-            qty: req.quantity.to_string(),
-            side: req.side.clone(),
-            order_type: order_type_str.to_string(),
-            time_in_force: req.time_in_force.clone(),
-            limit_price: final_limit_price,
-        };
+        let alpaca_order = order_body(req)?;
 
         info!(url = %url, symbol = %req.symbol, by_native_id = req.native_id.is_some(), "submitting order to Alpaca");
 
@@ -402,6 +409,112 @@ pub(crate) fn order_lookup_path(client_order_id: &str, external_order_id: &str) 
     }
 }
 
+/// The `POST /v2/orders` body. Alpaca's symbol field takes the ticker or the
+/// asset id; the immutable asset id wins when there is one. A stop order has
+/// `stop_price`; a stop-limit has `limit_price` as well.
+fn order_body(req: &BrokerOrderRequest) -> Result<AlpacaOrderRequest, BrokerError> {
+    let price = |p: Option<f64>, what: &str| {
+        p.map(|p| p.to_string()).ok_or_else(|| BrokerError::BrokerRejected(format!("a {} order needs a {what}", req.order_type)))
+    };
+    let is_stop = matches!(req.order_type.as_str(), "stop" | "stop_limit");
+    // Alpaca takes stops with day or gtc only.
+    if is_stop && !matches!(req.time_in_force.to_lowercase().as_str(), "day" | "gtc") {
+        return Err(BrokerError::BrokerRejected(format!(
+            "Alpaca stop orders take day or gtc, not {}",
+            req.time_in_force.to_lowercase()
+        )));
+    }
+    // Alpaca crypto has market, limit and stop_limit only; its pairs read BASE/QUOTE.
+    if req.order_type == "stop" && req.symbol.contains('/') {
+        return Err(BrokerError::BrokerRejected("Alpaca crypto has no plain stop order; use stop_limit".into()));
+    }
+    let (order_type, limit_price, stop_price) = match req.order_type.as_str() {
+        "market" => ("market", None, None),
+        "limit" => ("limit", req.limit_price.map(|p| p.to_string()), None),
+        "stop" => ("stop", None, Some(price(req.stop_price, "stop price")?)),
+        "stop_limit" => ("stop_limit", Some(price(req.limit_price, "limit price")?), Some(price(req.stop_price, "stop price")?)),
+        other => return Err(BrokerError::NotConfigured(format!("unsupported order type: {other}"))),
+    };
+    Ok(AlpacaOrderRequest {
+        client_order_id: req.order_id.clone(),
+        symbol: req.native_id.clone().unwrap_or_else(|| req.symbol.clone()),
+        qty: req.quantity.to_string(),
+        side: req.side.clone(),
+        order_type: order_type.to_string(),
+        time_in_force: req.time_in_force.clone(),
+        limit_price,
+        stop_price,
+    })
+}
+
+/// The body of a bracket or OCO order.
+/// A bracket is its entry with `take_profit` and `stop_loss`. An OCO is the limit order
+/// with the other order as `stop_loss`.
+fn group_body(group: &crate::adapter::BrokerGroup) -> Result<serde_json::Value, BrokerError> {
+    use crate::runtime::Contingency;
+    let (main, tp, sl) = match (group.kind, group.orders.as_slice()) {
+        (Contingency::Bracket, [entry, tp, sl]) => (entry, tp, sl),
+        (Contingency::Oco, [a, b]) => match (a.order_type.as_str(), b.order_type.as_str()) {
+            ("limit", "stop" | "stop_limit") => (a, a, b),
+            ("stop" | "stop_limit", "limit") => (b, b, a),
+            _ => return Err(BrokerError::BrokerRejected("an Alpaca OCO is one limit order and one stop order".into())),
+        },
+        _ => return Err(BrokerError::BrokerRejected("the group does not have the orders its kind needs".into())),
+    };
+    let price = |p: Option<f64>| p.map(|p| p.to_string());
+    let mut body = serde_json::to_value(order_body(main)?).map_err(|e| BrokerError::BrokerRejected(e.to_string()))?;
+    let mut stop_loss = serde_json::json!({ "stop_price": price(sl.stop_price) });
+    if sl.order_type == "stop_limit" {
+        stop_loss["limit_price"] = serde_json::json!(price(sl.limit_price));
+    }
+    if group.kind == Contingency::Oco {
+        // The venue's top order is the limit leg. Its type must stay `limit`.
+        body["type"] = "limit".into();
+    }
+    body["order_class"] = if group.kind == Contingency::Oco { "oco" } else { "bracket" }.into();
+    body["take_profit"] = serde_json::json!({ "limit_price": price(tp.limit_price) });
+    body["stop_loss"] = stop_loss;
+    Ok(body)
+}
+
+/// The venue ids of a group, one per order and in its order.
+/// The reply is the top order with its children in `legs`. A child is told apart by its type.
+fn group_ids(group: &crate::adapter::BrokerGroup, reply: &serde_json::Value) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+    use crate::runtime::Contingency;
+    let lost = || BrokerError::Network(format!("Alpaca took the group but its reply does not name every order: {reply}"));
+    let top = reply["id"].as_str().ok_or_else(lost)?;
+    let legs = reply["legs"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let leg = |is_limit: bool| {
+        legs.iter()
+            .find(|l| (l["type"].as_str() == Some("limit")) == is_limit)
+            .and_then(|l| l["id"].as_str())
+            .ok_or_else(lost)
+    };
+    // The id of each order of the group, by the order's own type.
+    let mut ids = Vec::new();
+    for (i, o) in group.orders.iter().enumerate() {
+        let is_limit = o.order_type == "limit";
+        let id = match group.kind {
+            Contingency::Bracket if i == 0 => top,
+            Contingency::Bracket => leg(is_limit)?,
+            // The limit order is the top one, the stop is its only leg.
+            Contingency::Oco if is_limit => top,
+            Contingency::Oco => leg(false)?,
+        };
+        ids.push(BrokerOrderResponse { external_order_id: id.to_string() });
+    }
+    Ok(ids)
+}
+
+/// The order type of a venue order: the types the OMS models as they are,
+/// any other (a trailing stop) as unsupported.
+pub(crate) fn venue_order_type(alpaca_type: &str) -> String {
+    match alpaca_type {
+        "market" | "limit" | "stop" | "stop_limit" => alpaca_type.into(),
+        other => format!("unsupported:{other}"),
+    }
+}
+
 /// `GET /v2/orders?status=open` as snapshot rows.
 pub(crate) fn parse_open_orders(orders: &serde_json::Value) -> Vec<BrokerOpenOrder> {
     orders
@@ -491,14 +604,16 @@ pub(crate) fn parse_open_order_snapshot(orders: &serde_json::Value, account_ref:
         .into_iter()
         .flatten()
         .filter_map(|o| {
-            let order_type = o["type"].as_str().unwrap_or("").to_string();
+            let order_type = venue_order_type(o["type"].as_str().unwrap_or(""));
             Some(VenueOrderUpdate {
                 venue_order_id: o["id"].as_str()?.to_string(),
+                parent_venue_order_id: o["parent_order_id"].as_str().map(str::to_string),
                 client_order_id: o["client_order_id"].as_str().filter(|c| !c.is_empty()).map(str::to_string),
                 account_ref: account_ref.to_string(),
                 symbol: o["symbol"].as_str()?.to_string(),
                 buy: o["side"].as_str()? == "buy",
                 limit_px: if order_type == "market" { None } else { num(&o["limit_price"]) },
+                stop_px: if order_type.starts_with("stop") { num(&o["stop_price"]) } else { None },
                 order_type,
                 qty: num(&o["qty"])?,
                 status: VenueOrderStatus::Working,
@@ -575,6 +690,7 @@ mod tests {
             order_type: "market".into(),
             time_in_force: "day".into(),
             limit_price: None,
+            stop_price: None,
             external_account_ref: "acc".into(),
             legs: vec![crate::adapter::BrokerLeg { native_id: "1".into(), side: "sell".into(), ratio: 1 }],
         };
@@ -583,6 +699,73 @@ mod tests {
             matches!(err, BrokerError::BrokerRejected(ref m) if m == "multi-leg orders are not supported on ALPACA"),
             "{err}"
         );
+    }
+
+    fn stop_req(order_type: &str, limit: Option<f64>, stop: Option<f64>) -> BrokerOrderRequest {
+        BrokerOrderRequest {
+            order_id: "o-1".into(),
+            symbol: "AAPL".into(),
+            native_id: None,
+            quantity: 5.0,
+            side: "sell".into(),
+            order_type: order_type.into(),
+            time_in_force: "gtc".into(),
+            limit_price: limit,
+            stop_price: stop,
+            external_account_ref: "acc".into(),
+            legs: vec![],
+        }
+    }
+
+    #[test]
+    fn stop_request_body_has_stop_price() {
+        let body = serde_json::to_value(order_body(&stop_req("stop", None, Some(185.5))).unwrap()).unwrap();
+        assert_eq!((body["type"].as_str(), body["stop_price"].as_str(), body.get("limit_price")), (Some("stop"), Some("185.5"), None));
+        let body = serde_json::to_value(order_body(&stop_req("stop_limit", Some(185.0), Some(185.5))).unwrap()).unwrap();
+        assert_eq!((body["type"].as_str(), body["stop_price"].as_str(), body["limit_price"].as_str()), (Some("stop_limit"), Some("185.5"), Some("185")));
+    }
+
+    #[test]
+    fn a_stop_needs_its_prices_and_other_types_stay_refused() {
+        assert!(matches!(order_body(&stop_req("stop", None, None)), Err(BrokerError::BrokerRejected(_))));
+        assert!(matches!(order_body(&stop_req("stop_limit", None, Some(1.0))), Err(BrokerError::BrokerRejected(_))));
+        assert!(matches!(order_body(&stop_req("trailing_stop", None, Some(1.0))), Err(BrokerError::NotConfigured(_))));
+    }
+
+    #[test]
+    fn a_stop_takes_day_or_gtc_only() {
+        for tif in ["ioc", "FOK"] {
+            for kind in ["stop", "stop_limit"] {
+                let r = BrokerOrderRequest { time_in_force: tif.into(), ..stop_req(kind, Some(1.0), Some(2.0)) };
+                assert!(matches!(order_body(&r), Err(BrokerError::BrokerRejected(m)) if m.contains("day or gtc")), "{kind} {tif}");
+            }
+        }
+        let day = BrokerOrderRequest { time_in_force: "day".into(), ..stop_req("stop", None, Some(2.0)) };
+        assert!(order_body(&day).is_ok());
+    }
+
+    #[test]
+    fn a_crypto_pair_takes_no_plain_stop() {
+        let crypto = BrokerOrderRequest { symbol: "BTC/USD".into(), ..stop_req("stop", None, Some(2.0)) };
+        assert!(matches!(order_body(&crypto), Err(BrokerError::BrokerRejected(m)) if m.contains("crypto")));
+        let limit = BrokerOrderRequest { symbol: "BTC/USD".into(), ..stop_req("stop_limit", Some(1.0), Some(2.0)) };
+        assert!(order_body(&limit).is_ok());
+    }
+
+    #[test]
+    fn a_trailing_stop_is_an_unsupported_type() {
+        let body = serde_json::json!([{ "id": "o1", "client_order_id": "c", "symbol": "AAPL", "side": "sell",
+            "type": "trailing_stop", "qty": "5", "filled_qty": "0", "stop_price": "99" }]);
+        let o = &parse_open_order_snapshot(&body, "a")[0];
+        assert_eq!((o.order_type.as_str(), o.stop_px), ("unsupported:trailing_stop", None));
+    }
+
+    #[test]
+    fn open_stop_order_parses_back_to_stop() {
+        let body: serde_json::Value = serde_json::from_str(include_str!("testdata/order_stop.json")).unwrap();
+        let rows = parse_open_order_snapshot(&body, "a");
+        let got: Vec<_> = rows.iter().map(|o| (o.order_type.as_str(), o.limit_px, o.stop_px)).collect();
+        assert_eq!(got, vec![("stop", None, Some(185.5)), ("stop_limit", Some(185.0), Some(185.5))]);
     }
 
     #[test]
@@ -704,5 +887,86 @@ mod tests {
         let o = &parse_open_order_snapshot(&body, "a")[0];
         assert_eq!(o.created_at, Some("2026-11-18T14:00:00Z".parse().unwrap()));
         assert_eq!(o.ts, Some("2026-11-18T14:05:00Z".parse().unwrap()));
+    }
+
+    fn bracket_group() -> crate::adapter::BrokerGroup {
+        let entry = BrokerOrderRequest { side: "buy".into(), limit_price: Some(190.0), ..stop_req("limit", Some(190.0), None) };
+        let tp = BrokerOrderRequest { order_id: "o-tp".into(), ..stop_req("limit", Some(200.0), None) };
+        let sl = BrokerOrderRequest { order_id: "o-sl".into(), ..stop_req("stop", None, Some(180.0)) };
+        crate::adapter::BrokerGroup { kind: crate::runtime::Contingency::Bracket, orders: vec![entry, tp, sl] }
+    }
+
+    fn saved(name: &str) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(include_str!("testdata/order_bracket.json")).unwrap()[name].clone()
+    }
+
+    #[test]
+    fn bracket_body_has_take_profit_and_stop_loss() {
+        let body = group_body(&bracket_group()).unwrap();
+        assert_eq!(body["order_class"], "bracket");
+        assert_eq!((body["type"].as_str(), body["limit_price"].as_str(), body["client_order_id"].as_str()), (Some("limit"), Some("190"), Some("o-1")));
+        assert_eq!(body["take_profit"], serde_json::json!({ "limit_price": "200" }));
+        assert_eq!(body["stop_loss"], serde_json::json!({ "stop_price": "180" }));
+        let mut group = bracket_group();
+        group.orders[2] = BrokerOrderRequest { limit_price: Some(179.5), ..stop_req("stop_limit", Some(179.5), Some(180.0)) };
+        let body = group_body(&group).unwrap();
+        assert_eq!(body["stop_loss"], serde_json::json!({ "stop_price": "180", "limit_price": "179.5" }));
+    }
+
+    #[test]
+    fn oco_body_is_the_limit_leg_with_the_stop_as_stop_loss() {
+        let limit = stop_req("limit", Some(200.0), None);
+        let stop = BrokerOrderRequest { order_id: "o-2".into(), ..stop_req("stop", None, Some(180.0)) };
+        // The stop may come first: the body is the same.
+        let group = crate::adapter::BrokerGroup { kind: crate::runtime::Contingency::Oco, orders: vec![stop, limit] };
+        let body = group_body(&group).unwrap();
+        assert_eq!(body["order_class"], "oco");
+        assert_eq!((body["type"].as_str(), body["client_order_id"].as_str()), (Some("limit"), Some("o-1")));
+        assert_eq!(body["take_profit"], serde_json::json!({ "limit_price": "200" }));
+        assert_eq!(body["stop_loss"], serde_json::json!({ "stop_price": "180" }));
+        assert!(body.get("stop_price").is_none());
+    }
+
+    #[test]
+    fn a_pair_without_one_limit_and_one_stop_is_refused() {
+        let group = crate::adapter::BrokerGroup {
+            kind: crate::runtime::Contingency::Oco,
+            orders: vec![stop_req("limit", Some(1.0), None), stop_req("limit", Some(2.0), None)],
+        };
+        assert!(matches!(group_body(&group), Err(BrokerError::BrokerRejected(_))));
+    }
+
+    #[test]
+    fn bracket_ids_come_from_the_parent_and_its_legs_by_type() {
+        let ids: Vec<_> = group_ids(&bracket_group(), &saved("bracket")).unwrap().into_iter().map(|r| r.external_order_id).collect();
+        assert_eq!(ids, ["a1b2c3d4-0000-4000-8000-000000000001", "a1b2c3d4-0000-4000-8000-000000000002", "a1b2c3d4-0000-4000-8000-000000000003"]);
+    }
+
+    #[test]
+    fn oco_ids_follow_the_order_of_the_group() {
+        let limit = stop_req("limit", Some(200.0), None);
+        let stop = stop_req("stop", None, Some(180.0));
+        let group = crate::adapter::BrokerGroup { kind: crate::runtime::Contingency::Oco, orders: vec![stop, limit] };
+        let ids: Vec<_> = group_ids(&group, &saved("oco")).unwrap().into_iter().map(|r| r.external_order_id).collect();
+        assert_eq!(ids, ["b1b2c3d4-0000-4000-8000-000000000002", "b1b2c3d4-0000-4000-8000-000000000001"]);
+    }
+
+    #[test]
+    fn a_reply_without_its_legs_is_an_error() {
+        let mut body = saved("bracket");
+        body["legs"] = serde_json::json!([]);
+        assert!(group_ids(&bracket_group(), &body).is_err());
+    }
+
+    #[test]
+    fn an_open_leg_names_its_parent() {
+        let body: serde_json::Value = serde_json::from_str(include_str!("testdata/open_orders_bracket_leg.json")).unwrap();
+        let got = parse_open_order_snapshot(&body, "acc");
+        let seen: Vec<_> = got.iter().map(|o| (o.venue_order_id.as_str(), o.parent_venue_order_id.as_deref(), o.order_type.as_str())).collect();
+        assert_eq!(seen, vec![
+            ("a1b2c3d4-0000-4000-8000-000000000001", None, "limit"),
+            ("a1b2c3d4-0000-4000-8000-000000000002", Some("a1b2c3d4-0000-4000-8000-000000000001"), "limit"),
+            ("a1b2c3d4-0000-4000-8000-000000000003", Some("a1b2c3d4-0000-4000-8000-000000000001"), "stop"),
+        ]);
     }
 }

@@ -10,7 +10,9 @@ import { submitOrder, RECORDED_NOT_ROUTED } from "../../api/submitOrder";
 import type { Instrument } from "../InstrumentSelect";
 import { FormRow } from "../common";
 import type { GrantedPortfolio } from "../../access";
-import type { VenueOption, Side, OrderType, TimeInForce } from "./types";
+import { AdvancedOrder } from "./AdvancedOrder";
+import { advancedProblem, contingencyFor, effectiveTif as pickTif, orderFields, placementFor, ORDER_TYPE_LABEL } from "./advanced";
+import { EMPTY_ADVANCED, type AdvancedState, type VenueOption, type Side, type OrderType, type TimeInForce } from "./types";
 
 // Only what this ticket actually renders from a selected instrument: the
 // confirmation label ("SYMBOL@VENUE") and, if the pick came from outside
@@ -162,6 +164,9 @@ export function OrderTicket({
   const [orderType, setOrderType] = useState<OrderType>("market");
   const [tif, setTif] = useState<TimeInForce>("day");
   const [limitPrice, setLimitPrice] = useState<number | string>("");
+  const [adv, setAdv] = useState<AdvancedState>(EMPTY_ADVANCED);
+  // Key of the second order of an OCO pair. Rolled with orderId.
+  const [otherOrderId, setOtherOrderId] = useState(() => crypto.randomUUID());
   // The ticket's fields as they were before the first Options-tab contract came on it.
   const beforeChain = useRef<{ side: Side; quantity: number | string; orderType: OrderType; tif: TimeInForce; limitPrice: number | string } | null>(null);
 
@@ -188,18 +193,34 @@ export function OrderTicket({
 
   const portfolioLabel = tradeable.find((p) => p.portfolio_id === portfolioId)?.code ?? (portfolioId ?? "");
 
+  // The venue the order goes to: the chosen account, else the only eligible one.
+  const eligible = venues.data?.filter((v) => v.eligible) ?? [];
+  const venue =
+    eligible.find((v) => v.account_id === selectedAccountId) ?? (eligible.length === 1 ? eligible[0] : null);
+  const placement = venue ? placementFor(venue, orderType) : null;
+  const refused = placement === "refused";
+  // A synthetic stop is held by the OMS and must be good till canceled.
+  const ocoStopSynthetic = adv.oco && adv.ocoType === "stop" && venue !== null && placementFor(venue, "stop") === "synthetic";
+  const forcedGtc = placement === "synthetic" || ocoStopSynthetic;
+  const effectiveTif: TimeInForce = pickTif(orderType, tif, forcedGtc);
+  const hasAccount = eligible.some((v) => v.account_id === selectedAccountId);
+  const stopOnly = orderType === "stop" || orderType === "stop_limit";
+  const problem = advancedProblem(orderType, adv, limitPrice, { side, hasAccount });
+
   const canConfirm =
     !!portfolioId &&
     !!instrumentId &&
     Number(quantity) > 0 &&
-    (orderType === "market" || Number(limitPrice) > 0);
+    !refused &&
+    problem === null &&
+    (orderType === "market" || orderType === "stop" || orderType === "trailing_stop" || Number(limitPrice) > 0);
 
   // Quantity × limit price only — there is no live quote feed wired into this
   // screen, so a market order has no reference price to estimate against.
   // Never invented from a stale or unrelated price: null means "not shown",
   // not "zero".
   const notional =
-    orderType === "limit" && Number(quantity) > 0 && Number(limitPrice) > 0
+    (orderType === "limit" || orderType === "stop_limit") && Number(quantity) > 0 && Number(limitPrice) > 0
       ? Number(quantity) * Number(limitPrice)
       : null;
 
@@ -216,24 +237,35 @@ export function OrderTicket({
     setOrderType("market");
     setTif("day");
     setLimitPrice("");
+    setAdv(EMPTY_ADVANCED);
+    setOtherOrderId(crypto.randomUUID());
     setOrderId(crypto.randomUUID());
   }
 
   async function confirmSubmit() {
     setSubmitting(true);
     try {
+      const accountId =
+        venues.data?.find((v) => v.eligible && v.account_id === selectedAccountId)?.account_id ?? undefined;
       const outcome = await submitOrder({
         orderId,
         clientOrderId: orderId,
         portfolioId: portfolioId!,
-        accountId:
-          venues.data?.find((v) => v.eligible && v.account_id === selectedAccountId)?.account_id ?? undefined,
+        accountId,
         instrumentId: instrumentId!,
         side,
         quantity: Number(quantity),
-        orderType,
-        timeInForce: tif,
-        limitPrice: orderType === "limit" ? Number(limitPrice) : undefined,
+        timeInForce: effectiveTif,
+        ...orderFields(orderType, limitPrice, adv),
+        contingency: contingencyFor(adv, {
+          otherOrderId,
+          portfolio_id: portfolioId!,
+          account_id: accountId,
+          instrument_id: instrumentId!,
+          side,
+          quantity: Number(quantity),
+          time_in_force: effectiveTif,
+        }),
       });
 
       switch (outcome.kind) {
@@ -401,31 +433,37 @@ export function OrderTicket({
       <NumberInput label="Quantity" required min={0} value={quantity} onChange={setQuantity} />
 
       <div className="grid grid-cols-2 gap-2">
-        <Select
-          label="Order type"
-          data={[
-            { value: "market", label: "Market" },
-            { value: "limit", label: "Limit" },
-          ]}
-          value={orderType}
-          onChange={(v) => v && setOrderType(v as OrderType)}
-        />
+        {(orderType === "market" || orderType === "limit") && (
+          <Select
+            label="Order type"
+            data={[
+              { value: "market", label: "Market" },
+              { value: "limit", label: "Limit" },
+            ]}
+            value={orderType}
+            onChange={(v) => v && setOrderType(v as OrderType)}
+          />
+        )}
         <Select
           label="Time in force"
+          disabled={forcedGtc}
           data={[
             { value: "day", label: "Day" },
             { value: "gtc", label: "GTC" },
-            { value: "ioc", label: "IOC" },
-            { value: "fok", label: "FOK" },
+            { value: "ioc", label: "IOC", disabled: stopOnly },
+            { value: "fok", label: "FOK", disabled: stopOnly },
           ]}
-          value={tif}
+          value={effectiveTif}
           onChange={(v) => v && setTif(v as TimeInForce)}
         />
       </div>
 
-      {orderType === "limit" && (
+      {(orderType === "limit" || orderType === "stop_limit") && (
         <NumberInput label="Limit price" required min={0} step={0.0001} value={limitPrice} onChange={setLimitPrice} />
       )}
+
+      <AdvancedOrder venue={venue} orderType={orderType} value={adv} onChange={setAdv} onOrderType={setOrderType} />
+      {problem && <p className="text-xs text-muted-foreground">{problem}</p>}
 
       {Number(quantity) > 0 && (
         <div className="flex items-center justify-between rounded-md border bg-background px-2.5 py-1.5">
@@ -450,7 +488,13 @@ export function OrderTicket({
           <DialogHeader><DialogTitle>Confirm order</DialogTitle></DialogHeader>
           <p>
             {side === "buy" ? "Buy" : "Sell"} <span className="num">{quantity}</span> {instrumentLabel}
-            {orderType === "limit" ? ` · limit ${limitPrice}` : " · market"} · {tif} · portfolio {portfolioLabel}
+            {orderType === "limit"
+              ? ` · limit ${limitPrice}`
+              : orderType === "market"
+                ? " · market"
+                : ` · ${ORDER_TYPE_LABEL[orderType].toLowerCase()}${adv.stopPrice ? ` ${adv.stopPrice}` : ""}${orderType === "stop_limit" ? ` limit ${limitPrice}` : ""}${orderType === "trailing_stop" ? ` ${adv.trailValue}${adv.trailMode === "percent" ? "%" : ""}` : ""}${placement ? ` (${placement})` : ""}`}
+            {adv.takeProfit && ` · take profit ${adv.takeProfit}, stop loss ${adv.stopLoss}`}
+            {adv.oco && ` · OCO ${adv.ocoType} ${adv.ocoPrice}`} · {effectiveTif} · portfolio {portfolioLabel}
             {selectedAccountId &&
               (() => {
                 // Same defensive `eligible` check as the submit payload above

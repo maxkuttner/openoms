@@ -56,7 +56,8 @@ The red **Kill** button is in the top bar. A confirm dialog opens first. Choose 
 | **Managed** | The portfolios you manage. | Portfolio managers |
 | **All** | Every portfolio. | Admins |
 
-A kill cancels the open orders in scope and sets the state to **Halted**.
+A kill cancels the open orders in scope and sets the state to **Halted**. The open orders include armed
+[stop orders](/trade/stop-orders/) and every waiting leg of a bracket or an OCO.
 
 **Flatten** is optional. It cancels the open orders, then sends orders to close the
 positions, then halts. Flatten works for the Managed and All scopes. It does not work

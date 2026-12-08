@@ -23,20 +23,21 @@ pub(super) fn observe(
     venue: &str,
     event: &VenueEvent,
 ) -> OrderCommand {
-    let (client, venue_order_id, buy, order_type, limit, qty, status, venue_cum, created) = match event {
+    let (client, venue_order_id, buy, order_type, limit, stop, qty, status, venue_cum, created) = match event {
         VenueEvent::Fill(VenueFill { client_order_id, venue_order_id, buy, price, qty, .. }) => (
             client_order_id,
             venue_order_id,
             *buy,
             OrderType::Limit,
             Some(*price),
+            None,
             *qty,
             OrderStatus::PartiallyFilled,
             *qty,
             None,
         ),
         VenueEvent::Order(o) => {
-            let ty = if o.order_type.eq_ignore_ascii_case("market") { OrderType::Market } else { OrderType::Limit };
+            let ty = venue_order_type(&o.order_type);
             let status = match &o.status {
                 VenueOrderStatus::Working if o.cum_qty > 0.0 => OrderStatus::PartiallyFilled,
                 VenueOrderStatus::Working => OrderStatus::Routed,
@@ -50,7 +51,8 @@ pub(super) fn observe(
                 &o.venue_order_id,
                 o.buy,
                 ty,
-                if ty == OrderType::Market { None } else { o.limit_px },
+                if matches!(ty, OrderType::Market | OrderType::Stop) { None } else { o.limit_px },
+                if matches!(ty, OrderType::Stop | OrderType::StopLimit) { o.stop_px } else { None },
                 o.qty,
                 status,
                 o.cum_qty.clamp(0.0, o.qty),
@@ -69,6 +71,7 @@ pub(super) fn observe(
         order_type,
         time_in_force: TimeInForce::Gtc,
         limit_price: limit,
+        stop_price: stop,
         quantity: qty,
         venue: venue.into(),
         external_order_id: venue_order_id.clone(),
@@ -76,6 +79,16 @@ pub(super) fn observe(
         venue_cum_qty: venue_cum,
         venue_created_at: created,
     })
+}
+
+/// The order type of a venue order; anything but market and the stops is a limit.
+fn venue_order_type(s: &str) -> OrderType {
+    match s.to_ascii_lowercase().as_str() {
+        "market" => OrderType::Market,
+        "stop" => OrderType::Stop,
+        "stop_limit" => OrderType::StopLimit,
+        _ => OrderType::Limit,
+    }
 }
 
 /// Who an adopted order belongs to: the book's strategy, else someone who may
@@ -141,4 +154,55 @@ pub async fn ensure_instrument(
         .map_err(|e| IngestError::Other(e.to_string()))?;
     info!(broker, symbol, "ingest: added an instrument the catalog did not have");
     Ok(instrument_id(pool, broker, symbol).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway::venue_event::VenueOrderUpdate;
+
+    fn venue_order(order_type: &str, limit_px: Option<f64>, stop_px: Option<f64>) -> VenueEvent {
+        VenueEvent::Order(VenueOrderUpdate {
+            venue_order_id: "v-1".into(),
+            parent_venue_order_id: None,
+            client_order_id: None,
+            account_ref: "acct".into(),
+            symbol: "AAPL".into(),
+            buy: false,
+            order_type: order_type.into(),
+            qty: 5.0,
+            limit_px,
+            stop_px,
+            status: VenueOrderStatus::Working,
+            cum_qty: 0.0,
+            ts: None,
+            created_at: None,
+        })
+    }
+
+    fn observed(order_type: &str, limit_px: Option<f64>, stop_px: Option<f64>) -> ObserveOrder {
+        let id = Uuid::nil();
+        match observe(id, id, id, 1, "ALPACA", &venue_order(order_type, limit_px, stop_px)) {
+            OrderCommand::ObserveOrder(o) => o,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn an_observed_stop_keeps_its_type_and_stop_price() {
+        let o = observed("stop", None, Some(95.0));
+        assert_eq!((o.order_type, o.limit_price, o.stop_price), (OrderType::Stop, None, Some(95.0)));
+    }
+
+    #[test]
+    fn an_observed_stop_limit_keeps_both_prices() {
+        let o = observed("stop_limit", Some(94.0), Some(95.0));
+        assert_eq!((o.order_type, o.limit_price, o.stop_price), (OrderType::StopLimit, Some(94.0), Some(95.0)));
+    }
+
+    #[test]
+    fn an_observed_limit_has_no_stop_price() {
+        let o = observed("limit", Some(94.0), Some(95.0));
+        assert_eq!((o.order_type, o.limit_price, o.stop_price), (OrderType::Limit, Some(94.0), None));
+    }
 }

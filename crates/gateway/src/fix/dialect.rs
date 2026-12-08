@@ -210,6 +210,7 @@ impl StatusReport {
         }
         Some(VenueOrderUpdate {
             venue_order_id: self.venue_order_id.clone(),
+            parent_venue_order_id: None,
             client_order_id: Some(self.client_order_id.clone()).filter(|c| !c.is_empty()),
             account_ref: self.account.clone(),
             symbol: self.symbol.clone(),
@@ -217,6 +218,7 @@ impl StatusReport {
             order_type: self.order_type.clone(),
             qty: self.qty,
             limit_px: self.limit_px,
+            stop_px: None,
             status: VenueOrderStatus::Working,
             cum_qty: self.cum_qty,
             ts: self.transact_time,
@@ -329,6 +331,7 @@ pub(crate) mod tests {
             order_type: order_type.to_string(),
             time_in_force: "gtc".to_string(),
             limit_price: limit,
+            stop_price: None,
             external_account_ref: "acct".to_string(),
             legs: vec![],
         }
@@ -779,6 +782,7 @@ pub fn parse_standard_exec_report(msg: &Message, exec_id_tag: i32) -> Option<Par
         match &external_order_id {
             Some(venue_order_id) => out.events.push(VenueEvent::Order(VenueOrderUpdate {
                 venue_order_id: venue_order_id.clone(),
+                parent_venue_order_id: None,
                 client_order_id,
                 account_ref,
                 symbol,
@@ -786,6 +790,7 @@ pub fn parse_standard_exec_report(msg: &Message, exec_id_tag: i32) -> Option<Par
                 order_type: ord_type_name(field(tag::ORD_TYPE).as_deref()),
                 qty: num(tag::ORDER_QTY).unwrap_or(0.0),
                 limit_px: num(tag::PRICE).filter(|p| *p != 0.0),
+                stop_px: None,
                 status,
                 cum_qty: num(tag::CUM_QTY).unwrap_or(0.0),
                 ts,

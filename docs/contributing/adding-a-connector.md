@@ -32,6 +32,11 @@ Other connectors to copy:
    Bybit sets `code: "BYBIT"` and `credential_kind: "Bybit"`.
    `redaction` lists the fields that the UI never shows.
    `instrument_classes` lists what order entry accepts (`&["SPOT"]`).
+   `native_order_types` lists the order types the venue holds itself: `MARKET_LIMIT`, `MARKET_LIMIT_STOPS`, or your own list.
+   `native_contingencies` lists the bracket or OCO groups the venue holds itself (`NO_GROUPS` if none). A connector that lists one overrides `BrokerAdapter::submit_group`.
+   List a stop type only if the adapter sends it to the venue and parses it back from open orders and the stream.
+   An order type that is not listed is refused at order entry.
+   A limit that depends on the instrument or the time in force (Alpaca: no plain stop on crypto, stops take day or gtc only) is refused in the adapter's `submit_order`.
    `exec_stream: true` means the connector runs a stream next to its adapter.
    Set `live_only` if the broker has no paper environment.
    `quotes: QuoteScope::OwnVenue` means the connector prices its own venue only.

@@ -21,6 +21,10 @@ pub enum OrderEventType {
     OrderFeeCharged,
     OrderObserved,
     OrderLegsFilled,
+    StopArmed,
+    StopMoved,
+    StopTriggered,
+    LegReleased,
 }
 
 impl OrderEventType {
@@ -40,6 +44,10 @@ impl OrderEventType {
             Self::OrderFeeCharged => "order_fee_charged",
             Self::OrderObserved => "order_observed",
             Self::OrderLegsFilled => "order_legs_filled",
+            Self::StopArmed => "stop_armed",
+            Self::StopMoved => "stop_moved",
+            Self::StopTriggered => "stop_triggered",
+            Self::LegReleased => "leg_released",
         }
     }
 }
@@ -56,11 +64,38 @@ pub enum OrderEventPayload {
         order_type: OrderType,
         time_in_force: TimeInForce,
         limit_price: Option<f64>,
+        /// Absent on market and limit orders, so their payload is unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_price: Option<f64>,
+        /// Trailing stops only: exactly one is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trail_amount: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trail_percent: Option<f64>,
         quantity: f64,
         /// Set on a leg of a multi-leg order (a futures roll): the parent order.
         /// Absent on every ordinary order, so their payload is unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_order_id: Option<String>,
+    },
+    /// The OMS holds the stop from this moment.
+    StopArmed {
+        armed_at: DateTime<Utc>,
+    },
+    /// A trailing stop ratcheted. `previous` is None on the first move.
+    StopMoved {
+        previous: Option<f64>,
+        new: f64,
+        trail_ref: f64,
+    },
+    /// The mark crossed the stop. The order is now a market order.
+    StopTriggered {
+        at_price: f64,
+    },
+    /// A held bracket exit leg takes its size from the entry's fills.
+    LegReleased {
+        quantity: f64,
+        hold: bool,
     },
     OrderRejected {
         reason: String,
@@ -135,6 +170,9 @@ pub enum OrderEventPayload {
         order_type: OrderType,
         time_in_force: TimeInForce,
         limit_price: Option<f64>,
+        /// Absent on market and limit orders, and on events from before stops.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_price: Option<f64>,
         quantity: f64,
         venue: String,
         external_order_id: String,
@@ -157,4 +195,23 @@ pub struct OrderDomainEvent {
     /// When it happened at the venue (trade time for fills); None when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurred_at: Option<DateTime<Utc>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_observed_event_from_before_stops_still_replays() {
+        let old = serde_json::json!({
+            "event_type": "order_observed", "client_order_id": "c", "portfolio_id": "p", "account_id": "a",
+            "instrument_id": "1", "side": "buy", "order_type": "limit", "time_in_force": "gtc",
+            "limit_price": 1.0, "quantity": 2.0, "venue": "BINANCE", "external_order_id": "x",
+            "observed_status": "routed", "venue_cum_qty": 0.0, "venue_created_at": null
+        });
+        let p: OrderEventPayload = serde_json::from_value(old).unwrap();
+        assert!(matches!(p, OrderEventPayload::OrderObserved { stop_price: None, .. }));
+        let back = serde_json::to_value(&p).unwrap();
+        assert!(back.get("stop_price").is_none());
+    }
 }

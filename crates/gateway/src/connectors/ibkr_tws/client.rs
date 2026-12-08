@@ -17,7 +17,7 @@ use ibapi::contracts::{ComboLeg, Contract, Currency, Exchange, LegAction, Option
 use ibapi::market_data::historical::{BarSize, BarTimestamp, WhatToShow};
 use ibapi::market_data::realtime::TickTypes;
 use ibapi::market_data::MarketDataType;
-use ibapi::orders::{order_builder, Action, ExecutionFilter, Executions, OrderData, OrderUpdate, Orders, TimeInForce};
+use ibapi::orders::{order_builder, Action, ExecutionFilter, Executions, Order, OrderData, OrderUpdate, Orders, TimeInForce};
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi::Client;
 use tokio::sync::broadcast;
@@ -63,6 +63,10 @@ pub enum Side {
 pub enum OrderKind {
     Mkt,
     Lmt(f64),
+    Stp(f64),
+    StpLmt { stop: f64, limit: f64 },
+    /// An order type the OMS does not model; seen on venue orders only.
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +148,17 @@ pub struct TwsLeg {
     pub buy: bool,
 }
 
+/// How an order links to others in a bracket or OCA group.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TwsLink {
+    /// The parent order id of a bracket child. 0: none.
+    pub parent_id: i32,
+    /// The OCA group of an OCO pair. Its orders cancel each other, with block.
+    pub oca_group: Option<String>,
+    /// Do not transmit yet. Only the last order of a group transmits, and that sends them all.
+    pub hold: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TwsOrder {
     pub order_id: i32,
@@ -164,6 +179,7 @@ pub struct TwsOrder {
     pub sec_type: SecType,
     /// Empty for single-instrument orders.
     pub legs: Vec<TwsLeg>,
+    pub link: TwsLink,
 }
 
 /// One order as the broker reports it: status, fills, and the order echoed back
@@ -823,6 +839,33 @@ fn order_quantities(completed: bool, total: f64, filled_qty: f64, status: Option
     }
 }
 
+/// The order kind of a TWS order: `auxPrice` is the stop price.
+fn order_kind(o: &Order) -> OrderKind {
+    match (o.order_type.as_str(), o.limit_price, o.aux_price) {
+        ("MKT", _, _) => OrderKind::Mkt,
+        ("LMT", Some(limit), _) => OrderKind::Lmt(limit),
+        ("STP", _, Some(stop)) => OrderKind::Stp(stop),
+        ("STP LMT", Some(limit), Some(stop)) => OrderKind::StpLmt { stop, limit },
+        _ => OrderKind::Other,
+    }
+}
+
+/// The TWS order for a kind.
+fn tws_order(action: Action, qty: f64, kind: OrderKind) -> Result<Order, TwsError> {
+    Ok(match kind {
+        OrderKind::Mkt => order_builder::market_order(action, qty),
+        OrderKind::Lmt(px) => order_builder::limit_order(action, qty, px),
+        OrderKind::Stp(stop) => order_builder::stop(action, qty, stop),
+        OrderKind::StpLmt { stop, limit } => Order {
+            order_type: "STP LMT".into(),
+            limit_price: Some(limit),
+            aux_price: Some(stop),
+            ..order_builder::market_order(action, qty)
+        },
+        OrderKind::Other => return Err(TwsError::Other("cannot place an order of an unmodelled type".into())),
+    })
+}
+
 fn to_tws_order_state(d: &OrderData, completed: bool, status: Option<(f64, f64, Option<f64>)>) -> (i32, String, TwsOrderState) {
     let o = &d.order;
     let (qty, filled, remaining, avg_fill_price) = order_quantities(completed, o.total_quantity, o.filled_quantity, status);
@@ -835,10 +878,7 @@ fn to_tws_order_state(d: &OrderData, completed: bool, status: Option<(f64, f64, 
         currency: d.contract.currency.to_string(),
         action: if matches!(o.action, Action::Buy) { Side::Buy } else { Side::Sell },
         qty,
-        order_type: match (o.order_type.as_str(), o.limit_price) {
-            ("LMT", Some(p)) => OrderKind::Lmt(p),
-            _ => OrderKind::Mkt,
-        },
+        order_type: order_kind(o),
         tif: if matches!(o.tif, TimeInForce::GoodTillCanceled) { Tif::Gtc } else { Tif::Day },
         order_ref: o.order_ref.clone(),
         account: o.account.clone(),
@@ -849,6 +889,11 @@ fn to_tws_order_state(d: &OrderData, completed: bool, status: Option<(f64, f64, 
             .iter()
             .map(|l| TwsLeg { con_id: l.contract_id as i64, ratio: l.ratio, buy: l.action == LegAction::Buy })
             .collect(),
+        link: TwsLink {
+            parent_id: o.parent_id,
+            oca_group: (!o.oca_group.is_empty()).then(|| o.oca_group.clone()),
+            hold: !o.transmit,
+        },
     };
     let state = TwsOrderState {
         status: d.order_state.status.as_str().to_string(),
@@ -896,16 +941,19 @@ impl TwsClient for IbapiClient {
             Side::Buy => Action::Buy,
             Side::Sell => Action::Sell,
         };
-        let mut order = match o.order_type {
-            OrderKind::Mkt => order_builder::market_order(action, o.qty),
-            OrderKind::Lmt(px) => order_builder::limit_order(action, o.qty, px),
-        };
+        let mut order = tws_order(action, o.qty, o.order_type)?;
         order.tif = match o.tif {
             Tif::Day => TimeInForce::Day,
             Tif::Gtc => TimeInForce::GoodTillCanceled,
         };
         order.order_ref = o.order_ref.clone();
         order.account = o.account.clone();
+        order.parent_id = o.link.parent_id;
+        order.transmit = !o.link.hold;
+        if let Some(group) = &o.link.oca_group {
+            order.oca_group = group.clone();
+            order.oca_type = ibapi::orders::OcaType::CancelWithBlock;
+        }
         let contract = if o.legs.is_empty() {
             ib_contract(o.con_id, o.sec_type, &o.exchange, &o.primary_exchange, &o.currency)?
         } else {
@@ -1185,6 +1233,8 @@ pub(crate) struct FakeTws {
     pub executions: Mutex<Vec<TwsEvent>>,
     pub placed: Mutex<Vec<TwsOrder>>,
     pub cancelled: Mutex<Vec<i32>>,
+    /// Set: placing this order id fails.
+    pub fail_place: Mutex<Option<i32>>,
     pub events_tx: broadcast::Sender<TwsEvent>,
     /// Heartbeats answered.
     pub pings: std::sync::atomic::AtomicUsize,
@@ -1228,6 +1278,7 @@ impl FakeTws {
             executions: Mutex::default(),
             placed: Mutex::default(),
             cancelled: Mutex::default(),
+            fail_place: Mutex::default(),
             events_tx: broadcast::channel(EVENT_CAPACITY).0,
             pings: Default::default(),
             ping_error: Mutex::default(),
@@ -1290,6 +1341,9 @@ impl TwsClient for FakeTws {
 
     async fn place(&self, o: &TwsOrder) -> Result<(), TwsError> {
         self.up()?;
+        if *self.fail_place.lock().unwrap() == Some(o.order_id) {
+            return Err(TwsError::Api { code: 201, message: "order rejected".into() });
+        }
         self.placed.lock().unwrap().push(o.clone());
         Ok(())
     }
@@ -1437,6 +1491,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stops_build_stp_orders_with_the_stop_in_aux_price() {
+        let stp = tws_order(Action::Sell, 5.0, OrderKind::Stp(95.0)).unwrap();
+        assert_eq!((stp.order_type.as_str(), stp.aux_price, stp.limit_price), ("STP", Some(95.0), None));
+        let lmt = tws_order(Action::Sell, 5.0, OrderKind::StpLmt { stop: 95.0, limit: 94.0 }).unwrap();
+        assert_eq!((lmt.order_type.as_str(), lmt.aux_price, lmt.limit_price), ("STP LMT", Some(95.0), Some(94.0)));
+        assert_eq!(order_kind(&stp), OrderKind::Stp(95.0));
+        assert_eq!(order_kind(&lmt), OrderKind::StpLmt { stop: 95.0, limit: 94.0 });
+    }
+
+    #[test]
+    fn a_half_priced_or_unknown_order_is_not_read_as_market() {
+        let no_aux = Order { order_type: "STP".into(), aux_price: None, ..Order::default() };
+        let trail = Order { order_type: "TRAIL".into(), aux_price: Some(1.0), ..Order::default() };
+        assert_eq!((order_kind(&no_aux), order_kind(&trail)), (OrderKind::Other, OrderKind::Other));
+        assert_eq!(order_kind(&order_builder::market_order(Action::Buy, 1.0)), OrderKind::Mkt);
+        assert!(tws_order(Action::Buy, 1.0, OrderKind::Other).is_err());
+    }
+
+    #[test]
     fn futures_history_uses_all_hours() {
         use ibapi::market_data::TradingHours;
         assert_eq!(history_hours(SecType::Fut), TradingHours::Extended);
@@ -1582,6 +1655,7 @@ mod tests {
             account: "DU1".into(),
             sec_type: SecType::Bag,
             legs: vec![TwsLeg { con_id: 11, ratio: 1, buy: false }, TwsLeg { con_id: 22, ratio: 1, buy: true }],
+            link: Default::default(),
         };
         let c = bag_contract(&o).unwrap();
         assert_eq!(c.security_type.as_str(), "BAG");

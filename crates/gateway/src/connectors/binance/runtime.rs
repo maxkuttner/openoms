@@ -716,6 +716,7 @@ mod tests {
                 order_type: "limit".into(),
                 time_in_force: "gtc".into(),
                 limit_price: Some(limit),
+                stop_price: None,
                 external_account_ref: String::new(),
                 legs: vec![],
             };

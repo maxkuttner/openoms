@@ -187,7 +187,10 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     if req.time_in_force != TimeInForce::Day {
         return Err(unprocessable("a roll is a day order (time_in_force=day)".into()));
     }
-    crate::domain::orders::invariants::validate_priced_submit(req.qty, req.order_type, req.limit_price, true)
+    if matches!(req.order_type, OrderType::Stop | OrderType::StopLimit | OrderType::TrailingStop) {
+        return Err(unprocessable("a roll cannot be a stop order".into()));
+    }
+    crate::domain::orders::invariants::validate_priced_submit(req.qty, req.order_type, req.limit_price, None, true)
         .map_err(map_rejection_to_api_error)?;
     // A strategy's portfolio is traded by its strategy only (and a reported
     // one not through the OMS at all).
@@ -298,6 +301,9 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         order_type,
         time_in_force: req.time_in_force,
         limit_price,
+        stop_price: None,
+        trail_amount: None,
+        trail_percent: None,
         quantity: req.qty,
         parent_order_id: parent.map(|p| p.to_string()),
         // only the parent is priced, as a net spread price
@@ -326,7 +332,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
     let (net_now, closing): (f64, f64) = sqlx::query_as(
         "SELECT COALESCE((SELECT net_qty::float8 FROM position WHERE portfolio_id = $1 AND instrument_id = $2), 0)::float8, \
                 COALESCE((SELECT SUM(leaves_qty)::float8 FROM order_state WHERE portfolio_id = $1 AND instrument_id = $2 \
-                          AND side = $3 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended')), 0)::float8",
+                          AND side = $3 AND NOT release_on_fill AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed')), 0)::float8",
     )
     .bind(pf)
     .bind(from.id.to_string())
@@ -382,7 +388,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
             Some(reason) => order_entry::rejected_order(auth, id, cmd, reason)?,
             None => order_entry::submitted_order(auth, cmd)?,
         };
-        order_entry::insert_order_state(&mut tx, id, &s, auth.principal_id, conn_code, &Origin::Api, &None, parent).await?;
+        order_entry::insert_order_state(&mut tx, id, &s, auth.principal_id, conn_code, &Origin::Api, &None, order_entry::Link { parent, ..Default::default() }).await?;
         stored.push((id, events));
     }
     let mut appended = Vec::with_capacity(3);
@@ -416,6 +422,7 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         order_type: req.order_type.as_str().to_string(),
         time_in_force: req.time_in_force.as_str().to_string(),
         limit_price: req.limit_price,
+        stop_price: None,
         external_account_ref: route.external_account_ref.clone(),
         legs: broker_legs,
     };
@@ -814,6 +821,18 @@ mod tests {
         let parents: Vec<Option<Uuid>> = rows.iter().filter(|r| r.order_id != ids.parent_order_id).map(|r| r.parent_order_id).collect();
         assert_eq!(parents, vec![Some(ids.parent_order_id); 2]);
         assert!(rows.iter().any(|r| r.order_id == ids.parent_order_id && r.parent_order_id.is_none()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_stop_roll_is_refused_and_writes_nothing() {
+        let w = world(5.0, false).await;
+        for order_type in [OrderType::Stop, OrderType::StopLimit] {
+            let req = RollRequest { order_type, ..roll(&w, 1.0) };
+            let e = submit_roll(&w.state, &w.me, req).await.unwrap_err();
+            assert_eq!((e.status, e.message.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "a roll cannot be a stop order"));
+        }
+        assert_eq!(order_count(&w.pool, w.pf).await, 0);
     }
 
     #[tokio::test]

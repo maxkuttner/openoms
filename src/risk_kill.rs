@@ -24,7 +24,7 @@ use crate::strategies::session;
 const FLATTEN_BAND_PCT: f64 = 5.0;
 
 /// Orders that still work.
-const OPEN: &str = "('submitted', 'routed', 'partially_filled', 'suspended')";
+const OPEN: &str = "('submitted', 'routed', 'partially_filled', 'suspended', 'armed')";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KillScope {
@@ -172,13 +172,13 @@ async fn open_for_flatten(state: &AppState, actor: &Actor, portfolio_id: Uuid, s
 }
 
 /// Open orders to cancel: the person's (Own) or those of the portfolios.
-/// Legs of a roll are left out: cancelling the parent cancels its open legs
+/// Legs of a roll are left out (a bracket or OCO leg is not a roll leg): cancelling the parent cancels its open legs
 /// (order_entry::cancel_checked, local path; a venue-routed roll is one order).
 async fn open_orders(state: &AppState, owner: Option<Uuid>, portfolios: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
     match owner {
         Some(principal) => {
             sqlx::query_scalar(&format!(
-                "SELECT order_id FROM order_state WHERE principal_id = $1 AND status IN {OPEN} AND parent_order_id IS NULL"
+                "SELECT order_id FROM order_state WHERE principal_id = $1 AND status IN {OPEN} AND (parent_order_id IS NULL OR contingency IS NOT NULL)"
             ))
             .bind(principal)
             .fetch_all(state.pool())
@@ -186,7 +186,7 @@ async fn open_orders(state: &AppState, owner: Option<Uuid>, portfolios: &[Uuid])
         }
         None => {
             sqlx::query_scalar(&format!(
-                "SELECT order_id FROM order_state WHERE portfolio_id = ANY($1) AND status IN {OPEN} AND parent_order_id IS NULL"
+                "SELECT order_id FROM order_state WHERE portfolio_id = ANY($1) AND status IN {OPEN} AND (parent_order_id IS NULL OR contingency IS NOT NULL)"
             ))
             .bind(portfolios)
             .fetch_all(state.pool())
@@ -564,6 +564,30 @@ mod tests {
         assert_eq!(report.cancelled, 2);
         // Not an admin: refused.
         assert_eq!(kill(&w.state, &trader, KillScope::All, false).await.unwrap_err().status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn kill_cancels_armed_stops() {
+        let w = world().await;
+        let pf = t::portfolio(&w.pool).await;
+        let trader = person(&w, "trader", None).await;
+        let stop = order(&w, pf, trader.principal_id, "API").await;
+        sqlx::query("UPDATE order_state SET status = 'armed', synthetic = true, armed_at = now() WHERE order_id = $1")
+            .bind(stop)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let admin = person(&w, "admin", None).await;
+        let report = kill(&w.state, &admin, KillScope::All, false).await.unwrap();
+        assert_eq!((status(&w, stop).await.as_str(), report.cancelled), ("canceled", 1));
+        assert!(report.cancel_failures.is_empty(), "{:?}", report.cancel_failures);
+        let reason: String = sqlx::query_scalar("SELECT payload_json::text FROM order_event WHERE order_id = $1 AND event_type = 'order_canceled'")
+            .bind(stop)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        assert!(reason.contains("kill switch"), "{reason}");
     }
 
     #[tokio::test]

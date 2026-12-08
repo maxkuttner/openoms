@@ -1,0 +1,24 @@
+[
+  {
+    "symbol": "BTCUSDT",
+    "orderId": 4294967,
+    "orderListId": -1,
+    "clientOrderId": "7d3c1a52-0000-4000-8000-0000000000b1",
+    "price": "59900.00000000",
+    "origQty": "0.00100000",
+    "executedQty": "0.00000000",
+    "cummulativeQuoteQty": "0.00000000",
+    "status": "NEW",
+    "timeInForce": "GTC",
+    "type": "STOP_LOSS_LIMIT",
+    "side": "SELL",
+    "stopPrice": "60000.00000000",
+    "icebergQty": "0.00000000",
+    "time": 1765202400000,
+    "updateTime": 1765202400000,
+    "isWorking": false,
+    "workingTime": -1,
+    "origQuoteOrderQty": "0.00000000",
+    "selfTradePreventionMode": "NONE"
+  }
+]

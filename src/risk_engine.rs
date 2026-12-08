@@ -143,7 +143,7 @@ pub async fn check_portfolio_limits<P: RiskDataProvider>(
         limits.max_gross_exposure = None;
         limits.max_net_exposure = None;
     }
-    let order_price = cmd.limit_price.or(price).or(snapshot.candidate_price);
+    let order_price = order_price(cmd, price).or(snapshot.candidate_price);
     if limits.max_gross_exposure.is_some() || limits.max_net_exposure.is_some() {
         if snapshot.unpriced || order_price.is_none() {
             return Err(reject("no_price_for_exposure", "a position or the order has no price"));
@@ -159,6 +159,14 @@ pub async fn check_portfolio_limits<P: RiskDataProvider>(
         candidate_reduces: is_reducing(cmd.side, cmd.quantity, exposure.position_qty),
     })
     .map_err(RiskCheckError::Rejected)
+}
+
+/// The price that values an order: its limit, else its stop, else the mark.
+/// A stop is valued at its stop price, a stop-limit at its limit price.
+/// The price band checks limit prices only, so a stop price is never banded
+/// and a protective stop far from the market is allowed.
+pub(crate) fn order_price(cmd: &SubmitOrder, mark: Option<f64>) -> Option<f64> {
+    cmd.limit_price.or(cmd.stop_price).or(mark)
 }
 
 pub struct RiskEngine<P> {
@@ -181,7 +189,7 @@ impl<P: RiskDataProvider> RiskEngine<P> {
         cmd: &SubmitOrder,
         contract_size: f64,
     ) -> Result<(), RiskCheckError> {
-        self.check_submit_at(portfolio_id, cmd, contract_size, cmd.limit_price).await
+        self.check_submit_at(portfolio_id, cmd, contract_size, order_price(cmd, None)).await
     }
 
     /// `check_submit` valuing the order at `price` (a market order's mark, or a
@@ -260,17 +268,25 @@ impl<P: RiskDataProvider> RiskEngine<P> {
 pub struct PgRiskDataProvider<'c> {
     conn: &'c mut PgConnection,
     marks: MarkStore,
+    /// An order that the exposure reads skip (a stop that is being triggered).
+    exclude_order: Option<Uuid>,
 }
 
 impl<'c> PgRiskDataProvider<'c> {
     /// No marks: every position counts as unpriced.
     pub fn new(conn: &'c mut PgConnection) -> Self {
-        Self { conn, marks: MarkStore::new() }
+        Self { conn, marks: MarkStore::new(), exclude_order: None }
     }
 
     /// Price positions from `marks` (the latest mark, mid or last).
     pub fn with_marks(conn: &'c mut PgConnection, marks: MarkStore) -> Self {
-        Self { conn, marks }
+        Self { conn, marks, exclude_order: None }
+    }
+
+    /// Leave this order out of working exposure and the open-order count.
+    pub fn excluding(mut self, order_id: Option<Uuid>) -> Self {
+        self.exclude_order = order_id;
+        self
     }
 }
 
@@ -311,6 +327,11 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
     }
 
     async fn exposure(&mut self, scope: &RiskScope<'_>) -> Result<Exposure, sqlx::Error> {
+        // Suspended and armed orders work too: both can still trade. An armed protective
+        // stop counts, so in Reducing a manual close of the full position may be refused
+        // until the stop is cancelled. Accepted on purpose.
+        // An exit leg of a bracket that waits for its entry (`release_on_fill`) does not count:
+        // it has no size yet. It counts from its release.
         // One snapshot: the signed position and each side's working leaves are
         // read in a single statement, so a fill moving quantity from a working
         // order into the position cannot make exposure disappear between reads.
@@ -322,10 +343,13 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                 COALESCE(SUM(CASE WHEN side = 'sell' THEN leaves_qty ELSE 0 END), 0)::double precision AS working_sell_qty \
              FROM order_state \
              WHERE portfolio_id = $1 AND instrument_id = $2 \
-               AND status IN ('submitted', 'routed', 'partially_filled')",
+               AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
+               AND NOT release_on_fill \
+               AND ($3::uuid IS NULL OR order_id <> $3)",
         )
         .bind(scope.portfolio_id)
         .bind(scope.instrument_id)
+        .bind(self.exclude_order)
         .fetch_one(&mut *self.conn)
         .await?;
 
@@ -367,7 +391,9 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
                        SUM(CASE WHEN side = 'sell' THEN leaves_qty ELSE 0 END)::float8 AS sell, \
                        COUNT(*) AS orders \
                 FROM order_state \
-                WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended') \
+                WHERE portfolio_id = $1 AND status IN ('submitted', 'routed', 'partially_filled', 'suspended', 'armed') \
+                  AND NOT release_on_fill \
+                  AND ($3::uuid IS NULL OR order_id <> $3) \
                 GROUP BY instrument_id), \
              k AS ( \
                 SELECT instrument_id FROM position WHERE portfolio_id = $1 AND net_qty <> 0 \
@@ -386,6 +412,7 @@ impl RiskDataProvider for PgRiskDataProvider<'_> {
         )
         .bind(portfolio_id)
         .bind(instrument_id)
+        .bind(self.exclude_order)
         .fetch_all(&mut *self.conn)
         .await?;
         let base: Option<String> =
@@ -500,6 +527,9 @@ mod tests {
             order_type: OrderType::Limit,
             time_in_force: TimeInForce::Day,
             limit_price,
+            stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity,
             parent_order_id: None,
             spread_price: false,
@@ -586,6 +616,24 @@ mod tests {
         match err {
             RiskCheckError::Rejected(r) => assert_eq!(r.code, "max_position_quantity"),
             other => panic!("expected rejection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_price_is_the_risk_reference_price() {
+        // A sell stop at 100 x 10 is $1000 and breaches a $500 cap. Without a price the check is skipped.
+        let limits = RiskLimits { max_order_notional: Some(500.0), ..NO_LIMITS };
+        let mut cmd = submit(OrderSide::Sell, 10.0, None);
+        cmd.order_type = OrderType::Stop;
+        cmd.stop_price = Some(100.0);
+        let provider = StubProvider {
+            config: config(TradingState::Active, limits),
+            exposure: Exposure { position_qty: 0.0, working_buy_qty: 0.0, working_sell_qty: 0.0 },
+            ..Default::default()
+        };
+        match run(provider, &cmd).await.unwrap_err() {
+            RiskCheckError::Rejected(r) => assert_eq!(r.code, "max_order_notional"),
+            other => panic!("expected notional rejection, got {other:?}"),
         }
     }
 
@@ -1016,6 +1064,24 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn suspended_and_armed_orders_are_working_exposure() {
+        let pool = isolated_pool().await;
+        let fixture = seed_fixture(&pool).await;
+        seed_order(&pool, &fixture, "sell", 4.0, "suspended").await;
+        seed_order(&pool, &fixture, "sell", 2.0, "armed").await;
+        seed_order(&pool, &fixture, "buy", 7.0, "canceled").await;
+        let mut tx = pool.begin().await.expect("begin");
+        let exposure = PgRiskDataProvider::new(&mut tx)
+            .exposure(&RiskScope { portfolio_id: fixture.portfolio_id, instrument_id: &fixture.instrument_id })
+            .await
+            .expect("read exposure");
+        tx.rollback().await.expect("rollback");
+        cleanup_fixture(&pool, &fixture).await;
+        assert_eq!((exposure.working_buy_qty, exposure.working_sell_qty), (0.0, 6.0));
+    }
+
+    #[tokio::test]
     #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
     async fn portfolio_exposure_values_positions_and_orders_at_the_mark() {
         let pool = crate::authz_schema_tests::migrated_db().await;
@@ -1084,6 +1150,9 @@ mod tests {
             order_type: OrderType::Limit,
             time_in_force: TimeInForce::Day,
             limit_price: Some(100.0),
+            stop_price: None,
+            trail_amount: None,
+            trail_percent: None,
             quantity: 60.0,
             parent_order_id: None,
             spread_price: false,

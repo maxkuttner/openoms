@@ -31,10 +31,18 @@ pub enum VenueOrderStatus {
     Expired,
 }
 
+/// An order type the OMS does not model (a trailing stop, take-profit and so on):
+/// a connector reports it as `unsupported:<venue type>`. It is not adopted.
+pub fn is_unsupported_type(order_type: &str) -> bool {
+    order_type.starts_with("unsupported")
+}
+
 /// The venue's current view of one order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VenueOrderUpdate {
     pub venue_order_id: String,
+    /// The venue's id of the order this one hangs from (a bracket leg), where its API says.
+    pub parent_venue_order_id: Option<String>,
     pub client_order_id: Option<String>,
     pub account_ref: String,
     pub symbol: String,
@@ -42,6 +50,8 @@ pub struct VenueOrderUpdate {
     pub order_type: String,
     pub qty: f64,
     pub limit_px: Option<f64>,
+    /// Trigger price of a stop or stop-limit order.
+    pub stop_px: Option<f64>,
     pub status: VenueOrderStatus,
     pub cum_qty: f64,
     /// Venue update time.

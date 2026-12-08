@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
@@ -21,6 +22,10 @@ impl OrderSide {
 pub enum OrderType {
     Market,
     Limit,
+    Stop,
+    StopLimit,
+    /// Always synthetic: the OMS holds it and moves its stop price.
+    TrailingStop,
 }
 
 impl OrderType {
@@ -28,6 +33,9 @@ impl OrderType {
         match self {
             Self::Market => "market",
             Self::Limit => "limit",
+            Self::Stop => "stop",
+            Self::StopLimit => "stop_limit",
+            Self::TrailingStop => "trailing_stop",
         }
     }
 }
@@ -63,6 +71,8 @@ pub enum OrderStatus {
     Canceled,
     Expired,
     Suspended,
+    /// A synthetic stop: open, held by the OMS, not at a venue.
+    Armed,
 }
 
 impl OrderStatus {
@@ -76,6 +86,7 @@ impl OrderStatus {
             Self::Canceled => "canceled",
             Self::Expired => "expired",
             Self::Suspended => "suspended",
+            Self::Armed => "armed",
         }
     }
 }
@@ -100,6 +111,9 @@ pub struct OrderAggregateState {
     pub order_type: OrderType,
     pub time_in_force: TimeInForce,
     pub limit_price: Option<f64>,
+    /// Trigger price of a stop or stop-limit order. None for market and limit.
+    #[serde(default)]
+    pub stop_price: Option<f64>,
     pub original_qty: f64,
     pub leaves_qty: f64,
     pub cum_qty: f64,
@@ -113,4 +127,17 @@ pub struct OrderAggregateState {
     /// booked cum reaches quantity.
     #[serde(default)]
     pub observed: bool,
+    /// The OMS holds this stop (it is not at a venue).
+    #[serde(default)]
+    pub synthetic: bool,
+    /// Trailing stop distance, in price units. At most one of amount and percent.
+    #[serde(default)]
+    pub trail_amount: Option<f64>,
+    #[serde(default)]
+    pub trail_percent: Option<f64>,
+    /// Best price seen since arming. Set by the stop watcher.
+    #[serde(default)]
+    pub trail_ref: Option<f64>,
+    #[serde(default)]
+    pub armed_at: Option<DateTime<Utc>>,
 }

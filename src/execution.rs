@@ -93,6 +93,10 @@ pub(crate) async fn load_state(
             order_id, client_order_id, portfolio_id, account_id, instrument_id,
             side, order_type, time_in_force,
             limit_price::double precision AS limit_price,
+            stop_price::double precision AS stop_price,
+            synthetic, trail_amount::double precision AS trail_amount,
+            trail_percent::double precision AS trail_percent,
+            trail_ref::double precision AS trail_ref, armed_at,
             original_qty::double precision AS original_qty,
             leaves_qty::double precision AS leaves_qty,
             cum_qty::double precision AS cum_qty,
@@ -128,6 +132,7 @@ pub(crate) async fn load_state(
         order_type,
         time_in_force,
         limit_price: row.get("limit_price"),
+        stop_price: row.get("stop_price"),
         original_qty: row.get("original_qty"),
         leaves_qty: row.get("leaves_qty"),
         cum_qty: row.get("cum_qty"),
@@ -136,6 +141,11 @@ pub(crate) async fn load_state(
         resume_to_status,
         version: row.get("version"),
         observed: row.get::<String, _>("origin") == "EXTERNAL",
+        synthetic: row.get("synthetic"),
+        trail_amount: row.get("trail_amount"),
+        trail_percent: row.get("trail_percent"),
+        trail_ref: row.get("trail_ref"),
+        armed_at: row.get("armed_at"),
     };
     Ok(Some(state))
 }
@@ -149,6 +159,7 @@ async fn apply_once(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let event_store = OrderEventStore::new(pool.clone());
     let mut tx = pool.begin().await?;
+    crate::contingency::lock_group(&mut tx, order_id).await?;
 
     let state = match load_state(&mut tx, order_id).await? {
         Some(s) => s,
@@ -315,9 +326,15 @@ async fn apply_once(
         }
     }
 
+    // A fill cancels the siblings of its order. A closed entry releases or cancels its exit legs.
+    let followup = crate::contingency::on_booked(&mut tx, &new_state, any_fill).await?;
+
     tx.commit().await?;
 
     info!(order_id = %order_id, status = new_state.status.as_str(), "execution report applied");
+    if let Some(bus) = bus {
+        followup.send(pool, bus).await;
+    }
 
     if let Some(bus) = bus {
         publish_appended(bus, order_id, &new_events, &appended);

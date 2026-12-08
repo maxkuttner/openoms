@@ -36,6 +36,16 @@ pub enum Side {
 pub enum OrderType {
     Limit,
     Market,
+    Stop,
+    StopLimit,
+}
+
+/// A group of orders that a venue can hold as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Contingency {
+    Bracket,
+    Oco,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +244,8 @@ pub struct OrderIntent {
     pub quantity: f64,
     pub order_type: OrderType,
     pub limit_price: Option<f64>,
+    /// Trigger price of a stop or stop-limit order.
+    pub stop_price: Option<f64>,
     pub time_in_force: TimeInForce,
 }
 
