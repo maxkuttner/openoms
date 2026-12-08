@@ -100,6 +100,7 @@ mod stops;
 
 mod market_data;
 mod order_entry;
+mod compliance;
 mod strategies;
 mod mark_router;
 mod feeds;

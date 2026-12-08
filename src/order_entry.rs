@@ -18,6 +18,7 @@ use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::domain::orders::aggregate::{EventMetadata, OrderAggregate};
 use crate::domain::orders::commands::{ArmOrder, CancelOrder, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, SubmitOrder, TriggerStop};
+use crate::domain::orders::events::{OrderDomainEvent, OrderEventPayload, OrderEventType};
 use crate::domain::orders::state::{OrderAggregateState, OrderStatus, OrderType, TimeInForce};
 use crate::event_bus::publish_appended;
 use crate::event_store::{NewOrderEvent, OrderEventStore};
@@ -420,7 +421,7 @@ async fn record_rejection(
     rejection: &RiskRejection,
 ) -> Result<(), ApiError> {
     let internal = |what: &str, err: String| ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("failed to {what}: {err}") };
-    let (final_state, new_events) = rejected_order(auth, order_id, cmd, format!("{}: {}", rejection.code, rejection.message))?;
+    let (final_state, new_events) = rejected_order(auth, order_id, cmd, refusal_reason(rejection))?;
     let mut tx = state.pool().begin().await.map_err(|e| internal("start transaction", e.to_string()))?;
     insert_order_state(&mut tx, order_id, &final_state, auth.principal_id, broker_connection_code, origin, fix_cl_ord_id, Link::default()).await?;
     let appended = OrderEventStore::new(state.pool().clone())
@@ -983,11 +984,49 @@ pub(crate) struct GateFacts<'a> {
     pub price: Result<Option<f64>, RiskRejection>,
     /// An order to leave out of exposure: the stop being triggered.
     pub exclude_order: Option<Uuid>,
+    pub phase: crate::compliance::Phase,
+    pub instrument_class: &'a str,
+    pub asset_class: &'a str,
+    /// The order is a member of a group (bracket, OCO, roll).
+    pub grouped: bool,
+}
+
+/// What the gate decided for an order that passed the risk checks.
+pub(crate) enum Verdict {
+    /// `checked`: the compliance rules that applied. Empty when none did.
+    Pass { checked: Vec<String> },
+    Hold { reason: String },
+}
+
+/// A compliance block, as the refusal that is recorded and shown.
+pub(crate) fn compliance_blocked(rule_id: &str, message: &str) -> RiskRejection {
+    RiskRejection { code: COMPLIANCE_BLOCKED.into(), message: format!("compliance:{rule_id}: {message}") }
+}
+
+pub(crate) const COMPLIANCE_BLOCKED: &str = "compliance_blocked";
+
+/// Why a held order was canceled at its gate. A compliance block leads the reason.
+fn gate_refusal(prefix: &str, rejection: &RiskRejection) -> String {
+    if rejection.code == COMPLIANCE_BLOCKED {
+        rejection.message.clone()
+    } else {
+        format!("{prefix}: {}", rejection.message)
+    }
+}
+
+/// The reason an order shows when a compliance block refused it. Other refusals keep the code.
+pub(crate) fn refusal_reason(rejection: &RiskRejection) -> String {
+    if rejection.code == COMPLIANCE_BLOCKED {
+        rejection.message.clone()
+    } else {
+        format!("{}: {}", rejection.code, rejection.message)
+    }
 }
 
 /// The pre-trade gate: principal halt, strategy rules, portfolio state and limits.
+/// Then the compliance rules, last. Existing risk refusals keep their codes.
 /// Run it inside the order's transaction. It takes the portfolio row `FOR SHARE`,
-/// then the advisory lock, then the `risk_limits` row.
+/// then the advisory lock, then the `risk_limits` row. Compliance takes no lock.
 pub(crate) async fn risk_gate(
     tx: &mut sqlx::PgConnection,
     state: &AppState,
@@ -996,8 +1035,14 @@ pub(crate) async fn risk_gate(
     cmd: &SubmitOrder,
     origin: &Origin,
     facts: GateFacts<'_>,
-) -> Result<(), RiskCheckError> {
-    let GateFacts { quote_currency, rules, contract_size, strategy_mark, price, exclude_order } = facts;
+) -> Result<Verdict, RiskCheckError> {
+    let GateFacts { quote_currency, rules, contract_size, strategy_mark, price, exclude_order, phase, instrument_class, asset_class, grouped } = facts;
+    let compliance_price = match (&price, &strategy_mark) {
+        (Ok(Some(p)), _) => Some(*p),
+        (_, Some(m)) if m.is_two_sided() => Some(m.mid()),
+        (_, Some(m)) => m.last,
+        _ => None,
+    };
     let strategy = state.strategies().by_portfolio_id(portfolio_id);
     // The FOR UPDATE lock on the risk_limits row serializes concurrent submits
     // for the same portfolio and instrument scope until this transaction commits.
@@ -1012,7 +1057,7 @@ pub(crate) async fn risk_gate(
     } else {
         crate::portfolio_risk::principal_halted(&mut *tx, auth.principal_id).await
     };
-    let risk = match halted {
+    let risk: Result<(), RiskCheckError> = match halted {
         Ok(true) => Err(RiskCheckError::Rejected(RiskRejection {
             code: "principal_halted".into(),
             message: "you are halted: resume first".into(),
@@ -1046,7 +1091,37 @@ pub(crate) async fn risk_gate(
             Err(e) => Err(RiskCheckError::Data(e)),
         },
     };
-    risk
+    risk?;
+
+    let ctx = crate::compliance::Ctx {
+        phase,
+        instrument_class: instrument_class.to_string(),
+        asset_class: asset_class.to_string(),
+        price: crate::risk_engine::order_price(cmd, compliance_price),
+        contract_size,
+        quote_currency: quote_currency.to_string(),
+        flatten: matches!(origin, Origin::Flatten),
+        strategy: strategy.is_some(),
+        grouped,
+        exclude_order,
+    };
+    compliance_gate(tx, auth, portfolio_id, cmd, &ctx).await
+}
+
+/// The compliance rules for one order. `risk_gate` runs it last. A roll runs it for each leg,
+/// because a roll does not use `risk_gate`.
+pub(crate) async fn compliance_gate(
+    tx: &mut sqlx::PgConnection,
+    auth: &AuthContext,
+    portfolio_id: Uuid,
+    cmd: &SubmitOrder,
+    ctx: &crate::compliance::Ctx,
+) -> Result<Verdict, RiskCheckError> {
+    match crate::compliance::decide(&mut *tx, auth, portfolio_id, cmd, ctx).await.map_err(RiskCheckError::Data)? {
+        risk::compliance::Decision::Pass { checked } => Ok(Verdict::Pass { checked }),
+        risk::compliance::Decision::Hold { reason } => Ok(Verdict::Hold { reason }),
+        risk::compliance::Decision::Block { rule_id, message } => Err(RiskCheckError::Rejected(compliance_blocked(&rule_id, &message))),
+    }
 }
 
 async fn submit_inner(
@@ -1168,6 +1243,7 @@ async fn submit_inner(
         });
     }
     let instrument_class: String = instrument_row.get("instrument_class");
+    let asset_class: String = instrument_row.get::<Option<String>, _>("asset_class").unwrap_or_default();
     let contract_size: f64 = instrument_row.get("contract_size");
     if let Some(grants) = &grants {
         let facts = crate::grants::OrderFacts {
@@ -1359,10 +1435,20 @@ async fn submit_inner(
         strategy_mark: mark,
         price: trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt),
         exclude_order: None,
+        phase: crate::compliance::Phase::Placement,
+        instrument_class: &instrument_class,
+        asset_class: &asset_class,
+        grouped: link.parent.is_some() || link.contingency.is_some() || exits.is_some(),
     };
     let risk = risk_gate(&mut tx, state, auth, portfolio_id, &cmd, &origin, facts).await;
-    match risk {
-        Ok(()) => {}
+    // A hold needs the approval flow. Until it exists, an order that would wait is refused.
+    let risk = match risk {
+        Ok(Verdict::Hold { reason }) => Err(RiskCheckError::Rejected(compliance_blocked("approval_unavailable", &reason))),
+        other => other,
+    };
+    let checked = match risk {
+        Ok(Verdict::Pass { checked }) => checked,
+        Ok(Verdict::Hold { .. }) => Vec::new(),
         Err(RiskCheckError::Rejected(rejection)) => {
             // Release this transaction's locks, then keep the refusal on record.
             drop(tx);
@@ -1375,7 +1461,7 @@ async fn submit_inner(
                 message: format!("failed to evaluate pre-trade risk: {:?}", err),
             })
         }
-    }
+    };
 
     // Create an empty aggregate.
     let aggregate = OrderAggregate::empty();
@@ -1399,6 +1485,23 @@ async fn submit_inner(
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("failed to apply domain event: {:?}", err),
         })?;
+    }
+
+    // A rule that applied leaves a record, next to the submit.
+    if !checked.is_empty() {
+        let event = OrderDomainEvent {
+            event_id: Uuid::new_v4().to_string(),
+            event_type: OrderEventType::ComplianceChecked,
+            order_id: order_id.to_string(),
+            timestamp: Utc::now(),
+            actor: actor_for(auth),
+            occurred_at: None,
+            payload: OrderEventPayload::ComplianceChecked { decision: "pass".to_string(), rules: checked },
+            version: applied.state.as_ref().map_or(1, |s| s.version + 1),
+            status_after: OrderStatus::Submitted,
+        };
+        applied.apply(&event).map_err(|err| crate::handlers::internal("failed to apply domain event", err))?;
+        events.push(event);
     }
 
     // A synthetic stop goes straight to `armed`. The OMS holds it and never routes it here.
@@ -1532,8 +1635,8 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
     let account_id = Uuid::parse_str(&account_id).map_err(|e| crate::handlers::internal("bad account id", e))?;
     let instrument_id: i64 = instrument_id.parse().map_err(|e| crate::handlers::internal("bad instrument id", e))?;
     let AccountRoute { broker_code, environment, external_account_ref, .. } = account_route(&pool, account_id).await?;
-    let (quote_currency, contract_size): (String, f64) =
-        sqlx::query_as("SELECT currency, contract_size::double precision FROM instrument WHERE id = $1")
+    let (quote_currency, contract_size, instrument_class, asset_class): (String, f64, String, Option<String>) =
+        sqlx::query_as("SELECT currency, contract_size::double precision, instrument_class, asset_class FROM instrument WHERE id = $1")
             .bind(instrument_id)
             .fetch_one(&pool)
             .await
@@ -1600,12 +1703,16 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
                 price: Ok(Some(fired_at)),
                 // The stop is working exposure. It must not count against itself.
                 exclude_order: Some(order_id),
+                phase: crate::compliance::Phase::Trigger,
+                instrument_class: &instrument_class,
+                asset_class: asset_class.as_deref().unwrap_or_default(),
+                grouped: false,
             };
             match risk_gate(&mut tx, state, &auth, portfolio_id, &cmd, &Origin::Api, facts).await {
-                Ok(()) => None,
+                Ok(_) => None,
                 Err(RiskCheckError::Rejected(rejection)) => {
                     warn!(order_id = %order_id, code = %rejection.code, "triggered stop refused by risk");
-                    Some(format!("stop not sent: {}", rejection.message))
+                    Some(gate_refusal("stop not sent", &rejection))
                 }
                 Err(RiskCheckError::Data(e)) => return Err(crate::handlers::internal("failed to evaluate pre-trade risk", e)),
             }
@@ -1727,8 +1834,8 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
     let account_id = Uuid::parse_str(&account_id).map_err(|e| crate::handlers::internal("bad account id", e))?;
     let instrument_id: i64 = instrument_id.parse().map_err(|e| crate::handlers::internal("bad instrument id", e))?;
     let AccountRoute { broker_code, environment, external_account_ref, .. } = account_route(&pool, account_id).await?;
-    let (quote_currency, contract_size): (String, f64) =
-        sqlx::query_as("SELECT currency, contract_size::double precision FROM instrument WHERE id = $1")
+    let (quote_currency, contract_size, instrument_class, asset_class): (String, f64, String, Option<String>) =
+        sqlx::query_as("SELECT currency, contract_size::double precision, instrument_class, asset_class FROM instrument WHERE id = $1")
             .bind(instrument_id)
             .fetch_one(&pool)
             .await
@@ -1788,12 +1895,16 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
                 price: Ok(leg.limit_price.or(leg.stop_price)),
                 // The leg is working exposure. It must not count against itself.
                 exclude_order: Some(order_id),
+                phase: crate::compliance::Phase::Trigger,
+                instrument_class: &instrument_class,
+                asset_class: asset_class.as_deref().unwrap_or_default(),
+                grouped: false,
             };
             match risk_gate(&mut tx, state, &auth, portfolio_id, &cmd, &Origin::Api, facts).await {
-                Ok(()) => None,
+                Ok(_) => None,
                 Err(RiskCheckError::Rejected(rejection)) => {
                     warn!(order_id = %order_id, code = %rejection.code, "released exit leg refused by risk");
-                    Some(format!("exit not sent: {}", rejection.message))
+                    Some(gate_refusal("exit not sent", &rejection))
                 }
                 Err(RiskCheckError::Data(e)) => return Err(crate::handlers::internal("failed to evaluate pre-trade risk", e)),
             }
@@ -3265,5 +3376,147 @@ pub(crate) mod tests {
 
         let e = submit(&state, &auth, request(pf, "FSYM", &conn), Origin::Flatten).await.unwrap_err();
         assert!(e.message.contains("trading_reducing"), "{}", e.message);
+    }
+    // ── Compliance gate ──────────────────────────────────────────────────────
+
+    async fn restrict(pool: &sqlx::PgPool, inst: i64) {
+        sqlx::query("INSERT INTO restricted_instrument (instrument_id, mode) VALUES ($1, 'BLOCK') ON CONFLICT DO NOTHING")
+            .bind(inst).execute(pool).await.unwrap();
+    }
+
+    async fn set_position(pool: &sqlx::PgPool, pf: Uuid, inst: i64, qty: f64) {
+        sqlx::query("INSERT INTO position (portfolio_id, instrument_id, net_qty, avg_cost, realized_pnl) VALUES ($1, $2, $3, 1, 0)")
+            .bind(pf).bind(inst.to_string()).bind(qty).execute(pool).await.unwrap();
+    }
+
+    fn buy_limit(pf: Uuid, inst: i64) -> SubmitOrderRequest {
+        stop_request(pf, inst, serde_json::json!({ "side": "buy", "order_type": "limit", "limit_price": 100.0, "stop_price": null }))
+    }
+
+    async fn event_types(pool: &sqlx::PgPool, order_id: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT event_type FROM order_event WHERE order_id = $1::uuid ORDER BY version")
+            .bind(order_id).fetch_all(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn every_order_path_reaches_the_compliance_gate() {
+        let (state, me, pf, inst, venue) = synthetic_world("CG1").await;
+        let pool = state.pool().clone();
+        // A stop armed before the restriction.
+        let stop = stop_request(pf, inst, serde_json::json!({}));
+        let stop_id = Uuid::parse_str(&stop.order_id).unwrap();
+        submit(&state, &me, stop, Origin::Api).await.unwrap();
+        restrict(&pool, inst).await;
+
+        // REST and FIX.
+        for origin in [Origin::Api, Origin::Fix { cl_ord_id: "cl-1".into() }] {
+            let e = submit(&state, &me, buy_limit(pf, inst), origin).await.unwrap_err();
+            assert!(e.message.contains("compliance_blocked") && e.message.contains("compliance:restricted:block"), "{}", e.message);
+        }
+
+        // The stop, triggered.
+        let outcome = trigger_stop(&state, stop_id, 90.0).await.unwrap();
+        let TriggerOutcome::Canceled { reason } = outcome else { panic!("{outcome:?}") };
+        assert!(reason.starts_with("compliance:restricted:block"), "{reason}");
+        assert_eq!(venue.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // A strategy.
+        let code = test_support::seed_strategy(&pool).await;
+        let (spf, service): (Uuid, Uuid) = sqlx::query_as("SELECT portfolio_id, principal_id FROM strategy WHERE code = $1")
+            .bind(&code).fetch_one(&pool).await.unwrap();
+        let account = test_support::seed_account(&pool, spf).await;
+        let conn: String = sqlx::query_scalar("SELECT broker_connection_code FROM account WHERE id = $1").bind(account).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO broker_instrument (instrument_id, broker_code, broker_symbol, is_tradeable) VALUES ($1, $2, 'CSYM', true)")
+            .bind(inst).bind(&conn).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO strategy_connection (strategy_code, broker_code, account_id) VALUES ($1, $2, $3)")
+            .bind(&code).bind(&conn).bind(account).execute(&pool).await.unwrap();
+        state.strategies().reload(&pool).await.unwrap();
+        state.marks().set(inst, 0.9, 1.1, None, "TEST", false);
+        let auth = AuthContext::machine(service, "svc".into());
+        let e = submit(&state, &auth, request(spf, "CSYM", &conn), Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("compliance_blocked"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_restricted_close_passes_and_records_no_block() {
+        let (state, me, pf, inst, _) = synthetic_world("CG2").await;
+        let pool = state.pool().clone();
+        set_position(&pool, pf, inst, 5.0).await;
+        restrict(&pool, inst).await;
+        let sell = stop_request(pf, inst, serde_json::json!({ "order_type": "limit", "limit_price": 100.0, "stop_price": null, "quantity": 5.0 }));
+        let id = sell.order_id.clone();
+        let r = submit(&state, &me, sell, Origin::Api).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(!event_types(&pool, &id).await.contains(&"order_rejected".to_string()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn kill_flatten_passes_restriction_and_halt_with_no_hold() {
+        let (state, me, pf, inst, _) = synthetic_world("CG3").await;
+        let pool = state.pool().clone();
+        set_position(&pool, pf, inst, 5.0).await;
+        restrict(&pool, inst).await;
+        sqlx::query("INSERT INTO portfolio_approval (portfolio_id, threshold_notional) VALUES ($1, 1)").bind(pf).execute(&pool).await.unwrap();
+        crate::risk_kill::tighten(&state, pf, crate::domain::orders::risk::TradingState::Reducing, "pm").await.unwrap();
+        let sell = stop_request(pf, inst, serde_json::json!({ "order_type": "limit", "limit_price": 100.0, "stop_price": null, "quantity": 5.0 }));
+        let id = Uuid::parse_str(&sell.order_id).unwrap();
+        let r = submit_kill_flatten(&state, &me, sell).await;
+        assert!(r.is_ok(), "{r:?}");
+        let status: String = sqlx::query_scalar("SELECT status FROM order_state WHERE order_id = $1").bind(id).fetch_one(&pool).await.unwrap();
+        assert_ne!(status, "pending_approval");
+        assert_ne!(status, "rejected");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_block_is_an_order_rejected_event_with_the_rule_id() {
+        let (state, me, pf, inst, _) = synthetic_world("CG4").await;
+        let pool = state.pool().clone();
+        sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind, value) VALUES ($1, 'NO_INSTRUMENT_CLASS', 'SPOT')").bind(pf).execute(&pool).await.unwrap();
+        let req = buy_limit(pf, inst);
+        let id = req.order_id.clone();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("compliance_blocked"), "{}", e.message);
+        let types = event_types(&pool, &id).await;
+        assert_eq!(types.last().map(String::as_str), Some("order_rejected"), "{types:?}");
+        let reason: String = sqlx::query_scalar("SELECT payload_json->'payload'->>'reason' FROM order_event WHERE order_id = $1::uuid AND event_type = 'order_rejected'")
+            .bind(&id).fetch_one(&pool).await.unwrap();
+        assert!(reason.starts_with("compliance:rule:no_instrument_class:SPOT"), "{reason}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_pass_with_rules_writes_compliance_checked() {
+        let (state, me, pf, inst, _) = synthetic_world("CG5").await;
+        let pool = state.pool().clone();
+        // No settings: no event. Stops stay armed, so no venue id is needed.
+        let plain = stop_request(pf, inst, serde_json::json!({}));
+        let plain_id = plain.order_id.clone();
+        submit(&state, &me, plain, Origin::Api).await.unwrap();
+        assert!(!event_types(&pool, &plain_id).await.contains(&"compliance_checked".to_string()));
+        // A rule that applies: one event, right after the submit.
+        sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind, value) VALUES ($1, 'NO_ASSET_CLASS', 'FX')").bind(pf).execute(&pool).await.unwrap();
+        let ruled = stop_request(pf, inst, serde_json::json!({}));
+        let ruled_id = ruled.order_id.clone();
+        submit(&state, &me, ruled, Origin::Api).await.unwrap();
+        let types = event_types(&pool, &ruled_id).await;
+        assert_eq!(&types[..2], ["order_submitted", "compliance_checked"], "{types:?}");
+        let version: i64 = sqlx::query_scalar("SELECT version FROM order_state WHERE order_id = $1::uuid").bind(&ruled_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(version, types.len() as i64);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn compliance_runs_after_risk() {
+        let (state, me, pf, inst, _) = synthetic_world("CG6").await;
+        let pool = state.pool().clone();
+        restrict(&pool, inst).await;
+        sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind, value) VALUES ($1, 'NO_ASSET_CLASS', 'CRYPTO')").bind(pf).execute(&pool).await.unwrap();
+        crate::risk_kill::tighten(&state, pf, crate::domain::orders::risk::TradingState::Halted, "pm").await.unwrap();
+        let e = submit(&state, &me, buy_limit(pf, inst), Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("trading_halted") && !e.message.contains("compliance"), "{}", e.message);
     }
 }

@@ -684,7 +684,7 @@ impl OrderAggregate {
                 state.resume_to_status = None;
                 state.version = event.version;
             }
-            OrderEventPayload::OrderFeeCharged { .. } => {
+            OrderEventPayload::OrderFeeCharged { .. } | OrderEventPayload::ComplianceChecked { .. } => {
                 let state = self.state.as_mut().ok_or_else(|| {
                     CommandRejection::new(
                         RejectionCode::OrderNotFound,

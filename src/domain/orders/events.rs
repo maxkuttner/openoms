@@ -25,6 +25,7 @@ pub enum OrderEventType {
     StopMoved,
     StopTriggered,
     LegReleased,
+    ComplianceChecked,
 }
 
 impl OrderEventType {
@@ -48,6 +49,7 @@ impl OrderEventType {
             Self::StopMoved => "stop_moved",
             Self::StopTriggered => "stop_triggered",
             Self::LegReleased => "leg_released",
+            Self::ComplianceChecked => "compliance_checked",
         }
     }
 }
@@ -96,6 +98,12 @@ pub enum OrderEventPayload {
     LegReleased {
         quantity: f64,
         hold: bool,
+    },
+    /// The pre-trade compliance rules that applied to the order, and what they decided.
+    /// `decision` is `pass`, or `hold: <reason>` when the order waits for approval.
+    ComplianceChecked {
+        decision: String,
+        rules: Vec<String>,
     },
     OrderRejected {
         reason: String,

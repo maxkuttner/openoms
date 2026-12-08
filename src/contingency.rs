@@ -1458,6 +1458,29 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_released_exit_reaches_the_compliance_gate() {
+        let w = world("CT18").await;
+        let mut rx = w.state.event_bus().subscribe_contingency();
+        let (entry, tp, _) = bracket(&w, limit(&w, serde_json::json!({}))).await;
+        // Long only counts the other working exit, so the released sell is refused.
+        sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind, value) VALUES ($1, 'LONG_ONLY', NULL)")
+            .bind(w.pf)
+            .execute(w.state.pool())
+            .await
+            .unwrap();
+        fill(&w, entry, 1.0).await;
+        run_work(&w, &mut rx).await;
+        let reason: String = sqlx::query_scalar("SELECT payload_json->'payload'->>'reason' FROM order_event WHERE order_id = $1 AND event_type = 'order_canceled'")
+            .bind(tp)
+            .fetch_one(w.state.pool())
+            .await
+            .unwrap();
+        assert!(reason.starts_with("compliance:rule:long_only"), "{reason}");
+        assert_eq!((status(&w, tp).await.as_str(), submits(&w)), ("canceled", 1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
     async fn entry_canceled_flat_cancels_children() {
         let w = world("CT9").await;
         let (entry, tp, sl) = bracket(&w, limit(&w, serde_json::json!({}))).await;

@@ -132,6 +132,10 @@ pub fn summarize(event: &OrderDomainEvent) -> String {
         }
         OrderEventPayload::StopTriggered { at_price } => format!("stop triggered at {at_price}: sent as a market order"),
         OrderEventPayload::StopArmed { .. } => "armed: held by the OMS until the stop triggers".to_string(),
+        OrderEventPayload::ComplianceChecked { decision, rules } => match decision.strip_prefix("hold: ") {
+            Some(reason) => format!("compliance: held for approval ({reason})"),
+            None => format!("compliance: {decision} ({})", rules.join(", ")),
+        },
         OrderEventPayload::OrderRejected { reason } => format!("rejected: {reason}"),
         OrderEventPayload::OrderRouted {
             venue,
@@ -711,6 +715,25 @@ mod tests {
         );
 
         assert_eq!(summarize(&e), "submitted sell 0.5 BTCUSDT@BINANCE market (ioc)");
+    }
+
+    #[test]
+    fn compliance_checked_summary_names_the_rules() {
+        let e = event(
+            OrderEventPayload::ComplianceChecked {
+                decision: "pass".to_string(),
+                rules: vec!["rule:long_only".to_string(), "restricted:allow_groups".to_string()],
+            },
+            OrderEventType::ComplianceChecked,
+            OrderStatus::Submitted,
+        );
+        assert_eq!(summarize(&e), "compliance: pass (rule:long_only, restricted:allow_groups)");
+        let held = event(
+            OrderEventPayload::ComplianceChecked { decision: "hold: above threshold".to_string(), rules: vec![] },
+            OrderEventType::ComplianceChecked,
+            OrderStatus::Submitted,
+        );
+        assert_eq!(summarize(&held), "compliance: held for approval (above threshold)");
     }
 
     #[test]
