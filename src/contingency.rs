@@ -74,6 +74,8 @@ pub(crate) struct Followup {
     alert: Option<alerts::NewAlert>,
     /// A released stop is held by the OMS: the stop watcher takes it.
     poke_stops: bool,
+    /// The order is terminal: a block order may be ready to allocate.
+    poke_alloc: bool,
 }
 
 /// The work for `after_commit`, as the event bus carries it.
@@ -98,6 +100,9 @@ impl Followup {
         if self.poke_stops {
             bus.stop_poke().poke();
         }
+        if self.poke_alloc {
+            bus.alloc_poke().poke();
+        }
         if !self.cancels.is_empty() || !self.released.is_empty() {
             bus.publish_contingency(Work {
                 cancels: self.cancels,
@@ -114,7 +119,7 @@ pub(crate) async fn on_booked(
     order: &OrderAggregateState,
     filled: bool,
 ) -> Result<Followup, Failure> {
-    let mut out = Followup::default();
+    let mut out = Followup { poke_alloc: order.status.is_terminal(), ..Default::default() };
     if order.cum_qty > 0.0 {
         // The venue holds the exits of a native bracket. From the entry's first fill they are live.
         sqlx::query(

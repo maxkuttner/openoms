@@ -134,6 +134,8 @@ export type SubmitBodyParams = OrderFields & {
   quantity: number;
   timeInForce: TimeInForce;
   contingency?: Contingency;
+  /** A block order: the plan that splits the fill. */
+  allocation?: { mode: string; legs: { portfolio_id: string; weight: number; residual?: boolean }[] };
 };
 
 /** The POST /orders/submit body. Absent fields are undefined, so JSON drops them. */
@@ -153,6 +155,7 @@ export function submitBody(p: SubmitBodyParams) {
     trail_percent: p.trailPercent,
     account_id: p.accountId,
     contingency: p.contingency,
+    allocation: p.allocation,
   };
 }
 

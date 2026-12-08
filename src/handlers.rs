@@ -159,6 +159,28 @@ pub struct SubmitOrderRequest {
     /// `oco`: this order and `other` cancel each other when one fills.
     #[serde(default)]
     pub contingency: Option<ContingencyRequest>,
+    /// Makes this order a block: its fills are split across the legs when it is done.
+    /// Market and limit orders only. The order's portfolio is the staging book.
+    #[serde(default)]
+    pub allocation: Option<AllocationRequest>,
+}
+
+/// How a block order is split. `fixed`: weights are quantities that add up to the order quantity.
+/// `percent`: weights add up to 100. `weight`: any positive numbers.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct AllocationRequest {
+    #[schema(example = "percent")]
+    pub mode: String,
+    pub legs: Vec<AllocationLegRequest>,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct AllocationLegRequest {
+    pub portfolio_id: Uuid,
+    pub weight: f64,
+    /// This leg takes the rounding rest. Default: the first leg.
+    #[serde(default)]
+    pub residual: Option<bool>,
 }
 
 /// A bracket or an OCO pair, linked by the OMS.
@@ -852,236 +874,6 @@ pub async fn get_portfolio_venues(
     Ok(Json(options))
 }
 
-// ── Post-trade allocation ─────────────────────────────────────────────────────
-
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-pub struct AllocationSplit {
-    pub portfolio_id: Uuid,
-    pub qty: f64,
-}
-
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-pub struct CreateAllocations {
-    pub splits: Vec<AllocationSplit>,
-}
-
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct Allocation {
-    pub id: Uuid,
-    pub order_id: Uuid,
-    pub from_portfolio_id: Uuid,
-    pub to_portfolio_id: Uuid,
-    pub instrument_id: String,
-    pub qty: f64,
-    pub price: f64,
-    pub created_at: DateTime<Utc>,
-}
-
-/// Allocate a block order's fills across portfolios
-#[utoipa::path(
-    post, path = "/orders/{id}/allocations", tag = "orders",
-    params(("id" = Uuid, Path, description = "Block order ID")),
-    request_body = CreateAllocations,
-    responses(
-        (status = 200, description = "Allocated", body = [Allocation]),
-        (status = 403, description = "No allocate grant on the block portfolio"),
-        (status = 404, description = "Order not found"),
-        (status = 422, description = "Nothing filled, over-allocation, or invalid target"),
-    ),
-    security(("basic_auth" = []), ("bearer_token" = []))
-)]
-pub async fn create_allocations(
-    State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
-    Path(order_id): Path<Uuid>,
-    Json(req): Json<CreateAllocations>,
-) -> Result<Json<Vec<Allocation>>, ApiError> {
-    crate::authz::require_mfa(&auth)?;
-    let pool = state.pool();
-    let err422 = |m: &str| ApiError { status: StatusCode::UNPROCESSABLE_ENTITY, message: m.to_string() };
-
-    // 1. the block order: source portfolio, instrument, side, filled qty + avg price.
-    let order = sqlx::query(
-        "SELECT portfolio_id, instrument_id, side, \
-                cum_qty::double precision AS cum_qty, \
-                avg_px::double precision  AS avg_px \
-         FROM order_state WHERE order_id = $1",
-    )
-    .bind(order_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| internal("failed to load order", e))?
-    .ok_or_else(|| ApiError { status: StatusCode::NOT_FOUND, message: "order not found".to_string() })?;
-
-    let from_portfolio: Uuid = order.get("portfolio_id");
-    let instrument_id: String = order.get("instrument_id");
-    let side = parse_order_side(order.get("side"))?;
-    let cum_qty: f64 = order.get("cum_qty");
-    let avg_px: Option<f64> = order.get("avg_px");
-    if cum_qty <= 0.0 {
-        return Err(err422("order has no filled quantity to allocate"));
-    }
-    let price = avg_px.ok_or_else(|| err422("order has no fill price"))?;
-
-    // 2. entitlement: the role may trade the block (source) portfolio, the grant
-    // carries can_allocate there, and the block order is one the caller may see.
-    let fail = |e| internal("failed to check allocation access", e);
-    let can_allocate: bool = query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM portfolio_access \
-         WHERE principal_id = $1 AND portfolio_id = $2 AND can_allocate = true)",
-    )
-    .bind(auth.principal_id)
-    .bind(from_portfolio)
-    .fetch_one(pool)
-    .await
-    .map_err(fail)?;
-    let may_trade = authz::check(pool, auth.principal_id, Permission::OrdersCreate, from_portfolio)
-        .await
-        .map_err(fail)?;
-    match may_trade {
-        Ok(()) if can_allocate => {}
-        Err(authz::Denied::Grant(key)) if can_allocate => return Err(authz::not_granted(key)),
-        _ => return Err(forbidden()),
-    }
-    authz::require_grant(pool, &auth, crate::access_grants::GrantKey::Allocate).await?;
-    require_order_grant(pool, auth.principal_id, order_id, OrderAccess::View).await?;
-    // ...and every target portfolio must be one the caller can see.
-    let mut target_ids: Vec<Uuid> = req.splits.iter().map(|s| s.portfolio_id).collect();
-    target_ids.sort();
-    target_ids.dedup();
-    for target in &target_ids {
-        if !authz::allowed(pool, auth.principal_id, Permission::PositionsView, *target)
-            .await
-            .map_err(fail)?
-        {
-            return Err(forbidden());
-        }
-    }
-
-    // 3. validate splits + cap at the filled (and not-yet-allocated) quantity.
-    if req.splits.is_empty() {
-        return Err(err422("no splits provided"));
-    }
-    if req.splits.iter().any(|s| s.qty <= 0.0) {
-        return Err(err422("split qty must be > 0"));
-    }
-    let total_new: f64 = req.splits.iter().map(|s| s.qty).sum();
-    let already: f64 = query_scalar(
-        "SELECT COALESCE(SUM(qty), 0)::double precision FROM allocation WHERE order_id = $1",
-    )
-    .bind(order_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| internal("failed to sum allocations", e))?;
-    if already + total_new > cum_qty + 1e-9 {
-        return Err(err422("over-allocation: would exceed the filled quantity"));
-    }
-    // every target portfolio must exist.
-    let existing: i64 = query_scalar("SELECT count(*) FROM portfolio WHERE id = ANY($1)")
-        .bind(&target_ids)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| internal("failed to check portfolios", e))?;
-    if existing != target_ids.len() as i64 {
-        return Err(err422("a target portfolio does not exist"));
-    }
-
-    // 4. apply atomically: record each allocation + transfer the position at cost.
-    let mut tx = pool.begin().await.map_err(|e| internal("tx begin", e))?;
-    // every position this allocation touches, locked up front in one global order
-    let mut touched = target_ids.clone();
-    touched.push(from_portfolio);
-    crate::positions::lock_positions(&mut tx, &touched, &instrument_id)
-        .await
-        .map_err(|e| internal("failed to lock positions", e))?;
-    let mut created = Vec::with_capacity(req.splits.len());
-    for s in &req.splits {
-        let row = sqlx::query(
-            "INSERT INTO allocation \
-                (order_id, from_portfolio_id, to_portfolio_id, instrument_id, qty, price) \
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, created_at",
-        )
-        .bind(order_id)
-        .bind(from_portfolio)
-        .bind(s.portfolio_id)
-        .bind(&instrument_id)
-        .bind(s.qty)
-        .bind(price)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| internal("failed to insert allocation", e))?;
-
-        crate::positions::persist_transfer(
-            &mut *tx,
-            from_portfolio,
-            s.portfolio_id,
-            &instrument_id,
-            side,
-            s.qty,
-            price,
-        )
-        .await
-        .map_err(|e| internal("failed to transfer position", e))?;
-
-        created.push(Allocation {
-            id: row.get("id"),
-            order_id,
-            from_portfolio_id: from_portfolio,
-            to_portfolio_id: s.portfolio_id,
-            instrument_id: instrument_id.clone(),
-            qty: s.qty,
-            price,
-            created_at: row.get("created_at"),
-        });
-    }
-    tx.commit().await.map_err(|e| internal("commit", e))?;
-    let to_portfolios: Vec<Uuid> = created.iter().map(|a| a.to_portfolio_id).collect();
-    crate::event_bus::publish_transfer(state.event_bus(), from_portfolio, &to_portfolios, &instrument_id);
-    Ok(Json(created))
-}
-
-/// List an order's allocations
-#[utoipa::path(
-    get, path = "/orders/{id}/allocations", tag = "orders",
-    params(("id" = Uuid, Path, description = "Order ID")),
-    responses((status = 200, description = "OK", body = [Allocation])),
-    security(("basic_auth" = []), ("bearer_token" = []))
-)]
-pub async fn list_allocations(
-    State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
-    Path(order_id): Path<Uuid>,
-) -> Result<Json<Vec<Allocation>>, ApiError> {
-    require_order_grant(state.pool(), auth.principal_id, order_id, OrderAccess::View).await?;
-    let rows = sqlx::query(
-        "SELECT id, order_id, from_portfolio_id, to_portfolio_id, instrument_id, \
-                qty::double precision AS qty, price::double precision AS price, created_at \
-         FROM allocation WHERE order_id = $1 ORDER BY created_at",
-    )
-    .bind(order_id)
-    .fetch_all(state.pool())
-    .await
-    .map_err(|err| ApiError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("failed to load allocations: {:?}", err),
-    })?;
-
-    let allocs = rows
-        .iter()
-        .map(|r| Allocation {
-            id: r.get("id"),
-            order_id: r.get("order_id"),
-            from_portfolio_id: r.get("from_portfolio_id"),
-            to_portfolio_id: r.get("to_portfolio_id"),
-            instrument_id: r.get("instrument_id"),
-            qty: r.get("qty"),
-            price: r.get("price"),
-            created_at: r.get("created_at"),
-        })
-        .collect();
-    Ok(Json(allocs))
-}
-
 // ── Blotter / oversight ───────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -1199,6 +991,8 @@ pub struct BlotterRow {
     pub parent_order_id: Option<Uuid>,
     /// `bracket` or `oco` on a member of such a group. Empty on a roll leg and on any other order.
     pub contingency: Option<String>,
+    /// True when the order is a block order: it has an allocation plan.
+    pub is_block: bool,
 }
 
 /// Who a blotter query is allowed to see.
@@ -1235,7 +1029,8 @@ async fn load_blotter(
                 os.limit_price::double precision  AS limit_price, \
                 os.stop_price::double precision   AS stop_price, \
                 os.synthetic, cr.reason AS cancel_reason, \
-                os.created_at, os.updated_at, os.parent_order_id, os.contingency, {TIMES_SELECT} \
+                os.created_at, os.updated_at, os.parent_order_id, os.contingency, \
+                EXISTS (SELECT 1 FROM allocation_plan ap WHERE ap.order_id = os.order_id) AS is_block, {TIMES_SELECT} \
          FROM (SELECT * FROM order_state os WHERE TRUE",
     ));
     // Scope first, so it can never be widened by a filter appended after it.
@@ -1297,6 +1092,7 @@ async fn load_blotter(
             fees: fees.remove(&r.get::<Uuid, _>("order_id")).unwrap_or_default(),
             parent_order_id: r.get("parent_order_id"),
             contingency: r.get("contingency"),
+            is_block: r.get("is_block"),
             order_id: r.get("order_id"),
             client_order_id: r.get("client_order_id"),
             principal_id: r.get("principal_id"),
@@ -1965,6 +1761,7 @@ pub(crate) mod tests {
             trail_percent: None,
             quantity: 1.0,
             contingency: None,
+            allocation: None,
         };
 
         let auth = AuthContext::machine(principal_id, principal_code.clone());
@@ -2104,6 +1901,7 @@ pub(crate) mod tests {
             trail_percent: None,
             quantity: 1.0,
             contingency: None,
+            allocation: None,
         };
 
         let result = orders_submit(
@@ -2203,6 +2001,7 @@ pub(crate) mod tests {
             trail_percent: None,
             quantity: 1.0,
             contingency: None,
+            allocation: None,
         };
 
         let result = orders_submit(State(state), Extension(auth), Json(request)).await;

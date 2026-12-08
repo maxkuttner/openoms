@@ -973,6 +973,10 @@ pub(crate) async fn route_stored(
 pub async fn submit(state: &AppState, auth: &AuthContext, mut req: SubmitOrderRequest, origin: Origin) -> Result<Uuid, ApiError> {
     match req.contingency.take() {
         None => submit_inner(state, auth, req, origin, true, Link::default(), None).await,
+        Some(_) if req.allocation.is_some() => Err(ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "a block order cannot be part of a bracket or OCO".to_string(),
+        }),
         Some(contingency) => crate::contingency::submit_contingent(state, auth, req, contingency, origin).await,
     }
 }
@@ -1154,7 +1158,7 @@ pub(crate) async fn compliance_gate(
 async fn submit_inner(
     state: &AppState,
     auth: &AuthContext,
-    req: SubmitOrderRequest,
+    mut req: SubmitOrderRequest,
     origin: Origin,
     check_trade: bool,
     link: Link,
@@ -1233,9 +1237,19 @@ async fn submit_inner(
         _ => None,
     };
 
+    // A block order: check its plan before anything is written.
+    let allocation = req.allocation.take();
     // Boundary to domain: put the resolved account into the pure SubmitOrder command.
     let mut cmd = req.into_command(account_id.to_string(), instrument_id_bigint);
     cmd.parent_order_id = link.parent.map(|p| p.to_string());
+    let block = match &allocation {
+        Some(request) => {
+            let grouped = link.parent.is_some() || link.contingency.is_some() || exits.is_some();
+            crate::allocations::gate::refuse_unsupported(&origin, cmd.order_type, strategy.is_some(), grouped)?;
+            Some(crate::allocations::gate::parse(request, portfolio_id, cmd.quantity)?)
+        }
+        None => None,
+    };
 
     // Pre-flight: resolve the routing coordinates of the account.
     // This validates the instrument mapping before anything is committed to the event store.
@@ -1247,7 +1261,7 @@ async fn submit_inner(
     // and `instrument_class` (for option-specific order rules).
     let instrument_row = sqlx::query(
         "SELECT instrument_class, status, symbol, asset_class, venue, currency, \
-                contract_size::double precision AS contract_size \
+                contract_size::double precision AS contract_size, lot_size::float8 AS lot_size \
          FROM instrument WHERE id = $1"
     )
     .bind(instrument_id_bigint)
@@ -1338,6 +1352,10 @@ async fn submit_inner(
         info!(?decision, portfolio_id = %portfolio_id, account_id = %account_id, "checked trade grant");
 
         decision.map_err(|denied| denied.into_api("unauthorized"))?;
+    }
+    // A block also needs can_allocate here and orders_create on every child.
+    if let Some(block) = &block {
+        crate::allocations::gate::authorize(&pool, auth, portfolio_id, block).await?;
     }
     // An option also needs the `options` grant.
     // The catalog has no combo instrument class, so OPTION is the only class to check.
@@ -1455,19 +1473,42 @@ async fn submit_inner(
     }
 
     // Pre-trade risk check. It runs inside TX1 (see `risk_gate`).
-    let facts = GateFacts {
-        quote_currency: &quote_currency,
-        rules,
-        contract_size,
-        strategy_mark: mark,
-        price: trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt),
-        exclude_order: None,
-        phase: crate::compliance::Phase::Placement,
-        instrument_class: &instrument_class,
-        asset_class: &asset_class,
-        grouped: link.parent.is_some() || link.contingency.is_some() || exits.is_some(),
+    // A block is gated as a set: the staging portfolio and every child, in one lock order.
+    let risk = match &block {
+        Some(block) => {
+            let block_facts = || GateFacts {
+                quote_currency: &quote_currency,
+                rules,
+                contract_size,
+                strategy_mark: None,
+                price: trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt),
+                exclude_order: None,
+                phase: crate::compliance::Phase::Placement,
+                instrument_class: &instrument_class,
+                asset_class: &asset_class,
+                grouped: false,
+            };
+            let lot = instrument_row.get::<Option<f64>, _>("lot_size");
+            crate::allocations::gate::check_block(&mut tx, state, auth, &origin, &cmd, block, lot, block_facts)
+                .await
+                .map(|checked| Verdict::Pass { checked })
+        }
+        None => {
+            let facts = GateFacts {
+                quote_currency: &quote_currency,
+                rules,
+                contract_size,
+                strategy_mark: mark,
+                price: trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt),
+                exclude_order: None,
+                phase: crate::compliance::Phase::Placement,
+                instrument_class: &instrument_class,
+                asset_class: &asset_class,
+                grouped: link.parent.is_some() || link.contingency.is_some() || exits.is_some(),
+            };
+            risk_gate(&mut tx, state, auth, portfolio_id, &cmd, &origin, facts).await
+        }
     };
-    let risk = risk_gate(&mut tx, state, auth, portfolio_id, &cmd, &origin, facts).await;
     let (checked, hold) = match risk {
         Ok(Verdict::Pass { checked }) => (checked, None),
         Ok(Verdict::Hold { reason }) => (Vec::new(), Some(reason)),
@@ -1564,6 +1605,12 @@ async fn submit_inner(
     })?;
 
     insert_order_state(&mut tx, order_id, &state_after_submit, auth.principal_id, &broker_connection_code, &origin, &fix_cl_ord_id, link).await?;
+    // The plan goes in with the order: both commit, or neither.
+    if let Some(block) = &block {
+        crate::allocations::plan::save_plan(&mut tx, order_id, block.mode, &block.legs, auth.principal_id)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to store the allocation plan", e))?;
+    }
     if let Some((reason, expires_at)) = &approval {
         sqlx::query("UPDATE order_state SET approval_reason = $2, approval_expires_at = $3 WHERE order_id = $1")
             .bind(order_id)
@@ -2179,6 +2226,7 @@ pub(crate) async fn cancel_one(app_state: &AppState, auth: &AuthContext, order_i
     // Cancel the leg orders under this parent order in the same transaction.
     // A leg that is at a venue is left: the partner cancel in `cancel_checked` asks the venue for it.
     let actor = actor_for(auth);
+    let had_fill = state_from_row(&row)?.cum_qty > 0.0;
     let mut published = vec![(order_id, cancel_locally(&mut tx, state_from_row(&row)?, reason.clone(), &actor).await?)];
     let legs = sqlx::query(&format!(
         "SELECT {STATE_COLUMNS} FROM order_state \
@@ -2201,6 +2249,9 @@ pub(crate) async fn cancel_one(app_state: &AppState, auth: &AuthContext, order_i
 
     for (id, (new_events, appended)) in &published {
         publish_appended(app_state.event_bus(), *id, new_events, appended);
+    }
+    if had_fill {
+        app_state.event_bus().alloc_poke().poke();
     }
 
     // return response
@@ -3721,5 +3772,282 @@ pub(crate) mod tests {
         assert!(e.message.contains("compliance_blocked"), "{}", e.message);
         let status: String = sqlx::query_scalar("SELECT status FROM order_state WHERE order_id = $1::uuid").bind(&id).fetch_one(&pool).await.unwrap();
         assert_eq!(status, "rejected");
+    }
+
+    // ── Block orders ─────────────────────────────────────────────────────────
+
+    /// A trader who may allocate from the staging portfolio, and `n` child portfolios the trader may trade in.
+    async fn block_world(suffix: &str, n: usize) -> (AppState, AuthContext, Uuid, i64, Vec<Uuid>) {
+        let (state, me, pf, inst, _) = synthetic_world(suffix).await;
+        let pool = state.pool().clone();
+        g_defaults(&pool, &[crate::access_grants::GrantKey::Orders, crate::access_grants::GrantKey::Allocate]).await;
+        sqlx::query("UPDATE principal_portfolio_grant SET can_allocate = true WHERE principal_id = $1 AND portfolio_id = $2")
+            .bind(me.principal_id).bind(pf).execute(&pool).await.unwrap();
+        let mut kids = Vec::new();
+        for _ in 0..n {
+            let kid = crate::groups_api::tests::portfolio(&pool).await;
+            sqlx::query("INSERT INTO principal_portfolio_grant (id, principal_id, portfolio_id, can_view, can_trade) VALUES ($1, $2, $3, true, true)")
+                .bind(Uuid::new_v4()).bind(me.principal_id).bind(kid).execute(&pool).await.unwrap();
+            kids.push(kid);
+        }
+        (state, me, pf, inst, kids)
+    }
+
+    /// A buy limit of `qty` at 100, split in equal weights.
+    fn block_request(pf: Uuid, inst: i64, kids: &[Uuid], qty: f64) -> SubmitOrderRequest {
+        let legs: Vec<_> = kids.iter().map(|k| serde_json::json!({ "portfolio_id": k.to_string(), "weight": 1.0 })).collect();
+        let mut req = buy_limit(pf, inst);
+        req.quantity = qty;
+        req.allocation = Some(serde_json::from_value(serde_json::json!({ "mode": "weight", "legs": legs })).unwrap());
+        req
+    }
+
+    async fn order_rows(pool: &sqlx::PgPool, id: &str) -> (i64, i64) {
+        let o = sqlx::query_scalar("SELECT count(*) FROM order_state WHERE order_id = $1::uuid").bind(id).fetch_one(pool).await.unwrap();
+        let p = sqlx::query_scalar("SELECT count(*) FROM allocation_plan WHERE order_id = $1::uuid").bind(id).fetch_one(pool).await.unwrap();
+        (o, p)
+    }
+
+    async fn kid_code(pool: &sqlx::PgPool, kid: Uuid) -> String {
+        sqlx::query_scalar("SELECT code FROM portfolio WHERE id = $1").bind(kid).fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_good_block_stores_its_plan_with_the_order() {
+        let (state, me, pf, inst, kids) = block_world("BK1", 2).await;
+        let pool = state.pool().clone();
+        let req = block_request(pf, inst, &kids, 10.0);
+        let id = req.order_id.clone();
+        submit(&state, &me, req, Origin::Api).await.unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM order_state WHERE order_id = $1::uuid").bind(&id).fetch_one(&pool).await.unwrap();
+        // The test venue takes the order at once.
+        assert!(["submitted", "routed"].contains(&status.as_str()), "{status}");
+        let plan: (String, String) = sqlx::query_as("SELECT mode, status FROM allocation_plan WHERE order_id = $1::uuid").bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!(plan, ("weight".to_string(), "pending".to_string()));
+        let legs: Vec<Uuid> = sqlx::query_scalar("SELECT portfolio_id FROM allocation_plan_leg WHERE order_id = $1::uuid ORDER BY position").bind(&id).fetch_all(&pool).await.unwrap();
+        assert_eq!(legs, kids);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn block_refused_when_a_child_is_restricted() {
+        let (state, me, pf, inst, kids) = block_world("BK2", 2).await;
+        let pool = state.pool().clone();
+        sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind, value) VALUES ($1, 'NO_INSTRUMENT_CLASS', 'SPOT')").bind(kids[1]).execute(&pool).await.unwrap();
+        let req = block_request(pf, inst, &kids, 10.0);
+        let id = req.order_id.clone();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("compliance_blocked") || e.message.contains("compliance:"), "{}", e.message);
+        assert!(e.message.contains(&kid_code(&pool, kids[1]).await), "{}", e.message);
+        assert_eq!(order_rows(&pool, &id).await, (1, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn block_refused_when_a_child_would_be_held() {
+        let (state, me, pf, inst, kids) = block_world("BK3", 2).await;
+        let pool = state.pool().clone();
+        set_threshold(&pool, kids[0], 100.0).await;
+        let req = block_request(pf, inst, &kids, 10.0);
+        let id = req.order_id.clone();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("needs approval") && e.message.contains(&kid_code(&pool, kids[0]).await), "{}", e.message);
+        assert_eq!(order_rows(&pool, &id).await, (1, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn block_refused_when_the_staging_portfolio_would_hold_it() {
+        let (state, me, pf, inst, kids) = block_world("BK3S", 2).await;
+        let pool = state.pool().clone();
+        set_threshold(&pool, pf, 100.0).await;
+        let req = block_request(pf, inst, &kids, 10.0);
+        let id = req.order_id.clone();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("block_needs_approval"), "{}", e.message);
+        assert_eq!(order_rows(&pool, &id).await, (1, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn block_refused_when_a_child_is_halted() {
+        let (state, me, pf, inst, kids) = block_world("BK4", 2).await;
+        let pool = state.pool().clone();
+        sqlx::query("UPDATE portfolio SET trading_state = 'HALTED' WHERE id = $1").bind(kids[1]).execute(&pool).await.unwrap();
+        let e = submit(&state, &me, block_request(pf, inst, &kids, 10.0), Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("trading_halted") && e.message.contains(&kid_code(&pool, kids[1]).await), "{}", e.message);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn block_refused_when_a_child_breaches_a_limit() {
+        let (state, me, pf, inst, kids) = block_world("BK5", 2).await;
+        let pool = state.pool().clone();
+        sqlx::query("INSERT INTO risk_limits (portfolio_id, instrument_id, max_order_quantity) VALUES ($1, $2, 2)")
+            .bind(kids[0]).bind(inst.to_string()).execute(&pool).await.unwrap();
+        // The block (10) is under no limit on staging. The child share (5) is over its limit (2).
+        let req = block_request(pf, inst, &kids, 10.0);
+        let id = req.order_id.clone();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("risk check failed") && e.message.contains(&kid_code(&pool, kids[0]).await), "{}", e.message);
+        assert_eq!(order_rows(&pool, &id).await, (1, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn block_needs_orders_create_on_every_child() {
+        let (state, me, pf, inst, mut kids) = block_world("BK6", 1).await;
+        let pool = state.pool().clone();
+        kids.push(crate::groups_api::tests::portfolio(&pool).await);
+        let req = block_request(pf, inst, &kids, 10.0);
+        let id = req.order_id.clone();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
+        assert_eq!(order_rows(&pool, &id).await, (0, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn block_needs_can_allocate_on_the_staging_portfolio() {
+        let (state, me, pf, inst, kids) = block_world("BK7", 2).await;
+        let pool = state.pool().clone();
+        sqlx::query("UPDATE principal_portfolio_grant SET can_allocate = false WHERE principal_id = $1").bind(me.principal_id).execute(&pool).await.unwrap();
+        let req = block_request(pf, inst, &kids, 10.0);
+        let id = req.order_id.clone();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
+        assert_eq!(order_rows(&pool, &id).await, (0, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn block_refused_for_stop_and_contingent_orders() {
+        let (state, me, pf, inst, kids) = block_world("BK8", 2).await;
+        let pool = state.pool().clone();
+        let mut stop = block_request(pf, inst, &kids, 10.0);
+        stop.order_type = OrderType::Stop;
+        stop.stop_price = Some(100.0);
+        let e = submit(&state, &me, stop, Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+        let mut bracket = block_request(pf, inst, &kids, 10.0);
+        bracket.contingency = Some(crate::handlers::ContingencyRequest::Bracket { take_profit: 110.0, stop_loss: 90.0, stop_limit: None });
+        let id = bracket.order_id.clone();
+        let e = submit(&state, &me, bracket, Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+        assert_eq!(order_rows(&pool, &id).await, (0, 0));
+        // The second order of an OCO pair may not be a block either.
+        let mut oco = buy_limit(pf, inst);
+        oco.contingency = Some(crate::handlers::ContingencyRequest::Oco { other: Box::new(block_request(pf, inst, &kids, 10.0)) });
+        let e = submit(&state, &me, oco, Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+        let plans: i64 = sqlx::query_scalar("SELECT count(*) FROM allocation_plan WHERE order_id IN (SELECT order_id FROM order_state WHERE portfolio_id = $1)")
+            .bind(pf).fetch_one(&pool).await.unwrap();
+        assert_eq!(plans, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn block_refused_from_fix_and_strategy_origins() {
+        let (state, me, pf, inst, kids) = block_world("BK9", 2).await;
+        let pool = state.pool().clone();
+        for origin in [Origin::Fix { cl_ord_id: "c1".into() }, Origin::Flatten, Origin::External] {
+            let req = block_request(pf, inst, &kids, 10.0);
+            let id = req.order_id.clone();
+            let e = submit(&state, &me, req, origin).await.unwrap_err();
+            assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+            assert_eq!(order_rows(&pool, &id).await, (0, 0));
+        }
+        // A strategy portfolio may not hold a block.
+        let code = test_support::seed_strategy(&pool).await;
+        let (spf, service): (Uuid, Uuid) = sqlx::query_as("SELECT portfolio_id, principal_id FROM strategy WHERE code = $1")
+            .bind(&code).fetch_one(&pool).await.unwrap();
+        state.strategies().reload(&pool).await.unwrap();
+        let auth = AuthContext::machine(service, "svc".into());
+        let e = submit(&state, &auth, block_request(spf, inst, &kids, 10.0), Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+        // And a strategy portfolio may not be a child.
+        let e = submit(&state, &me, block_request(pf, inst, &[kids[0], spf], 10.0), Origin::Api).await.unwrap_err();
+        assert!(e.status == StatusCode::FORBIDDEN || e.status == StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_bad_plan_is_refused_before_anything_is_written() {
+        let (state, me, pf, inst, kids) = block_world("BK10", 2).await;
+        let pool = state.pool().clone();
+        let mut req = block_request(pf, inst, &kids, 10.0);
+        req.allocation.as_mut().unwrap().mode = "fixed".into();
+        let id = req.order_id.clone();
+        let e = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+        assert_eq!(order_rows(&pool, &id).await, (0, 0));
+        // The staging portfolio is not a leg.
+        let e = submit(&state, &me, block_request(pf, inst, &[pf, kids[0]], 10.0), Origin::Api).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", e.message);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_refused_block_stores_no_plan() {
+        let (state, me, pf, inst, kids) = block_world("BK11", 2).await;
+        let pool = state.pool().clone();
+        sqlx::query("UPDATE portfolio SET trading_state = 'HALTED' WHERE id = $1").bind(kids[0]).execute(&pool).await.unwrap();
+        let req = block_request(pf, inst, &kids, 10.0);
+        let id = req.order_id.clone();
+        submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        let (orders, plans) = order_rows(&pool, &id).await;
+        assert_eq!(plans, 0);
+        let status: String = sqlx::query_scalar("SELECT status FROM order_state WHERE order_id = $1::uuid").bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!((orders, status.as_str()), (1, "rejected"));
+        let legs: i64 = sqlx::query_scalar("SELECT count(*) FROM allocation_plan_leg WHERE order_id = $1::uuid").bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!(legs, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_close_in_a_long_only_child_passes() {
+        let (state, me, pf, inst, kids) = block_world("BK12", 2).await;
+        let pool = state.pool().clone();
+        for kid in &kids {
+            sqlx::query("INSERT INTO portfolio_rule (portfolio_id, kind) VALUES ($1, 'LONG_ONLY')").bind(kid).execute(&pool).await.unwrap();
+            set_position(&pool, *kid, inst, 5.0).await;
+        }
+        let mut sell = block_request(pf, inst, &kids, 8.0);
+        sell.side = crate::domain::orders::state::OrderSide::Sell;
+        let sell_id = sell.order_id.clone();
+        submit(&state, &me, sell, Origin::Api).await.unwrap();
+        // The audit lists each child's rules, tagged with its code.
+        let audit: String = sqlx::query_scalar("SELECT payload_json::text FROM order_event WHERE order_id = $1::uuid AND event_type = 'compliance_checked'")
+            .bind(&sell_id).fetch_one(&pool).await.unwrap();
+        assert!(audit.contains(&kid_code(&pool, kids[1]).await), "{audit}");
+        // A share above the position would go short: refused.
+        let mut big = block_request(pf, inst, &kids, 12.0);
+        big.side = crate::domain::orders::state::OrderSide::Sell;
+        let e = submit(&state, &me, big, Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("compliance"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn crossed_blocks_do_not_deadlock() {
+        let (state, me, a, inst, kids) = block_world("BK13", 1).await;
+        let pool = state.pool().clone();
+        let b = kids[0];
+        let first = block_request(a, inst, &[b], 10.0);
+        let first_id = first.order_id.clone();
+        submit(&state, &me, first, Origin::Api).await.unwrap();
+        let conn: String = sqlx::query_scalar("SELECT broker_connection_code FROM order_state WHERE order_id = $1::uuid").bind(&first_id).fetch_one(&pool).await.unwrap();
+        grant_venues(&pool, b, &[&conn]).await;
+        sqlx::query("UPDATE principal_portfolio_grant SET can_allocate = true WHERE principal_id = $1 AND portfolio_id = $2")
+            .bind(me.principal_id).bind(b).execute(&pool).await.unwrap();
+        for _ in 0..10 {
+            let (x, y) = tokio::join!(
+                submit(&state, &me, block_request(a, inst, &[b], 10.0), Origin::Api),
+                submit(&state, &me, block_request(b, inst, &[a], 10.0), Origin::Api),
+            );
+            // The test venue may reuse an external id; only a deadlock fails this test.
+            assert!(!format!("{x:?}{y:?}").contains("deadlock"), "{x:?} {y:?}");
+        }
     }
 }

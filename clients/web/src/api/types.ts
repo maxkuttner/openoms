@@ -198,6 +198,8 @@ export interface BlotterRow {
   /** True when the venue sent no execution time and trade_time is the booking time. */
   trade_time_estimated: boolean;
   updated_at: string;
+  /** True for a block order (it has an allocation plan). */
+  is_block: boolean;
   /** Set on a leg of a futures roll: the roll's parent (spread) order. */
   parent_order_id?: string | null;
   /** `bracket` or `oco` on a member of such a group. */

@@ -11,6 +11,8 @@ import type { Instrument } from "../InstrumentSelect";
 import { FormRow } from "../common";
 import type { GrantedPortfolio } from "../../access";
 import { AdvancedOrder } from "./AdvancedOrder";
+import { AllocationPlan } from "./AllocationPlan";
+import { allocateOffered, allocationBody, childChoices, planProblem, refusalText, type AllocationPlanValue } from "../../allocations";
 import { advancedProblem, contingencyFor, effectiveTif as pickTif, orderFields, placementFor, ORDER_TYPE_LABEL } from "./advanced";
 import { EMPTY_ADVANCED, type AdvancedState, type VenueOption, type Side, type OrderType, type TimeInForce } from "./types";
 
@@ -159,12 +161,19 @@ export function OrderTicket({
     setSelectedAccountId(null);
   }, [portfolioId, instrumentId]);
 
+  // The block's own portfolio cannot also be a child.
+  useEffect(() => {
+    setPlan((p) => p && { ...p, legs: p.legs.map((l) => (l.portfolio_id === portfolioId ? { ...l, portfolio_id: "" } : l)) });
+  }, [portfolioId]);
+
   const [side, setSide] = useState<Side>("buy");
   const [quantity, setQuantity] = useState<number | string>("");
   const [orderType, setOrderType] = useState<OrderType>("market");
   const [tif, setTif] = useState<TimeInForce>("day");
   const [limitPrice, setLimitPrice] = useState<number | string>("");
   const [adv, setAdv] = useState<AdvancedState>(EMPTY_ADVANCED);
+  // The block plan; null while Allocate is off.
+  const [plan, setPlan] = useState<AllocationPlanValue | null>(null);
   // Key of the second order of an OCO pair. Rolled with orderId.
   const [otherOrderId, setOtherOrderId] = useState(() => crypto.randomUUID());
   // The ticket's fields as they were before the first Options-tab contract came on it.
@@ -207,7 +216,17 @@ export function OrderTicket({
   const stopOnly = orderType === "stop" || orderType === "stop_limit";
   const problem = advancedProblem(orderType, adv, limitPrice, { side, hasAccount });
 
+  // Allocate needs can_allocate on the chosen portfolio and a plain market or limit order.
+  // The server checks again (403 without the grant).
+  const chosen = tradeable.find((p) => p.portfolio_id === portfolioId);
+  const canAllocate = allocateOffered(chosen, orderType, adv);
+  const activePlan = canAllocate ? plan : null;
+  const children = childChoices(tradeable, portfolioId);
+  const childCode = (id: string) => children.find((p) => p.portfolio_id === id)?.code ?? id;
+  const planBad = activePlan ? planProblem(activePlan, Number(quantity), childCode) !== null : false;
+
   const canConfirm =
+    !planBad &&
     !!portfolioId &&
     !!instrumentId &&
     Number(quantity) > 0 &&
@@ -238,6 +257,7 @@ export function OrderTicket({
     setTif("day");
     setLimitPrice("");
     setAdv(EMPTY_ADVANCED);
+    setPlan(null);
     setOtherOrderId(crypto.randomUUID());
     setOrderId(crypto.randomUUID());
   }
@@ -266,6 +286,7 @@ export function OrderTicket({
           quantity: Number(quantity),
           time_in_force: effectiveTif,
         }),
+        allocation: activePlan ? allocationBody(activePlan) : undefined,
       });
 
       switch (outcome.kind) {
@@ -325,7 +346,7 @@ export function OrderTicket({
           reset();
           break;
         case "rejected":
-          notify({ color: "red", title: "Rejected", message: outcome.message });
+          notify({ color: "red", title: "Rejected", message: refusalText(outcome.message) });
           break;
         case "broker_rejected":
           notify({
@@ -356,7 +377,7 @@ export function OrderTicket({
           });
           break;
         case "unknown_error":
-          notify({ message: outcome.message, color: "red" });
+          notify({ message: refusalText(outcome.message), color: "red" });
           break;
       }
     } finally {
@@ -464,6 +485,9 @@ export function OrderTicket({
 
       <AdvancedOrder venue={venue} orderType={orderType} value={adv} onChange={setAdv} onOrderType={setOrderType} />
       {problem && <p className="text-xs text-muted-foreground">{problem}</p>}
+      {canAllocate && (
+        <AllocationPlan portfolios={children} quantity={quantity} value={plan} onChange={setPlan} />
+      )}
 
       {Number(quantity) > 0 && (
         <div className="flex items-center justify-between rounded-md border bg-background px-2.5 py-1.5">
@@ -494,7 +518,8 @@ export function OrderTicket({
                 ? " · market"
                 : ` · ${ORDER_TYPE_LABEL[orderType].toLowerCase()}${adv.stopPrice ? ` ${adv.stopPrice}` : ""}${orderType === "stop_limit" ? ` limit ${limitPrice}` : ""}${orderType === "trailing_stop" ? ` ${adv.trailValue}${adv.trailMode === "percent" ? "%" : ""}` : ""}${placement ? ` (${placement})` : ""}`}
             {adv.takeProfit && ` · take profit ${adv.takeProfit}, stop loss ${adv.stopLoss}`}
-            {adv.oco && ` · OCO ${adv.ocoType} ${adv.ocoPrice}`} · {effectiveTif} · portfolio {portfolioLabel}
+            {adv.oco && ` · OCO ${adv.ocoType} ${adv.ocoPrice}`}
+            {activePlan && ` · block (${activePlan.mode}: ${activePlan.legs.map((l) => `${childCode(l.portfolio_id)} ${l.weight}`).join(", ")})`} · {effectiveTif} · portfolio {portfolioLabel}
             {selectedAccountId &&
               (() => {
                 // Same defensive `eligible` check as the submit payload above

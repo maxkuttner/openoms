@@ -28,6 +28,7 @@ mod local_auth;
 mod local_auth_api;
 mod auth_api;
 mod accounts;
+mod allocations;
 mod users_api;
 mod groups_api;
 mod portfolio_access_api;
@@ -43,7 +44,9 @@ use crate::credentials::{CredentialState, FeedCredentials};
 use gateway::connectors::RegistrationDeps;
 use crate::reload::RegistrationOutput;
 use crate::domain::orders::commands::CancelOrder;
-use crate::handlers::{SubmitOrderRequest, Allocation, CreateAllocations, AllocationSplit, BlotterRow};
+use crate::allocations::api::{Allocation, AllocationSplit, BlockSummary, CreateAllocations};
+use crate::allocations::report::{CurrencyAmount, Report, ReportLeg};
+use crate::handlers::{SubmitOrderRequest, BlotterRow};
 use crate::domain::orders::state::{OrderAggregateState, OrderSide, OrderType, TimeInForce};
 use crate::domain::identity::{Principal, Portfolio, Account, BrokerConnection};
 use crate::admin::{
@@ -143,8 +146,10 @@ mod first_run_tests;
         handlers::get_portfolio_positions,
         handlers::get_portfolio_totals,
         handlers::get_portfolio_venues,
-        handlers::create_allocations,
-        handlers::list_allocations,
+        allocations::api::create_allocations,
+        allocations::api::list_allocations,
+        allocations::api::allocation_report,
+        allocations::api::list_blocks,
         handlers::get_orders_blotter,
         order_events::get_order_events,
         order_events::get_order_events_admin,
@@ -251,13 +256,13 @@ mod first_run_tests;
         local_auth_api::methods,
     ),
     components(schemas(
-        SubmitOrderRequest, handlers::ContingencyRequest, CancelOrder, OrderSide, OrderType, TimeInForce, OrderAggregateState, handlers::OrderDetail, handlers::OrderTimes,
+        SubmitOrderRequest, handlers::ContingencyRequest, handlers::AllocationRequest, handlers::AllocationLegRequest, CancelOrder, OrderSide, OrderType, TimeInForce, OrderAggregateState, handlers::OrderDetail, handlers::OrderTimes,
         crate::domain::orders::state::OrderStatus,
         crate::positions::Position, crate::positions::Marked,
         bars::BarsResponse, bars::BarRow,
         crate::positions::PortfolioTotals, crate::positions::CurrencyTotals,
         handlers::VenueOption,
-        Allocation, CreateAllocations, AllocationSplit, BlotterRow, crate::fees::FeeAmount,
+        Allocation, CreateAllocations, AllocationSplit, BlockSummary, Report, ReportLeg, CurrencyAmount, BlotterRow, crate::fees::FeeAmount,
         order_events::OrderEventView,
         handlers::GrantedPortfolio,
         Principal, Portfolio, Account, BrokerConnection,
@@ -1034,8 +1039,10 @@ fn build_app(
         )
         .route(
             "/orders/:id/allocations",
-            post(handlers::create_allocations).get(handlers::list_allocations),
+            post(allocations::api::create_allocations).get(allocations::api::list_allocations),
         )
+        .route("/orders/:id/allocation-report", get(allocations::api::allocation_report))
+        .route("/allocations", get(allocations::api::list_blocks))
         .route("/instruments", get(instruments_api::list_instruments_for_trader))
         .route("/instruments/:id/derivatives", get(derivatives_api::get_derivatives))
         .route("/instruments/:id/derivatives/:venue/:kind/load", post(derivatives_api::load_derivatives))
@@ -1702,6 +1709,8 @@ async fn serve() {
     tokio::spawn(stop_watch::supervise(state.clone(), state.event_bus().stop_poke().clone()));
     // Cancels siblings at venues and sends released bracket exits, after the fill that asked for them.
     tokio::spawn(contingency::supervise(state.clone()));
+    // Moves a finished block order's fills to its child portfolios, once.
+    tokio::spawn(allocations::finalize::supervise(state.clone(), state.event_bus().alloc_poke().clone()));
     tokio::spawn(jobs::eod_sweep::run(state.pool().clone()));
     // Reload the contract lists of viewed or held underlyings daily at 02:00 UTC.
     tokio::spawn(derivatives_api::run_daily_refresh(state.clone()));

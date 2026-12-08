@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { Link } from "react-router-dom";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -22,6 +24,9 @@ import type { PendingOrder } from "../../approvals";
 import { hasGrant } from "../../accessGrants";
 import { useSession } from "../../shell/session";
 import type { GrantedPortfolio } from "../../access";
+import {
+  allocationsPath, fmtNum, reportHref, type Allocation,
+} from "../../allocations";
 
 // Statuses the OMS will never move on from. Mirrors the terminal check in
 // POST /orders/cancel (src/handlers.rs) — an order in one of these states is
@@ -160,6 +165,13 @@ export function TradeBlotter({
     }
   }
 
+  const allocations = useQuery<Allocation[]>({
+    queryKey: ["/orders", selected?.order_id, "allocations"],
+    queryFn: () => api.get<Allocation[]>(allocationsPath(selected!.order_id)),
+    enabled: selected !== null && selected.is_block,
+  });
+  const portfolioCode = (id: string) => portfolios.find((p) => p.portfolio_id === id)?.code ?? id.slice(0, 8);
+
   // The hold reason comes from the approvals queue. It lists only portfolios where
   // the user may approve; other users see the plain badge.
   const anyHeld = (orders.data ?? []).some((o) => o.status === "pending_approval");
@@ -222,6 +234,34 @@ export function TradeBlotter({
                 <SheetDescription className="num text-xs">{selected.order_id} · {selected.portfolio_code}</SheetDescription>
               </SheetHeader>
               <div className="px-4 pb-4">
+                {selected.is_block && (
+                  <div className="mb-4 flex flex-col gap-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-semibold">Block order</span>
+                      <Button asChild size="xs" variant="outline"><Link to={reportHref(selected.order_id)}>Allocation report</Link></Button>
+                    </div>
+                    <div className="rounded-md border">
+                      <Table>
+                        <TableHeader>
+                          <TableRow><TableHead>From</TableHead><TableHead>To</TableHead><TableHead className="text-right">Qty</TableHead><TableHead className="text-right">Price</TableHead></TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {(allocations.data ?? []).map((a) => (
+                            <TableRow key={a.id}>
+                              <TableCell>{portfolioCode(a.from_portfolio_id)}</TableCell>
+                              <TableCell>{portfolioCode(a.to_portfolio_id)}</TableCell>
+                              <TableCell className={numeric}>{fmtNum(a.qty)}</TableCell>
+                              <TableCell className={numeric}>{fmtNum(a.price)}</TableCell>
+                            </TableRow>
+                          ))}
+                          {(allocations.data ?? []).length === 0 && (
+                            <TableRow><TableCell colSpan={4} className="text-center text-muted-foreground">Nothing is allocated yet.</TableCell></TableRow>
+                          )}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  </div>
+                )}
                 <OrderTimeline orderId={selected.order_id} eventsPath="/orders" apiGet={api.get} />
               </div>
             </>
@@ -271,6 +311,7 @@ export function TradeBlotter({
                     <TableCell>
                       <div className="flex flex-col items-start">
                         {o.order_type}{o.stop_price != null && <span className="num text-muted-foreground"> @ {o.stop_price}</span>}
+                        {o.is_block && <Badge variant="secondary">Block</Badge>}
                         {o.contingency && <Pill className="num" tone="info">{o.contingency}</Pill>}
                         {o.synthetic && <Pill className="num" tone="warn">synthetic</Pill>}
                       </div>
