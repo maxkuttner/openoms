@@ -1,6 +1,7 @@
 //! Pure pre-trade risk rules used by the OMS. No I/O, no clock, no storage: callers own rate windows,
 //! reservations, and persistence.
 
+pub mod compliance;
 mod evaluate;
 mod types;
 
