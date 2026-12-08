@@ -66,7 +66,7 @@ impl Mode {
 }
 
 /// Index of the leg that takes the rest: the marked leg, else the first.
-fn residual_index(legs: &[Leg]) -> usize {
+pub(crate) fn residual_index(legs: &[Leg]) -> usize {
     legs.iter().position(|l| l.residual).unwrap_or(0)
 }
 

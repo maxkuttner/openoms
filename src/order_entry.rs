@@ -2202,6 +2202,7 @@ pub(crate) async fn cancel_one(app_state: &AppState, auth: &AuthContext, order_i
     for (id, (new_events, appended)) in &published {
         publish_appended(app_state.event_bus(), *id, new_events, appended);
     }
+    app_state.event_bus().alloc_poke().poke();
 
     // return response
     Ok(CancelOutcome::Canceled)

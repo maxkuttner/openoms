@@ -1704,6 +1704,8 @@ async fn serve() {
     tokio::spawn(stop_watch::supervise(state.clone(), state.event_bus().stop_poke().clone()));
     // Cancels siblings at venues and sends released bracket exits, after the fill that asked for them.
     tokio::spawn(contingency::supervise(state.clone()));
+    // Moves a finished block order's fills to its child portfolios, once.
+    tokio::spawn(allocations::finalize::supervise(state.clone(), state.event_bus().alloc_poke().clone()));
     tokio::spawn(jobs::eod_sweep::run(state.pool().clone()));
     // Reload the contract lists of viewed or held underlyings daily at 02:00 UTC.
     tokio::spawn(derivatives_api::run_daily_refresh(state.clone()));
