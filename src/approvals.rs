@@ -13,6 +13,7 @@ use sqlx::Row;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use crate::alerts;
 use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::authz::{self, Permission};
@@ -24,7 +25,7 @@ use crate::event_bus::publish_appended;
 use crate::event_store::{AppendResult, NewOrderEvent, OrderEventStore};
 use crate::handlers::{actor_for, domain_event_to_new_event, internal, map_rejection_to_api_error, ApiError};
 use crate::order_entry::{
-    account_route, cancel_locally, gate_refusal, placement, risk_gate, send_held, state_from_row, trailing_price, venue_rules, AccountRoute, GateFacts, Origin, Placement,
+    account_route, cancel_locally, gate_refusal, placement, risk_gate, send_held, state_from_row, trailing_price, venue_rules, AccountRoute, GateFacts, Origin, Placement, TriggerOutcome,
     COMPLIANCE_BLOCKED, STATE_COLUMNS,
 };
 use crate::risk_engine::RiskCheckError;
@@ -44,6 +45,8 @@ pub enum ApprovalOutcome {
     Armed(Uuid),
     /// The gate refused the order at approval. It is canceled with this reason.
     Blocked { rule_id: String, reason: String },
+    /// The order was sent but the venue gave no clear answer. An alert is raised and recon settles it.
+    Unsettled(Uuid),
     /// The order is no longer waiting: a cancel, a kill, a decision or the timeout got there first.
     NotPending,
 }
@@ -78,13 +81,19 @@ fn not_found() -> ApiError {
     ApiError { status: StatusCode::NOT_FOUND, message: "order not found".to_string() }
 }
 
-async fn portfolio_of(pool: &sqlx::PgPool, order_id: Uuid) -> Result<Uuid, ApiError> {
-    sqlx::query_scalar("SELECT portfolio_id FROM order_state WHERE order_id = $1")
+/// The caller must hold `OrdersApprove` on the order's portfolio. A missing order and a missing
+/// permission give the same 403, so the answer does not tell whether an order exists.
+async fn authorize(pool: &sqlx::PgPool, auth: &AuthContext, order_id: Uuid) -> Result<Uuid, ApiError> {
+    let portfolio_id: Option<Uuid> = sqlx::query_scalar("SELECT portfolio_id FROM order_state WHERE order_id = $1")
         .bind(order_id)
         .fetch_optional(pool)
         .await
-        .map_err(|e| internal("failed to load the order", e))?
-        .ok_or_else(not_found)
+        .map_err(|e| internal("failed to load the order", e))?;
+    let Some(portfolio_id) = portfolio_id else {
+        return Err(ApiError { status: StatusCode::FORBIDDEN, message: "not authorized".to_string() });
+    };
+    authz::require(pool, auth.principal_id, Permission::OrdersApprove, portfolio_id).await?;
+    Ok(portfolio_id)
 }
 
 /// Lock the order row. None when the order is not `pending_approval` any more.
@@ -171,13 +180,14 @@ fn rule_id_of(rejection: &RiskRejection) -> String {
     rejection.code.clone()
 }
 
-/// Approve a held order: run the gate again at the live price. If it passes, send the order,
+/// Approve a held order: run the gate again at the live price, as the submitter. So a submitter who
+/// is halted now has the order canceled (`principal_halted`).
+/// Run the gate again at the live price. If it passes, send the order,
 /// or arm it when it is a synthetic stop. If it refuses, cancel the order with the reason.
 pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Result<ApprovalOutcome, ApiError> {
     crate::authz::require_mfa(auth)?;
     let pool = state.pool().clone();
-    let portfolio_id = portfolio_of(&pool, order_id).await?;
-    authz::require(&pool, auth.principal_id, Permission::OrdersApprove, portfolio_id).await?;
+    let portfolio_id = authorize(&pool, auth, order_id).await?;
 
     // Everything that needs another connection is read before the transaction starts.
     let (account_id, instrument_id): (Uuid, String) = sqlx::query_as("SELECT account_id, instrument_id FROM order_state WHERE order_id = $1")
@@ -210,7 +220,8 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
     not_own_order(&held, auth)?;
     let (submitter, order) = (held.submitter, held.state);
     // A held stop is not armed yet, so ask the venue manifest, not the row.
-    let synthetic = placement(&broker_code, order.order_type) == Placement::Synthetic;
+    let placed = placement(&broker_code, order.order_type);
+    let synthetic = placed == Placement::Synthetic;
     // No adapter: refuse before anything is stored. The order stays pending.
     if !synthetic && mapping.is_some() && state.registry().get(&broker_code, &environment).is_none() {
         return Err(ApiError {
@@ -221,7 +232,9 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
 
     // The gate, as at placement, at the live price. The order does not count against itself.
     let order_auth = AuthContext::machine(submitter, ACTOR.to_string());
-    let refusal: Option<(String, String)> = if mapping.is_none() && !synthetic {
+    let refusal: Option<(String, String)> = if placed == Placement::Refused {
+        Some(("placement_refused".to_string(), format!("approval refused: {broker_code} cannot hold a {} order", order.order_type.as_str())))
+    } else if mapping.is_none() && !synthetic {
         Some(("no_mapping".to_string(), format!("approval refused: no tradeable mapping for the instrument on {broker_code}")))
     } else {
         let cmd = SubmitOrder {
@@ -271,7 +284,8 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
     let actor = actor_for(auth);
     if let Some((rule_id, reason)) = refusal {
         let stored = cancel_locally(&mut tx, order, Some(reason.clone()), &actor).await?;
-        log(&mut tx, Some(auth.principal_id), "approval_reject", portfolio_id, format!("order {order_id} refused at approval: {reason}")).await?;
+        let detail = serde_json::json!({ "by": "gate", "order_id": order_id, "rule_id": rule_id, "reason": reason });
+        log(&mut tx, Some(auth.principal_id), "approval_reject", portfolio_id, detail.to_string()).await?;
         tx.commit().await.map_err(|e| internal("failed to commit transaction", e))?;
         publish(state, order_id, &[stored]);
         return Ok(ApprovalOutcome::Blocked { rule_id, reason });
@@ -285,7 +299,7 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
         next = armed;
         stored.push(second);
     }
-    log(&mut tx, Some(auth.principal_id), "approval_grant", portfolio_id, format!("order {order_id} approved")).await?;
+    log(&mut tx, Some(auth.principal_id), "approval_grant", portfolio_id, serde_json::json!({ "by": "human", "order_id": order_id }).to_string()).await?;
     tx.commit().await.map_err(|e| internal("failed to commit transaction", e))?;
     publish(state, order_id, &stored);
     if synthetic {
@@ -308,16 +322,22 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
         external_account_ref,
         legs: vec![],
     };
-    send_held(state, &order_auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol).await;
-    Ok(ApprovalOutcome::Routed(order_id))
+    let sent = send_held(state, &order_auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol, alerts::ORDER_NOT_SENT).await;
+    Ok(match sent {
+        TriggerOutcome::Unsettled => ApprovalOutcome::Unsettled(order_id),
+        _ => ApprovalOutcome::Routed(order_id),
+    })
 }
 
 /// Reject a held order. It is canceled with the reason.
 pub async fn reject(state: &AppState, auth: &AuthContext, order_id: Uuid, reason: String) -> Result<(), ApiError> {
     crate::authz::require_mfa(auth)?;
     let pool = state.pool().clone();
-    let portfolio_id = portfolio_of(&pool, order_id).await?;
-    authz::require(&pool, auth.principal_id, Permission::OrdersApprove, portfolio_id).await?;
+    let portfolio_id = authorize(&pool, auth, order_id).await?;
+    let reason = reason.trim().to_string();
+    if reason.is_empty() {
+        return Err(ApiError { status: StatusCode::BAD_REQUEST, message: "reason_required".to_string() });
+    }
 
     let mut tx = pool.begin().await.map_err(|e| internal("failed to start transaction", e))?;
     let Some(held) = lock_held(&mut tx, order_id).await? else {
@@ -328,7 +348,7 @@ pub async fn reject(state: &AppState, auth: &AuthContext, order_id: Uuid, reason
     let rejected = RejectApproval { order_id: held.state.order_id.clone(), approver: auth.principal_code.clone(), reason: reason.clone() };
     let (next, first) = step(&mut tx, held.state, OrderCommand::RejectApproval(rejected), &actor).await?;
     let second = cancel_locally(&mut tx, next, Some(reason.clone()), &actor).await?;
-    log(&mut tx, Some(auth.principal_id), "approval_reject", portfolio_id, format!("order {order_id} rejected: {reason}")).await?;
+    log(&mut tx, Some(auth.principal_id), "approval_reject", portfolio_id, serde_json::json!({ "by": "human", "order_id": order_id, "reason": reason }).to_string()).await?;
     tx.commit().await.map_err(|e| internal("failed to commit transaction", e))?;
     publish(state, order_id, &[first, second]);
     Ok(())
@@ -343,7 +363,7 @@ async fn expire_one(state: &AppState, order_id: Uuid) -> Result<bool, ApiError> 
     }
     let portfolio_id = Uuid::parse_str(&held.state.portfolio_id).map_err(|e| internal("bad portfolio id", e))?;
     let stored = cancel_locally(&mut tx, held.state, Some(TIMEOUT_REASON.to_string()), ACTOR).await?;
-    log(&mut tx, None, "approval_expire", portfolio_id, format!("order {order_id} timed out")).await?;
+    log(&mut tx, None, "approval_expire", portfolio_id, serde_json::json!({ "by": "timeout", "order_id": order_id }).to_string()).await?;
     tx.commit().await.map_err(|e| internal("failed to commit transaction", e))?;
     publish(state, order_id, &[stored]);
     Ok(true)
@@ -527,6 +547,8 @@ mod tests {
         let admin = person(&pool, w.pf, "manage").await;
         sqlx::query("INSERT INTO principal_admin (principal_id, granted_by) VALUES ($1, 'test')").bind(admin.principal_id).execute(&pool).await.unwrap();
         assert_eq!(approve(&w.state, &admin, first).await.unwrap(), ApprovalOutcome::Routed(first));
+        // The test venue gives every order the same id, and a venue id belongs to one row.
+        sqlx::query("UPDATE order_state SET external_order_id = order_id::text WHERE external_order_id = 'v-1'").execute(&pool).await.unwrap();
         assert_eq!(approve(&w.state, &w.pm, second).await.unwrap(), ApprovalOutcome::Routed(second));
     }
 
@@ -656,6 +678,9 @@ mod tests {
                 expire_due(&w.state).await
             });
             expired.unwrap();
+            // The next tick of the loop takes what is left.
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            expire_due(&w.state).await.unwrap();
             one_winner(&w, id, before, approved.unwrap() == ApprovalOutcome::Routed(id)).await;
         }
     }
@@ -676,6 +701,98 @@ mod tests {
             // A kill that comes after the send cancels at the venue.
             one_winner(&w, id, before, approved.map(|o| o == ApprovalOutcome::Routed(id)).unwrap_or(false)).await;
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_placement_the_venue_refuses_is_canceled_not_routed() {
+        let w = world("AD1").await;
+        let id = hold(&w).await;
+        // BYBIT holds no stop-limit, and the OMS does not hold it either.
+        sqlx::query("UPDATE order_state SET order_type = 'stop_limit', stop_price = 100 WHERE order_id = $1").bind(id).execute(w.state.pool()).await.unwrap();
+        let ApprovalOutcome::Blocked { rule_id, reason } = approve(&w.state, &w.pm, id).await.unwrap() else { panic!("not blocked") };
+        assert_eq!(rule_id, "placement_refused");
+        assert!(reason.contains("cannot hold a stop_limit order"), "{reason}");
+        assert_eq!((status(&w, id).await.as_str(), venue_calls(&w)), ("canceled", (0, 0)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_halted_submitter_has_the_held_order_canceled() {
+        let w = world("AD2").await;
+        let id = hold(&w).await;
+        sqlx::query("INSERT INTO principal_halt (principal_id) VALUES ($1)").bind(w.me.principal_id).execute(w.state.pool()).await.unwrap();
+        let ApprovalOutcome::Blocked { rule_id, .. } = approve(&w.state, &w.pm, id).await.unwrap() else { panic!("not blocked") };
+        assert_eq!(rule_id, "principal_halted");
+        assert_eq!(status(&w, id).await, "canceled");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_gate_refusal_is_marked_in_the_risk_log() {
+        let w = world("AD3").await;
+        let id = hold(&w).await;
+        restrict(w.state.pool(), w.inst).await;
+        approve(&w.state, &w.pm, id).await.unwrap();
+        let detail: String = sqlx::query_scalar("SELECT detail FROM risk_event WHERE action = 'approval_reject' AND portfolio_id = $1")
+            .bind(w.pf).fetch_one(w.state.pool()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(json["by"], "gate");
+        assert!(json["reason"].as_str().unwrap().starts_with("compliance:"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_missing_order_and_a_missing_permission_look_the_same() {
+        let w = world("AD4").await;
+        let id = hold(&w).await;
+        let stranger = person(w.state.pool(), crate::groups_api::tests::portfolio(w.state.pool()).await, "manage").await;
+        let a = approve(&w.state, &stranger, id).await.unwrap_err();
+        let b = approve(&w.state, &stranger, Uuid::new_v4()).await.unwrap_err();
+        assert_eq!((a.status, a.message.clone()), (b.status, b.message.clone()));
+        let c = reject(&w.state, &stranger, Uuid::new_v4(), "x".into()).await.unwrap_err();
+        assert_eq!((c.status, c.message), (a.status, a.message));
+    }
+
+    /// A venue whose answer is lost on the way back.
+    struct LostAnswer;
+
+    #[async_trait::async_trait]
+    impl gateway::adapter::BrokerAdapter for LostAnswer {
+        async fn submit_order(&self, _: &BrokerOrderRequest) -> Result<gateway::adapter::BrokerOrderResponse, gateway::adapter::BrokerError> {
+            Err(gateway::adapter::BrokerError::Network("connection reset".into()))
+        }
+        async fn cancel_order(&self, _: &str, _: &str) -> Result<(), gateway::adapter::BrokerError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn an_unconfirmed_send_is_unsettled_and_raises_one_alert() {
+        let w = world("AD6").await;
+        let id = hold(&w).await;
+        let mut registry = gateway::adapter::BrokerRegistry::new();
+        registry.register("BYBIT", "PAPER", Arc::new(LostAnswer));
+        w.state.swap_registry(registry);
+        assert_eq!(approve(&w.state, &w.pm, id).await.unwrap(), ApprovalOutcome::Unsettled(id));
+        assert_eq!(status(&w, id).await, "submitted");
+        let alerts: Vec<(String, String)> = sqlx::query_as("SELECT kind, dedupe_key FROM alert").fetch_all(w.state.pool()).await.unwrap();
+        assert_eq!(alerts, [("ORDER_NOT_SENT".to_string(), format!("order_not_sent:{id}"))]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn reject_needs_a_reason() {
+        let w = world("AD5").await;
+        let id = hold(&w).await;
+        for blank in ["", "   "] {
+            let e = reject(&w.state, &w.pm, id, blank.into()).await.unwrap_err();
+            assert_eq!((e.status, e.message.as_str()), (StatusCode::BAD_REQUEST, "reason_required"));
+        }
+        assert_eq!(status(&w, id).await, "pending_approval");
+        reject(&w.state, &w.pm, id, "  too big ".into()).await.unwrap();
+        assert_eq!(cancel_reason(&w, id).await.as_deref(), Some("too big"));
     }
 
     #[tokio::test]

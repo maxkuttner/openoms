@@ -1836,7 +1836,7 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
         external_account_ref,
         legs: vec![],
     };
-    Ok(send_held(state, &auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol).await)
+    Ok(send_held(state, &auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol, alerts::STOP_NOT_SENT).await)
 }
 
 /// Sends an order the OMS held (a triggered stop, a released exit leg) and tells the operator when
@@ -1851,6 +1851,7 @@ pub(crate) async fn send_held(
     (broker_code, environment): (&str, &str),
     broker_req: &BrokerOrderRequest,
     broker_symbol: &str,
+    alert_kind: &'static str,
 ) -> TriggerOutcome {
     let pool = state.pool();
     let routed = tokio::time::timeout(STOP_ROUTE_TIMEOUT, route_stored(state, auth, order_id, broker_code, environment, broker_req, broker_symbol)).await;
@@ -1862,16 +1863,16 @@ pub(crate) async fn send_held(
         Err(_) => format!("no answer from the venue in {} s", STOP_ROUTE_TIMEOUT.as_secs()),
     };
     // The order is `submitted` and recon will settle it. Tell the operator now.
-    error!(order_id = %order_id, %why, "triggered stop is sent but not confirmed");
+    error!(order_id = %order_id, %why, "held order is sent but not confirmed");
     let alert = alerts::NewAlert {
-        kind: alerts::STOP_NOT_SENT,
+        kind: alert_kind,
         portfolio_id,
         instrument_id: Some(instrument_id),
-        dedupe_key: format!("stop_not_sent:{order_id}"),
+        dedupe_key: format!("{}:{order_id}", alert_kind.to_lowercase()),
         payload: serde_json::json!({ "order_id": order_id, "reason": why }),
     };
     if let Err(e) = alerts::raise(pool, alert).await {
-        error!(order_id = %order_id, error = %e, "cannot raise the stop alert");
+        error!(order_id = %order_id, error = %e, "cannot raise the alert");
     }
     TriggerOutcome::Unsettled
 }
@@ -2002,7 +2003,7 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
         external_account_ref,
         legs: vec![],
     };
-    send_held(state, &auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol).await;
+    send_held(state, &auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol, alerts::STOP_NOT_SENT).await;
     Ok(())
 }
 
