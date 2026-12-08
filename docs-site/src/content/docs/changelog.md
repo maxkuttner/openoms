@@ -5,6 +5,29 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.33.0 (2026-12-08)
+
+### Feat
+
+- **web**: approvals queue and blotter status
+- **api**: restricted list returns instrument names
+- **web**: compliance admin screens
+- **api**: compliance settings and approvals routes
+- **compliance**: approve, reject and expire held orders
+- **orders**: pending_approval status and hold at placement
+- **compliance**: restricted list and portfolio rules in the order gate
+- **risk**: compliance tables and pure rules
+
+### Fix
+
+- **web**: approvals nav for approvers, symbols in the queue
+- **compliance**: keep restrictions on removed instruments, guard stale saves
+- **api**: empty approvals list for non-approvers
+- **approvals**: refused placement, unsettled sends, reject reason
+- **compliance**: closing orders are never held for approval
+- **compliance**: siblings are not working sells, record roll decisions
+- **risk**: closes pass restrictions, long only counts working sells
+
 ## v0.32.0 (2026-12-08)
 
 ### Feat
