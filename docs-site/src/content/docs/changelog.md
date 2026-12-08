@@ -5,6 +5,32 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.32.0 (2026-12-08)
+
+### Feat
+
+- **web**: advanced order ticket with stops, trailing and brackets
+- **orders**: send native bracket and OCO as one venue group
+- **gateway**: submit_group for native bracket and OCO
+- **orders**: bracket and OCO linked by the OMS
+- **stops**: watcher, trigger and restart for synthetic stops
+- **stops**: pure trigger and trailing rules
+- **orders**: synthetic stops stored as armed orders
+- **gateway**: native stop and stop-limit on IBKR TWS, Alpaca and Binance
+- **order-entry**: gate order types by manifest, price stops for risk
+- **orders**: stop and stop-limit order types and stop_price
+
+### Fix
+
+- **stops**: alert on refused triggers, count live native exits
+- **web**: blotter shows synthetic and cancel reason, ticket guards
+- **contingency**: native bracket exit rules, alert on unconfirmed groups
+- **contingency**: periodic sweep, venue cancel for routed legs
+- **stops**: keep unsent stops armed, exclude self from exposure
+- **risk**: count suspended orders, price trailing stops at the mark
+- **gateway**: refuse stop TIFs and types the venue rejects
+- **order-entry**: value stops at their trigger, refuse stops on rolls
+
 ## v0.31.0 (2026-12-08)
 
 ### Feat
