@@ -365,6 +365,7 @@ async fn handle(state: &AppState, strategy: &Strategy, request: ClientRequest) -
                 quantity: qty,
                 contingency: None,
                 allocation: None,
+                algo: None,
             };
             match order_entry::submit(state, &auth(strategy), req, Origin::Fix { cl_ord_id: cl_ord_id.clone() }).await {
                 Ok(_) => None,

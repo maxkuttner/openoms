@@ -57,6 +57,7 @@ export function rejectBody(reason: string): { reason: string } | null {
 export function outcomeText(o: { outcome: string; detail?: unknown }): string {
   switch (o.outcome) {
     case "routed": return "Approved and sent to the venue";
+    case "algo_started": return "Approved. The OMS sends the child orders over the window";
     case "armed": return "Approved. The OMS holds the stop until it triggers";
     case "blocked": {
       const reason = (o.detail as { reason?: string } | undefined)?.reason;

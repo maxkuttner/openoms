@@ -22,6 +22,7 @@ pub enum OrderEventType {
     OrderObserved,
     OrderLegsFilled,
     StopArmed,
+    AlgoStarted,
     StopMoved,
     StopTriggered,
     LegReleased,
@@ -49,6 +50,7 @@ impl OrderEventType {
             Self::OrderObserved => "order_observed",
             Self::OrderLegsFilled => "order_legs_filled",
             Self::StopArmed => "stop_armed",
+            Self::AlgoStarted => "algo_started",
             Self::StopMoved => "stop_moved",
             Self::StopTriggered => "stop_triggered",
             Self::LegReleased => "leg_released",
@@ -89,6 +91,10 @@ pub enum OrderEventPayload {
     /// The OMS holds the stop from this moment.
     StopArmed {
         armed_at: DateTime<Utc>,
+    },
+    /// The OMS holds the algo parent from this moment. Its children go out over the window.
+    AlgoStarted {
+        started_at: DateTime<Utc>,
     },
     /// A trailing stop ratcheted. `previous` is None on the first move.
     StopMoved {

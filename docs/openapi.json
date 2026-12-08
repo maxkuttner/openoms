@@ -5379,6 +5379,51 @@
           }
         }
       },
+      "AlgoRequest": {
+        "type": "object",
+        "description": "An execution algorithm for a parent order. The OMS cuts the order into child orders over the window\nand shows progress, average price and slippage on the parent.",
+        "required": [
+          "kind",
+          "end_at"
+        ],
+        "properties": {
+          "complete_at_end": {
+            "type": "boolean",
+            "description": "At the end of the window, send the rest as one market child. Default: leave it unfilled.",
+            "nullable": true
+          },
+          "end_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "End of the window: at most 24 hours after the start."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`twap` (equal slices), `vwap` (slices that follow the volume curve) or `pov` (a share of market volume).",
+            "example": "twap"
+          },
+          "participation": {
+            "type": "number",
+            "format": "double",
+            "description": "Share of market volume, above 0 and at most 0.5. Required for `pov`, refused for the others.",
+            "example": null,
+            "nullable": true
+          },
+          "slice_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds between slices. Default 60, minimum 10.",
+            "example": null,
+            "nullable": true
+          },
+          "start_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Start of the window. Omit to start now.",
+            "nullable": true
+          }
+        }
+      },
       "Allocation": {
         "type": "object",
         "required": [
@@ -5576,6 +5621,26 @@
                 "type": "string",
                 "enum": [
                   "armed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "outcome",
+              "detail"
+            ],
+            "properties": {
+              "detail": {
+                "type": "string",
+                "format": "uuid",
+                "description": "An algo parent: the OMS holds it and sends its child orders over the window."
+              },
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "algo_started"
                 ]
               }
             }
@@ -9393,6 +9458,14 @@
             "type": "string",
             "description": "Optional account UUID; omit to use the portfolio's single granted venue.",
             "example": null,
+            "nullable": true
+          },
+          "algo": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AlgoRequest"
+              }
+            ],
             "nullable": true
           },
           "allocation": {

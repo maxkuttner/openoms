@@ -141,6 +141,7 @@ pub enum OrderCommand {
     ObserveOrder(ObserveOrder),
     RecordLegsFilled(RecordLegsFilled),
     ArmOrder(ArmOrder),
+    StartAlgo(StartAlgo),
     MoveStop(MoveStop),
     TriggerStop(TriggerStop),
     ReleaseLeg(ReleaseLeg),
@@ -199,6 +200,12 @@ pub struct RejectApproval {
 /// The OMS takes a submitted synthetic stop into its own hold.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ArmOrder {
+    pub order_id: String,
+}
+
+/// The OMS takes a submitted algo parent into its own hold. Unlike a stop it is not synthetic.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StartAlgo {
     pub order_id: String,
 }
 

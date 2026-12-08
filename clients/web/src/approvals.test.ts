@@ -42,4 +42,5 @@ test("outcome text", () => {
   assert.match(outcomeText({ outcome: "routed", detail: "x" }), /sent to the venue/);
   assert.match(outcomeText({ outcome: "blocked", detail: { rule_id: "r", reason: "restricted" } }), /restricted/);
   assert.match(outcomeText({ outcome: "unsettled", detail: "x" }), /Recon/);
+  assert.match(outcomeText({ outcome: "algo_started", detail: "x" }), /child orders/);
 });

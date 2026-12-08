@@ -17,7 +17,7 @@ use crate::alerts;
 use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::domain::orders::aggregate::{EventMetadata, OrderAggregate};
-use crate::domain::orders::commands::{ArmOrder, CancelOrder, HoldForApproval, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, SubmitOrder, TriggerStop};
+use crate::domain::orders::commands::{ArmOrder, CancelOrder, HoldForApproval, ExecutionReport, OrderCommand, ReceiveExecutionReport, RouteOrder, StartAlgo, SubmitOrder, TriggerStop};
 use crate::domain::orders::events::{OrderDomainEvent, OrderEventPayload, OrderEventType};
 use crate::domain::orders::state::{OrderAggregateState, OrderStatus, OrderType, TimeInForce};
 use crate::event_bus::publish_appended;
@@ -310,6 +310,8 @@ pub(crate) struct Link {
     /// Held natively by the venue. A member sent with its group, not on its own.
     /// As a request: the caller allows it. The order keeps it only if the venue holds the group.
     pub native: bool,
+    /// An algo parent: the OMS holds it and sends child orders. Set by `submit_inner`, not by the caller.
+    pub algo: bool,
 }
 
 /// Insert an order's state row (status and quantities as `s` has them).
@@ -977,6 +979,10 @@ pub async fn submit(state: &AppState, auth: &AuthContext, mut req: SubmitOrderRe
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message: "a block order cannot be part of a bracket or OCO".to_string(),
         }),
+        Some(_) if req.algo.is_some() => Err(ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "an algo order cannot be part of a bracket or OCO".to_string(),
+        }),
         Some(contingency) => crate::contingency::submit_contingent(state, auth, req, contingency, origin).await,
     }
 }
@@ -1239,6 +1245,14 @@ async fn submit_inner(
 
     // A block order: check its plan before anything is written.
     let allocation = req.allocation.take();
+    let algo_req = req.algo.take();
+    // Refused first: a block has its own checks and they must not decide for an algo order.
+    if algo_req.is_some() && allocation.is_some() {
+        return Err(ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "an algo order cannot be a block order".to_string(),
+        });
+    }
     // Boundary to domain: put the resolved account into the pure SubmitOrder command.
     let mut cmd = req.into_command(account_id.to_string(), instrument_id_bigint);
     cmd.parent_order_id = link.parent.map(|p| p.to_string());
@@ -1405,6 +1419,25 @@ async fn submit_inner(
         }
     }
 
+    // An algo parent: check the request and read the arrival price. Nothing is written yet.
+    // The window is its lifetime, so the stored time in force is gtc.
+    let algo = match &algo_req {
+        Some(request) => {
+            let ctx = crate::algos::place::Context {
+                origin: &origin,
+                strategy: strategy.is_some(),
+                grouped: link.parent.is_some() || link.contingency.is_some() || exits.is_some(),
+                block: block.is_some(),
+            };
+            let venue: Option<String> = instrument_row.get("venue");
+            let algo = crate::algos::place::check_and_arm(state, &ctx, request, &cmd, venue.as_deref(), Utc::now()).await?;
+            cmd.time_in_force = TimeInForce::Gtc;
+            Some(algo)
+        }
+        None => None,
+    };
+    let link = Link { algo: algo.is_some(), ..link };
+
     // Look up the reference price of a strategy order before the transaction.
     // Waiting for a first quote then never holds the lock on the strategy row.
     let rules = venue_rules(&broker_code);
@@ -1499,7 +1532,11 @@ async fn submit_inner(
                 rules,
                 contract_size,
                 strategy_mark: mark,
-                price: trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt),
+                // The whole size is gated, at the arrival price when the order has no price of its own.
+                price: match &algo {
+                    Some(algo) => Ok(Some(algo.arrival_px)),
+                    None => trailing_price(state.marks(), &cmd, instrument_id_bigint, rules.band_exempt),
+                },
                 exclude_order: None,
                 phase: crate::compliance::Phase::Placement,
                 instrument_class: &instrument_class,
@@ -1585,6 +1622,18 @@ async fn submit_inner(
         approval = Some((reason.clone(), expires_at));
     }
 
+    // An algo parent goes to `armed` too, as an algo that is not synthetic. The stop watcher never takes it.
+    if link.algo && hold.is_none() {
+        let metadata = EventMetadata { event_id: Uuid::new_v4().to_string(), timestamp: Utc::now(), actor: actor_for(auth), occurred_at: None };
+        let started = applied
+            .decide(OrderCommand::StartAlgo(StartAlgo { order_id: order_id.to_string() }), metadata)
+            .map_err(map_rejection_to_api_error)?;
+        for event in &started {
+            applied.apply(event).map_err(|err| crate::handlers::internal("failed to apply domain event", err))?;
+        }
+        events.extend(started);
+    }
+
     // A synthetic stop goes straight to `armed`. The OMS holds it and never routes it here.
     if synthetic && hold.is_none() {
         let metadata = EventMetadata { event_id: Uuid::new_v4().to_string(), timestamp: Utc::now(), actor: actor_for(auth), occurred_at: None };
@@ -1605,6 +1654,15 @@ async fn submit_inner(
     })?;
 
     insert_order_state(&mut tx, order_id, &state_after_submit, auth.principal_id, &broker_connection_code, &origin, &fix_cl_ord_id, link).await?;
+    // The algo row goes in with the order: both commit, or neither.
+    if let Some(mut algo) = algo {
+        if hold.is_some() {
+            algo.state = crate::algos::store::State::PendingApproval;
+        }
+        crate::algos::store::insert(&mut *tx, &algo)
+            .await
+            .map_err(|e| crate::handlers::internal("failed to store the algo", e))?;
+    }
     // The plan goes in with the order: both commit, or neither.
     if let Some(block) = &block {
         crate::allocations::plan::save_plan(&mut tx, order_id, block.mode, &block.legs, auth.principal_id)
@@ -1664,6 +1722,10 @@ async fn submit_inner(
     }
     if synthetic {
         info!(order_id = %order_id, "synthetic stop armed");
+        return Ok(order_id);
+    }
+    if link.algo {
+        info!(order_id = %order_id, "algo parent started");
         return Ok(order_id);
     }
     if natively {
@@ -1763,7 +1825,8 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
     .map_err(|e| crate::handlers::internal("failed to load order state", e))?;
     let Some(row) = row else { return Ok(TriggerOutcome::AlreadyDone) };
     let stop = state_from_row(&row)?;
-    if stop.status != OrderStatus::Armed {
+    // Only a synthetic stop fires. An armed algo parent is not one.
+    if stop.status != OrderStatus::Armed || !stop.synthetic {
         return Ok(TriggerOutcome::AlreadyDone);
     }
     let auth = AuthContext {
@@ -2326,6 +2389,11 @@ pub(crate) async fn cancel_locally(
         });
     }
 
+    // A canceled algo parent ends its algo, whatever path canceled it (cancel, kill, reject, timeout).
+    crate::algos::store::set_state(&mut *tx, order_id, crate::algos::store::State::Canceled, None)
+        .await
+        .map_err(|e| crate::handlers::internal("failed to end the algo", e))?;
+
     let new_events = events.iter().map(domain_event_to_new_event).collect::<Result<Vec<_>, _>>()?;
     let appended = OrderEventStore::append_on(tx, order_id, expected_version, &new_events)
         .await
@@ -2482,7 +2550,7 @@ pub(crate) mod tests {
     }
     use crate::strategies::test_support;
 
-    fn request(portfolio_id: Uuid, symbol: &str, venue: &str) -> SubmitOrderRequest {
+    pub(crate) fn request(portfolio_id: Uuid, symbol: &str, venue: &str) -> SubmitOrderRequest {
         serde_json::from_value(serde_json::json!({
             "order_id": Uuid::new_v4().to_string(),
             "client_order_id": "leg",

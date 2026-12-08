@@ -163,6 +163,35 @@ pub struct SubmitOrderRequest {
     /// Market and limit orders only. The order's portfolio is the staging book.
     #[serde(default)]
     pub allocation: Option<AllocationRequest>,
+    /// Makes this order an algo parent: the OMS sends small child orders over a time window.
+    /// Market and limit orders only, from the API or the web. See `AlgoRequest`.
+    #[serde(default)]
+    pub algo: Option<AlgoRequest>,
+}
+
+/// An execution algorithm for a parent order. The OMS cuts the order into child orders over the window
+/// and shows progress, average price and slippage on the parent.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct AlgoRequest {
+    /// `twap` (equal slices), `vwap` (slices that follow the volume curve) or `pov` (a share of market volume).
+    #[schema(example = "twap")]
+    pub kind: String,
+    /// Start of the window. Omit to start now.
+    #[serde(default)]
+    pub start_at: Option<DateTime<Utc>>,
+    /// End of the window: at most 24 hours after the start.
+    pub end_at: DateTime<Utc>,
+    /// Share of market volume, above 0 and at most 0.5. Required for `pov`, refused for the others.
+    #[serde(default)]
+    #[schema(example = json!(null))]
+    pub participation: Option<f64>,
+    /// Seconds between slices. Default 60, minimum 10.
+    #[serde(default)]
+    #[schema(example = json!(null))]
+    pub slice_secs: Option<i64>,
+    /// At the end of the window, send the rest as one market child. Default: leave it unfilled.
+    #[serde(default)]
+    pub complete_at_end: Option<bool>,
 }
 
 /// How a block order is split. `fixed`: weights are quantities that add up to the order quantity.
@@ -1762,6 +1791,7 @@ pub(crate) mod tests {
             quantity: 1.0,
             contingency: None,
             allocation: None,
+            algo: None,
         };
 
         let auth = AuthContext::machine(principal_id, principal_code.clone());
@@ -1902,6 +1932,7 @@ pub(crate) mod tests {
             quantity: 1.0,
             contingency: None,
             allocation: None,
+            algo: None,
         };
 
         let result = orders_submit(
@@ -2002,6 +2033,7 @@ pub(crate) mod tests {
             quantity: 1.0,
             contingency: None,
             allocation: None,
+            algo: None,
         };
 
         let result = orders_submit(State(state), Extension(auth), Json(request)).await;

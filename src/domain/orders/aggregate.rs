@@ -118,6 +118,20 @@ impl OrderAggregate {
                     status_after: OrderStatus::Armed,
                 }])
             }
+            OrderCommand::StartAlgo(cmd) => {
+                let state = invariants::require_existing_order(&self.state)?;
+                Ok(vec![OrderDomainEvent {
+                    event_id: metadata.event_id,
+                    event_type: OrderEventType::AlgoStarted,
+                    order_id: cmd.order_id,
+                    timestamp: metadata.timestamp,
+                    actor: metadata.actor,
+                    occurred_at: metadata.occurred_at,
+                    payload: OrderEventPayload::AlgoStarted { started_at: metadata.timestamp },
+                    version: state.version + 1,
+                    status_after: OrderStatus::Armed,
+                }])
+            }
             OrderCommand::HoldForApproval(cmd) => {
                 let state = invariants::require_existing_order(&self.state)?;
                 Ok(vec![OrderDomainEvent {
@@ -697,6 +711,16 @@ impl OrderAggregate {
 
                 state.synthetic = true;
                 state.armed_at = Some(*armed_at);
+                state.status = event.status_after;
+                state.version = event.version;
+            }
+            OrderEventPayload::AlgoStarted { started_at } => {
+                let state = self.state.as_mut().ok_or_else(|| {
+                    CommandRejection::new(RejectionCode::OrderNotFound, "cannot start an algo before submit")
+                })?;
+                // Held by the OMS like a stop, but no stop watcher may take it.
+                state.synthetic = false;
+                state.armed_at = Some(*started_at);
                 state.status = event.status_after;
                 state.version = event.version;
             }
@@ -1594,6 +1618,55 @@ mod tests {
         let state = armed_aggregate(TimeInForce::Gtc).state.unwrap();
         assert_eq!((state.status, state.synthetic, state.version), (OrderStatus::Armed, true, 2));
         assert!(state.armed_at.is_some());
+    }
+
+    fn algo_parent(order_type: OrderType, limit: Option<f64>) -> OrderAggregate {
+        let cmd = t().submit(OrderSide::Buy, order_type, TimeInForce::Gtc, limit, 10.0);
+        let mut aggregate = OrderAggregate::empty();
+        let events = aggregate.decide(OrderCommand::SubmitOrder(cmd), metadata("e-1")).unwrap();
+        aggregate.apply(&events[0]).unwrap();
+        let started = aggregate
+            .decide(OrderCommand::StartAlgo(crate::domain::orders::commands::StartAlgo { order_id: "o-1".into() }), metadata("e-2"))
+            .unwrap();
+        assert_eq!(started[0].event_type, OrderEventType::AlgoStarted);
+        aggregate.apply(&started[0]).unwrap();
+        aggregate
+    }
+
+    #[test]
+    fn algo_start_marks_the_parent_armed_and_not_synthetic() {
+        let state = algo_parent(OrderType::Market, None).state.unwrap();
+        assert_eq!((state.status, state.synthetic, state.version), (OrderStatus::Armed, false, 2));
+        assert!(state.armed_at.is_some());
+    }
+
+    #[test]
+    fn armed_algo_parent_takes_legs_progress_and_cancel() {
+        let legs = |cum: f64| {
+            OrderCommand::RecordLegsFilled(crate::domain::orders::commands::RecordLegsFilled { order_id: "o-1".into(), cum_qty: cum, avg_px: 101.0 })
+        };
+        let mut aggregate = algo_parent(OrderType::Limit, Some(105.0));
+        let partial = aggregate.decide(legs(4.0), metadata("e-3")).expect("progress while armed");
+        assert_eq!(partial[0].status_after, OrderStatus::PartiallyFilled);
+        let done = aggregate.decide(legs(10.0), metadata("e-3")).expect("all filled while armed");
+        assert_eq!(done[0].status_after, OrderStatus::Filled);
+        aggregate.apply(&partial[0]).unwrap();
+        // the parent keeps taking progress and a cancel after the first fill
+        assert!(aggregate.decide(legs(10.0), metadata("e-4")).is_ok());
+        assert!(aggregate.decide(OrderCommand::CancelOrder(t().cancel(None)), metadata("e-5")).is_ok());
+        // a cancel of an armed parent
+        let armed = algo_parent(OrderType::Market, None);
+        assert!(armed.decide(OrderCommand::CancelOrder(t().cancel(None)), metadata("e-3")).is_ok());
+        // no venue report reaches it
+        let fill = OrderCommand::ReceiveExecutionReport(t().exec_fill("x-1", 1.0, 101.0, "XNYS"));
+        assert!(armed.decide(fill, metadata("e-3")).is_err());
+    }
+
+    #[test]
+    fn only_a_submitted_order_can_start_an_algo() {
+        let start = |a: &OrderAggregate| a.decide(OrderCommand::StartAlgo(crate::domain::orders::commands::StartAlgo { order_id: "o-1".into() }), metadata("e-9"));
+        assert!(start(&algo_parent(OrderType::Market, None)).is_err());
+        assert!(start(&submitted_aggregate()).is_ok());
     }
 
     #[test]

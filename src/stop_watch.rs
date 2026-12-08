@@ -162,7 +162,7 @@ async fn move_stop(
     .map_err(|e| internal("failed to load order state", e))?;
     let Some(row) = row else { return Ok(false) };
     let current = state_from_row(&row)?;
-    if current.status != OrderStatus::Armed || current.version != version {
+    if current.status != OrderStatus::Armed || !current.synthetic || current.version != version {
         return Ok(false);
     }
     let metadata = EventMetadata {

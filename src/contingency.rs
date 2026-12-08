@@ -174,7 +174,8 @@ pub(crate) async fn cancel_siblings_in(
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
-    let Some(kind) = kind else { return Ok(()) };
+    // An algo child has no sibling: the scheduler fills the gap, not a cancel.
+    let Some(kind) = kind.filter(|k| k != "algo") else { return Ok(()) };
     let group = match kind.as_str() {
         BRACKET => "parent_order_id = $2 AND order_id <> $1",
         _ => "(order_id = $2 OR parent_order_id = $1)",
@@ -599,6 +600,7 @@ pub(crate) async fn insert_exits(
             contingency: Some(BRACKET),
             release_on_fill: true,
             native,
+            algo: false,
         };
         insert_order_state(
             tx,
@@ -692,6 +694,7 @@ pub(crate) async fn submit_contingent(
                 contingency: Some(OCO),
                 release_on_fill: false,
                 native: held,
+                algo: false,
             };
             let stored = crate::order_entry::submit_linked(state, auth, other, origin, link, None).await;
             match stored {

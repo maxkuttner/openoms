@@ -63,6 +63,27 @@ fn finite(name: &str, v: f64) -> Result<(), sqlx::Error> {
     }
 }
 
+/// A running twap row for tests of other modules.
+#[cfg(test)]
+pub(crate) fn sample(order_id: Uuid) -> Algo {
+    let now = Utc::now();
+    Algo {
+        order_id,
+        kind: Kind::Twap,
+        start_at: now,
+        end_at: now + chrono::Duration::hours(1),
+        slice_secs: 60,
+        participation: None,
+        complete_at_end: false,
+        price_cap: None,
+        arrival_px: 100.0,
+        arrival_at: now,
+        curve_source: None,
+        state: State::Running,
+        reason: None,
+    }
+}
+
 /// Store an algo. Call it in the order's transaction.
 pub async fn insert(conn: &mut PgConnection, a: &Algo) -> Result<(), sqlx::Error> {
     finite("arrival_px", a.arrival_px)?;
@@ -133,6 +154,22 @@ pub async fn running(pool: &PgPool) -> Result<Vec<Algo>, sqlx::Error> {
         .fetch_all(pool)
         .await?;
     rows.iter().map(algo_from).collect()
+}
+
+/// An approved parent starts. The window starts no earlier than `now` and keeps its length.
+/// Returns whether a row changed.
+pub async fn start_approved(conn: &mut PgConnection, order_id: Uuid, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    let moved = sqlx::query(
+        "UPDATE algo_order SET state = 'running', reason = NULL, \
+            end_at = CASE WHEN start_at < $2 THEN end_at + ($2 - start_at) ELSE end_at END, \
+            start_at = GREATEST(start_at, $2) \
+         WHERE order_id = $1 AND state = 'pending_approval'",
+    )
+    .bind(order_id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(moved.rows_affected() == 1)
 }
 
 /// Move an algo out of `pending_approval` or `running`. Returns whether a row changed.
