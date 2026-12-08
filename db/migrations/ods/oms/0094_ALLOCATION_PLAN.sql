@@ -8,6 +8,8 @@ CREATE TABLE allocation_plan (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     allocated_at TIMESTAMPTZ
 );
+-- The sweep finds pending plans.
+CREATE INDEX allocation_plan_pending ON allocation_plan (created_at) WHERE status = 'pending';
 
 CREATE TABLE allocation_plan_leg (
     order_id     UUID NOT NULL REFERENCES allocation_plan(order_id) ON DELETE CASCADE,
@@ -15,7 +17,8 @@ CREATE TABLE allocation_plan_leg (
     weight       NUMERIC NOT NULL CHECK (weight > 0),
     residual     BOOLEAN NOT NULL DEFAULT false,
     position     INTEGER NOT NULL,
-    PRIMARY KEY (order_id, portfolio_id)
+    PRIMARY KEY (order_id, portfolio_id),
+    UNIQUE (order_id, position)
 );
 -- One residual leg per plan.
 CREATE UNIQUE INDEX allocation_plan_leg_residual ON allocation_plan_leg (order_id) WHERE residual;
@@ -34,3 +37,4 @@ CREATE TABLE allocation_fee (
     PRIMARY KEY (order_id, fee_id, to_portfolio_id),
     FOREIGN KEY (order_id, fee_id) REFERENCES order_fee(order_id, fee_id)
 );
+CREATE INDEX allocation_fee_to_portfolio ON allocation_fee (to_portfolio_id);

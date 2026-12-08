@@ -30,6 +30,9 @@ pub async fn save_plan(
     legs: &[Leg],
     created_by: Uuid,
 ) -> Result<(), sqlx::Error> {
+    if legs.iter().any(|l| !l.weight.is_finite()) {
+        return Err(sqlx::Error::Protocol("plan weight is not finite".into()));
+    }
     sqlx::query("INSERT INTO allocation_plan (order_id, mode, created_by) VALUES ($1, $2, $3)")
         .bind(order_id)
         .bind(mode.as_str())
@@ -84,9 +87,10 @@ async fn load(conn: &mut PgConnection, order_id: Uuid, lock: &str) -> Result<Opt
         order_id,
         mode: Mode::parse(&mode).ok_or_else(|| sqlx::Error::Decode(format!("bad plan mode {mode}").into()))?,
         status: match status.as_str() {
+            "pending" => PlanStatus::Pending,
             "done" => PlanStatus::Done,
             "failed" => PlanStatus::Failed,
-            _ => PlanStatus::Pending,
+            other => return Err(sqlx::Error::Decode(format!("bad plan status {other}").into())),
         },
         reason: head.get("reason"),
         legs,
@@ -97,7 +101,7 @@ async fn load(conn: &mut PgConnection, order_id: Uuid, lock: &str) -> Result<Opt
 mod tests {
     use super::*;
     use crate::strategies::test_support as t;
-    use sqlx::PgPool;
+    use sqlx::{Connection, PgPool};
 
     /// An order in a fresh portfolio, and `n` portfolios for legs.
     async fn seed(pool: &PgPool, n: usize) -> (Uuid, Vec<Uuid>) {
@@ -189,5 +193,37 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(insert).bind(order).bind(p[0]).bind(p[1]).execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bad_values_are_refused() {
+        let pool = t::dev_pool().await;
+        let (order, p) = seed(&pool, 1).await;
+        let mut conn = pool.acquire().await.unwrap();
+        for w in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut tx = conn.begin().await.unwrap();
+            let r = save_plan(&mut tx, order, Mode::Weight, &[leg(p[0], w, false)], Uuid::new_v4()).await;
+            assert!(r.is_err(), "weight {w}");
+        }
+        let bad = |mode: &'static str, status: &'static str| {
+            sqlx::query("INSERT INTO allocation_plan (order_id, mode, status) VALUES ($1, $2, $3)")
+                .bind(order)
+                .bind(mode)
+                .bind(status)
+        };
+        assert!(bad("bogus", "pending").execute(&pool).await.is_err());
+        assert!(bad("fixed", "bogus").execute(&pool).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn a_second_plan_for_an_order_is_refused() {
+        let pool = t::dev_pool().await;
+        let (order, p) = seed(&pool, 1).await;
+        let legs = [leg(p[0], 1.0, false)];
+        let mut conn = pool.acquire().await.unwrap();
+        save_plan(&mut conn, order, Mode::Weight, &legs, Uuid::new_v4()).await.unwrap();
+        assert!(save_plan(&mut conn, order, Mode::Weight, &legs, Uuid::new_v4()).await.is_err());
     }
 }
