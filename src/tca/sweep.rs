@@ -39,7 +39,10 @@ pub fn supervise(state: AppState) {
         loop {
             match tokio::spawn(run(state.clone())).await {
                 Ok(()) => return,
-                Err(e) => error!(error = %e, "tca sweep stopped; restarting in 60 s"),
+                Err(e) => {
+                    error!(error = %e, "tca sweep stopped; restarting in 60 s");
+                    registry::panicked(JOB.name, &e.to_string());
+                }
             }
             tokio::time::sleep(TICK).await;
         }

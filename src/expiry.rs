@@ -31,6 +31,7 @@
 
 use std::time::Duration;
 
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use sqlx::PgPool;
 use tracing::{error, info};
 
@@ -141,6 +142,20 @@ pub async fn record_scheduled_sweep(pool: &PgPool, recomputed: u64, expired: u64
         .map(Some)
 }
 
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "expiry",
+    description: "Recomputes instrument expiry and marks expired contracts.",
+    schedule: Schedule::Every(SWEEP_INTERVAL),
+};
+
+fn pass_of(result: Result<(u64, u64), String>) -> Pass {
+    match result {
+        Ok((0, 0)) => Pass::Idle,
+        Ok((recomputed, expired)) => Pass::done(format!("{recomputed} recomputed, {expired} expired")),
+        Err(e) => Pass::failed(e),
+    }
+}
+
 /// Background task: sweep at boot, then once an interval, forever.
 ///
 /// A failed pass is logged and the loop continues. The alternative — letting the task
@@ -148,18 +163,24 @@ pub async fn record_scheduled_sweep(pool: &PgPool, recomputed: u64, expired: u64
 /// the lifetime of the process, and the symptom would surface much later as a feed
 /// subscribing to a contract that no longer exists.
 pub async fn run(pool: PgPool) {
+    registry::register(&JOB);
     loop {
-        match run_once(&pool).await {
-            // Quiet on a no-op tick, which is almost every tick.
-            Ok((0, 0)) => {}
-            Ok((recomputed, expired)) => {
-                info!(recomputed, expired, "expiry sweep");
-                if let Err(e) = record_scheduled_sweep(&pool, recomputed, expired).await {
-                    error!(error = %e, "could not record the expiry sweep as a job");
+        registry::run(JOB.name, || async {
+            let result = run_once(&pool).await;
+            match &result {
+                // Quiet on a no-op tick, which is almost every tick.
+                Ok((0, 0)) => {}
+                Ok((recomputed, expired)) => {
+                    info!(recomputed, expired, "expiry sweep");
+                    if let Err(e) = record_scheduled_sweep(&pool, *recomputed, *expired).await {
+                        error!(error = %e, "could not record the expiry sweep as a job");
+                    }
                 }
+                Err(e) => error!(error = %e, "expiry sweep failed; retrying next interval"),
             }
-            Err(e) => error!(error = %e, "expiry sweep failed; retrying next interval"),
-        }
+            pass_of(result.map_err(|e| e.to_string()))
+        })
+        .await;
         tokio::time::sleep(SWEEP_INTERVAL).await;
     }
 }
@@ -167,6 +188,14 @@ pub async fn run(pool: PgPool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiry_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(Ok((0, 0))), Pass::Idle);
+        assert_eq!(pass_of(Ok((3, 0))), Pass::done("3 recomputed, 0 expired"));
+        assert_eq!(pass_of(Ok((2, 1))), Pass::done("2 recomputed, 1 expired"));
+        assert_eq!(pass_of(Err("db down".into())), Pass::failed("db down"));
+    }
 
     #[tokio::test]
     #[ignore = "needs a live Postgres; run with --ignored"]

@@ -3,6 +3,7 @@
 //! 1d bars key on the venue's session date at 00:00 UTC.
 
 use chrono::{DateTime, Duration, Utc};
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use gateway::md::bars::{Bar, BarOrigin, BarTier};
 use sqlx::{PgPool, Row};
 use tracing::warn;
@@ -123,13 +124,33 @@ pub async fn prune(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Error
     Ok(r.rows_affected())
 }
 
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "bar_prune",
+    description: "Deletes old minute and hour bars.",
+    schedule: Schedule::Every(std::time::Duration::from_secs(PRUNE_EVERY_SECS)),
+};
+
+fn pass_of(result: Result<u64, String>) -> Pass {
+    match result {
+        Ok(0) => Pass::Idle,
+        Ok(n) => Pass::done(format!("{n} bars deleted")),
+        Err(e) => Pass::failed(e),
+    }
+}
+
 /// Hourly prune; failures are logged, never fatal.
 pub fn run_prune(pool: PgPool) {
     tokio::spawn(async move {
+        registry::register(&JOB);
         loop {
-            if let Err(e) = prune(&pool, Utc::now()).await {
-                warn!(error = %e, "bar prune failed");
-            }
+            registry::run(JOB.name, || async {
+                let result = prune(&pool, Utc::now()).await;
+                if let Err(e) = &result {
+                    warn!(error = %e, "bar prune failed");
+                }
+                pass_of(result.map_err(|e| e.to_string()))
+            })
+            .await;
             tokio::time::sleep(std::time::Duration::from_secs(PRUNE_EVERY_SECS)).await;
         }
     });
@@ -139,6 +160,13 @@ pub fn run_prune(pool: PgPool) {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn bar_prune_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(Ok(0)), Pass::Idle);
+        assert_eq!(pass_of(Ok(1200)), Pass::done("1200 bars deleted"));
+        assert_eq!(pass_of(Err("db down".into())), Pass::failed("db down"));
+    }
 
     static DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

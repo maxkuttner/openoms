@@ -429,7 +429,10 @@ pub async fn supervise(state: AppState) {
     loop {
         match tokio::spawn(run(state.clone())).await {
             Ok(()) => return,
-            Err(e) => error!(error = %e, "approval expiry stopped; restarting in 5 s"),
+            Err(e) => {
+                error!(error = %e, "approval expiry stopped; restarting in 5 s");
+                registry::panicked(JOB.name, &e.to_string());
+            }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }

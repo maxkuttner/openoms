@@ -1,14 +1,12 @@
 //! Stored passes of recurring loops (`job_run`). Bounded: 200 rows per job.
 
-// Later tasks of the jobs page use these items; until then nothing calls them.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
-use super::registry::Run;
+use super::registry::{self, JobSpec, Pass, Run, Schedule};
+use super::schedule::{at, daily, Outcome, Retry};
 
 pub const KEEP_PER_JOB: i64 = 200;
 
@@ -89,6 +87,35 @@ pub async fn prune(pool: &PgPool) -> Result<u64, sqlx::Error> {
         .map(|r| r.rows_affected())
 }
 
+/// UTC time of day the prune runs.
+const RUN_AT: (u32, u32) = (3, 30);
+
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "job_run_prune",
+    description: "Deletes job runs past the newest 200 of each job.",
+    schedule: Schedule::Daily { hour: RUN_AT.0, minute: RUN_AT.1 },
+};
+
+async fn prune_pass(pool: &PgPool) -> Pass {
+    match prune(pool).await {
+        Ok(n) => Pass::done(format!("{n} rows deleted")),
+        Err(e) => {
+            tracing::warn!(error = %e, "job run prune failed");
+            Pass::failed(e.to_string())
+        }
+    }
+}
+
+/// Background task: prune daily at 03:30 UTC, forever.
+pub async fn run_prune(pool: PgPool) {
+    registry::register(&JOB);
+    daily("job run prune", at(RUN_AT.0, RUN_AT.1), Retry::NONE, |_| async {
+        registry::run(JOB.name, || prune_pass(&pool)).await;
+        Outcome::Done
+    })
+    .await;
+}
+
 /// `filter` limits which rows are ranked; it is empty in production.
 fn prune_sql(filter: &str) -> String {
     format!(
@@ -116,6 +143,25 @@ mod tests {
             .await
             .map(|r| r.rows_affected())
     }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn run_prune_job_deletes_old_rows() {
+        let _lock = PRUNING.lock().await;
+        let pool = pool().await;
+        let job = job_name();
+        for i in 0..205 {
+            insert(&pool, &job, &run_at(1000 - i, &i.to_string())).await.unwrap();
+        }
+        // The prune is global: other rows may go too, so the count is a lower bound.
+        let Pass::Done(note) = prune_pass(&pool).await else { panic!("expected a done pass") };
+        assert!(note.ends_with(" rows deleted"), "{note}");
+        assert_eq!(runs(&pool, &job, 9999).await.unwrap().len(), 200);
+        cleanup(&pool, &[&job]).await;
+    }
+
+    /// `prune` ranks every job, so the tests that prune must not overlap.
+    static PRUNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     async fn pool() -> PgPool {
         crate::strategies::test_support::dev_pool().await
@@ -193,6 +239,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a live Postgres; run with --ignored"]
     async fn prune_keeps_the_newest_200_of_each_job() {
+        let _lock = PRUNING.lock().await;
         let pool = pool().await;
         let (a, b) = (job_name(), job_name());
         for i in 0..250 {

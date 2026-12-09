@@ -5,9 +5,6 @@
 //! Rows for passes that did something go to a bounded channel with
 //! `try_send`, so recording never blocks and never fails a loop.
 
-// Later tasks of the jobs page use these items; until then nothing calls them.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -289,6 +286,14 @@ impl Registry {
         }
     }
 
+    /// Marks a pass that did nothing worth a count or a row, for example a retry
+    /// that found the venue not ready.
+    pub fn touch(&self, name: &str) {
+        if let Some(e) = self.lock().get_mut(name) {
+            e.last_pass_at = Some(Utc::now());
+        }
+    }
+
     pub fn panicked(&self, name: &str, error: &str) {
         let now = Utc::now();
         let row = {
@@ -319,6 +324,7 @@ impl Registry {
         }
     }
 
+    #[cfg(test)]
     pub fn dropped_rows(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
@@ -436,6 +442,10 @@ where
     global().run(name, f).await;
 }
 
+pub fn touch(name: &str) {
+    global().touch(name);
+}
+
 pub fn panicked(name: &str, error: &str) {
     global().panicked(name, error);
 }
@@ -471,14 +481,42 @@ mod tests {
         }
     }
 
+    /// The slow and daily loops, with their expected name and schedule.
+    fn slow_specs() -> Vec<(JobSpec, &'static str, Schedule)> {
+        let h = |n: u64| Duration::from_secs(n * 3600);
+        let daily = |hour, minute| Schedule::Daily { hour, minute };
+        vec![
+            (crate::expiry::JOB, "expiry", Schedule::Every(h(1))),
+            (crate::sessions::SWEEP_JOB, "session_sweep", Schedule::Every(h(1))),
+            (crate::bar_store::JOB, "bar_prune", Schedule::Every(h(1))),
+            (crate::jobs::eod_sweep::JOB, "eod_sweep", daily(0, 15)),
+            (crate::derivatives_api::JOB, "contract_refresh", daily(2, 0)),
+            (crate::instruments_import::JOB, "ibkr_instrument_refresh", daily(6, 0)),
+            (crate::futures::sync::JOB, "futures_sync", Schedule::Every(h(24))),
+            (crate::data_plans::DETECT_JOB, "data_plan_detect", Schedule::Every(h(24))),
+            (crate::jobs::run_store::JOB, "job_run_prune", daily(3, 30)),
+        ]
+    }
+
     #[test]
-    fn job_names_are_unique_and_snake_case() {
-        let specs = fast_specs();
-        let mut names: Vec<&str> = specs.iter().map(|(s, ..)| s.name).collect();
+    fn slow_loops_register_with_the_right_schedule() {
+        for (spec, name, schedule) in slow_specs() {
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.schedule, schedule, "{name}");
+            assert!(spec.schedule.is_slow(), "{name}");
+            assert!(!spec.description.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn all_nineteen_names_are_unique() {
+        let mut names: Vec<&str> = fast_specs().iter().chain(slow_specs().iter()).map(|(s, ..)| s.name).collect();
+        names.push(crate::reconciler::JOB.name);
+        assert_eq!(names.len(), 19);
         assert!(names.iter().all(|n| n.chars().all(|c| c.is_ascii_lowercase() || c == '_')));
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), specs.len());
+        assert_eq!(names.len(), 19);
     }
 
     fn t(s: &str) -> DateTime<Utc> {
@@ -723,6 +761,18 @@ mod tests {
         assert!(s.last_pass_at.is_some());
         assert_eq!(s.status, PassStatus::Ok);
         assert_eq!(r.dropped_rows(), 0);
+    }
+
+    #[test]
+    fn touch_moves_last_pass_without_a_count_or_row() {
+        let (r, mut rx) = with_writer(4);
+        r.register(&daily("j"));
+        assert!(state(&r, Utc::now(), "j").last_pass_at.is_none());
+        r.touch("j");
+        let s = state(&r, Utc::now(), "j");
+        assert!(s.last_pass_at.is_some());
+        assert_eq!(s.passes_since_last_run, 0);
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

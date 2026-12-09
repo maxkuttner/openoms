@@ -45,6 +45,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use gateway::adapter::{BrokerAdapter, InstrumentProvider};
 use gateway::contract::{BrokerOrderOutcome, EngineHandle, IngestOutcome};
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use gateway::venue_event::{Cursor, ExecutionSource, VenueEvent, VenueOrderStatus, VenueOrderUpdate};
 use sqlx::PgPool;
 use tokio::sync::{mpsc, Notify};
@@ -55,6 +56,39 @@ use uuid::Uuid;
 /// How far before an empty cursor's stamp a pull reaches back, against clock
 /// skew between us and the venue; overlap is free (ingest dedupes).
 const SINCE_MARGIN: chrono::Duration = chrono::Duration::seconds(60);
+
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "order_recon",
+    description: "Compares the open orders of a venue with the OMS after a reconnect and on a timer.",
+    schedule: Schedule::Event,
+};
+
+/// What one intraday pull found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct PullReport {
+    /// An ingest found a fill gap: the pull is run once more.
+    pub gap: bool,
+    /// The pull came from a reconnect.
+    pub discover: bool,
+    /// Orders the snapshots compared.
+    pub checked: usize,
+    /// Orders a snapshot closed, found with a gap, or could not book.
+    pub mismatches: usize,
+    pub errors: Vec<String>,
+}
+
+/// A reconnect pull always stores a row. A poll pull stores one only when it
+/// found a mismatch or failed.
+pub(crate) fn pass_of_pull(connection: &str, r: &PullReport) -> Pass {
+    if let Some(e) = r.errors.first() {
+        return Pass::failed(format!("{connection}: {e}"));
+    }
+    if r.discover || r.mismatches > 0 {
+        Pass::done(format!("{connection}: {} orders checked, {} mismatches", r.checked, r.mismatches))
+    } else {
+        Pass::Idle
+    }
+}
 
 /// What an EOD sweep pulled.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -200,6 +234,7 @@ pub fn spawn_with(
     adapter: Option<Arc<dyn BrokerAdapter>>,
     instruments: Option<Arc<dyn InstrumentProvider>>,
 ) -> ReconcilerHandle {
+    registry::register(&JOB);
     let name = connection.clone();
     let inner = Arc::new(Reconciler { connection, source, engine, pool, adapter, instruments, trigger: Notify::new(), discover: AtomicBool::new(false), failures: Default::default() });
     let mut set = JoinSet::new();
@@ -209,7 +244,13 @@ pub fn spawn_with(
         let mut gap_rerun = false;
         loop {
             r.trigger.notified().await;
-            let gap = r.pull().await;
+            let mut report = PullReport::default();
+            registry::run(JOB.name, || async {
+                report = r.pull().await;
+                pass_of_pull(&r.connection, &report)
+            })
+            .await;
+            let gap = report.gap;
             // A gap the pull itself found (a snapshot close) gets one more pull
             // for its fills; not an endless loop if the venue never has them.
             if gap && !gap_rerun {
@@ -432,33 +473,49 @@ impl Reconciler {
         self.engine.venue_ack(&self.connection, event, self.instruments.clone()).await
     }
 
-    /// One intraday pull over every account; returns whether any ingest found a fill gap.
-    async fn pull(&self) -> bool {
+    /// One intraday pull over every account. The report tells whether any ingest found a
+    /// fill gap, what the snapshots compared, and what went wrong.
+    async fn pull(&self) -> PullReport {
+        let mut report = PullReport::default();
         let accounts = match self.accounts().await {
             Ok(a) => a,
             Err(e) => {
                 error!(connection = %self.connection, error = %e, "reconciler: accounts unreadable, pull skipped");
-                return false;
+                report.errors.push(format!("accounts: {e}"));
+                return report;
             }
         };
         let gap = Arc::new(AtomicBool::new(false));
         let discover = self.discover.swap(false, Ordering::Relaxed);
+        report.discover = discover;
         for (account_id, account_ref) in accounts {
             match self.scopes(account_id, &account_ref, discover).await {
                 Ok(scopes) => {
                     for scope in scopes {
                         if let Err(e) = self.pull_scope(account_id, &account_ref, &scope, &gap).await {
                             warn!(connection = %self.connection, account = %account_ref, scope, error = %e, "reconciler: pull stopped");
+                            report.errors.push(format!("{account_ref} {scope}: {e}"));
                         }
                     }
                 }
-                Err(e) => warn!(connection = %self.connection, account = %account_ref, error = %e, "reconciler: scopes unavailable"),
+                Err(e) => {
+                    warn!(connection = %self.connection, account = %account_ref, error = %e, "reconciler: scopes unavailable");
+                    report.errors.push(format!("{account_ref}: scopes: {e}"));
+                }
             }
-            if let Err(e) = self.snapshot(account_id, &account_ref, &gap).await {
-                warn!(connection = %self.connection, account = %account_ref, error = %e, "reconciler: open-order snapshot failed");
+            match self.snapshot(account_id, &account_ref, &gap).await {
+                Ok((checked, mismatches)) => {
+                    report.checked += checked;
+                    report.mismatches += mismatches;
+                }
+                Err(e) => {
+                    warn!(connection = %self.connection, account = %account_ref, error = %e, "reconciler: open-order snapshot failed");
+                    report.errors.push(format!("{account_ref}: snapshot: {e}"));
+                }
             }
         }
-        gap.load(Ordering::Relaxed)
+        report.gap = gap.load(Ordering::Relaxed);
+        report
     }
 
     async fn pull_scope(&self, account_id: Uuid, account_ref: &str, scope: &str, gap: &AtomicBool) -> Result<(), String> {
@@ -568,11 +625,18 @@ impl Reconciler {
     /// Leg orders of a multi-leg order are not venue orders (the venue has the
     /// parent, matched by its order ref like any OMS order): they close with
     /// their parent in ingest, never by a lookup of their own.
-    async fn snapshot(&self, account_id: Uuid, account_ref: &str, gap: &AtomicBool) -> Result<(), String> {
+    /// Returns how many orders it compared, and how many of them did not match.
+    async fn snapshot(&self, account_id: Uuid, account_ref: &str, gap: &AtomicBool) -> Result<(usize, usize), String> {
         let open = self.source.open_order_snapshot(account_ref).await.map_err(|e| e.to_string())?;
+        let mut checked = open.len();
+        let mut mismatches = 0;
         for o in &open {
             match self.ingest(VenueEvent::Order(o.clone())).await {
-                Ok(out) if out.fill_gap => gap.store(true, Ordering::Relaxed),
+                Ok(out) if out.fill_gap => {
+                    gap.store(true, Ordering::Relaxed);
+                    mismatches += 1;
+                }
+                Ok(out) if out.broken => mismatches += 1,
                 Ok(_) => {}
                 Err(e) => warn!(connection = %self.connection, venue_order_id = %o.venue_order_id, error = %e, "reconciler: snapshot order not applied"),
             }
@@ -601,6 +665,7 @@ impl Reconciler {
             if listed {
                 continue;
             }
+            checked += 1;
             let Some(adapter) = &self.adapter else {
                 warn!(order_id = %order_id, "reconciler: working order gone from the venue, no adapter to resolve it");
                 continue;
@@ -640,12 +705,18 @@ impl Reconciler {
                 created_at: None,
             };
             match self.ingest(VenueEvent::Order(update)).await {
-                Ok(out) if out.fill_gap => gap.store(true, Ordering::Relaxed),
-                Ok(_) => info!(order_id = %order_id, "reconciler: resolved an order gone from the venue"),
+                Ok(out) if out.fill_gap => {
+                    gap.store(true, Ordering::Relaxed);
+                    mismatches += 1;
+                }
+                Ok(_) => {
+                    info!(order_id = %order_id, "reconciler: resolved an order gone from the venue");
+                    mismatches += 1;
+                }
                 Err(e) => warn!(order_id = %order_id, error = %e, "reconciler: close not applied"),
             }
         }
-        Ok(())
+        Ok((checked, mismatches))
     }
 
     async fn sweep(&self, now: DateTime<Utc>, lookback: chrono::Duration) -> SweepReport {

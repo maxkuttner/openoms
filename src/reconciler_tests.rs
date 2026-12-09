@@ -287,6 +287,10 @@ async fn working_order_missing_from_snapshot_is_resolved() {
     assert_eq!(o.symbol, "BTCUSDT");
     assert_eq!(o.status, VenueOrderStatus::Canceled);
     assert_eq!((o.qty, o.cum_qty, o.buy), (5.0, 2.0, true));
+    // The next pull compares the one working order, which is still gone, and closes it again.
+    let report = h.inner.pull().await;
+    assert_eq!((report.checked, report.mismatches), (1, 1));
+    assert!(report.errors.is_empty());
 }
 
 /// An armed stop is held by the OMS. The venue never lists it and recon never asks for it.
@@ -772,4 +776,27 @@ async fn eod_sweep_reports_failed_ingest_errors() {
     assert_eq!(r.errors.len(), 1);
     assert!(r.errors[0].contains("e1") && r.errors[0].contains("db down"), "{:?}", r.errors);
     assert!(crate::jobs::eod_sweep::failure(&r).is_some());
+}
+
+#[test]
+fn pull_pass_maps_reconnect_poll_and_error() {
+    use crate::jobs::registry::Pass;
+    let r = |discover, checked, mismatches, errors: &[&str]| super::PullReport {
+        gap: false,
+        discover,
+        checked,
+        mismatches,
+        errors: errors.iter().map(|e| e.to_string()).collect(),
+    };
+    assert_eq!(super::pass_of_pull("IBKR_TWS", &r(true, 12, 0, &[])), Pass::done("IBKR_TWS: 12 orders checked, 0 mismatches"));
+    assert_eq!(super::pass_of_pull("IBKR_TWS", &r(false, 12, 0, &[])), Pass::Idle);
+    assert_eq!(super::pass_of_pull("IBKR_TWS", &r(false, 12, 2, &[])), Pass::done("IBKR_TWS: 12 orders checked, 2 mismatches"));
+    assert_eq!(super::pass_of_pull("BINANCE", &r(true, 1, 1, &["acc: snapshot: down", "second"])), Pass::failed("BINANCE: acc: snapshot: down"));
+}
+
+#[test]
+fn order_recon_is_an_event_job() {
+    use crate::jobs::registry::Schedule;
+    assert_eq!(super::JOB.name, "order_recon");
+    assert_eq!(super::JOB.schedule, Schedule::Event);
 }

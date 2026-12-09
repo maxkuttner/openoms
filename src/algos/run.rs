@@ -44,10 +44,10 @@ const ACTOR: &str = "algo";
 
 /// Run the scheduler for good. A panic in `run` ends its task, so start it again after a short wait.
 pub async fn supervise(state: AppState, poke: Poke) {
-    restart_on_panic(move || run(state.clone(), poke.clone()), Duration::from_secs(5)).await
+    restart_on_panic(registry::global(), JOB.name, move || run(state.clone(), poke.clone()), Duration::from_secs(5)).await
 }
 
-async fn restart_on_panic<F, Fut>(mut make: F, wait: Duration)
+async fn restart_on_panic<F, Fut>(reg: &registry::Registry, job: &str, mut make: F, wait: Duration)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
@@ -55,7 +55,10 @@ where
     loop {
         match tokio::spawn(make()).await {
             Ok(()) => return,
-            Err(e) => error!(error = %e, "algo scheduler stopped; restarting"),
+            Err(e) => {
+                error!(error = %e, "algo scheduler stopped; restarting");
+                reg.panicked(job, &e.to_string());
+            }
         }
         tokio::time::sleep(wait).await;
     }
@@ -1054,6 +1057,8 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         restart_on_panic(
+            &registry::Registry::new(None),
+            "algo_scheduler",
             move || {
                 let n = seen.fetch_add(1, SeqCst);
                 async move {
@@ -1066,5 +1071,33 @@ mod tests {
         )
         .await;
         assert_eq!(calls.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn supervisors_record_a_panic_as_a_failed_run() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let reg = registry::Registry::new(Some(tx));
+        reg.register(&JOB);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        restart_on_panic(
+            &reg,
+            JOB.name,
+            move || {
+                let n = seen.fetch_add(1, SeqCst);
+                async move {
+                    if n == 0 {
+                        panic!("a panic in run");
+                    }
+                }
+            },
+            Duration::from_millis(1),
+        )
+        .await;
+        let (job, run) = rx.try_recv().expect("one stored run");
+        assert_eq!(job, "algo_scheduler");
+        assert_eq!(run.status, registry::RunStatus::Failed);
+        assert!(run.note.starts_with("restarted after panic:") && run.note.contains("a panic in run"), "{}", run.note);
+        assert!(rx.try_recv().is_err());
     }
 }
