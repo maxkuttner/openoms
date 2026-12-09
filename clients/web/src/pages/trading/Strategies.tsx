@@ -16,6 +16,7 @@ import { ConfirmButton } from "../../components/ConfirmButton";
 import { TextField } from "../../components/form";
 import { Modal } from "../../components/overlay";
 import { Pill } from "../../components/status";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   BASE,
   createReported,
@@ -58,10 +59,12 @@ function CreateForm({ onCreated }: { onCreated: (code: string, token: string) =>
       .finally(() => { setBusy(false); qc.invalidateQueries({ queryKey: [BASE] }); });
   };
   return (
-    <form className="flex items-end gap-2" onSubmit={(e) => { e.preventDefault(); submit(); }}>
+    <form className="flex items-end gap-2" onSubmit={(e) => e.preventDefault()}>
       <TextField label="Code" required value={code} onChange={setCode} />
       <TextField label="Name" required value={name} onChange={setName} />
-      <Button type="submit" disabled={busy || !code.trim() || !name.trim()}>Create</Button>
+      <ConfirmButton disabled={busy || !code.trim() || !name.trim()} title={`Create ${code.trim()}?`}
+        description="Creates the strategy, a private portfolio and a reporting token. The token is shown once."
+        confirmLabel="Create" onConfirm={submit}>Create</ConfirmButton>
     </form>
   );
 }
@@ -177,8 +180,10 @@ function StrategyCard({ row, onToken }: { row: ReportedStrategy; onToken: (code:
   return (
     <Card className="gap-3 py-4">
       <CardHeader className="flex flex-row flex-wrap items-center gap-2 px-4">
-        <CardTitle className="font-mono">{row.code}</CardTitle>
-        <span className="flex-1 truncate text-sm text-muted-foreground">{row.name}</span>
+        <Tooltip>
+          <TooltipTrigger asChild><span className="mr-auto"><CardTitle className="font-mono">{row.code}</CardTitle></span></TooltipTrigger>
+          <TooltipContent>{row.name}</TooltipContent>
+        </Tooltip>
         {archived ? <Pill tone="muted">archived</Pill> : <Pill tone={label === "ok" ? "buy" : "warn"}>{label}</Pill>}
       </CardHeader>
       <CardContent className="flex flex-col gap-3 px-4">
@@ -191,7 +196,10 @@ function StrategyCard({ row, onToken }: { row: ReportedStrategy; onToken: (code:
         {s && s.gaps.length > 0 && <Notice tone="error" title="Sequence gaps">{gapSummary(s.gaps)}</Notice>}
         <div className="flex flex-wrap items-center gap-1.5 border-t pt-3">
           {s && !archived && <Pill tone={s.token_active ? "buy" : "sell"}>{s.token_active ? "token active" : "no token"}</Pill>}
-          <Pill tone="warn">Self-managed / unverified</Pill>
+          <Tooltip>
+            <TooltipTrigger asChild><span><Pill tone="warn">Self-managed / unverified</Pill></span></TooltipTrigger>
+            <TooltipContent>The OMS books the fills this strategy reports. It does not see the venue.</TooltipContent>
+          </Tooltip>
           {archived ? (
             <span className="ml-auto text-xs text-muted-foreground">Archived {new Date(row.archived_at!).toLocaleDateString()}</span>
           ) : (
@@ -241,14 +249,9 @@ export function StrategiesPage() {
   const archivedCount = all.length - visibleStrategies(all, false).length;
   return (
     <div className="flex flex-col gap-4">
-      <p className="text-sm text-muted-foreground">
-        These strategies trade on their own and report fills here. The OMS books what they report but does not see the venue:
-        positions are self-managed and unverified.
-      </p>
       {hasGrant(me, "strategies") && (
         <Section title="New strategy">
           <CreateForm onCreated={show} />
-          <p className="mt-2 text-xs text-muted-foreground">Creates the strategy, a private portfolio and a reporting token (shown once).</p>
         </Section>
       )}
       {archivedCount > 0 && (
