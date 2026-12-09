@@ -23,6 +23,7 @@ use crate::domain::orders::risk::RiskRejection;
 use crate::domain::orders::state::{OrderAggregateState, OrderStatus};
 use crate::event_bus::publish_appended;
 use crate::event_store::{AppendResult, NewOrderEvent, OrderEventStore};
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use crate::handlers::{actor_for, domain_event_to_new_event, internal, map_rejection_to_api_error, ApiError};
 use crate::order_entry::{
     account_route, cancel_locally, gate_refusal, placement, risk_gate, send_held, state_from_row, trailing_price, venue_rules, AccountRoute, GateFacts, Origin, Placement, TriggerOutcome,
@@ -434,15 +435,35 @@ pub async fn supervise(state: AppState) {
     }
 }
 
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "approval_expiry",
+    description: "Times out held orders that nobody approved in time.",
+    schedule: Schedule::Every(TICK),
+};
+
 async fn run(state: AppState) {
+    registry::register(&JOB);
     let mut tick = tokio::time::interval(TICK);
     loop {
         tick.tick().await;
-        match expire_due(&state).await {
-            Ok(0) => {}
-            Ok(n) => info!(expired = n, "held orders timed out"),
-            Err(e) => error!(error = %e.message, "approval expiry failed"),
-        }
+        registry::run(JOB.name, || async {
+            let result = expire_due(&state).await;
+            match &result {
+                Ok(0) => {}
+                Ok(n) => info!(expired = n, "held orders timed out"),
+                Err(e) => error!(error = %e.message, "approval expiry failed"),
+            }
+            pass_of(result.map_err(|e| e.message))
+        })
+        .await;
+    }
+}
+
+fn pass_of(result: Result<usize, String>) -> Pass {
+    match result {
+        Ok(0) => Pass::Idle,
+        Ok(n) => Pass::done(format!("{n} held orders timed out")),
+        Err(e) => Pass::failed(e),
     }
 }
 
@@ -471,6 +492,13 @@ pub async fn pending(pool: &sqlx::PgPool, auth: &AuthContext) -> Result<Vec<Pend
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(Ok(0)), Pass::Idle);
+        assert_eq!(pass_of(Ok(3)), Pass::Done("3 held orders timed out".into()));
+        assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
+    }
     use crate::order_entry::tests::{buy_limit, event_types, restrict, set_threshold, stop_request, synthetic_world, CountingVenue};
     use crate::order_entry::{cancel_checked, submit, Origin};
     use axum::http::StatusCode;

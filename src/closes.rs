@@ -11,6 +11,7 @@ use gateway::md::products::products;
 use sqlx::PgPool;
 use tracing::{debug, info, warn};
 
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use crate::mark_router::PolicyHandle;
 use crate::valuation::{session_close_instant, trading_day};
 use crate::venue_calendar::{load_all, VenueCalendar};
@@ -181,7 +182,7 @@ pub async fn tick(
     held: &[InstrumentRef],
     retries: &mut Retries,
     now: DateTime<Utc>,
-) {
+) -> usize {
     let wanted: HashMap<i64, Vec<NaiveDate>> = held
         .iter()
         .map(|inst| (inst.id, wanted_sessions(inst.venue.as_deref().and_then(|v| cals.get(v)), now)))
@@ -209,12 +210,14 @@ pub async fn tick(
         Ok(t) => t,
         Err(e) => {
             warn!(error = %e, "closes: could not check the stored closes");
-            return;
+            return 0;
         }
     };
+    let mut stored = 0;
     for (inst, session) in todo {
         match fetch_outcome(pool, sources, policy, inst, session).await {
             Ok(Fetched::Stored) => {
+                stored += 1;
                 info!(instrument = inst.id, symbol = %inst.symbol, session = %session, "stored official close");
                 retries.remove(&(inst.id, session));
             }
@@ -231,19 +234,46 @@ pub async fn tick(
             }
         }
     }
+    stored
+}
+
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "closes",
+    description: "Fetches the official close of held instruments.",
+    schedule: Schedule::Every(std::time::Duration::from_secs(TICK_SECS)),
+};
+
+fn pass_of(result: Result<usize, String>) -> Pass {
+    match result {
+        Ok(0) => Pass::Idle,
+        Ok(n) => Pass::done(format!("{n} closes stored")),
+        Err(e) => Pass::failed(e),
+    }
 }
 
 /// The scheduler, for the life of the process.
 pub async fn run(pool: PgPool, sources: CloseSources, policy: PolicyHandle) -> ! {
+    registry::register(&JOB);
     let mut retries = Retries::new();
     // the boot backfill (market_data's first pass) covers the held set; don't double the requests
     tokio::time::sleep(std::time::Duration::from_secs(BOOT_GRACE_SECS)).await;
     loop {
-        match (crate::market_data::held_instruments(&pool).await, load_all(&pool).await) {
-            (Ok(held), Ok(cals)) => tick(&pool, &sources, &policy.current(), &cals, &held, &mut retries, Utc::now()).await,
-            (Err(e), _) => warn!(error = %e, "closes: could not read held instruments"),
-            (_, Err(e)) => warn!(error = %e, "closes: could not read venue calendars"),
-        }
+        registry::run(JOB.name, || async {
+            match (crate::market_data::held_instruments(&pool).await, load_all(&pool).await) {
+                (Ok(held), Ok(cals)) => {
+                    pass_of(Ok(tick(&pool, &sources, &policy.current(), &cals, &held, &mut retries, Utc::now()).await))
+                }
+                (Err(e), _) => {
+                    warn!(error = %e, "closes: could not read held instruments");
+                    pass_of(Err(e.to_string()))
+                }
+                (_, Err(e)) => {
+                    warn!(error = %e, "closes: could not read venue calendars");
+                    pass_of(Err(e.to_string()))
+                }
+            }
+        })
+        .await;
         tokio::time::sleep(std::time::Duration::from_secs(TICK_SECS)).await;
     }
 }
@@ -298,6 +328,13 @@ pub async fn backfill(pool: PgPool, sources: CloseSources, policy: PolicyHandle,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closes_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(Ok(0)), Pass::Idle);
+        assert_eq!(pass_of(Ok(3)), Pass::Done("3 closes stored".into()));
+        assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
+    }
     use async_trait::async_trait;
     use chrono::{NaiveTime, TimeZone};
     use gateway::md::closes::{CloseKind, CloseSource};
@@ -496,12 +533,15 @@ mod tests {
         let cals = HashMap::from([("XNYS".to_string(), nyse())]);
         let mut retries = Retries::new();
 
-        tick(&pool, &sources, &policy, &cals, &[inst.clone()], &mut retries, utc(2026, 12, 5, 15, 0)).await;
+        let n = tick(&pool, &sources, &policy, &cals, &[inst.clone()], &mut retries, utc(2026, 12, 5, 15, 0)).await;
 
+        assert_eq!(n, 1, "one close stored");
         assert_eq!(src.calls(), 1);
         let days: Vec<NaiveDate> = stored(&pool, inst.id).await.iter().map(|r| r.0).collect();
         assert_eq!(days, vec![date(2026, 12, 3), date(2026, 12, 4)]);
         assert!(retries.is_empty());
+        let again = tick(&pool, &sources, &policy, &cals, &[inst.clone()], &mut retries, utc(2026, 12, 5, 15, 0)).await;
+        assert_eq!(again, 0, "nothing missing, nothing stored");
         drop_inst(&pool, inst.id).await;
     }
 

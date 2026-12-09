@@ -24,6 +24,7 @@ use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::domain::orders::state::{OrderAggregateState, OrderStatus};
 use crate::handlers::{internal, ApiError};
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use crate::order_entry::{cancel_one, state_from_row, STATE_COLUMNS};
 use crate::risk_watch::{log_due, Poke};
 use crate::valuation::venue_open;
@@ -60,15 +61,35 @@ where
     }
 }
 
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "algo_scheduler",
+    description: "Sends the next child orders of running algos.",
+    schedule: Schedule::OnEvent { fallback: TICK },
+};
+
+fn pass_of(result: Result<usize, String>) -> Pass {
+    match result {
+        Ok(0) => Pass::Idle,
+        Ok(n) => Pass::done(format!("{n} children sent")),
+        Err(e) => Pass::failed(e),
+    }
+}
+
 /// Work at once (a restart must not wait), then wait for a poke or the tick, wait 1 s so a burst
 /// makes one pass, and work again.
 pub async fn run(state: AppState, poke: Poke) {
+    registry::register(&JOB);
     loop {
-        match pass(&state, Utc::now()).await {
-            Ok(0) => {}
-            Ok(n) => info!(sent = n, "algo scheduler: children sent"),
-            Err(e) => error!(error = %e, "algo scheduler: pass failed"),
-        }
+        registry::run(JOB.name, || async {
+            let result = pass(&state, Utc::now()).await;
+            match &result {
+                Ok(0) => {}
+                Ok(n) => info!(sent = n, "algo scheduler: children sent"),
+                Err(e) => error!(error = %e, "algo scheduler: pass failed"),
+            }
+            pass_of(result.map_err(|e| e.to_string()))
+        })
+        .await;
         poke.wait(TICK).await;
         tokio::time::sleep(DEBOUNCE).await;
         poke.drain().await;
@@ -435,6 +456,13 @@ impl Job<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn algo_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(Ok(0)), Pass::Idle);
+        assert_eq!(pass_of(Ok(3)), Pass::Done("3 children sent".into()));
+        assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
+    }
     use crate::algos::child::tests::{limit, world, W};
     use gateway::adapter::{BrokerAdapter, BrokerError, BrokerOrderRequest, BrokerOrderResponse};
     use std::ops::Deref;

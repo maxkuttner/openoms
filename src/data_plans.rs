@@ -18,6 +18,7 @@ use tracing::{info, warn};
 
 use crate::app_state::AppState;
 use crate::credentials::CredentialState;
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 
 /// The setting that means "detect and observe".
 pub const AUTO: &str = "auto";
@@ -164,11 +165,13 @@ pub async fn record_observed(pool: &PgPool, o: &Observation) -> sqlx::Result<boo
 /// Write a batch drained from `reg`. A failed write goes back to `reg` for the
 /// next flush; a skipped one (unknown connection) is forgotten there, so the
 /// feed's next report of it is written once the connection exists.
-pub async fn flush(pool: &PgPool, reg: &Observations, batch: Vec<Observation>) {
+/// Returns how many were written and how many failed.
+pub async fn flush(pool: &PgPool, reg: &Observations, batch: Vec<Observation>) -> (usize, usize) {
     let mut failed = Vec::new();
+    let mut written = 0;
     for o in batch {
         match record_observed(pool, &o).await {
-            Ok(true) => {}
+            Ok(true) => written += 1,
             Ok(false) => reg.forget(&o.connection, o.product, &o.venue),
             Err(e) => {
                 warn!(connection = %o.connection, venue = %o.venue, error = %e, "could not store an entitlement observation; will retry");
@@ -176,7 +179,25 @@ pub async fn flush(pool: &PgPool, reg: &Observations, batch: Vec<Observation>) {
             }
         }
     }
+    let failed_count = failed.len();
     reg.requeue(failed);
+    (written, failed_count)
+}
+
+pub(crate) const FLUSH_JOB: JobSpec = JobSpec {
+    name: "data_plan_flush",
+    description: "Writes the data entitlements the feeds reported.",
+    schedule: Schedule::Every(FLUSH_EVERY),
+};
+
+fn flush_pass_of((written, failed): (usize, usize)) -> Pass {
+    if failed > 0 {
+        Pass::failed(format!("{failed} of {} observations not written", written + failed))
+    } else if written > 0 {
+        Pass::done(format!("{written} observations written"))
+    } else {
+        Pass::Idle
+    }
 }
 
 /// A connection's stored evidence, per (product, venue).
@@ -332,12 +353,13 @@ pub async fn detect_all(state: &AppState, master: Option<crate::secrets::MasterK
 /// The boot task: write observations every few seconds; detect now and daily.
 pub async fn run(state: AppState, master: Option<crate::secrets::MasterKey>) {
     let pool = state.pool().clone();
+    registry::register(&FLUSH_JOB);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(FLUSH_EVERY);
         loop {
             tick.tick().await;
             let reg = gateway::md::plans::observations();
-            flush(&pool, reg, reg.drain()).await;
+            registry::run(FLUSH_JOB.name, || async { flush_pass_of(flush(&pool, reg, reg.drain()).await) }).await;
         }
     });
     loop {
@@ -349,6 +371,14 @@ pub async fn run(state: AppState, master: Option<crate::secrets::MasterKey>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flush_pass_maps_to_idle_done_failed() {
+        assert_eq!(flush_pass_of((0, 0)), Pass::Idle);
+        assert_eq!(flush_pass_of((12, 0)), Pass::Done("12 observations written".into()));
+        assert_eq!(flush_pass_of((2, 1)), Pass::Failed("1 of 3 observations not written".into()));
+        assert_eq!(flush_pass_of((0, 1)), Pass::Failed("1 of 1 observations not written".into()));
+    }
     use crate::authz_schema_tests::migrated_db;
 
     const MICS: &[&str] = &["XNAS", "XNYS"];
@@ -401,7 +431,7 @@ mod tests {
             .unwrap();
         let reg = gateway::md::plans::Observations::default();
         reg.report(obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed));
-        flush(&down, &reg, reg.drain()).await;
+        assert_eq!(flush(&down, &reg, reg.drain()).await, (0, 1));
         let retry = reg.drain();
         assert_eq!(retry.len(), 1, "retried on the next flush");
         assert_eq!((retry[0].connection.as_str(), retry[0].level), ("IBKR_TWS-PAPER", Level::Delayed));
@@ -457,7 +487,8 @@ mod tests {
         connection(&pool, "IBKR_TWS-PAPER", "IBKR_TWS", "PAPER").await;
         connection(&pool, "IBKR_TWS-LIVE", "IBKR_TWS", "LIVE").await;
         let reg = Observations::default();
-        flush(&pool, &reg, vec![obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed), obs("IBKR_TWS-LIVE", "XNAS", Level::Realtime)]).await;
+        let got = flush(&pool, &reg, vec![obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed), obs("IBKR_TWS-LIVE", "XNAS", Level::Realtime)]).await;
+        assert_eq!(got, (2, 0));
         let best = entitlement(&pool, "IBKR_TWS", "XNAS").await.unwrap().unwrap();
         assert_eq!((best.level, best.source), (Level::Realtime, Source::Observed));
         assert_eq!(entitlement(&pool, "IBKR_TWS", "XNYS").await.unwrap(), None, "nothing known");

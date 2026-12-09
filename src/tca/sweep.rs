@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::store;
 use crate::app_state::AppState;
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 
 const TICK: Duration = Duration::from_secs(60);
 const BATCH: i64 = 200;
@@ -45,14 +46,46 @@ pub fn supervise(state: AppState) {
     });
 }
 
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "tca_sweep",
+    description: "Measures the execution cost of finished orders.",
+    schedule: Schedule::Every(TICK),
+};
+
+fn pass_of(result: Result<usize, String>) -> Pass {
+    match result {
+        Ok(0) => Pass::Idle,
+        Ok(n) => Pass::done(format!("{n} orders measured")),
+        Err(e) => Pass::failed(e),
+    }
+}
+
 /// Sweep at once (a restart must not wait), then every minute.
 async fn run(state: AppState) {
+    registry::register(&JOB);
     loop {
-        match run_once(state.pool(), Utc::now()).await {
-            Ok(0) => {}
-            Ok(n) => info!(orders = n, "tca sweep"),
-            Err(e) => error!(error = %e, "tca sweep failed"),
-        }
+        registry::run(JOB.name, || async {
+            let result = run_once(state.pool(), Utc::now()).await;
+            match &result {
+                Ok(0) => {}
+                Ok(n) => info!(orders = n, "tca sweep"),
+                Err(e) => error!(error = %e, "tca sweep failed"),
+            }
+            pass_of(result.map_err(|e| e.to_string()))
+        })
+        .await;
         tokio::time::sleep(TICK).await;
+    }
+}
+
+#[cfg(test)]
+mod pass_tests {
+    use super::*;
+
+    #[test]
+    fn tca_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(Ok(0)), Pass::Idle);
+        assert_eq!(pass_of(Ok(3)), Pass::Done("3 orders measured".into()));
+        assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
     }
 }

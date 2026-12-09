@@ -14,6 +14,7 @@ use crate::domain::orders::commands::{MoveStop, OrderCommand};
 use crate::domain::orders::state::{OrderAggregateState, OrderStatus};
 use crate::event_bus::publish_appended;
 use crate::event_store::OrderEventStore;
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use crate::handlers::{domain_event_to_new_event, internal, map_rejection_to_api_error, ApiError};
 use crate::order_entry::{state_from_row, trigger_stop, TriggerOutcome, STATE_COLUMNS};
 use crate::risk_watch::Poke;
@@ -22,6 +23,12 @@ use crate::stops::{decide, Decision, Quote, StopSpec};
 const TICK: Duration = Duration::from_secs(30);
 const DEBOUNCE: Duration = Duration::from_secs(1);
 const ACTOR: &str = "stop_watch";
+
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "stop_watch",
+    description: "Fires armed synthetic stops when the mark crosses them.",
+    schedule: Schedule::OnEvent { fallback: TICK },
+};
 
 /// Run the watcher for good. A panic in `run` would end its task without a
 /// sound, and stops would stop working. So restart it after a short wait.
@@ -38,16 +45,30 @@ pub async fn supervise(state: AppState, poke: Poke) {
 /// Check at once (a restart must not wait for a mark), then wait for a poke or
 /// the tick, wait 1 s so a burst makes one pass, and check again.
 pub async fn run(state: AppState, poke: Poke) {
+    registry::register(&JOB);
     loop {
-        match pass(&state, Utc::now()).await {
-            Ok(0) => {}
-            Ok(n) => info!(fired = n, "stop watch: stops fired"),
-            Err(e) => error!(error = %e, "stop watch: pass failed"),
-        }
+        registry::run(JOB.name, || async {
+            let result = pass(&state, Utc::now()).await;
+            match &result {
+                Ok(0) => {}
+                Ok(n) => info!(fired = n, "stop watch: stops fired"),
+                Err(e) => error!(error = %e, "stop watch: pass failed"),
+            }
+            pass_of(result.map_err(|e| e.to_string()))
+        })
+        .await;
         poke.wait(TICK).await;
         tokio::time::sleep(DEBOUNCE).await;
         // A poke during the wait is covered by the next pass.
         poke.drain().await;
+    }
+}
+
+fn pass_of(result: Result<usize, String>) -> Pass {
+    match result {
+        Ok(0) => Pass::Idle,
+        Ok(n) => Pass::done(format!("{n} stops fired")),
+        Err(e) => Pass::failed(e),
     }
 }
 
@@ -217,6 +238,13 @@ async fn move_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_watch_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(Ok(0)), Pass::Idle);
+        assert_eq!(pass_of(Ok(3)), Pass::Done("3 stops fired".into()));
+        assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
+    }
     use crate::auth::AuthContext;
     use crate::order_entry::tests::{stop_request, synthetic_world, CountingVenue};
     use crate::order_entry::{cancel_checked, submit, Origin};

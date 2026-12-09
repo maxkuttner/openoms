@@ -411,6 +411,42 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    /// Every loop that registers a spec, with its expected name and period.
+    fn fast_specs() -> Vec<(JobSpec, &'static str, Schedule)> {
+        let s = |n| Duration::from_secs(n);
+        vec![
+            (crate::risk_watch::JOB, "risk_watch", Schedule::OnEvent { fallback: s(30) }),
+            (crate::approvals::JOB, "approval_expiry", Schedule::Every(s(60))),
+            (crate::stop_watch::JOB, "stop_watch", Schedule::OnEvent { fallback: s(30) }),
+            (crate::contingency::JOB, "contingency_sweep", Schedule::Every(s(30))),
+            (crate::allocations::finalize::JOB, "allocation_finalize", Schedule::OnEvent { fallback: s(5) }),
+            (crate::tca::sweep::JOB, "tca_sweep", Schedule::Every(s(60))),
+            (crate::algos::run::JOB, "algo_scheduler", Schedule::OnEvent { fallback: s(5) }),
+            (crate::closes::JOB, "closes", Schedule::Every(s(60))),
+            (crate::data_plans::FLUSH_JOB, "data_plan_flush", Schedule::Every(s(5))),
+        ]
+    }
+
+    #[test]
+    fn fast_loops_register_with_the_right_schedule() {
+        for (spec, name, schedule) in fast_specs() {
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.schedule, schedule, "{name}");
+            assert!(!spec.schedule.is_slow(), "{name}");
+            assert!(!spec.description.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn job_names_are_unique_and_snake_case() {
+        let specs = fast_specs();
+        let mut names: Vec<&str> = specs.iter().map(|(s, ..)| s.name).collect();
+        assert!(names.iter().all(|n| n.chars().all(|c| c.is_ascii_lowercase() || c == '_')));
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), specs.len());
+    }
+
     fn t(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
     }
