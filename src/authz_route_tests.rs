@@ -950,6 +950,41 @@ async fn compliance_admin_routes_need_admin() {
 
 #[tokio::test]
 #[ignore = "requires disposable Postgres via OMS_TEST_DATABASE_URL"]
+async fn non_admin_is_refused() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let pool = test_pool().await;
+    let state = crate::strategies::test_support::state(pool.clone());
+    let app = crate::jobs::api::admin_routes()
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::admin_middleware))
+        .with_state(state.clone());
+    let cookie = crate::sessions::cookie_name(&state.session_config.cookie_policy);
+    let ttl = crate::sessions::SessionTtl::default();
+    let paths = ["/admin/jobs/scheduled", "/admin/jobs/scheduled/anything/runs"];
+    let status = |token: Option<String>, path: &'static str| {
+        let mut req = Request::builder().uri(path);
+        if let Some(t) = token {
+            req = req.header("cookie", format!("{cookie}={t}"));
+        }
+        let app = app.clone();
+        async move { app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap().status() }
+    };
+    for path in paths {
+        assert_eq!(status(None, path).await, StatusCode::UNAUTHORIZED, "no token {path}");
+    }
+    for role in ["trader", "pm", "viewer"] {
+        let who = user(&pool, role, "HUMAN").await;
+        let session = crate::sessions::create_session(&pool, who.principal_id, crate::sessions::AuthMethod::Local, true, &ttl, None).await.unwrap();
+        for path in paths {
+            assert_eq!(status(Some(session.plaintext.clone()), path).await, StatusCode::FORBIDDEN, "{role} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Postgres via OMS_TEST_DATABASE_URL"]
 async fn approvals_routes_need_orders_approve() {
     use crate::compliance_api::{approve, reject, RejectBody};
     let (state, owner, pf, inst, _venue) = crate::order_entry::tests::synthetic_world("AUTHAP").await;

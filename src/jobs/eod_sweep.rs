@@ -8,12 +8,14 @@
 //! is tried again later, see [`RETRY`].
 
 use std::str::FromStr;
+use std::sync::Mutex;
 
 use chrono::Duration;
 use sqlx::PgPool;
 use tracing::{error, info, warn};
 
 use super::schedule::{at, daily, with_retry, Outcome, Retry};
+use super::registry::{self, JobSpec, Pass, Schedule};
 use super::{record_outcome, JobKind};
 use crate::reconciler::SweepReport;
 
@@ -107,13 +109,14 @@ async fn record(pool: &PgPool, connection: &str, report: &SweepReport) {
 /// The venue is not ready when it has no live reconciler, or when it was
 /// unreachable and nothing was booked. Then the attempt records nothing,
 /// unless it is the last one.
-async fn attempt(pool: &PgPool, connection: &str, lookback: Lookback, last: bool) -> Outcome {
+async fn attempt(pool: &PgPool, connection: &str, lookback: Lookback, last: bool, result: &Mutex<Conn>) -> Outcome {
     let Some(report) = sweep(connection, lookback).await else {
         return if last { Outcome::Done } else { Outcome::NotReady("no live reconciler".into()) };
     };
     if !last && venue_was_down(&report) {
         return Outcome::NotReady(report.errors.join("; "));
     }
+    *result.lock().unwrap_or_else(|e| e.into_inner()) = failure(&report).map_or(Conn::Swept, Conn::Failed);
     record(pool, connection, &report).await;
     Outcome::Done
 }
@@ -137,9 +140,42 @@ pub(crate) fn failure(report: &SweepReport) -> Option<String> {
     })
 }
 
+/// How one connection ended. It stays `NoReconciler` when no attempt had a report.
+enum Conn {
+    NoReconciler,
+    Swept,
+    Failed(String),
+}
+
+/// What one daily sweep did: connections swept, connections with no live
+/// reconciler, and the failure text of each connection whose last attempt failed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SweepSummary {
+    pub connections: usize,
+    pub skipped: usize,
+    pub failed: Vec<String>,
+}
+
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "eod_sweep",
+    description: "Pulls missed executions of each connection and books them.",
+    schedule: Schedule::Daily { hour: RUN_AT.0, minute: RUN_AT.1 },
+};
+
+fn pass_of(s: &SweepSummary) -> Pass {
+    let mut note = format!("{} connections swept", s.connections);
+    if s.skipped > 0 {
+        note.push_str(&format!(", {} skipped (no live reconciler)", s.skipped));
+    }
+    match s.failed.first() {
+        None => Pass::done(note),
+        Some(first) => Pass::failed(format!("{note}, {} failed: {first}", s.failed.len())),
+    }
+}
+
 /// Sweep every active connection. Each connection retries on its own,
 /// so one venue that is down does not delay the others.
-pub async fn run_once(pool: &PgPool, retry: Retry) {
+pub(crate) async fn run_once(pool: &PgPool, retry: Retry) -> SweepSummary {
     let rows: Vec<(String, String)> = match sqlx::query_as("SELECT code, eod_lookback FROM broker_connection WHERE status = 'ACTIVE' ORDER BY code")
         .fetch_all(pool)
         .await
@@ -147,25 +183,43 @@ pub async fn run_once(pool: &PgPool, retry: Retry) {
         Ok(r) => r,
         Err(e) => {
             error!(error = %e, "eod sweep: connections unreadable");
-            return;
+            return SweepSummary { failed: vec![format!("connections unreadable: {e}")], ..Default::default() };
         }
     };
     let mut sweeps = Vec::new();
     for (code, lookback) in rows {
         match lookback.parse::<Lookback>() {
             Ok(lookback) => sweeps.push(async move {
-                with_retry("eod sweep", retry, |a| attempt(pool, &code, lookback, a.last)).await;
+                let result = Mutex::new(Conn::NoReconciler);
+                with_retry("eod sweep", retry, |a| attempt(pool, &code, lookback, a.last, &result)).await;
+                match result.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    Conn::Failed(e) => Conn::Failed(format!("{code}: {e}")),
+                    other => other,
+                }
             }),
             Err(e) => warn!(connection = %code, error = %e, "eod sweep skipped"),
         }
     }
-    futures_util::future::join_all(sweeps).await;
+    let results = futures_util::future::join_all(sweeps).await;
+    let mut summary = SweepSummary::default();
+    for r in results {
+        match r {
+            Conn::NoReconciler => summary.skipped += 1,
+            Conn::Swept => summary.connections += 1,
+            Conn::Failed(e) => {
+                summary.connections += 1;
+                summary.failed.push(e);
+            }
+        }
+    }
+    summary
 }
 
 /// Background task: sweep daily at 00:15 UTC, forever.
 pub async fn run(pool: PgPool) {
+    registry::register(&JOB);
     daily("eod sweep", at(RUN_AT.0, RUN_AT.1), Retry::NONE, |_| async {
-        run_once(&pool, RETRY).await;
+        registry::run(JOB.name, || async { pass_of(&run_once(&pool, RETRY).await) }).await;
         Outcome::Done
     })
     .await;
@@ -184,6 +238,16 @@ mod tests {
         }
         assert!("2w".parse::<Lookback>().is_err());
         assert!("".parse::<Lookback>().is_err());
+    }
+
+    #[test]
+    fn eod_summary_failed_connection_makes_a_failed_pass() {
+        let ok = SweepSummary { connections: 3, ..Default::default() };
+        assert_eq!(pass_of(&ok), Pass::done("3 connections swept"));
+        let skipped = SweepSummary { connections: 2, skipped: 1, ..Default::default() };
+        assert_eq!(pass_of(&skipped), Pass::done("2 connections swept, 1 skipped (no live reconciler)"));
+        let bad = SweepSummary { connections: 3, skipped: 0, failed: vec!["IBKR: venue down".into(), "BINANCE: x".into()] };
+        assert_eq!(pass_of(&bad), Pass::failed("3 connections swept, 2 failed: IBKR: venue down"));
     }
 
     #[test]

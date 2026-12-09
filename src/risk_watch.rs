@@ -16,10 +16,17 @@ use uuid::Uuid;
 
 use crate::alerts::{self, NewAlert};
 use crate::app_state::AppState;
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use crate::portfolio_risk;
 
 const TICK: Duration = Duration::from_secs(30);
 const DEBOUNCE: Duration = Duration::from_secs(1);
+
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "risk_watch",
+    description: "Checks the daily loss limit of each portfolio.",
+    schedule: Schedule::OnEvent { fallback: TICK },
+};
 
 /// Wakes the watcher. Cheap: no await, no lock.
 #[derive(Clone, Default)]
@@ -52,7 +59,10 @@ pub async fn supervise(state: AppState, poke: Poke) {
     loop {
         match tokio::spawn(run(state.clone(), poke.clone())).await {
             Ok(()) => return,
-            Err(e) => error!(error = %e, "risk watch stopped; restarting in 5 s"),
+            Err(e) => {
+                error!(error = %e, "risk watch stopped; restarting in 5 s");
+                registry::panicked(JOB.name, &e.to_string());
+            }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
@@ -76,30 +86,55 @@ pub(crate) fn log_due(portfolio_id: Uuid, kind: &'static str) -> bool {
 /// Wait for a poke or the tick, wait 1 s so a burst makes one pass, check
 /// every portfolio that has a daily-loss limit.
 pub async fn run(state: AppState, poke: Poke) {
+    registry::register(&JOB);
     loop {
         let _ = tokio::time::timeout(TICK, poke.0.notified()).await;
         tokio::time::sleep(DEBOUNCE).await;
         // A poke during the wait is covered by the pass below.
         let _ = tokio::time::timeout(Duration::ZERO, poke.0.notified()).await;
-        let today = Utc::now().date_naive();
-        let ids: Vec<Uuid> = match sqlx::query_scalar("SELECT portfolio_id FROM portfolio_limit WHERE max_daily_loss IS NOT NULL")
-            .fetch_all(state.pool())
-            .await
-        {
-            Ok(ids) => ids,
-            Err(e) => {
-                error!(error = %e, "risk watch: cannot list portfolios");
-                continue;
+        registry::run(JOB.name, || check_all(&state)).await;
+    }
+}
+
+/// The pass: check every portfolio that has a daily-loss limit.
+async fn check_all(state: &AppState) -> Pass {
+    let today = Utc::now().date_naive();
+    let ids: Vec<Uuid> = match sqlx::query_scalar("SELECT portfolio_id FROM portfolio_limit WHERE max_daily_loss IS NOT NULL")
+        .fetch_all(state.pool())
+        .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            error!(error = %e, "risk watch: cannot list portfolios");
+            return pass_of(0, Some(e.to_string()));
+        }
+    };
+    let mut tripped = 0;
+    let mut first_error = None;
+    for id in ids {
+        match check_portfolio(state, id, today).await {
+            Ok(Some(new)) => {
+                tripped += 1;
+                warn!(portfolio_id = %id, state = portfolio_risk::state_str(new), "daily loss limit tripped")
             }
-        };
-        for id in ids {
-            match check_portfolio(&state, id, today).await {
-                Ok(Some(new)) => warn!(portfolio_id = %id, state = portfolio_risk::state_str(new), "daily loss limit tripped"),
-                Ok(None) => {}
-                Err(e) if log_due(id, "check") => error!(portfolio_id = %id, error = %e, "risk watch: check failed"),
-                Err(_) => {}
+            Ok(None) => {}
+            Err(e) => {
+                if log_due(id, "check") {
+                    error!(portfolio_id = %id, error = %e, "risk watch: check failed");
+                }
+                first_error.get_or_insert(e.to_string());
             }
         }
+    }
+    pass_of(tripped, first_error)
+}
+
+/// An error fails the pass; else a trip is work; else the pass is idle.
+fn pass_of(tripped: usize, first_error: Option<String>) -> Pass {
+    match (first_error, tripped) {
+        (Some(e), _) => Pass::failed(e),
+        (None, 0) => Pass::Idle,
+        (None, n) => Pass::done(format!("{n} limit(s) tripped")),
     }
 }
 
@@ -224,6 +259,15 @@ mod tests {
     use crate::strategies::test_support::state;
     use chrono::Duration as Days;
     use sqlx::PgPool;
+
+    #[test]
+    fn risk_watch_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(0, None), Pass::Idle);
+        assert_eq!(pass_of(2, None), Pass::Done("2 limit(s) tripped".into()));
+        assert_eq!(pass_of(0, Some("db down".into())), Pass::Failed("db down".into()));
+        // A check error fails the pass even when another portfolio tripped.
+        assert_eq!(pass_of(1, Some("db down".into())), Pass::Failed("db down".into()));
+    }
 
     #[tokio::test]
     async fn mark_set_pokes_the_watcher() {

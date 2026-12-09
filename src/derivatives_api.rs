@@ -40,6 +40,7 @@ use uuid::Uuid;
 use crate::app_state::AppState;
 use crate::derivative_markets::{self, DerivativeMarket, IdentityScheme, MarketKind, UnderlyingInfo};
 use crate::handlers::ApiError;
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use crate::instruments_api::{ChainLeg, ChainRow};
 
 /// How long one source may take to list a market's contracts before the next is asked.
@@ -859,21 +860,24 @@ async fn instrument_for(pool: &PgPool, key: &LoadKey) -> sqlx::Result<Option<Ins
 
 /// Reload every listing worth refreshing. Each waits for its load before the
 /// next starts, so the refresh holds at most one of the shared load permits.
-async fn refresh_once(state: &AppState) {
+/// Returns how many loads ran and how many listings had an unreadable instrument.
+/// `Err` when the listing or market list cannot be read.
+async fn refresh_once(state: &AppState) -> Result<(usize, usize), String> {
     let rows = match listings_to_refresh(state.pool()).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %e, "contract refresh: listings unreadable");
-            return;
+            return Err(format!("listings unreadable: {e}"));
         }
     };
     let markets = match derivative_markets::load(state.pool()).await {
         Ok(markets) => markets,
         Err(e) => {
             tracing::error!(error = %e, "contract refresh: markets unreadable");
-            return;
+            return Err(format!("markets unreadable: {e}"));
         }
     };
+    let (mut refreshed, mut failed) = (0, 0);
     tracing::info!(listings = rows.len(), "contract refresh");
     for (underlying_id, future_root, venue, kind) in rows {
         let Some(market) = markets.iter().find(|m| m.venue == venue && Some(tag_of(m.kind)) == parse_kind(&kind)) else {
@@ -890,20 +894,38 @@ async fn refresh_once(state: &AppState) {
             Ok(None) => continue,
             Err(e) => {
                 tracing::error!(error = %e, "contract refresh: instrument unreadable");
+                failed += 1;
                 continue;
             }
         };
         if let (_, Some(handle)) = start_load(state, key, inst, market.clone()) {
             let _ = handle.await;
+            refreshed += 1;
         }
+    }
+    Ok((refreshed, failed))
+}
+
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "contract_refresh",
+    description: "Reloads the contract lists of viewed or held underlyings.",
+    schedule: Schedule::Daily { hour: REFRESH_AT.0, minute: REFRESH_AT.1 },
+};
+
+fn pass_of(result: Result<(usize, usize), String>) -> Pass {
+    match result {
+        Ok((refreshed, 0)) => Pass::done(format!("{refreshed} listings refreshed")),
+        Ok((refreshed, failed)) => Pass::done(format!("{refreshed} listings refreshed, {failed} failed")),
+        Err(e) => Pass::failed(e),
     }
 }
 
 /// Background task: refresh viewed and held listings daily at 02:00 UTC, forever.
 pub async fn run_daily_refresh(state: AppState) {
     use crate::jobs::schedule::{at, daily, Outcome, Retry};
+    registry::register(&JOB);
     daily("contract refresh", at(REFRESH_AT.0, REFRESH_AT.1), Retry::NONE, |_| async {
-        refresh_once(&state).await;
+        registry::run(JOB.name, || async { pass_of(refresh_once(&state).await) }).await;
         Outcome::Done
     })
     .await;
@@ -1412,6 +1434,32 @@ mod tests {
 
         cleanup(&pool, recent.id).await;
         cleanup(&pool, stale.id).await;
+    }
+
+    #[test]
+    fn contract_refresh_pass_maps_to_done_failed() {
+        assert_eq!(pass_of(Ok((7, 0))), Pass::done("7 listings refreshed"));
+        assert_eq!(pass_of(Ok((0, 0))), Pass::done("0 listings refreshed"));
+        assert_eq!(pass_of(Ok((5, 2))), Pass::done("5 listings refreshed, 2 failed"));
+        assert_eq!(pass_of(Err("listings unreadable: x".into())), Pass::failed("listings unreadable: x"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn refresh_once_counts_listings() {
+        let pool = test_pool().await;
+        let u = equity(&pool).await;
+        sqlx::query("INSERT INTO derivative_listing (underlying_id, venue, kind, status, viewed_at) VALUES ($1, 'OPRA', 'options', 'ready', now())")
+            .bind(u.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let up = Fake::new("FAKE_UP", Answer::Contracts(vec![option(&u.symbol, OptionKind::Call, 100.0)]));
+        let state = state(&pool, &["FAKE_UP"], vec![up]);
+        // Other tests may leave listings too, so the count is a lower bound.
+        let (refreshed, _) = refresh_once(&state).await.unwrap();
+        assert!(refreshed >= 1, "{refreshed}");
+        cleanup(&pool, u.id).await;
     }
 
     async fn opra_market(pool: &PgPool) -> DerivativeMarket {

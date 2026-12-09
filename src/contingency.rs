@@ -23,6 +23,7 @@ use crate::domain::orders::commands::{ArmOrder, OrderCommand, ReleaseLeg, Submit
 use crate::domain::orders::state::{OrderAggregateState, OrderSide, OrderType, TimeInForce};
 use crate::event_bus::{publish_appended, EventBus};
 use crate::event_store::{AppendResult, NewOrderEvent, OrderEventStore};
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use crate::handlers::{
     domain_event_to_new_event, internal, map_rejection_to_api_error, ApiError, SubmitOrderRequest,
 };
@@ -394,16 +395,17 @@ const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// sent before this task subscribed, or dropped by a restart, is found by the boot sweep.
 pub async fn supervise(state: AppState) {
     use tokio::sync::broadcast::error::RecvError;
+    registry::register(&JOB);
     let mut rx = state.event_bus().subscribe_contingency();
     let mut tick = tokio::time::interval(SWEEP_EVERY);
     loop {
         tokio::select! {
-            _ = tick.tick() => sweep(&state).await,
+            _ = tick.tick() => sweep_job(&state).await,
             got = rx.recv() => match got {
                 Ok(work) => after_commit(&state, work.cancels, work.released).await,
                 Err(RecvError::Lagged(n)) => {
                     tracing::error!(missed = n, "contingency work missed; the sweep follows");
-                    sweep(&state).await;
+                    sweep_job(&state).await;
                 }
                 Err(RecvError::Closed) => return,
             },
@@ -411,11 +413,32 @@ pub async fn supervise(state: AppState) {
     }
 }
 
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "contingency_sweep",
+    description: "Cancels orphaned OCO and bracket legs and sends released legs.",
+    schedule: Schedule::Every(SWEEP_EVERY),
+};
+
+/// One sweep as a job pass.
+async fn sweep_job(state: &AppState) {
+    registry::run(JOB.name, || async { pass_of(sweep(state).await) }).await;
+}
+
+/// `(cancels, sends)` started by a sweep.
+fn pass_of((cancelled, sent): (usize, usize)) -> Pass {
+    if cancelled + sent == 0 {
+        Pass::Idle
+    } else {
+        Pass::done(format!("{cancelled} cancel started, {sent} sent"))
+    }
+}
+
 /// Finds work from the database and does it. Safe to repeat.
 /// - An open leg whose sibling has filled is cancelled: at the venue when it is routed, else here.
 ///   (`cancel_one` does either; the flag only says "cancel it now".)
 /// - A released leg that is `submitted` with no venue order is sent.
-pub async fn sweep(state: &AppState) {
+/// Returns how many cancels and sends it started.
+pub async fn sweep(state: &AppState) -> (usize, usize) {
     let orphans: Vec<Uuid> = sqlx::query_scalar(&format!(
         "SELECT o.order_id FROM order_state o \
          WHERE o.contingency IS NOT NULL AND NOT o.release_on_fill AND NOT o.native_group AND o.status NOT IN {TERMINAL} AND EXISTS ( \
@@ -427,7 +450,7 @@ pub async fn sweep(state: &AppState) {
     .fetch_all(state.pool())
     .await
     .unwrap_or_default();
-    let cancels = orphans
+    let cancels: Vec<SiblingCancel> = orphans
         .into_iter()
         .map(|order_id| SiblingCancel {
             order_id,
@@ -441,7 +464,9 @@ pub async fn sweep(state: &AppState) {
     .fetch_all(state.pool())
     .await
     .unwrap_or_default();
+    let counts = (cancels.len(), released.len());
     after_commit(state, cancels, released).await;
+    counts
 }
 
 /// The open partner of an OCO leg: the anchor of a second order, the second of an anchor.
@@ -957,6 +982,15 @@ mod tests {
     use gateway::adapter::{BrokerAdapter, BrokerError, BrokerOrderRequest, BrokerOrderResponse};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::Arc;
+
+    #[test]
+    fn contingency_sweep_pass_maps_to_idle_done() {
+        assert_eq!(pass_of((0, 0)), Pass::Idle);
+        assert_eq!(
+            pass_of((1, 2)),
+            Pass::Done("1 cancel started, 2 sent".into())
+        );
+    }
 
     /// A venue that gives each order its own id and counts sends and cancels.
     #[derive(Default)]
@@ -1777,7 +1811,7 @@ mod tests {
         // The work item is never run, as after a restart.
         fill(&w, anchor, 1.0).await;
         assert_eq!(cancels(&w), 0);
-        sweep(&w.state).await;
+        assert_eq!(sweep(&w.state).await, (1, 0), "one cancel started");
         assert_eq!(cancels(&w), 1);
         let _ = second;
     }
@@ -1792,10 +1826,10 @@ mod tests {
             (status(&w, tp).await.as_str(), submits(&w)),
             ("submitted", 1)
         );
-        sweep(&w.state).await;
+        assert_eq!(sweep(&w.state).await, (0, 1), "one send started");
         assert_eq!((status(&w, tp).await.as_str(), submits(&w)), ("routed", 2));
         // A second sweep sends nothing more.
-        sweep(&w.state).await;
+        assert_eq!(sweep(&w.state).await, (0, 0));
         assert_eq!(submits(&w), 2);
     }
 

@@ -22,6 +22,8 @@ use gateway::connectors::ibkr_tws::{connection_code, live_client};
 
 use crate::admin::AdminError;
 use crate::app_state::AppState;
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
+use crate::jobs::schedule::{Attempt, Outcome};
 use crate::setup::brokers::{load_universe, Broker, LoadProgress, UniverseLoadReport};
 
 const NOT_CONNECTED: &str = "IBKR gateway is not connected";
@@ -372,16 +374,45 @@ async fn refresh(pool: &PgPool, client: &dyn TwsClient) -> Result<RefreshReport,
     Ok(RefreshReport { updated, untradeable })
 }
 
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "ibkr_instrument_refresh",
+    description: "Re-resolves imported IBKR instruments while a TWS session is live.",
+    schedule: Schedule::Daily { hour: 6, minute: 0 },
+};
+
+/// The pass of one attempt. `None`: a retry that found no session, which only touches the job.
+fn pass_of_outcome(attempt: Attempt, outcome: &Outcome, report: Option<&RefreshReport>) -> Option<Pass> {
+    match (outcome, report) {
+        (Outcome::Done, Some(r)) => Some(Pass::done(format!("{} updated, {} untradeable", r.updated, r.untradeable))),
+        (Outcome::Done, None) => Some(Pass::Idle),
+        (Outcome::NotReady(why), _) if attempt.last => Some(Pass::failed(why.clone())),
+        (Outcome::NotReady(_), _) => None,
+    }
+}
+
 /// Daily 06:00 UTC refresh. When no IBKR_TWS session is live, try again
 /// every 10 minutes for up to 2 hours, then wait for the next day.
 pub async fn run_nightly(pool: PgPool) {
-    use crate::jobs::schedule::{at, daily, Outcome, Retry};
+    use crate::jobs::schedule::{at, daily, Retry};
     let Some(broker) = Broker::of("IBKR_TWS") else { return };
+    registry::register(&JOB);
     let code = connection_code(&broker.environment());
-    daily("IBKR instrument refresh", at(6, 0), Retry::minutes(10, 120), |_| async {
-        let Some(client) = live_client(&code) else { return Outcome::NotReady("no live IBKR_TWS session".into()) };
-        let report = refresh_ibkr_instruments(&pool, client.as_ref()).await;
-        tracing::info!(updated = report.updated, untradeable = report.untradeable, "IBKR instrument refresh done");
+    let (pool, code) = (&pool, &code);
+    daily("IBKR instrument refresh", at(6, 0), Retry::minutes(10, 120), |attempt| async move {
+        let Some(client) = live_client(code) else {
+            let outcome = Outcome::NotReady("no live IBKR_TWS session".into());
+            match pass_of_outcome(attempt, &outcome, None) {
+                Some(pass) => registry::run(JOB.name, || async { pass }).await,
+                None => registry::touch(JOB.name),
+            }
+            return outcome;
+        };
+        registry::run(JOB.name, || async {
+            let report = refresh_ibkr_instruments(pool, client.as_ref()).await;
+            tracing::info!(updated = report.updated, untradeable = report.untradeable, "IBKR instrument refresh done");
+            pass_of_outcome(attempt, &Outcome::Done, Some(&report)).unwrap_or(Pass::Idle)
+        })
+        .await;
         Outcome::Done
     })
     .await;
@@ -471,6 +502,17 @@ async fn admin_call<T: serde::de::DeserializeOwned>(req: reqwest::RequestBuilder
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ibkr_refresh_not_ready_on_a_retry_only_touches() {
+        let report = RefreshReport { updated: 40, untradeable: 2 };
+        let first = Attempt { number: 1, last: false };
+        let last = Attempt { number: 12, last: true };
+        let not_ready = Outcome::NotReady("no live IBKR_TWS session".into());
+        assert_eq!(pass_of_outcome(first, &not_ready, None), None);
+        assert_eq!(pass_of_outcome(last, &not_ready, None), Some(Pass::failed("no live IBKR_TWS session")));
+        assert_eq!(pass_of_outcome(first, &Outcome::Done, Some(&report)), Some(Pass::done("40 updated, 2 untradeable")));
+    }
 
     fn contract(con_id: i64, primary: &str) -> TwsContract {
         TwsContract {

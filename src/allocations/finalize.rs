@@ -15,6 +15,7 @@ use super::split::{residual_index, split_fee, split_qty, to_units, Leg};
 use crate::alerts::{self, NewAlert};
 use crate::app_state::AppState;
 use crate::event_bus::{publish_transfer, EventBus};
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use crate::risk_watch::Poke;
 
 const TICK: Duration = Duration::from_secs(5);
@@ -259,20 +260,43 @@ pub async fn supervise(state: AppState, poke: Poke) {
     loop {
         match tokio::spawn(run(state.clone(), poke.clone())).await {
             Ok(()) => return,
-            Err(e) => error!(error = %e, "allocation sweep stopped; restarting in 5 s"),
+            Err(e) => {
+                error!(error = %e, "allocation sweep stopped; restarting in 5 s");
+                registry::panicked(JOB.name, &e.to_string());
+            }
         }
         tokio::time::sleep(TICK).await;
     }
 }
 
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "allocation_finalize",
+    description: "Splits filled block orders over their allocation plans.",
+    schedule: Schedule::OnEvent { fallback: TICK },
+};
+
+fn pass_of(result: Result<usize, String>) -> Pass {
+    match result {
+        Ok(0) => Pass::Idle,
+        Ok(n) => Pass::done(format!("{n} orders allocated")),
+        Err(e) => Pass::failed(e),
+    }
+}
+
 /// Sweep at once (a restart must not wait), then on each poke or tick.
 pub async fn run(state: AppState, poke: Poke) {
+    registry::register(&JOB);
     loop {
-        match sweep(state.pool(), state.event_bus()).await {
-            Ok(0) => {}
-            Ok(n) => info!(orders = n, "allocation sweep"),
-            Err(e) => error!(error = %e, "allocation sweep failed"),
-        }
+        registry::run(JOB.name, || async {
+            let result = sweep(state.pool(), state.event_bus()).await;
+            match &result {
+                Ok(0) => {}
+                Ok(n) => info!(orders = n, "allocation sweep"),
+                Err(e) => error!(error = %e, "allocation sweep failed"),
+            }
+            pass_of(result.map_err(|e| e.to_string()))
+        })
+        .await;
         poke.wait(TICK).await;
     }
 }
@@ -284,6 +308,13 @@ mod tests {
     use crate::allocations::split::{Leg, Mode};
     use crate::execution::tests::{remove_seeded, seeded_order};
     use crate::handlers::tests::test_pool;
+
+    #[test]
+    fn finalize_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(Ok(0)), Pass::Idle);
+        assert_eq!(pass_of(Ok(3)), Pass::Done("3 orders allocated".into()));
+        assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
+    }
 
     struct Seed {
         order: Uuid,

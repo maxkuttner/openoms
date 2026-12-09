@@ -9,7 +9,11 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::registry::{self, JobState, PassStatus};
+use super::run_store::{self, StoredRun};
 use super::{CreateError, JobKind, JobLogLine, JobRecord, JobStatus};
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
 use crate::app_state::AppState;
 use crate::credentials::CredentialState;
 use crate::secrets::MasterKey;
@@ -253,6 +257,152 @@ pub async fn get_job(State(state): State<AppState>, Path(id): Path<Uuid>) -> Res
     }
 }
 
+pub fn admin_routes() -> axum::Router<AppState> {
+    use axum::routing::get;
+    axum::Router::new()
+        .route("/admin/jobs", get(list_jobs))
+        .route("/admin/jobs/scheduled", get(list_scheduled_jobs))
+        .route("/admin/jobs/scheduled/:name/runs", get(list_scheduled_runs))
+        .route("/admin/jobs/:id", get(get_job))
+}
+
+/// One stored pass of a scheduled job.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct RunView {
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub duration_ms: i64,
+    /// "ok" or "failed".
+    pub status: String,
+    /// What the pass did, or why it failed.
+    pub note: String,
+    /// Idle passes since the run before this one (a slow job stores only
+    /// passes that did something).
+    pub skipped_passes: i32,
+}
+
+impl From<StoredRun> for RunView {
+    fn from(r: StoredRun) -> Self {
+        RunView {
+            duration_ms: r.duration_ms(),
+            started_at: r.started_at,
+            finished_at: r.finished_at,
+            status: r.status,
+            note: r.note,
+            skipped_passes: r.skipped_passes,
+        }
+    }
+}
+
+/// A scheduled job: its live state from this process and its last stored run.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ScheduledJob {
+    /// Unique job name.
+    pub name: String,
+    pub description: String,
+    /// The schedule in words, for example "every 30 s" or "daily 07:00 UTC".
+    pub schedule: String,
+    /// Seconds between passes. Null for a job that runs only on an event.
+    pub period_seconds: Option<u64>,
+    /// "running" now, the last pass "ok" or "failed", or "unknown" when the job has never run.
+    pub status: PassStatus,
+    /// The job missed its schedule: no pass for more than 3 periods (at least
+    /// 60 s), or a daily job past its time plus a 1 h grace. A job that was
+    /// never run is not stale until that time is over.
+    pub stale: bool,
+    /// The last stored run. Null when the job has never run.
+    pub last_run: Option<RunView>,
+    /// The end of the last pass of this process, also an idle one. Null since boot if none.
+    pub last_pass_at: Option<DateTime<Utc>>,
+    /// Idle passes since the last stored run.
+    pub passes_since_last_run: u32,
+    /// When the next pass is due. Null for an event job.
+    pub next_expected_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ScheduledJobs {
+    pub generated_at: DateTime<Utc>,
+    /// Stale first, then failed, then by name.
+    pub jobs: Vec<ScheduledJob>,
+}
+
+/// Joins the live state with the newest stored run of each job.
+pub fn merge(states: Vec<JobState>, mut last: HashMap<String, StoredRun>) -> Vec<ScheduledJob> {
+    states
+        .into_iter()
+        .map(|s| {
+            let stored = last.remove(s.name);
+            // After a restart nothing ran yet: the stored run tells how it ended.
+            let status = match (&s.status, &stored) {
+                (PassStatus::Unknown, Some(r)) if r.status == "failed" => PassStatus::Failed,
+                (PassStatus::Unknown, Some(_)) => PassStatus::Ok,
+                (status, _) => *status,
+            };
+            ScheduledJob {
+                name: s.name.to_string(),
+                description: s.description.to_string(),
+                schedule: s.schedule_text,
+                period_seconds: s.period_seconds,
+                status,
+                stale: s.stale,
+                last_run: stored.map(RunView::from),
+                last_pass_at: s.last_pass_at,
+                passes_since_last_run: s.passes_since_last_run,
+                next_expected_at: s.next_expected_at,
+            }
+        })
+        .collect()
+}
+
+/// Stale first, then failed, then by name.
+pub fn order_jobs(mut jobs: Vec<ScheduledJob>) -> Vec<ScheduledJob> {
+    jobs.sort_by(|a, b| {
+        let key = |j: &ScheduledJob| (!j.stale, j.status != PassStatus::Failed);
+        key(a).cmp(&key(b)).then_with(|| a.name.cmp(&b.name))
+    });
+    jobs
+}
+
+/// List scheduled jobs with their state and last run
+#[utoipa::path(
+    get, path = "/admin/jobs/scheduled", tag = "admin",
+    operation_id = "list_scheduled_jobs",
+    responses((status = 200, description = "Stale first, then failed, then by name", body = ScheduledJobs)),
+    security(("bearer_token" = []))
+)]
+pub async fn list_scheduled_jobs(State(state): State<AppState>) -> Result<Json<ScheduledJobs>, LoadRefusal> {
+    let generated_at = Utc::now();
+    let states = registry::global().snapshot(generated_at);
+    let last = run_store::last_per_job(state.pool()).await.map_err(|e| LoadRefusal::Internal(e.to_string()))?;
+    Ok(Json(ScheduledJobs { generated_at, jobs: order_jobs(merge(states, last)) }))
+}
+
+/// List the stored runs of a scheduled job
+#[utoipa::path(
+    get, path = "/admin/jobs/scheduled/{name}/runs", tag = "admin",
+    operation_id = "list_scheduled_runs",
+    params(("name" = String, Path, description = "Scheduled job name"), JobListQuery),
+    responses(
+        (status = 200, description = "Newest first", body = [RunView]),
+        (status = 404, description = "No scheduled job of this name"),
+    ),
+    security(("bearer_token" = []))
+)]
+pub async fn list_scheduled_runs(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<JobListQuery>,
+) -> Response {
+    if !registry::global().snapshot(Utc::now()).iter().any(|j| j.name == name) {
+        return (StatusCode::NOT_FOUND, "scheduled job not found").into_response();
+    }
+    match run_store::runs(state.pool(), &name, clamp_limit(q.limit)).await {
+        Ok(rows) => Json(rows.into_iter().map(RunView::from).collect::<Vec<_>>()).into_response(),
+        Err(e) => LoadRefusal::Internal(e.to_string()).into_response(),
+    }
+}
+
 /// Start an expiry sweep as a job: derive missing expiry instants, then retire
 /// what has passed (`expiry::run_once`, the same pass the hourly task runs).
 pub async fn start_expiry_sweep(pool: &PgPool, started_by: &str) -> Result<Uuid, LoadRefusal> {
@@ -374,6 +524,185 @@ mod tests {
         assert_eq!(derive_universe_state(None, 0).0, UniverseState::NotLoaded);
         let empty = json!({"fetched": 0, "mapped": 0, "skipped": 0, "skipped_reasons": []});
         assert_eq!(derive_universe_state(Some(&job(JobStatus::Succeeded, Some(empty), None)), 0).0, UniverseState::NotLoaded);
+    }
+
+    // --- scheduled jobs and run history ---------------------------------------
+
+    use super::super::registry::{JobState, PassStatus};
+    use super::super::run_store::StoredRun;
+    use chrono::{Duration, Utc};
+    use std::collections::HashMap;
+
+    fn state_of(name: &'static str, status: PassStatus, stale: bool) -> JobState {
+        JobState {
+            name,
+            description: "d",
+            schedule_text: "every 5 s".into(),
+            period_seconds: Some(5),
+            status,
+            stale,
+            last_pass_at: None,
+            passes_since_last_run: 0,
+            next_expected_at: None,
+        }
+    }
+
+    fn stored(status: &str) -> StoredRun {
+        let now = Utc::now();
+        StoredRun {
+            started_at: now - Duration::seconds(2),
+            finished_at: now,
+            status: status.into(),
+            note: "n".into(),
+            skipped_passes: 3,
+        }
+    }
+
+    #[test]
+    fn merge_joins_memory_and_stored_rows() {
+        let states = vec![state_of("a", PassStatus::Ok, false), state_of("b", PassStatus::Unknown, false)];
+        let last = HashMap::from([("a".to_string(), stored("ok"))]);
+        let jobs = merge(states, last);
+        let a = jobs.iter().find(|j| j.name == "a").unwrap();
+        let run = a.last_run.as_ref().expect("a has a stored row");
+        assert_eq!((run.status.as_str(), run.skipped_passes, run.duration_ms), ("ok", 3, 2000));
+        let b = jobs.iter().find(|j| j.name == "b").unwrap();
+        assert!(b.last_run.is_none() && !b.stale);
+        assert_eq!(b.status, PassStatus::Unknown);
+    }
+
+    #[test]
+    fn a_stored_row_gives_the_status_after_a_restart() {
+        let states = vec![state_of("a", PassStatus::Unknown, false), state_of("r", PassStatus::Running, false)];
+        let last = HashMap::from([("a".to_string(), stored("failed")), ("r".to_string(), stored("ok"))]);
+        let jobs = merge(states, last);
+        assert_eq!(jobs.iter().find(|j| j.name == "a").unwrap().status, PassStatus::Failed);
+        assert_eq!(jobs.iter().find(|j| j.name == "r").unwrap().status, PassStatus::Running);
+    }
+
+    #[test]
+    fn order_puts_stale_then_failed_then_name() {
+        let states = vec![
+            state_of("a_ok", PassStatus::Ok, false),
+            state_of("b_failed", PassStatus::Failed, false),
+            state_of("c_stale", PassStatus::Ok, true),
+            state_of("a_failed", PassStatus::Failed, false),
+            state_of("d_stale_failed", PassStatus::Failed, true),
+        ];
+        let names: Vec<_> = order_jobs(merge(states, HashMap::new())).into_iter().map(|j| j.name).collect();
+        assert_eq!(names, ["d_stale_failed", "c_stale", "a_failed", "b_failed", "a_ok"]);
+    }
+
+    #[test]
+    fn schedule_text_is_in_the_json() {
+        let jobs = merge(vec![state_of("a", PassStatus::Unknown, false)], HashMap::new());
+        let v = serde_json::to_value(&jobs[0]).unwrap();
+        assert_eq!(v["schedule"], "every 5 s");
+        assert_eq!(v["status"], "unknown");
+        assert!(v["last_run"].is_null() && v["next_expected_at"].is_null());
+        assert_eq!(v["period_seconds"], 5);
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_job_has_no_runs_and_is_404() {
+        // The name is checked before the database is read: a dead pool is enough.
+        let dead = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/x")
+            .unwrap();
+        let state = crate::strategies::test_support::state(dead);
+        let q = axum::extract::Query(JobListQuery { limit: None });
+        let res = list_scheduled_runs(State(state), Path("no_such_job_t3".into()), q).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    use crate::strategies::test_support::dev_pool;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    const T3_JOB: &str = "t3_scheduled_api_job";
+    const T3_RUNS_JOB: &str = "t3_scheduled_api_runs_job";
+
+    fn t3_spec(name: &'static str) -> super::super::registry::JobSpec {
+        super::super::registry::JobSpec {
+            name,
+            description: "api test job",
+            schedule: super::super::registry::Schedule::Every(std::time::Duration::from_secs(3600)),
+        }
+    }
+
+    async fn get_json(app: &axum::Router, state: &AppState, token: &str, path: &str) -> (StatusCode, serde_json::Value) {
+        let cookie = crate::sessions::cookie_name(&state.session_config.cookie_policy);
+        let req = Request::builder().uri(path).header("cookie", format!("{cookie}={token}")).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    async fn admin_session(pool: &PgPool) -> String {
+        let id = uuid::Uuid::new_v4();
+        let code = format!("jobs-api-{id}");
+        sqlx::query("INSERT INTO principal (id, code, principal_type, display_name, status) VALUES ($1, $2, 'HUMAN', $2, 'ACTIVE')")
+            .bind(id)
+            .bind(&code)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO principal_admin (principal_id, granted_by) VALUES ($1, 'test')").bind(id).execute(pool).await.unwrap();
+        let ttl = crate::sessions::SessionTtl::default();
+        crate::sessions::create_session(pool, id, crate::sessions::AuthMethod::Local, true, &ttl, None).await.unwrap().plaintext
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn scheduled_is_not_a_job_id() {
+        let pool = dev_pool().await;
+        let state = crate::strategies::test_support::state(pool.clone());
+        super::super::registry::register(&t3_spec(T3_JOB));
+        let app = admin_routes()
+            .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::admin_middleware))
+            .with_state(state.clone());
+        let token = admin_session(&pool).await;
+        let (s, v) = get_json(&app, &state, &token, "/admin/jobs/scheduled").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let job = v["jobs"].as_array().expect("a jobs array").iter().find(|j| j["name"] == T3_JOB).expect("registered job listed");
+        assert!(job["last_run"].is_null() && job["stale"] == false && job["status"] == "unknown", "{job}");
+        assert!(v["generated_at"].is_string());
+        let (s, v) = get_json(&app, &state, &token, "/admin/jobs/scheduled/no_such_job_t3/runs").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn runs_limit_is_capped_at_200() {
+        let pool = dev_pool().await;
+        let state = crate::strategies::test_support::state(pool.clone());
+        super::super::registry::register(&t3_spec(T3_RUNS_JOB));
+        sqlx::query("DELETE FROM job_run WHERE job = $1").bind(T3_RUNS_JOB).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO job_run (job, started_at, finished_at, status, note, skipped_passes) \
+             SELECT $1, now() - make_interval(secs => g), now() - make_interval(secs => g), 'ok', 'n', 0 \
+             FROM generate_series(1, 250) g",
+        )
+        .bind(T3_RUNS_JOB)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let app = admin_routes()
+            .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::admin_middleware))
+            .with_state(state.clone());
+        let token = admin_session(&pool).await;
+        let (s, v) = get_json(&app, &state, &token, &format!("/admin/jobs/scheduled/{T3_RUNS_JOB}/runs?limit=9999")).await;
+        assert_eq!((s, v.as_array().map(Vec::len)), (StatusCode::OK, Some(200)));
+        let (_, v) = get_json(&app, &state, &token, &format!("/admin/jobs/scheduled/{T3_RUNS_JOB}/runs")).await;
+        assert_eq!(v.as_array().map(Vec::len), Some(50));
+        let (_, v) = get_json(&app, &state, &token, &format!("/admin/jobs/scheduled/{T3_RUNS_JOB}/runs?limit=3")).await;
+        let rows = v.as_array().unwrap();
+        assert!(rows.len() == 3 && rows[0]["started_at"].as_str() > rows[1]["started_at"].as_str(), "newest first");
+        assert_eq!(rows[0]["duration_ms"], 0);
+        sqlx::query("DELETE FROM job_run WHERE job = $1").bind(T3_RUNS_JOB).execute(&pool).await.unwrap();
     }
 
     // --- start_load: the checks behind POST …/universe/load ------------------

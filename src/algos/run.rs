@@ -24,6 +24,7 @@ use crate::app_state::AppState;
 use crate::auth::AuthContext;
 use crate::domain::orders::state::{OrderAggregateState, OrderStatus};
 use crate::handlers::{internal, ApiError};
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use crate::order_entry::{cancel_one, state_from_row, STATE_COLUMNS};
 use crate::risk_watch::{log_due, Poke};
 use crate::valuation::venue_open;
@@ -43,10 +44,10 @@ const ACTOR: &str = "algo";
 
 /// Run the scheduler for good. A panic in `run` ends its task, so start it again after a short wait.
 pub async fn supervise(state: AppState, poke: Poke) {
-    restart_on_panic(move || run(state.clone(), poke.clone()), Duration::from_secs(5)).await
+    restart_on_panic(registry::global(), JOB.name, move || run(state.clone(), poke.clone()), Duration::from_secs(5)).await
 }
 
-async fn restart_on_panic<F, Fut>(mut make: F, wait: Duration)
+async fn restart_on_panic<F, Fut>(reg: &registry::Registry, job: &str, mut make: F, wait: Duration)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
@@ -54,21 +55,44 @@ where
     loop {
         match tokio::spawn(make()).await {
             Ok(()) => return,
-            Err(e) => error!(error = %e, "algo scheduler stopped; restarting"),
+            Err(e) => {
+                error!(error = %e, "algo scheduler stopped; restarting");
+                reg.panicked(job, &e.to_string());
+            }
         }
         tokio::time::sleep(wait).await;
+    }
+}
+
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "algo_scheduler",
+    description: "Sends the next child orders of running algos.",
+    schedule: Schedule::OnEvent { fallback: TICK },
+};
+
+fn pass_of(result: Result<usize, String>) -> Pass {
+    match result {
+        Ok(0) => Pass::Idle,
+        Ok(n) => Pass::done(format!("{n} children sent")),
+        Err(e) => Pass::failed(e),
     }
 }
 
 /// Work at once (a restart must not wait), then wait for a poke or the tick, wait 1 s so a burst
 /// makes one pass, and work again.
 pub async fn run(state: AppState, poke: Poke) {
+    registry::register(&JOB);
     loop {
-        match pass(&state, Utc::now()).await {
-            Ok(0) => {}
-            Ok(n) => info!(sent = n, "algo scheduler: children sent"),
-            Err(e) => error!(error = %e, "algo scheduler: pass failed"),
-        }
+        registry::run(JOB.name, || async {
+            let result = pass(&state, Utc::now()).await;
+            match &result {
+                Ok(0) => {}
+                Ok(n) => info!(sent = n, "algo scheduler: children sent"),
+                Err(e) => error!(error = %e, "algo scheduler: pass failed"),
+            }
+            pass_of(result.map_err(|e| e.to_string()))
+        })
+        .await;
         poke.wait(TICK).await;
         tokio::time::sleep(DEBOUNCE).await;
         poke.drain().await;
@@ -436,13 +460,20 @@ impl Job<'_> {
 mod tests {
     use super::*;
     use crate::algos::child::tests::{limit, world, W};
-    use gateway::adapter::{BrokerAdapter, BrokerError, BrokerOrderRequest, BrokerOrderResponse};
-    use std::ops::Deref;
     use chrono::{Duration as Span, TimeZone};
+    use gateway::adapter::{BrokerAdapter, BrokerError, BrokerOrderRequest, BrokerOrderResponse};
     use gateway::md::bars::{Bar, BarOrigin, BarTier};
     use std::collections::BTreeSet;
+    use std::ops::Deref;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::Arc;
+
+    #[test]
+    fn algo_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(Ok(0)), Pass::Idle);
+        assert_eq!(pass_of(Ok(3)), Pass::Done("3 children sent".into()));
+        assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
+    }
 
     /// A venue that gives every order its own id and counts what it gets.
     #[derive(Default)]
@@ -1026,6 +1057,8 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         restart_on_panic(
+            &registry::Registry::new(None),
+            "algo_scheduler",
             move || {
                 let n = seen.fetch_add(1, SeqCst);
                 async move {
@@ -1038,5 +1071,33 @@ mod tests {
         )
         .await;
         assert_eq!(calls.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn supervisors_record_a_panic_as_a_failed_run() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let reg = registry::Registry::new(Some(tx));
+        reg.register(&JOB);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        restart_on_panic(
+            &reg,
+            JOB.name,
+            move || {
+                let n = seen.fetch_add(1, SeqCst);
+                async move {
+                    if n == 0 {
+                        panic!("a panic in run");
+                    }
+                }
+            },
+            Duration::from_millis(1),
+        )
+        .await;
+        let (job, run) = rx.try_recv().expect("one stored run");
+        assert_eq!(job, "algo_scheduler");
+        assert_eq!(run.status, registry::RunStatus::Failed);
+        assert!(run.note.starts_with("restarted after panic:") && run.note.contains("a panic in run"), "{}", run.note);
+        assert!(rx.try_recv().is_err());
     }
 }

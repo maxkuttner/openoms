@@ -14,6 +14,7 @@ use crate::admin::AdminError;
 use crate::app_state::AppState;
 use crate::contracts;
 use crate::derivative_markets::{self, DerivativeMarket, MarketKind};
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use crate::derivatives_api::{broker_code, capable_sources, root_instrument};
 
 /// Delay before the first sync after boot, so broker sessions can come up.
@@ -95,13 +96,33 @@ async fn list_root(state: &AppState, market: &DerivativeMarket, root: &str) -> R
 
 /// Daily loop: first run 60 s after start, then every 24 h.
 pub async fn run(state: AppState) {
+    registry::register(&JOB);
     tokio::time::sleep(FIRST_RUN_DELAY).await;
     loop {
-        match sync_roots(&state).await {
-            Ok(r) => tracing::info!(roots = r.roots, contracts = r.contracts, skipped = ?r.skipped, "futures sync done"),
-            Err(e) => tracing::error!(error = %e, "futures sync failed"),
-        }
+        registry::run(JOB.name, || async {
+            let result = sync_roots(&state).await;
+            match &result {
+                Ok(r) => tracing::info!(roots = r.roots, contracts = r.contracts, skipped = ?r.skipped, "futures sync done"),
+                Err(e) => tracing::error!(error = %e, "futures sync failed"),
+            }
+            pass_of(&result)
+        })
+        .await;
         tokio::time::sleep(INTERVAL).await;
+    }
+}
+
+pub(crate) const JOB: JobSpec = JobSpec {
+    name: "futures_sync",
+    description: "Pulls the listed contracts of each future root.",
+    schedule: Schedule::Every(INTERVAL),
+};
+
+fn pass_of(result: &Result<SyncReport, String>) -> Pass {
+    match result {
+        Ok(r) if r.skipped.is_empty() => Pass::done(format!("{} roots, {} contracts", r.roots, r.contracts)),
+        Ok(r) => Pass::done(format!("{} roots, {} contracts, {} skipped", r.roots, r.contracts, r.skipped.len())),
+        Err(e) => Pass::failed(e.clone()),
     }
 }
 
@@ -128,6 +149,14 @@ mod tests {
     use sqlx::PgPool;
 
     use crate::venue_sources::VenuePolicy;
+
+    #[test]
+    fn futures_sync_note_lists_skipped() {
+        let r = |skipped: &[&str]| SyncReport { roots: 5, contracts: 31, skipped: skipped.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(pass_of(&Ok(r(&[]))), Pass::done("5 roots, 31 contracts"));
+        assert_eq!(pass_of(&Ok(r(&["ES: no source", "NQ: x"]))), Pass::done("5 roots, 31 contracts, 2 skipped"));
+        assert_eq!(pass_of(&Err("db down".into())), Pass::failed("db down"));
+    }
 
     /// A state whose XCME order is IBKR, its contract source answering from `fake`.
     fn state(pool: &PgPool, fake: Listed) -> AppState {

@@ -113,3 +113,49 @@ export function summarize(job: JobRecord): string {
   if (job.kind === "expiry_sweep") return `${r.expired ?? 0} expired, ${r.recomputed ?? 0} dated`;
   return "";
 }
+
+export type PassStatus = "running" | "ok" | "failed" | "unknown";
+
+/** One stored pass of a scheduled job. */
+export type JobRunView = {
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  status: string;
+  note: string;
+  skipped_passes: number;
+};
+
+export type ScheduledJob = {
+  name: string;
+  description: string;
+  schedule: string;
+  status: PassStatus;
+  stale: boolean;
+  passes_since_last_run: number;
+  last_pass_at: string | null;
+  last_run: JobRunView | null;
+  next_expected_at: string | null;
+  period_seconds: number | null;
+};
+
+/** Scheduled jobs, polled every 15 s (not while the tab is hidden). */
+export function useScheduledJobs() {
+  return useQuery<{ generated_at: string; jobs: ScheduledJob[] }>({
+    queryKey: ["/admin/jobs/scheduled"],
+    queryFn: () => api.get("/admin/jobs/scheduled"),
+    refetchInterval: 15000,
+    retry: false,
+  });
+}
+
+/** The stored runs of one scheduled job, newest first. */
+export function useScheduledRuns(name: string) {
+  return useQuery<JobRunView[]>({
+    queryKey: ["/admin/jobs/scheduled", name, "runs"],
+    queryFn: () => api.get(`/admin/jobs/scheduled/${encodeURIComponent(name)}/runs?limit=50`),
+    enabled: name !== "",
+    refetchInterval: 15000,
+    retry: false,
+  });
+}

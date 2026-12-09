@@ -11,7 +11,10 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use axum::http::{HeaderMap, Method};
 use sqlx::{PgPool, Row};
+use tracing::{error, info};
 use uuid::Uuid;
+
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 
 /// Written to the browser once; only its hash is ever stored.
 pub struct SessionToken {
@@ -429,10 +432,82 @@ pub async fn sweep_expired(pool: &PgPool) -> Result<u64, sqlx::Error> {
     Ok(result.rows_affected())
 }
 
+pub(crate) const SWEEP_JOB: JobSpec = JobSpec {
+    name: "session_sweep",
+    description: "Deletes browser sessions past their absolute cap.",
+    schedule: Schedule::Every(SWEEP_EVERY),
+};
+
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn sweep_pass_of(result: Result<u64, String>) -> Pass {
+    match result {
+        Ok(0) => Pass::Idle,
+        Ok(n) => Pass::done(format!("{n} sessions removed")),
+        Err(e) => Pass::failed(e),
+    }
+}
+
+/// Delete browser sessions past their absolute cap, once an hour, for good.
+/// Idle expiry is already enforced on read (`lookup_session`'s join to
+/// `principal`), so this only clears rows that can never resolve again: it keeps
+/// `user_session` from growing forever. The work matches almost nothing on a
+/// normal tick, so a shorter interval buys nothing.
+pub async fn run_sweep(pool: PgPool) {
+    registry::register(&SWEEP_JOB);
+    loop {
+        registry::run(SWEEP_JOB.name, || async {
+            let result = sweep_expired(&pool).await;
+            match &result {
+                Ok(0) => {}
+                Ok(removed) => info!(removed, "session sweep"),
+                Err(e) => error!(error = %e, "session sweep failed; retrying next interval"),
+            }
+            sweep_pass_of(result.map_err(|e| e.to_string()))
+        })
+        .await;
+        tokio::time::sleep(SWEEP_EVERY).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::Method;
+
+    #[tokio::test]
+    #[ignore = "needs a live Postgres; run with --ignored"]
+    async fn session_sweep_moved_without_change() {
+        let pool = crate::strategies::test_support::dev_pool().await;
+        let principal = Uuid::new_v4();
+        sqlx::query("INSERT INTO principal (id, code, principal_type, status) VALUES ($1, $2, 'HUMAN', 'ACTIVE')")
+            .bind(principal)
+            .bind(format!("sweep-{principal}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let live = SessionTtl { idle: Duration::minutes(30), absolute: Duration::hours(12) };
+        let dead = SessionTtl { idle: Duration::minutes(30), absolute: Duration::hours(-1) };
+        let keep = create_session(&pool, principal, AuthMethod::Local, false, &live, None).await.unwrap();
+        let gone = create_session(&pool, principal, AuthMethod::Local, false, &dead, None).await.unwrap();
+        assert!(sweep_expired(&pool).await.unwrap() >= 1);
+        let left: Vec<String> = sqlx::query_scalar("SELECT token_hash FROM user_session WHERE principal_id = $1")
+            .bind(principal)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, [keep.hash]);
+        assert!(!left.contains(&gone.hash));
+        sqlx::query("DELETE FROM user_session WHERE principal_id = $1").bind(principal).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM principal WHERE id = $1").bind(principal).execute(&pool).await.unwrap();
+    }
+
+    #[test]
+    fn session_sweep_pass_maps_to_idle_done_failed() {
+        assert_eq!(sweep_pass_of(Ok(0)), Pass::Idle);
+        assert_eq!(sweep_pass_of(Ok(5)), Pass::done("5 sessions removed"));
+        assert_eq!(sweep_pass_of(Err("db down".into())), Pass::failed("db down"));
+    }
 
     fn ttl() -> SessionTtl {
         SessionTtl { idle: Duration::minutes(30), absolute: Duration::hours(12) }

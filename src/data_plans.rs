@@ -18,6 +18,7 @@ use tracing::{info, warn};
 
 use crate::app_state::AppState;
 use crate::credentials::CredentialState;
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 
 /// The setting that means "detect and observe".
 pub const AUTO: &str = "auto";
@@ -164,11 +165,13 @@ pub async fn record_observed(pool: &PgPool, o: &Observation) -> sqlx::Result<boo
 /// Write a batch drained from `reg`. A failed write goes back to `reg` for the
 /// next flush; a skipped one (unknown connection) is forgotten there, so the
 /// feed's next report of it is written once the connection exists.
-pub async fn flush(pool: &PgPool, reg: &Observations, batch: Vec<Observation>) {
+/// Returns how many were written and how many failed.
+pub async fn flush(pool: &PgPool, reg: &Observations, batch: Vec<Observation>) -> (usize, usize) {
     let mut failed = Vec::new();
+    let mut written = 0;
     for o in batch {
         match record_observed(pool, &o).await {
-            Ok(true) => {}
+            Ok(true) => written += 1,
             Ok(false) => reg.forget(&o.connection, o.product, &o.venue),
             Err(e) => {
                 warn!(connection = %o.connection, venue = %o.venue, error = %e, "could not store an entitlement observation; will retry");
@@ -176,7 +179,25 @@ pub async fn flush(pool: &PgPool, reg: &Observations, batch: Vec<Observation>) {
             }
         }
     }
+    let failed_count = failed.len();
     reg.requeue(failed);
+    (written, failed_count)
+}
+
+pub(crate) const FLUSH_JOB: JobSpec = JobSpec {
+    name: "data_plan_flush",
+    description: "Writes the data entitlements the feeds reported.",
+    schedule: Schedule::Every(FLUSH_EVERY),
+};
+
+fn flush_pass_of((written, failed): (usize, usize)) -> Pass {
+    if failed > 0 {
+        Pass::failed(format!("{failed} of {} observations not written", written + failed))
+    } else if written > 0 {
+        Pass::done(format!("{written} observations written"))
+    } else {
+        Pass::Idle
+    }
 }
 
 /// A connection's stored evidence, per (product, venue).
@@ -310,38 +331,67 @@ pub async fn run_detect(state: &AppState, connection: &str) -> Result<Detected, 
 }
 
 /// Detect every `auto` connection whose connector can.
-pub async fn detect_all(state: &AppState, master: Option<crate::secrets::MasterKey>) {
+/// Returns how many connections were detected and how many detections failed.
+pub async fn detect_all(state: &AppState, master: Option<crate::secrets::MasterKey>) -> (usize, usize) {
     let codes: Vec<String> = match sqlx::query_scalar("SELECT code FROM broker_connection WHERE data_plan = $1 ORDER BY code")
         .bind(AUTO)
         .fetch_all(state.pool())
         .await
     {
         Ok(c) => c,
-        Err(e) => return warn!(error = %e, "data plans: could not list connections"),
+        Err(e) => {
+            warn!(error = %e, "data plans: could not list connections");
+            return (0, 1);
+        }
     };
+    let (mut detected, mut failed) = (0, 0);
     for code in codes {
         let Ok((env, creds)) = stored_credential(state.pool(), master.as_ref(), &code).await else { continue };
         match detect_and_record(state.pool(), &code, &env, &creds).await {
             None => {}
-            Some(Ok(d)) => info!(connection = %code, plan = ?d.plan, "data plan detected"),
-            Some(Err(e)) => warn!(connection = %code, error = %e, "data plan detection failed; stored evidence kept"),
+            Some(Ok(d)) => {
+                info!(connection = %code, plan = ?d.plan, "data plan detected");
+                detected += 1;
+            }
+            Some(Err(e)) => {
+                warn!(connection = %code, error = %e, "data plan detection failed; stored evidence kept");
+                failed += 1;
+            }
         }
+    }
+    (detected, failed)
+}
+
+pub(crate) const DETECT_JOB: JobSpec = JobSpec {
+    name: "data_plan_detect",
+    description: "Detects the market data plan of each connection set to auto.",
+    schedule: Schedule::Every(DETECT_EVERY),
+};
+
+fn detect_pass_of((detected, failed): (usize, usize)) -> Pass {
+    let note = format!("{detected} detected, {failed} failed");
+    if failed > 0 && detected == 0 {
+        Pass::failed(note)
+    } else {
+        Pass::done(note)
     }
 }
 
 /// The boot task: write observations every few seconds; detect now and daily.
 pub async fn run(state: AppState, master: Option<crate::secrets::MasterKey>) {
     let pool = state.pool().clone();
+    registry::register(&FLUSH_JOB);
+    registry::register(&DETECT_JOB);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(FLUSH_EVERY);
         loop {
             tick.tick().await;
             let reg = gateway::md::plans::observations();
-            flush(&pool, reg, reg.drain()).await;
+            registry::run(FLUSH_JOB.name, || async { flush_pass_of(flush(&pool, reg, reg.drain()).await) }).await;
         }
     });
     loop {
-        detect_all(&state, master.clone()).await;
+        registry::run(DETECT_JOB.name, || async { detect_pass_of(detect_all(&state, master.clone()).await) }).await;
         tokio::time::sleep(DETECT_EVERY).await;
     }
 }
@@ -350,6 +400,21 @@ pub async fn run(state: AppState, master: Option<crate::secrets::MasterKey>) {
 mod tests {
     use super::*;
     use crate::authz_schema_tests::migrated_db;
+
+    #[test]
+    fn detect_pass_maps_counts() {
+        assert_eq!(detect_pass_of((2, 1)), Pass::done("2 detected, 1 failed"));
+        assert_eq!(detect_pass_of((0, 0)), Pass::done("0 detected, 0 failed"));
+        assert_eq!(detect_pass_of((0, 2)), Pass::failed("0 detected, 2 failed"));
+    }
+
+    #[test]
+    fn flush_pass_maps_to_idle_done_failed() {
+        assert_eq!(flush_pass_of((0, 0)), Pass::Idle);
+        assert_eq!(flush_pass_of((12, 0)), Pass::Done("12 observations written".into()));
+        assert_eq!(flush_pass_of((2, 1)), Pass::Failed("1 of 3 observations not written".into()));
+        assert_eq!(flush_pass_of((0, 1)), Pass::Failed("1 of 1 observations not written".into()));
+    }
 
     const MICS: &[&str] = &["XNAS", "XNYS"];
     static PLANS: [Plan; 2] = [
@@ -401,7 +466,7 @@ mod tests {
             .unwrap();
         let reg = gateway::md::plans::Observations::default();
         reg.report(obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed));
-        flush(&down, &reg, reg.drain()).await;
+        assert_eq!(flush(&down, &reg, reg.drain()).await, (0, 1));
         let retry = reg.drain();
         assert_eq!(retry.len(), 1, "retried on the next flush");
         assert_eq!((retry[0].connection.as_str(), retry[0].level), ("IBKR_TWS-PAPER", Level::Delayed));
@@ -457,7 +522,8 @@ mod tests {
         connection(&pool, "IBKR_TWS-PAPER", "IBKR_TWS", "PAPER").await;
         connection(&pool, "IBKR_TWS-LIVE", "IBKR_TWS", "LIVE").await;
         let reg = Observations::default();
-        flush(&pool, &reg, vec![obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed), obs("IBKR_TWS-LIVE", "XNAS", Level::Realtime)]).await;
+        let got = flush(&pool, &reg, vec![obs("IBKR_TWS-PAPER", "XNAS", Level::Delayed), obs("IBKR_TWS-LIVE", "XNAS", Level::Realtime)]).await;
+        assert_eq!(got, (2, 0));
         let best = entitlement(&pool, "IBKR_TWS", "XNAS").await.unwrap().unwrap();
         assert_eq!((best.level, best.source), (Level::Realtime, Source::Observed));
         assert_eq!(entitlement(&pool, "IBKR_TWS", "XNYS").await.unwrap(), None, "nothing known");
@@ -540,6 +606,19 @@ mod tests {
         assert!(record_observed(&pool, &o).await.unwrap());
         clear_detected(&pool, "ALPACA-T").await.unwrap();
         assert_eq!(rows(&pool, "ALPACA-T").await, [("ALPACA".into(), "XNYS".into(), "delayed".into(), "observed".into())]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn detect_all_returns_counts() {
+        let pool = migrated_db().await;
+        let state = crate::handlers::tests::test_app_state(pool.clone());
+        // No auto connection: nothing detected, nothing failed.
+        assert_eq!(detect_all(&state, None).await, (0, 0));
+        // An auto connection with no stored credential is skipped, not counted.
+        connection(&pool, "ALPACA-T", "ALPACA", "PAPER").await;
+        sqlx::query("UPDATE broker_connection SET data_plan = 'auto' WHERE code = 'ALPACA-T'").execute(&pool).await.unwrap();
+        assert_eq!(detect_all(&state, None).await, (0, 0));
     }
 
     #[tokio::test]
