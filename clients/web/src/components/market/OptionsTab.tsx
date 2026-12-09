@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
+import { Calendar } from "@/components/ui/calendar";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -10,12 +12,24 @@ import {
   atmIndex, chainIds, chainRoot, isInTheMoney, relayLine, shownQuote, strategyNet, visibleIds,
   type DerivativesEntry, type OptionChainRow,
 } from "../../derivatives";
+import { quickExpiries, quickLabel, todayUtc } from "../../optionExpiries";
 import type { Side, StrategyLeg } from "../trading/types";
 import type { LiveStream } from "./useMarketStream";
 import { fmt, ListingNotice, MarketSwitch, PriceButton, useListingLoad, useMarks, type ContractPick } from "./DerivativesListing";
 
 /** Strikes either side of the money that get live quotes (the server's chain-quote budget). */
 const QUOTED_STRIKES = 10;
+
+/** A calendar day as "YYYY-MM-DD" from its local parts (no time zone shift). */
+function toIso(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** "YYYY-MM-DD" as a local date at midnight. */
+function fromIso(s: string): Date {
+  const [y, m, d] = s.split("-").map(Number);
+  return new Date(y, m - 1, d);
+}
 
 /** The Options tab: a market switch when several markets list options, then that market's chain. */
 export function OptionsTab({
@@ -58,6 +72,7 @@ function OptionsMarket({
   // a new expiry goes back to it, since a root may not list every date (SPX monthlies vs SPXW)
   const [chosenRoot, setRoot] = useState<string | null>(null);
   const [mode, setMode] = useState<"single" | "strategy">("single");
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const [legs, setLegs] = useState<StrategyLeg[]>([]);
 
   const ready = entry.status === "ready" && entry.expiries.length > 0;
@@ -65,6 +80,14 @@ function OptionsMarket({
   // contracts load as the tab opens (this component is keyed per underlying and market)
   const load = useListingLoad(underlying.id, entry);
   const expiry = chosenExpiry && entry.expiries.includes(chosenExpiry) ? chosenExpiry : entry.expiries[0] ?? null;
+  // The quick buttons and the calendar's enabled days come from the listed expiries.
+  const quick = useMemo(() => quickExpiries(entry.expiries, todayUtc()), [entry.expiries]);
+  const listed = useMemo(() => new Set(entry.expiries), [entry.expiries]);
+  const otherPicked = expiry !== null && !quick.some((q) => q.date === expiry);
+  function pickExpiry(date: string) {
+    setExpiry(date);
+    setRoot(null);
+  }
 
   const chain = useQuery<OptionChainRow[]>({
     queryKey: ["/instruments", underlying.id, "options", entry.venue, expiry, chosenRoot],
@@ -164,11 +187,24 @@ function OptionsMarket({
       {ready && (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            {/* long chains list dozens of expiries: one row that scrolls sideways */}
-            <div className="min-w-0 flex-1 overflow-x-auto">
-              <ToggleGroup type="single" variant="outline" size="sm" value={expiry ?? ""} onValueChange={(v) => { if (v) { setExpiry(v); setRoot(null); } }} aria-label="Expiry">
-                {entry.expiries.map((e) => <ToggleGroupItem key={e} value={e} className="num">{e}</ToggleGroupItem>)}
-              </ToggleGroup>
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1" role="group" aria-label="Expiry">
+              {quick.map((q) => (
+                <Button key={q.tag} type="button" size="sm" className="num" variant={q.date === expiry ? "default" : "outline"}
+                  onClick={() => pickExpiry(q.date)}>{quickLabel(q)}</Button>
+              ))}
+              <Popover open={calendarOpen} onOpenChange={setCalendarOpen}>
+                <PopoverTrigger asChild>
+                  <Button type="button" size="sm" className="num" variant={otherPicked ? "default" : "outline"}>
+                    {otherPicked ? `Other · ${expiry}` : "Other date…"}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent className="w-auto p-0" align="start">
+                  <Calendar mode="single" selected={expiry ? fromIso(expiry) : undefined}
+                    defaultMonth={fromIso(expiry ?? entry.expiries[0])}
+                    disabled={(d) => !listed.has(toIso(d))}
+                    onSelect={(d) => { if (d) { pickExpiry(toIso(d)); setCalendarOpen(false); } }} />
+                </PopoverContent>
+              </Popover>
             </div>
             {entry.roots.length > 1 && (
               <Select value={root ?? ""} onValueChange={(v) => setRoot(v)}>
