@@ -12,10 +12,12 @@ export function underlyingRef(input: {
   bid: number | null;
   ask: number | null;
   liveLast: number | null;
+  /** The book is delayed: the mid reads "delayed mid". */
+  delayed?: boolean;
   mark: Mark | null;
 }): UnderlyingRef | null {
-  const { bid, ask, liveLast, mark } = input;
-  if (bid !== null && ask !== null && bid > 0 && ask > 0) return { price: (bid + ask) / 2, basis: "live mid" };
+  const { bid, ask, liveLast, mark, delayed } = input;
+  if (bid !== null && ask !== null && bid > 0 && ask > 0) return { price: (bid + ask) / 2, basis: delayed ? "delayed mid" : "live mid" };
   if (liveLast !== null && liveLast > 0) return { price: liveLast, basis: "live last" };
   if (mark && mark.price !== null && mark.price > 0) {
     if (mark.step === "close" && mark.close_date) return { price: mark.price, basis: `close ${shortDate(mark.close_date)}` };

@@ -17,6 +17,7 @@ import { fromIso, quickExpiries, quickLabel, todayNy, toIso } from "../../option
 import { chainStatus, type ChainStatus } from "../../chainStatus";
 import type { Side, StrategyLeg } from "../trading/types";
 import type { UnderlyingRef } from "../../underlyingPrice";
+import type { ChainQuote } from "../../marketStream";
 import type { LiveStream } from "./useMarketStream";
 import { fmt, ListingNotice, MarketSwitch, PriceButton, useListingLoad, useMarks, type ContractPick } from "./DerivativesListing";
 
@@ -112,13 +113,7 @@ function OptionsMarket({
   const marks = useMarks(chainIds(rows));
   const quote = (id: number | undefined) => (id === undefined ? undefined : shownQuote(stream.quotes[id], marks.data?.[id]));
   const delayed = ids.some((id) => stream.quotes[id]?.delayed);
-  // Data status from the watched lines; the clock moves each second for the open and closed state.
-  const [now, setNow] = useState(() => new Date());
-  useEffect(() => {
-    const t = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(t);
-  }, []);
-  const status = chainStatus(ids.flatMap((id) => (stream.quotes[id] ? [stream.quotes[id]] : [])), now);
+  const watched = ids.flatMap((id) => (stream.quotes[id] ? [stream.quotes[id]] : []));
 
   // Bring the money into view once per chain, or once the first price arrives (not on every tick).
   const scroller = useRef<HTMLDivElement>(null);
@@ -224,7 +219,7 @@ function OptionsMarket({
               <ToggleGroupItem value="strategy">Strategy</ToggleGroupItem>
             </ToggleGroup>
           </div>
-          <StatusLine status={status} underlyingRef={underlyingRef} />
+          <StatusLine quotes={watched} underlyingRef={underlyingRef} />
           <p className={cn("text-xs", delayed ? "text-warn" : "text-muted-foreground")}>{relayLine(entry, delayed)}</p>
           <div ref={scroller} className="min-h-0 flex-1 overflow-auto">
             {chain.isLoading && <p className="p-3 text-xs text-muted-foreground">Loading the chain…</p>}
@@ -300,7 +295,14 @@ const TONE: Record<ChainStatus["tone"], string> = {
 };
 
 /** Data state of the chain, the underlying price that picks the ATM row, and what to do about it. */
-function StatusLine({ status, underlyingRef }: { status: ChainStatus; underlyingRef: UnderlyingRef | null }) {
+function StatusLine({ quotes, underlyingRef }: { quotes: ChainQuote[]; underlyingRef: UnderlyingRef | null }) {
+  // The clock lives here, so the one-second tick re-renders this line only.
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const status = chainStatus(quotes, now);
   return (
     <div className="flex flex-col gap-0.5 text-xs">
       <div className="flex flex-wrap items-center gap-2">

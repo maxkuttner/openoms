@@ -127,8 +127,9 @@ export function TradePage({ me }: { me: Me }) {
                     underlying={{ id: Number(selectedInstrument.id), symbol: selectedInstrument.symbol }}
                     entries={entries}
                     underlyingRef={underlyingRef({
-                      bid: quote.quote.bid,
-                      ask: quote.quote.ask,
+                      bid: stream.book?.bids[0]?.price ?? null,
+                      ask: stream.book?.asks[0]?.price ?? null,
+                      delayed: stream.book?.delayed ?? false,
                       liveLast: stream.trades[0]?.p ?? stream.bar?.close ?? null,
                       mark: quote.mark,
                     })}

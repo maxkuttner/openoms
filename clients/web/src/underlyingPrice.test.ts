@@ -24,3 +24,7 @@ test("nothing_gives_null", () => {
   assert.equal(underlyingRef({ ...none, mark: { price: null, step: null, close_date: null } }), null);
 });
 test("shortDate_drops_the_year", () => assert.equal(shortDate("2026-12-04"), "12-04"));
+test("a_delayed_book_reads_delayed_mid", () =>
+  assert.equal(underlyingRef({ ...none, bid: 100, ask: 102, delayed: true })?.basis, "delayed mid"));
+test("a_live_bid_with_a_stored_mark_falls_to_the_mark", () =>
+  assert.deepEqual(underlyingRef({ ...none, bid: 100, mark: closeMark }), { price: 116.09, basis: "close 12-04" }));
