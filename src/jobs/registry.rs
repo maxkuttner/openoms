@@ -269,17 +269,7 @@ impl Registry {
                     None
                 }
                 Some(note) => {
-                    let note = if e.merged > 0 {
-                        // Keep the room for the count inside the note limit.
-                        let tail = format!(" (+{} similar passes)", e.merged);
-                        let head: String = note
-                            .chars()
-                            .take(NOTE_MAX - tail.chars().count().min(NOTE_MAX))
-                            .collect();
-                        format!("{head}{tail}")
-                    } else {
-                        note
-                    };
+                    let note = with_merged(note, e.merged);
                     e.merged = 0;
                     // Without a writer nothing is stored, so nothing is merged later.
                     e.last_stored = self.writer.get().map(|_| (finished_at, status));
@@ -310,17 +300,17 @@ impl Registry {
             e.running = 0;
             e.running_since = None;
             e.last_status = Some(RunStatus::Failed);
-            e.last_stored = Some((now, RunStatus::Failed));
+            // A panic loop must not flush the history: repeats are merged.
+            if repeats_last(e, RunStatus::Failed, now) {
+                e.merged = e.merged.saturating_add(1);
+                return;
+            }
+            e.last_stored = self.writer.get().map(|_| (now, RunStatus::Failed));
+            let note = with_merged(cap_note(&format!("restarted after panic: {error}")), e.merged);
             e.merged = 0;
             let skipped_passes = i32::try_from(e.idle_count).unwrap_or(i32::MAX);
             e.idle_count = 0;
-            Run {
-                started_at: now,
-                finished_at: now,
-                status: RunStatus::Failed,
-                note: cap_note(&format!("restarted after panic: {error}")),
-                skipped_passes,
-            }
+            Run { started_at: now, finished_at: now, status: RunStatus::Failed, note, skipped_passes }
         };
         self.send(name, row);
     }
@@ -347,6 +337,16 @@ impl Registry {
 }
 
 /// A pass with the same status as the last stored row, within the merge window.
+/// Adds the count of merged passes to a note, inside the note limit.
+fn with_merged(note: String, merged: u32) -> String {
+    if merged == 0 {
+        return note;
+    }
+    let tail = format!(" (+{merged} similar passes)");
+    let head: String = note.chars().take(NOTE_MAX - tail.chars().count().min(NOTE_MAX)).collect();
+    format!("{head}{tail}")
+}
+
 fn repeats_last(e: &Entry, status: RunStatus, at: DateTime<Utc>) -> bool {
     // An event job runs rarely and one run is one fact: every run is stored.
     e.spec.schedule != Schedule::Event
@@ -698,6 +698,25 @@ mod tests {
         b.notify_one();
         t2.await.unwrap();
         assert_ne!(state(&r, Utc::now(), "j").status, PassStatus::Running);
+    }
+
+    #[test]
+    fn a_panic_loop_stores_one_row_per_window() {
+        let (r, mut rx) = with_writer(8);
+        r.register(&every("j", 5));
+        for _ in 0..5 {
+            r.panicked("j", "boom");
+        }
+        let (_, run) = rx.try_recv().expect("the first panic is stored");
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(run.note.starts_with("restarted after panic: boom"));
+        assert!(rx.try_recv().is_err(), "the repeats are merged");
+        assert_eq!(state(&r, Utc::now(), "j").status, PassStatus::Failed);
+        // A pass that does something ends the merge: the next row carries the count.
+        r.record("j", Utc::now(), Utc::now(), Pass::done("ok"));
+        let (_, run) = rx.try_recv().unwrap();
+        assert_eq!(run.status, RunStatus::Ok);
+        assert!(run.note.ends_with("(+4 similar passes)"), "{}", run.note);
     }
 
     #[test]

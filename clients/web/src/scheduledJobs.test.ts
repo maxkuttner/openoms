@@ -20,15 +20,20 @@ test("tone_follows_status_and_stale", () => {
   assert.equal(jobTone(job({})), "buy");
   assert.equal(jobTone(job({ status: "unknown" })), "muted");
 });
-test("next_run_says_overdue_for_a_stale_job", () => {
+test("next_run_says_overdue_when_late_past_the_grace", () => {
   const now = new Date("2026-12-09T10:00:00Z");
   assert.equal(nextRunLabel(job({ next_expected_at: null }), now, fmt), "on event");
   assert.equal(nextRunLabel(job({}), now, fmt), "@2026-12-09T10:00:30Z");
-  assert.equal(nextRunLabel(job({ stale: true }), now, fmt), "overdue since @2026-12-09T10:00:30Z");
-  // Late by more than one period, not yet flagged stale.
-  assert.equal(nextRunLabel(job({ next_expected_at: "2026-12-09T09:59:00Z" }), now, fmt), "overdue since @2026-12-09T09:59:00Z");
-  // Late by less than one period.
-  assert.equal(nextRunLabel(job({ next_expected_at: "2026-12-09T09:59:45Z" }), now, fmt), "@2026-12-09T09:59:45Z");
+  // Stale alone does not change the label: the colour shows it.
+  assert.equal(nextRunLabel(job({ stale: true }), now, fmt), "@2026-12-09T10:00:30Z");
+  // Late by 15 s: past the 10 s grace of an interval job.
+  assert.equal(nextRunLabel(job({ next_expected_at: "2026-12-09T09:59:45Z" }), now, fmt), "overdue since @2026-12-09T09:59:45Z");
+  // Late by 5 s: inside the grace.
+  assert.equal(nextRunLabel(job({ next_expected_at: "2026-12-09T09:59:55Z" }), now, fmt), "@2026-12-09T09:59:55Z");
+  // A daily job has one minute.
+  const daily = { schedule: "daily 02:00 UTC", period_seconds: 86400 };
+  assert.equal(nextRunLabel(job({ ...daily, next_expected_at: "2026-12-09T09:59:30Z" }), now, fmt), "@2026-12-09T09:59:30Z");
+  assert.equal(nextRunLabel(job({ ...daily, next_expected_at: "2026-12-09T09:58:30Z" }), now, fmt), "overdue since @2026-12-09T09:58:30Z");
 });
 test("duration_labels", () => {
   assert.equal(durationLabel(null), "—");

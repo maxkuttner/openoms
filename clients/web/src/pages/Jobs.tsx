@@ -58,8 +58,8 @@ export function JobsPage() {
             : runs.data.length === 0 ? muted("No runs recorded.") : (
             <Table>
               <TableBody>
-                {runs.data.map((r) => (
-                  <TableRow key={r.started_at}>
+                {runs.data.map((r, i) => (
+                  <TableRow key={`${r.started_at}-${i}`}>
                     <TableCell className="num text-muted-foreground">{fmtLocal(r.started_at)}</TableCell>
                     <TableCell><Pill tone={statusTone(r.status)}>{r.status}</Pill></TableCell>
                     <TableCell className="num">{durationLabel(r.duration_ms)}</TableCell>

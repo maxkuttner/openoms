@@ -93,7 +93,7 @@ page and `/admin/jobs/scheduled` read it. To add a loop:
 2. Call `registry::register` when the loop starts.
 3. Wrap each pass in `registry::run`. Return `Idle` when nothing changed. Idle
    passes are counted, not stored.
-4. In the supervisor that restarts the loop, call `registry::panicked`.
+4. If the loop has a supervisor that restarts it, call `registry::panicked` there. Six loops have one: `approval_expiry`, `risk_watch`, `stop_watch`, `tca_sweep`, `algo_scheduler` and `allocation_finalize`. A panic in any other loop stops it, and the job shows as stale.
 
 Do not wrap a stream (order engine, market data, FIX session, outbox). A stream
 has no passes. Keep the hot path free of the registry: it only records after a

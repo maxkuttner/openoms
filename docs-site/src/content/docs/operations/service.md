@@ -108,7 +108,7 @@ below it lists the jobs you start yourself, such as an import.
 
 The page is read only. There is no "Run now". Only an admin can open it.
 
-These 19 loops are listed. Times are UTC.
+These 19 loops are listed, each once its loop has started. `ibkr_instrument_refresh` starts only with an IBKR_TWS connection. `order_recon` starts when the first reconciler starts. Times are UTC.
 
 | Job | Schedule | What it does |
 |---|---|---|
@@ -121,7 +121,7 @@ These 19 loops are listed. Times are UTC.
 | `tca_sweep` | every 60 s | Measures the execution cost of finished orders. |
 | `closes` | every 60 s | Fetches the official close of held instruments. |
 | `data_plan_flush` | every 5 s | Writes the data entitlements the feeds reported. |
-| `order_recon` | on event | Compares the open orders of a venue with the OMS after a reconnect. |
+| `order_recon` | on event | Compares the open orders of a venue with the OMS after a reconnect and on a timer. |
 | `session_sweep` | every 1 h | Deletes browser sessions past their absolute cap. |
 | `bar_prune` | every 1 h | Deletes old minute and hour bars. |
 | `expiry` | every 1 h | Recomputes instrument expiry and marks expired contracts. |
@@ -154,11 +154,15 @@ interval job gets a new grace period.
 A quiet loop checks often and finds nothing to do. These idle passes are counted,
 not stored. So the page shows the last run that did something, with the count of
 idle passes since then. Repeated passes with the same status within 60 s are
-merged into one run, shown as "+N similar passes".
+merged into one run, shown as "+N similar passes". Runs of an event job are never merged.
 
 The OMS keeps the last 200 runs of each job. `job_run_prune` deletes the older
-ones each day. A panic in a loop is recorded as a failed run, and the loop
-starts again.
+ones each day.
+
+A panic in `approval_expiry`, `risk_watch`, `stop_watch`, `tca_sweep`,
+`algo_scheduler` or `allocation_finalize` is recorded as a failed run, and the
+loop is restarted. In all other loops a panic stops the loop. The job then shows
+as stale.
 
 The list of jobs and their state live in the memory of one OMS process. After a
 restart they start empty and fill as each loop reports. The stored runs stay in

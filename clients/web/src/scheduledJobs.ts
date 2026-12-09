@@ -23,10 +23,15 @@ export function jobTone(job: ScheduledJob): Tone {
   return job.status === "ok" ? "buy" : "muted";
 }
 
+const GRACE_MS = 10_000;
+const DAILY_GRACE_MS = 60_000;
+
+/** Late by more than a small grace shows "overdue". The red state comes from `stale`. */
 export function nextRunLabel(job: ScheduledJob, now: Date, fmt: (iso: string) => string = fmtLocal): string {
   if (job.next_expected_at === null) return "on event";
   const late = now.getTime() - new Date(job.next_expected_at).getTime();
-  const overdue = job.stale || late > (job.period_seconds ?? 0) * 1000;
+  const grace = job.schedule.startsWith("daily") ? DAILY_GRACE_MS : GRACE_MS;
+  const overdue = late > grace;
   return overdue ? `overdue since ${fmt(job.next_expected_at)}` : fmt(job.next_expected_at);
 }
 
