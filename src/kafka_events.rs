@@ -1,0 +1,799 @@
+//! Read the newest messages of the OMS Kafka topics. Pure logic only.
+//! All broker I/O sits behind `KafkaSource`, so tests need no broker.
+
+// The API and the real source use these items in a later step.
+#![allow(dead_code)]
+
+use std::time::Instant;
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+use crate::kafka::KafkaConfig;
+use crate::kafka_outbox::OutboxRecord;
+
+pub const MAX_PAYLOAD: usize = 16 * 1024;
+pub const MAX_HEADER: usize = 1024;
+pub const MAX_LIMIT: usize = 1000;
+pub const DEFAULT_PER_PARTITION: usize = 200;
+pub const MAX_PER_PARTITION: usize = 1000;
+
+// ---------- topics ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Orders,
+    Fills,
+    Positions,
+    Alerts,
+}
+
+const ALL_KINDS: [Kind; 4] = [Kind::Orders, Kind::Fills, Kind::Positions, Kind::Alerts];
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Orders => "orders",
+            Kind::Fills => "fills",
+            Kind::Positions => "positions",
+            Kind::Alerts => "alerts",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Kind> {
+        ALL_KINDS.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
+pub fn topic_for(kind: Kind, cfg: &KafkaConfig) -> &str {
+    match kind {
+        Kind::Orders => &cfg.orders_topic,
+        Kind::Fills => &cfg.fills_topic,
+        Kind::Positions => &cfg.positions_topic,
+        Kind::Alerts => &cfg.alerts_topic,
+    }
+}
+
+pub fn kind_of(topic: &str, cfg: &KafkaConfig) -> Option<Kind> {
+    ALL_KINDS.into_iter().find(|k| topic_for(*k, cfg) == topic)
+}
+
+/// The `topic` filter: a kind (`fills`) or a full topic name (`oms.fills`).
+pub fn parse_topic_filter(value: &str, cfg: &KafkaConfig) -> Result<Kind, String> {
+    Kind::parse(value)
+        .or_else(|| kind_of(value, cfg))
+        .ok_or_else(|| format!("unknown topic: {value}"))
+}
+
+// ---------- the I/O trait ----------
+
+pub struct RawMessage {
+    pub partition: i32,
+    pub offset: i64,
+    pub timestamp_ms: Option<i64>,
+    pub key: Option<Vec<u8>>,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub payload: Option<Vec<u8>>,
+}
+
+pub trait KafkaSource: Send {
+    fn partitions(&self, topic: &str) -> Result<Vec<i32>, String>;
+    /// `(low, high)`. `high` is the offset of the next message.
+    fn watermarks(&self, topic: &str, partition: i32) -> Result<(i64, i64), String>;
+    /// The first offset at or after the time. `None` when all messages are older.
+    fn offset_for_time(&self, topic: &str, partition: i32, ms: i64) -> Result<Option<i64>, String>;
+    fn read(
+        &self,
+        topic: &str,
+        partition: i32,
+        from: i64,
+        max: usize,
+        deadline: Instant,
+    ) -> Result<Vec<RawMessage>, String>;
+}
+
+// ---------- decode ----------
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Header {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Message {
+    pub topic: String,
+    pub kind: Kind,
+    pub partition: i32,
+    pub offset: i64,
+    pub timestamp: Option<DateTime<Utc>>,
+    pub key: Option<String>,
+    pub headers: Vec<Header>,
+    pub payload: serde_json::Value,
+    pub payload_is_text: bool,
+    pub truncated: bool,
+}
+
+/// Cut a string to at most `max` bytes, on a character border.
+fn cut(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+pub fn decode(topic: &str, kind: Kind, raw: RawMessage) -> Message {
+    let key = raw.key.map(|k| String::from_utf8_lossy(&k).into_owned());
+    let headers = raw
+        .headers
+        .into_iter()
+        .map(|(key, value)| Header {
+            key,
+            value: cut(&String::from_utf8_lossy(&value), MAX_HEADER),
+        })
+        .collect();
+
+    let (payload, payload_is_text, truncated) = match raw.payload {
+        None => (serde_json::Value::Null, false, false),
+        // Too long: cut it and do not parse it.
+        Some(bytes) if bytes.len() > MAX_PAYLOAD => {
+            let text = cut(&String::from_utf8_lossy(&bytes), MAX_PAYLOAD);
+            (serde_json::Value::String(text), true, true)
+        }
+        Some(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => (value, false, false),
+            Err(_) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                (serde_json::Value::String(text), true, false)
+            }
+        },
+    };
+
+    Message {
+        topic: topic.to_string(),
+        kind,
+        partition: raw.partition,
+        offset: raw.offset,
+        timestamp: raw.timestamp_ms.and_then(DateTime::from_timestamp_millis),
+        key,
+        headers,
+        payload,
+        payload_is_text,
+        truncated,
+    }
+}
+
+// ---------- window ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub from: i64,
+    pub count: usize,
+    pub capped: bool,
+}
+
+/// Which offsets to read in one partition.
+/// `since_offset`: outer `None` means no `since` filter. `Some(None)` means
+/// `since` was given and no message is at or after it.
+pub fn plan_window(low: i64, high: i64, per_partition: usize, since_offset: Option<Option<i64>>) -> Window {
+    let empty = Window { from: high, count: 0, capped: false };
+    if low >= high {
+        return empty;
+    }
+    let newest = high - per_partition as i64;
+    let (from, capped) = match since_offset {
+        None => (low.max(newest), false),
+        Some(None) => return empty,
+        Some(Some(o)) => {
+            let from = o.max(low);
+            if high - from > per_partition as i64 {
+                (newest, true)
+            } else {
+                (from, false)
+            }
+        }
+    };
+    Window { from, count: (high - from).max(0) as usize, capped }
+}
+
+// ---------- filter and merge ----------
+
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    pub kind: Option<Kind>,
+    pub key: Option<String>,
+    pub q: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+}
+
+fn contains_ci(text: &str, needle_lower: &str) -> bool {
+    text.to_lowercase().contains(needle_lower)
+}
+
+fn payload_text(payload: &serde_json::Value) -> String {
+    match payload {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+impl Filter {
+    pub fn matches(&self, m: &Message) -> bool {
+        if self.kind.is_some_and(|k| k != m.kind) {
+            return false;
+        }
+        if self.key.as_ref().is_some_and(|k| m.key.as_ref() != Some(k)) {
+            return false;
+        }
+        if let Some(since) = self.since {
+            if m.timestamp.is_none_or(|t| t < since) {
+                return false;
+            }
+        }
+        if let Some(q) = &self.q {
+            let q = q.to_lowercase();
+            let found = contains_ci(&payload_text(&m.payload), &q)
+                || m.key.as_deref().is_some_and(|k| contains_ci(k, &q))
+                || m.headers.iter().any(|h| contains_ci(&h.value, &q));
+            if !found {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Unsent rows have no Kafka time, so `since` is ignored.
+    pub fn matches_pending(&self, p: &Pending) -> bool {
+        if self.kind.is_some_and(|k| k != p.kind) {
+            return false;
+        }
+        if self.key.as_ref().is_some_and(|k| *k != p.key) {
+            return false;
+        }
+        if let Some(q) = &self.q {
+            let q = q.to_lowercase();
+            if !contains_ci(&payload_text(&p.payload), &q) && !contains_ci(&p.key, &q) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Newest first. Equal times: topic, partition, then offset (newest first).
+/// A message with no time sorts last.
+pub fn merge(mut rows: Vec<Message>, limit: usize) -> Vec<Message> {
+    rows.sort_by(|a, b| {
+        b.timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| a.topic.cmp(&b.topic))
+            .then_with(|| a.partition.cmp(&b.partition))
+            .then_with(|| b.offset.cmp(&a.offset))
+    });
+    rows.truncate(limit);
+    rows
+}
+
+// ---------- read a window of all topics ----------
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TopicError {
+    pub topic: String,
+    pub error: String,
+}
+
+pub struct Read {
+    pub messages: Vec<Message>,
+    pub errors: Vec<TopicError>,
+    pub window_capped: bool,
+}
+
+fn read_partition(
+    source: &dyn KafkaSource,
+    topic: &str,
+    kind: Kind,
+    partition: i32,
+    filter: &Filter,
+    per_partition: usize,
+    deadline: Instant,
+) -> Result<(Vec<Message>, bool), String> {
+    let (low, high) = source.watermarks(topic, partition)?;
+    let since_offset = match filter.since {
+        Some(t) => Some(source.offset_for_time(topic, partition, t.timestamp_millis())?),
+        None => None,
+    };
+    let window = plan_window(low, high, per_partition, since_offset);
+    if window.count == 0 {
+        return Ok((Vec::new(), window.capped));
+    }
+    let raw = source.read(topic, partition, window.from, window.count, deadline)?;
+    let rows = raw
+        .into_iter()
+        .map(|r| decode(topic, kind, r))
+        .filter(|m| filter.matches(m))
+        .collect();
+    Ok((rows, window.capped))
+}
+
+pub fn read_window(
+    source: &dyn KafkaSource,
+    cfg: &KafkaConfig,
+    filter: &Filter,
+    per_partition: usize,
+    limit: usize,
+    deadline: Instant,
+) -> Read {
+    let per_partition = per_partition.min(MAX_PER_PARTITION);
+    let mut rows = Vec::new();
+    let mut errors = Vec::new();
+    let mut capped = false;
+    let mut out_of_time = false;
+
+    'kinds: for kind in ALL_KINDS {
+        if filter.kind.is_some_and(|k| k != kind) {
+            continue;
+        }
+        let topic = topic_for(kind, cfg);
+        let partitions = match source.partitions(topic) {
+            Ok(p) => p,
+            Err(error) => {
+                errors.push(TopicError { topic: topic.to_string(), error });
+                continue;
+            }
+        };
+        for partition in partitions {
+            if Instant::now() >= deadline {
+                out_of_time = true;
+                break 'kinds;
+            }
+            match read_partition(source, topic, kind, partition, filter, per_partition, deadline) {
+                Ok((found, was_capped)) => {
+                    rows.extend(found);
+                    capped |= was_capped;
+                }
+                Err(error) => {
+                    errors.push(TopicError { topic: topic.to_string(), error });
+                    // The other partitions of this topic likely fail the same way.
+                    break;
+                }
+            }
+        }
+    }
+    if out_of_time {
+        errors.push(TopicError { topic: String::new(), error: "deadline reached".to_string() });
+    }
+    Read { messages: merge(rows, limit.min(MAX_LIMIT)), errors, window_capped: capped }
+}
+
+// ---------- endpoint info ----------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EndpointInfo {
+    pub brokers: Vec<String>,
+    pub client_id: String,
+    pub security: &'static str,
+    pub topics: Vec<(Kind, String)>,
+}
+
+/// The producer has no TLS or SASL setting, so the link is plain text.
+pub fn security_of(_cfg: &KafkaConfig) -> &'static str {
+    "plaintext"
+}
+
+/// Split on commas, trim, drop empty items, and drop anything up to the last `@`.
+pub fn clean_brokers(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(|b| b.rsplit('@').next().unwrap_or(b).to_string())
+        .filter(|b| !b.is_empty())
+        .collect()
+}
+
+pub fn endpoint_info(cfg: &KafkaConfig) -> EndpointInfo {
+    EndpointInfo {
+        brokers: clean_brokers(&cfg.brokers),
+        client_id: cfg.client_id.clone(),
+        security: security_of(cfg),
+        topics: ALL_KINDS.into_iter().map(|k| (k, topic_for(k, cfg).to_string())).collect(),
+    }
+}
+
+// ---------- pending (unsent) rows ----------
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Pending {
+    pub topic: String,
+    pub kind: Kind,
+    pub key: String,
+    pub payload: serde_json::Value,
+    pub queued_since: Option<DateTime<Utc>>,
+}
+
+/// An outbox record has no time of its own, so `queued_since` stays empty here.
+pub fn pending_from(records: Vec<OutboxRecord>, cfg: &KafkaConfig) -> Vec<Pending> {
+    records
+        .into_iter()
+        .filter_map(|r| {
+            let kind = kind_of(&r.topic, cfg)?;
+            let payload = serde_json::from_str(&r.payload).unwrap_or(serde_json::Value::String(r.payload));
+            Some(Pending { topic: r.topic, kind, key: r.key, payload, queued_since: None })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    fn cfg() -> KafkaConfig {
+        KafkaConfig {
+            brokers: "host:9092".into(),
+            client_id: "oms".into(),
+            orders_topic: "oms.orders".into(),
+            fills_topic: "oms.fills".into(),
+            positions_topic: "oms.positions".into(),
+            alerts_topic: "oms.alerts".into(),
+        }
+    }
+
+    fn future() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    fn raw(partition: i32, offset: i64, ts: Option<i64>, payload: &str) -> RawMessage {
+        RawMessage {
+            partition,
+            offset,
+            timestamp_ms: ts,
+            key: None,
+            headers: vec![],
+            payload: Some(payload.as_bytes().to_vec()),
+        }
+    }
+
+    fn msg(topic: &str, partition: i32, offset: i64, ts: Option<i64>) -> Message {
+        decode(topic, Kind::Orders, raw(partition, offset, ts, "{}"))
+    }
+
+    // low, high and the messages of one partition
+    type Part = (i64, i64, Vec<RawMessage>);
+
+    #[derive(Default)]
+    struct FakeSource {
+        data: HashMap<(String, i32), Part>,
+        fail_topic: Option<String>,
+        reads: Mutex<Vec<String>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeSource {
+        fn with(mut self, topic: &str, partition: i32, low: i64, high: i64, msgs: Vec<RawMessage>) -> Self {
+            self.data.insert((topic.to_string(), partition), (low, high, msgs));
+            self
+        }
+    }
+
+    impl KafkaSource for FakeSource {
+        fn partitions(&self, topic: &str) -> Result<Vec<i32>, String> {
+            self.calls.lock().unwrap().push(topic.to_string());
+            if self.fail_topic.as_deref() == Some(topic) {
+                return Err("boom".into());
+            }
+            let mut p: Vec<i32> = self.data.keys().filter(|(t, _)| t == topic).map(|(_, p)| *p).collect();
+            p.sort();
+            Ok(p)
+        }
+        fn watermarks(&self, topic: &str, partition: i32) -> Result<(i64, i64), String> {
+            let (low, high, _) = &self.data[&(topic.to_string(), partition)];
+            Ok((*low, *high))
+        }
+        fn offset_for_time(&self, topic: &str, partition: i32, ms: i64) -> Result<Option<i64>, String> {
+            let (_, _, msgs) = &self.data[&(topic.to_string(), partition)];
+            Ok(msgs.iter().find(|m| m.timestamp_ms.is_some_and(|t| t >= ms)).map(|m| m.offset))
+        }
+        fn read(&self, topic: &str, partition: i32, from: i64, max: usize, _d: Instant) -> Result<Vec<RawMessage>, String> {
+            self.reads.lock().unwrap().push(topic.to_string());
+            let (_, _, msgs) = &self.data[&(topic.to_string(), partition)];
+            Ok(msgs
+                .iter()
+                .filter(|m| m.offset >= from)
+                .take(max)
+                .map(|m| RawMessage {
+                    partition: m.partition,
+                    offset: m.offset,
+                    timestamp_ms: m.timestamp_ms,
+                    key: m.key.clone(),
+                    headers: m.headers.clone(),
+                    payload: m.payload.clone(),
+                })
+                .collect())
+        }
+    }
+
+    // ----- window -----
+
+    #[test]
+    fn window_reads_the_newest_n() {
+        let w = plan_window(0, 1000, 200, None);
+        assert_eq!((w.from, w.count, w.capped), (800, 200, false));
+    }
+
+    #[test]
+    fn window_never_starts_below_low() {
+        let w = plan_window(950, 1000, 200, None);
+        assert_eq!((w.from, w.count), (950, 50));
+    }
+
+    #[test]
+    fn window_is_empty_when_low_equals_high() {
+        assert_eq!(plan_window(5, 5, 200, None).count, 0);
+    }
+
+    #[test]
+    fn window_since_starts_at_the_offset_and_caps() {
+        let w = plan_window(0, 1000, 200, Some(Some(100)));
+        assert_eq!((w.from, w.count, w.capped), (800, 200, true));
+        let w = plan_window(0, 1000, 200, Some(Some(900)));
+        assert_eq!((w.from, w.count, w.capped), (900, 100, false));
+    }
+
+    #[test]
+    fn window_since_with_no_match_is_empty() {
+        assert_eq!(plan_window(0, 1000, 200, Some(None)).count, 0);
+    }
+
+    #[test]
+    fn window_since_below_low_starts_at_low() {
+        let w = plan_window(950, 1000, 200, Some(Some(10)));
+        assert_eq!((w.from, w.count), (950, 50));
+    }
+
+    // ----- decode -----
+
+    fn decoded(payload: Option<Vec<u8>>) -> Message {
+        let mut r = raw(0, 0, None, "");
+        r.payload = payload;
+        decode("t", Kind::Orders, r)
+    }
+
+    #[test]
+    fn payload_json_is_parsed() {
+        let m = decoded(Some(br#"{"a":1}"#.to_vec()));
+        assert_eq!(m.payload, serde_json::json!({"a": 1}));
+        assert!(!m.payload_is_text);
+    }
+
+    #[test]
+    fn payload_text_is_kept_as_text() {
+        let m = decoded(Some(b"hello".to_vec()));
+        assert_eq!(m.payload, serde_json::json!("hello"));
+        assert!(m.payload_is_text);
+    }
+
+    #[test]
+    fn payload_invalid_utf8_is_lossy() {
+        let m = decoded(Some(vec![b'a', 0xff, b'b']));
+        assert_eq!(m.payload, serde_json::json!("a\u{fffd}b"));
+        assert!(m.payload_is_text);
+    }
+
+    #[test]
+    fn payload_over_the_cap_is_cut_and_not_parsed() {
+        // Valid JSON, too long. Two-byte characters: the cut falls inside one.
+        let body = "é".repeat(MAX_PAYLOAD);
+        let m = decoded(Some(format!("\"{body}\"").into_bytes()));
+        assert!(m.truncated);
+        let text = m.payload.as_str().unwrap();
+        assert!(text.len() <= MAX_PAYLOAD);
+        assert!(text.starts_with('"'));
+        // Three-byte characters at the border must not panic either.
+        let odd = format!("a{}", "€".repeat(MAX_PAYLOAD));
+        let m = decoded(Some(odd.into_bytes()));
+        assert!(m.truncated && m.payload.as_str().unwrap().len() <= MAX_PAYLOAD);
+    }
+
+    #[test]
+    fn payload_none_is_null() {
+        let m = decoded(None);
+        assert!(m.payload.is_null() && !m.truncated && !m.payload_is_text);
+    }
+
+    #[test]
+    fn header_value_is_cut() {
+        let mut r = raw(0, 0, None, "{}");
+        r.headers = vec![("h".into(), "x".repeat(MAX_HEADER + 50).into_bytes())];
+        let m = decode("t", Kind::Orders, r);
+        assert_eq!(m.headers[0].value.len(), MAX_HEADER);
+    }
+
+    // ----- merge -----
+
+    #[test]
+    fn merge_orders_newest_first_with_a_total_order() {
+        let rows = vec![
+            msg("b", 0, 1, Some(100)),
+            msg("a", 1, 5, Some(100)),
+            msg("a", 0, 2, Some(100)),
+            msg("a", 0, 3, Some(100)),
+            msg("z", 0, 0, Some(200)),
+        ];
+        let got: Vec<(String, i32, i64)> =
+            merge(rows, 10).into_iter().map(|m| (m.topic, m.partition, m.offset)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("z".into(), 0, 0),
+                ("a".into(), 0, 3),
+                ("a".into(), 0, 2),
+                ("a".into(), 1, 5),
+                ("b".into(), 0, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_puts_missing_timestamps_last() {
+        let got = merge(vec![msg("a", 0, 9, None), msg("a", 0, 1, Some(1))], 10);
+        assert_eq!(got[0].offset, 1);
+        assert_eq!(got[1].offset, 9);
+    }
+
+    #[test]
+    fn merge_applies_the_limit() {
+        let rows = (0..10).map(|i| msg("a", 0, i, Some(i))).collect();
+        let got = merge(rows, 3);
+        assert_eq!(got.iter().map(|m| m.offset).collect::<Vec<_>>(), vec![9, 8, 7]);
+    }
+
+    #[test]
+    fn filters_run_before_the_limit() {
+        let msgs: Vec<RawMessage> = (0..500)
+            .map(|i| raw(0, i, Some(i), if i == 0 { r#"{"hit":"needle"}"# } else { r#"{"hit":"no"}"# }))
+            .collect();
+        let src = FakeSource::default().with("oms.orders", 0, 0, 500, msgs);
+        let f = Filter { q: Some("NEEDLE".into()), ..Default::default() };
+        let r = read_window(&src, &cfg(), &f, 1000, 5, future());
+        assert_eq!(r.messages.len(), 1);
+        assert_eq!(r.messages[0].offset, 0);
+    }
+
+    // ----- filters -----
+
+    #[test]
+    fn filter_key_is_exact() {
+        let mut m = msg("a", 0, 0, Some(1));
+        m.key = Some("ord-1".into());
+        let f = |k: &str| Filter { key: Some(k.into()), ..Default::default() };
+        assert!(f("ord-1").matches(&m));
+        assert!(!f("ord").matches(&m));
+        assert!(!f("ORD-1").matches(&m));
+    }
+
+    #[test]
+    fn filter_text_is_case_insensitive_and_covers_key_and_headers() {
+        let mut m = msg("a", 0, 0, Some(1));
+        m.payload = serde_json::json!({"sym": "AAPL"});
+        m.key = Some("KeyOne".into());
+        m.headers = vec![Header { key: "h".into(), value: "HeaderVal".into() }];
+        let q = |s: &str| Filter { q: Some(s.into()), ..Default::default() };
+        assert!(q("aapl").matches(&m));
+        assert!(q("keyone").matches(&m));
+        assert!(q("headerval").matches(&m));
+        assert!(!q("nope").matches(&m));
+    }
+
+    #[test]
+    fn filter_since_drops_older_and_untimed_messages() {
+        let since = DateTime::from_timestamp_millis(1000).unwrap();
+        let f = Filter { since: Some(since), ..Default::default() };
+        assert!(f.matches(&msg("a", 0, 0, Some(1000))));
+        assert!(!f.matches(&msg("a", 0, 0, Some(999))));
+        assert!(!f.matches(&msg("a", 0, 0, None)));
+    }
+
+    #[test]
+    fn filter_pending_ignores_since() {
+        let p = Pending {
+            topic: "oms.fills".into(),
+            kind: Kind::Fills,
+            key: "k".into(),
+            payload: serde_json::json!({"x": 1}),
+            queued_since: None,
+        };
+        let f = Filter { since: Some(Utc::now()), key: Some("k".into()), ..Default::default() };
+        assert!(f.matches_pending(&p));
+        let f = Filter { kind: Some(Kind::Orders), ..Default::default() };
+        assert!(!f.matches_pending(&p));
+        let f = Filter { q: Some("X".into()), ..Default::default() };
+        assert!(f.matches_pending(&p));
+    }
+
+    #[test]
+    fn topic_filter_accepts_kind_or_full_name_and_rejects_others() {
+        let c = cfg();
+        assert_eq!(parse_topic_filter("fills", &c), Ok(Kind::Fills));
+        assert_eq!(parse_topic_filter("oms.alerts", &c), Ok(Kind::Alerts));
+        assert!(parse_topic_filter("other", &c).is_err());
+    }
+
+    // ----- read_window -----
+
+    fn full_source() -> FakeSource {
+        let mut s = FakeSource::default();
+        for t in ["oms.orders", "oms.fills", "oms.positions", "oms.alerts"] {
+            s = s.with(t, 0, 0, 1, vec![raw(0, 0, Some(1), "{}")]);
+        }
+        s
+    }
+
+    #[test]
+    fn one_failing_topic_does_not_hide_the_others() {
+        let mut src = full_source();
+        src.fail_topic = Some("oms.fills".into());
+        let r = read_window(&src, &cfg(), &Filter::default(), 10, 10, future());
+        assert_eq!(r.messages.len(), 3);
+        assert_eq!(r.errors, vec![TopicError { topic: "oms.fills".into(), error: "boom".into() }]);
+    }
+
+    #[test]
+    fn a_kind_filter_reads_only_that_topic() {
+        let src = full_source();
+        let f = Filter { kind: Some(Kind::Alerts), ..Default::default() };
+        let r = read_window(&src, &cfg(), &f, 10, 10, future());
+        assert_eq!(r.messages.len(), 1);
+        assert_eq!(*src.calls.lock().unwrap(), vec!["oms.alerts".to_string()]);
+    }
+
+    #[test]
+    fn slow_source_hits_the_deadline_and_returns() {
+        let src = full_source();
+        let past = Instant::now() - Duration::from_secs(1);
+        let r = read_window(&src, &cfg(), &Filter::default(), 10, 10, past);
+        assert!(src.reads.lock().unwrap().is_empty());
+        assert_eq!(r.errors.iter().filter(|e| e.error == "deadline reached").count(), 1);
+    }
+
+    // ----- endpoint info -----
+
+    #[test]
+    fn endpoint_info_has_no_secrets() {
+        let mut c = cfg();
+        c.brokers = "user:pw@host:9092,host2:9093".into();
+        let json = serde_json::to_string(&endpoint_info(&c)).unwrap();
+        assert!(!json.contains("user") && !json.contains("pw"));
+        assert!(json.contains("host:9092") && json.contains("host2:9093"));
+    }
+
+    #[test]
+    fn brokers_drop_anything_before_an_at_sign() {
+        assert_eq!(clean_brokers("a:b@c@host:1"), vec!["host:1"]);
+    }
+
+    #[test]
+    fn brokers_split_trim_and_skip_empty() {
+        assert_eq!(clean_brokers(" a:1 , ,b:2,"), vec!["a:1", "b:2"]);
+    }
+
+    #[test]
+    fn security_is_plaintext_without_tls_or_sasl_config() {
+        assert_eq!(security_of(&cfg()), "plaintext");
+    }
+
+    #[test]
+    fn pending_records_map_to_kind_and_json() {
+        let rec = OutboxRecord { topic: "oms.fills".into(), key: "o1".into(), payload: r#"{"q":2}"#.into() };
+        let got = pending_from(vec![rec], &cfg());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, Kind::Fills);
+        assert_eq!(got[0].payload, serde_json::json!({"q": 2}));
+    }
+}
