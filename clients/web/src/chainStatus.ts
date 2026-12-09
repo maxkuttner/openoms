@@ -80,15 +80,16 @@ export function chainStatus(quotes: ChainQuote[], now: Date): ChainStatus {
       tone: "sell",
     };
   }
+  // Closed wins over stored marks: the server keeps the last mark after the close.
+  if (!usOptionsOpen(now)) {
+    return { state: "closed", label: "Closed", headline: "US options market is closed", guidance: GUIDANCE.closed, tone: "muted" };
+  }
   const p = quotes.filter(priced);
-  if (p.length > 0 && p.every((q) => q.delayed)) {
+  if (p.some((q) => q.delayed)) {
     return { state: "delayed", label: "Delayed", headline: "Prices are delayed", guidance: GUIDANCE.delayed, tone: "warn" };
   }
   if (p.length > 0) {
     return { state: "live", label: "Live", headline: "Live prices", guidance: null, tone: "buy" };
-  }
-  if (!usOptionsOpen(now)) {
-    return { state: "closed", label: "Closed", headline: "US options market is closed", guidance: GUIDANCE.closed, tone: "muted" };
   }
   return { state: "waiting", label: "Waiting", headline: "Waiting for prices", guidance: GUIDANCE.waiting, tone: "muted" };
 }

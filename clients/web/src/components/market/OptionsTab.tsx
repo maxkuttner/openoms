@@ -304,7 +304,7 @@ function StatusLine({ quotes, underlyingRef }: { quotes: ChainQuote[]; underlyin
   }, []);
   const status = chainStatus(quotes, now);
   return (
-    <div className="flex flex-col gap-0.5 text-xs">
+    <div className="flex flex-col gap-0.5 text-xs" role="status" aria-live="polite">
       <div className="flex flex-wrap items-center gap-2">
         <Badge variant="outline" className={TONE[status.tone]}>{status.label}</Badge>
         <span>{status.headline}</span>

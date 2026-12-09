@@ -130,7 +130,8 @@ export function TradePage({ me }: { me: Me }) {
                       bid: stream.book?.bids[0]?.price ?? null,
                       ask: stream.book?.asks[0]?.price ?? null,
                       delayed: stream.book?.delayed ?? false,
-                      liveLast: stream.trades[0]?.p ?? stream.bar?.close ?? null,
+                      liveLast: stream.trades[0]?.p ?? null,
+                      barClose: stream.bar?.close ?? null,
                       mark: quote.mark,
                     })}
                     stream={stream}

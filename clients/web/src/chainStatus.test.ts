@@ -46,16 +46,23 @@ test("unknown_code_uses_server_message", () => {
 
 test("delayed_when_all_priced_lines_are_delayed", () =>
   assert.equal(chainStatus([q({ bid: 1, delayed: true }), q({ last: 2, delayed: true })], OPEN).state, "delayed"));
-test("live_when_any_priced_line_is_live", () => {
-  const s = chainStatus([q({ bid: 1, delayed: true }), q({ ask: 2 })], OPEN);
+test("live_when_all_priced_lines_are_live", () => {
+  const s = chainStatus([q({ bid: 1 }), q({ ask: 2 }), q()], OPEN);
   assert.equal(s.state, "live");
   assert.equal(s.guidance, null);
 });
+test("mixed_live_and_delayed_lines_read_delayed", () =>
+  assert.equal(chainStatus([q({ bid: 1, delayed: true }), q({ ask: 2 })], OPEN).state, "delayed"));
 test("a_line_with_no_price_does_not_count_as_priced", () =>
   assert.equal(chainStatus([q({ delayed: false }), q({ bid: 1, delayed: true })], OPEN).state, "delayed"));
 test("closed_when_nothing_is_priced_outside_hours", () => assert.equal(chainStatus([], CLOSED).state, "closed"));
 test("waiting_when_nothing_is_priced_inside_hours", () => assert.equal(chainStatus([q()], OPEN).state, "waiting"));
-test("closed_but_priced_is_live", () => assert.equal(chainStatus([q({ last: 3 })], CLOSED).state, "live"));
+test("priced_after_hours_is_closed", () => {
+  assert.equal(chainStatus([q({ last: 3 })], CLOSED).state, "closed");
+  assert.equal(chainStatus([q({ last: 3, delayed: true })], CLOSED).state, "closed");
+});
+test("priced_inside_hours_is_live", () => assert.equal(chainStatus([q({ last: 3 })], OPEN).state, "live"));
+test("refusal_beats_closed", () => assert.equal(chainStatus([ref(354)], CLOSED).state, "not_subscribed"));
 
 test("null_code_shows_only_the_message", () => {
   const s = chainStatus([ref(null, "IBKR: line limit reached")], OPEN);

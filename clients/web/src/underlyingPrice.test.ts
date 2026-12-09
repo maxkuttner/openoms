@@ -28,3 +28,8 @@ test("a_delayed_book_reads_delayed_mid", () =>
   assert.equal(underlyingRef({ ...none, bid: 100, ask: 102, delayed: true })?.basis, "delayed mid"));
 test("a_live_bid_with_a_stored_mark_falls_to_the_mark", () =>
   assert.deepEqual(underlyingRef({ ...none, bid: 100, mark: closeMark }), { price: 116.09, basis: "close 12-04" }));
+
+test("a_bar_close_is_labelled_bar_close_not_live_last", () =>
+  assert.deepEqual(underlyingRef({ ...none, barClose: 98 }), { price: 98, basis: "bar close" }));
+test("a_live_trade_beats_a_bar_close", () =>
+  assert.deepEqual(underlyingRef({ ...none, liveLast: 99, barClose: 98 }), { price: 99, basis: "live last" }));
