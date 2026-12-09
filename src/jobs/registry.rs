@@ -354,6 +354,40 @@ pub fn init(writer: mpsc::Sender<(String, Run)>) {
     global().attach_writer(writer);
 }
 
+/// Spawns the writer task and attaches it to the global registry.
+/// Call once at boot, inside the runtime, after the pool is ready.
+pub fn start(pool: sqlx::PgPool) {
+    let (tx, _handle) = spawn_writer(pool);
+    init(tx);
+}
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// The writer only drains the channel. A failed write is logged (at most
+/// once a minute) and dropped; the task ends only when all senders are gone.
+pub(crate) fn spawn_writer(
+    pool: sqlx::PgPool,
+) -> (mpsc::Sender<(String, Run)>, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::channel::<(String, Run)>(256);
+    let handle = tokio::spawn(async move {
+        let mut last_warn: Option<std::time::Instant> = None;
+        while let Some((job, run)) = rx.recv().await {
+            let result = tokio::time::timeout(WRITE_TIMEOUT, super::run_store::insert(&pool, &job, &run)).await;
+            let error = match result {
+                Ok(Ok(())) => continue,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "timed out".to_string(),
+            };
+            if last_warn.is_none_or(|t| t.elapsed() >= WARN_EVERY) {
+                tracing::warn!(job = %job, error = %error, "job run row not stored");
+                last_warn = Some(std::time::Instant::now());
+            }
+        }
+    });
+    (tx, handle)
+}
+
 pub fn register(spec: &JobSpec) {
     global().register(spec);
 }

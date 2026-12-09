@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub mod api;
 pub mod eod_sweep;
 pub mod registry;
+pub mod run_store;
 pub mod schedule;
 pub mod universe;
 
