@@ -81,6 +81,7 @@ mod kafka;
 mod execution;
 mod event_bus;
 mod kafka_events;
+mod kafka_events_api;
 mod kafka_outbox;
 mod kafka_reader;
 mod live_updates;
@@ -196,6 +197,8 @@ mod first_run_tests;
         jobs::api::get_job,
         jobs::api::list_scheduled_jobs,
         jobs::api::list_scheduled_runs,
+        kafka_events_api::list_kafka_events,
+        kafka_events_api::kafka_endpoint,
         admin::test_broker_connection_credentials,
         admin::list_feed_connections,
         admin::get_feed_connection_credentials,
@@ -295,6 +298,9 @@ mod first_run_tests;
         futures::sync::SyncReport, futures::api::FutureRootView, futures::api::RollTargetView, futures::api::ContractRef, futures::front::FutureContract, rolls::RollRequest, rolls::RollIds, alerts::AlertView, instruments_import::SaveRequest, setup::brokers::UniverseLoadReport,
         jobs::api::UniverseStatus, jobs::api::UniverseState, jobs::api::JobStarted, jobs::api::JobDetail,
         jobs::api::ScheduledJobs, jobs::api::ScheduledJob, jobs::api::RunView, jobs::registry::PassStatus,
+        kafka_events_api::KafkaEventsResponse, kafka_events_api::EndpointResponse, kafka_events_api::TopicHealth,
+        kafka_events_api::PartitionMarks, kafka_events_api::OutboxHealth,
+        kafka_events::KafkaMessage, kafka_events::KafkaHeader, kafka_events::KafkaKind, kafka_events::KafkaPending, kafka_events::KafkaTopicError,
         crate::credentials_api::CredentialSubmission, admin::SaveResponse, admin::TestResponse,
         CreateKey, ApiKeyRecord,
         admin::CreateTradingToken, admin::TradingTokenCreated, admin::TradingTokenRow,
@@ -1181,6 +1187,7 @@ fn build_app(
         .route("/admin/recon-breaks/:id/adopt", post(recon_admin_api::adopt_break))
         .route("/admin/recon-breaks/:id/dismiss", post(recon_admin_api::dismiss_break))
         .merge(jobs::api::admin_routes())
+        .merge(kafka_events_api::admin_routes())
         .route("/admin/feed-connections", get(admin::list_feed_connections))
         .route(
             "/admin/feed-connections/:code/credentials",

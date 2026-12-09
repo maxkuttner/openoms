@@ -77,8 +77,6 @@ pub struct OidcStatus {
 /// Stored whenever Kafka is configured, even if the producer failed to start.
 #[derive(Clone)]
 pub struct KafkaView {
-    // The events API reads this in the next step.
-    #[allow(dead_code)]
     pub config: crate::kafka::KafkaConfig,
     pub status: crate::kafka_outbox::OutboxStatus,
 }

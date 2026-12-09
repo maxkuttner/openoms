@@ -212,8 +212,6 @@ impl OutboxStatus {
         s.last_error_at = Some(now);
     }
 
-    // The events API reads this in a later step.
-    #[allow(dead_code)]
     pub fn snapshot(&self) -> OutboxSnapshot {
         self.lock().clone()
     }

@@ -7,9 +7,6 @@
 //! Every call blocks the thread, but each one has a time limit. Callers on the
 //! async runtime must run it inside `tokio::task::spawn_blocking`.
 
-// The events API uses this in a later step.
-#![allow(dead_code)]
-
 use std::time::{Duration, Instant};
 
 use rdkafka::consumer::{BaseConsumer, Consumer};
@@ -26,15 +23,20 @@ const POLL_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub struct RdKafkaSource {
     consumer: BaseConsumer,
+    /// Only the broker tests read it.
+    #[cfg(test)]
     group_id: String,
 }
 
 impl RdKafkaSource {
     pub fn connect(cfg: &KafkaConfig) -> Result<Self, String> {
         let config = cfg.reader_config();
-        let group_id = config.get("group.id").unwrap_or_default().to_string();
         let consumer = config.create().map_err(|e| e.to_string())?;
-        Ok(Self { consumer, group_id })
+        Ok(Self {
+            consumer,
+            #[cfg(test)]
+            group_id: config.get("group.id").unwrap_or_default().to_string(),
+        })
     }
 }
 

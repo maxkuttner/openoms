@@ -1,9 +1,6 @@
 //! Read the newest messages of the OMS Kafka topics. Pure logic only.
 //! All broker I/O sits behind `KafkaSource`, so tests need no broker.
 
-// The API and the real source use these items in a later step.
-#![allow(dead_code)]
-
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -20,48 +17,48 @@ pub const MAX_PER_PARTITION: usize = 1000;
 
 // ---------- topics ----------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
-pub enum Kind {
+pub enum KafkaKind {
     Orders,
     Fills,
     Positions,
     Alerts,
 }
 
-const ALL_KINDS: [Kind; 4] = [Kind::Orders, Kind::Fills, Kind::Positions, Kind::Alerts];
+const ALL_KINDS: [KafkaKind; 4] = [KafkaKind::Orders, KafkaKind::Fills, KafkaKind::Positions, KafkaKind::Alerts];
 
-impl Kind {
+impl KafkaKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Kind::Orders => "orders",
-            Kind::Fills => "fills",
-            Kind::Positions => "positions",
-            Kind::Alerts => "alerts",
+            KafkaKind::Orders => "orders",
+            KafkaKind::Fills => "fills",
+            KafkaKind::Positions => "positions",
+            KafkaKind::Alerts => "alerts",
         }
     }
 
-    pub fn parse(s: &str) -> Option<Kind> {
+    pub fn parse(s: &str) -> Option<KafkaKind> {
         ALL_KINDS.into_iter().find(|k| k.as_str() == s)
     }
 }
 
-pub fn topic_for(kind: Kind, cfg: &KafkaConfig) -> &str {
+pub fn topic_for(kind: KafkaKind, cfg: &KafkaConfig) -> &str {
     match kind {
-        Kind::Orders => &cfg.orders_topic,
-        Kind::Fills => &cfg.fills_topic,
-        Kind::Positions => &cfg.positions_topic,
-        Kind::Alerts => &cfg.alerts_topic,
+        KafkaKind::Orders => &cfg.orders_topic,
+        KafkaKind::Fills => &cfg.fills_topic,
+        KafkaKind::Positions => &cfg.positions_topic,
+        KafkaKind::Alerts => &cfg.alerts_topic,
     }
 }
 
-pub fn kind_of(topic: &str, cfg: &KafkaConfig) -> Option<Kind> {
+pub fn kind_of(topic: &str, cfg: &KafkaConfig) -> Option<KafkaKind> {
     ALL_KINDS.into_iter().find(|k| topic_for(*k, cfg) == topic)
 }
 
 /// The `topic` filter: a kind (`fills`) or a full topic name (`oms.fills`).
-pub fn parse_topic_filter(value: &str, cfg: &KafkaConfig) -> Result<Kind, String> {
-    Kind::parse(value)
+pub fn parse_topic_filter(value: &str, cfg: &KafkaConfig) -> Result<KafkaKind, String> {
+    KafkaKind::parse(value)
         .or_else(|| kind_of(value, cfg))
         .ok_or_else(|| format!("unknown topic: {value}"))
 }
@@ -105,21 +102,21 @@ pub struct Chunk {
 
 // ---------- decode ----------
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Header {
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+pub struct KafkaHeader {
     pub key: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Message {
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+pub struct KafkaMessage {
     pub topic: String,
-    pub kind: Kind,
+    pub kind: KafkaKind,
     pub partition: i32,
     pub offset: i64,
     pub timestamp: Option<DateTime<Utc>>,
     pub key: Option<String>,
-    pub headers: Vec<Header>,
+    pub headers: Vec<KafkaHeader>,
     pub payload: serde_json::Value,
     pub payload_is_text: bool,
     pub truncated: bool,
@@ -137,12 +134,12 @@ fn cut(s: &str, max: usize) -> String {
     s[..end].to_string()
 }
 
-pub fn decode(topic: &str, kind: Kind, raw: RawMessage) -> Message {
+pub fn decode(topic: &str, kind: KafkaKind, raw: RawMessage) -> KafkaMessage {
     let key = raw.key.map(|k| String::from_utf8_lossy(&k).into_owned());
     let headers = raw
         .headers
         .into_iter()
-        .map(|(key, value)| Header {
+        .map(|(key, value)| KafkaHeader {
             key,
             value: cut(&String::from_utf8_lossy(&value), MAX_HEADER),
         })
@@ -164,7 +161,7 @@ pub fn decode(topic: &str, kind: Kind, raw: RawMessage) -> Message {
         },
     };
 
-    Message {
+    KafkaMessage {
         topic: topic.to_string(),
         kind,
         partition: raw.partition,
@@ -215,7 +212,7 @@ pub fn plan_window(low: i64, high: i64, per_partition: usize, since_offset: Opti
 
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
-    pub kind: Option<Kind>,
+    pub kind: Option<KafkaKind>,
     pub key: Option<String>,
     pub q: Option<String>,
     pub since: Option<DateTime<Utc>>,
@@ -240,7 +237,7 @@ impl Filter {
         self
     }
 
-    pub fn matches(&self, m: &Message) -> bool {
+    pub fn matches(&self, m: &KafkaMessage) -> bool {
         if self.kind.is_some_and(|k| k != m.kind) {
             return false;
         }
@@ -264,7 +261,7 @@ impl Filter {
     }
 
     /// Unsent rows have no Kafka time, so `since` is ignored.
-    pub fn matches_pending(&self, p: &Pending) -> bool {
+    pub fn matches_pending(&self, p: &KafkaPending) -> bool {
         if self.kind.is_some_and(|k| k != p.kind) {
             return false;
         }
@@ -282,7 +279,7 @@ impl Filter {
 
 /// Newest first. Equal times: topic, partition, then offset (newest first).
 /// A message with no time sorts last.
-pub fn merge(mut rows: Vec<Message>, limit: usize) -> Vec<Message> {
+pub fn merge(mut rows: Vec<KafkaMessage>, limit: usize) -> Vec<KafkaMessage> {
     rows.sort_by(|a, b| {
         b.timestamp
             .cmp(&a.timestamp)
@@ -296,27 +293,27 @@ pub fn merge(mut rows: Vec<Message>, limit: usize) -> Vec<Message> {
 
 // ---------- read a window of all topics ----------
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct TopicError {
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+pub struct KafkaTopicError {
     pub topic: String,
     pub error: String,
 }
 
 pub struct Read {
-    pub messages: Vec<Message>,
-    pub errors: Vec<TopicError>,
+    pub messages: Vec<KafkaMessage>,
+    pub errors: Vec<KafkaTopicError>,
     pub window_capped: bool,
 }
 
 fn read_partition(
     source: &dyn KafkaSource,
     topic: &str,
-    kind: Kind,
+    kind: KafkaKind,
     partition: i32,
     filter: &Filter,
     per_partition: usize,
     deadline: Instant,
-) -> Result<(Vec<Message>, bool, Option<String>), String> {
+) -> Result<(Vec<KafkaMessage>, bool, Option<String>), String> {
     let (low, high) = source.watermarks(topic, partition)?;
     let since_offset = match filter.since {
         Some(t) => Some(source.offset_for_time(topic, partition, t.timestamp_millis())?),
@@ -359,7 +356,7 @@ pub fn read_window(
         let partitions = match source.partitions(topic) {
             Ok(p) => p,
             Err(error) => {
-                errors.push(TopicError { topic: topic.to_string(), error });
+                errors.push(KafkaTopicError { topic: topic.to_string(), error });
                 continue;
             }
         };
@@ -374,12 +371,12 @@ pub fn read_window(
                     capped |= was_capped;
                     // Messages read before the error stay in the result.
                     if let Some(error) = read_error {
-                        errors.push(TopicError { topic: topic.to_string(), error });
+                        errors.push(KafkaTopicError { topic: topic.to_string(), error });
                         break;
                     }
                 }
                 Err(error) => {
-                    errors.push(TopicError { topic: topic.to_string(), error });
+                    errors.push(KafkaTopicError { topic: topic.to_string(), error });
                     // The other partitions of this topic likely fail the same way.
                     break;
                 }
@@ -387,7 +384,7 @@ pub fn read_window(
         }
     }
     if out_of_time {
-        errors.push(TopicError { topic: String::new(), error: "deadline reached".to_string() });
+        errors.push(KafkaTopicError { topic: String::new(), error: "deadline reached".to_string() });
     }
     Read { messages: merge(rows, limit.min(MAX_LIMIT)), errors, window_capped: capped }
 }
@@ -399,7 +396,7 @@ pub struct EndpointInfo {
     pub brokers: Vec<String>,
     pub client_id: String,
     pub security: &'static str,
-    pub topics: Vec<(Kind, String)>,
+    pub topics: Vec<(KafkaKind, String)>,
 }
 
 /// The producer has no TLS or SASL setting, so the link is plain text.
@@ -428,10 +425,10 @@ pub fn endpoint_info(cfg: &KafkaConfig) -> EndpointInfo {
 
 // ---------- pending (unsent) rows ----------
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Pending {
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+pub struct KafkaPending {
     pub topic: String,
-    pub kind: Kind,
+    pub kind: KafkaKind,
     pub key: String,
     pub payload: serde_json::Value,
     pub queued_since: Option<DateTime<Utc>>,
@@ -439,7 +436,7 @@ pub struct Pending {
 }
 
 /// An outbox record has no time of its own, so `queued_since` stays empty here.
-pub fn pending_from(records: Vec<OutboxRecord>, cfg: &KafkaConfig) -> Vec<Pending> {
+pub fn pending_from(records: Vec<OutboxRecord>, cfg: &KafkaConfig) -> Vec<KafkaPending> {
     records
         .into_iter()
         .filter_map(|r| {
@@ -451,7 +448,7 @@ pub fn pending_from(records: Vec<OutboxRecord>, cfg: &KafkaConfig) -> Vec<Pendin
                 let value = serde_json::from_str(&r.payload).unwrap_or(serde_json::Value::String(r.payload));
                 (value, false)
             };
-            Some(Pending { topic: r.topic, kind, key: r.key, payload, queued_since: None, truncated })
+            Some(KafkaPending { topic: r.topic, kind, key: r.key, payload, queued_since: None, truncated })
         })
         .collect()
 }
@@ -489,8 +486,8 @@ mod tests {
         }
     }
 
-    fn msg(topic: &str, partition: i32, offset: i64, ts: Option<i64>) -> Message {
-        decode(topic, Kind::Orders, raw(partition, offset, ts, "{}"))
+    fn msg(topic: &str, partition: i32, offset: i64, ts: Option<i64>) -> KafkaMessage {
+        decode(topic, KafkaKind::Orders, raw(partition, offset, ts, "{}"))
     }
 
     // low, high and the messages of one partition
@@ -595,10 +592,10 @@ mod tests {
 
     // ----- decode -----
 
-    fn decoded(payload: Option<Vec<u8>>) -> Message {
+    fn decoded(payload: Option<Vec<u8>>) -> KafkaMessage {
         let mut r = raw(0, 0, None, "");
         r.payload = payload;
-        decode("t", Kind::Orders, r)
+        decode("t", KafkaKind::Orders, r)
     }
 
     #[test]
@@ -647,7 +644,7 @@ mod tests {
     fn header_value_is_cut() {
         let mut r = raw(0, 0, None, "{}");
         r.headers = vec![("h".into(), "x".repeat(MAX_HEADER + 50).into_bytes())];
-        let m = decode("t", Kind::Orders, r);
+        let m = decode("t", KafkaKind::Orders, r);
         assert_eq!(m.headers[0].value.len(), MAX_HEADER);
     }
 
@@ -719,7 +716,7 @@ mod tests {
         let mut m = msg("a", 0, 0, Some(1));
         m.payload = serde_json::json!({"sym": "AAPL"});
         m.key = Some("KeyOne".into());
-        m.headers = vec![Header { key: "h".into(), value: "HeaderVal".into() }];
+        m.headers = vec![KafkaHeader { key: "h".into(), value: "HeaderVal".into() }];
         let q = |s: &str| Filter { q: Some(s.into()), ..Default::default() };
         assert!(q("aapl").matches(&m));
         assert!(q("keyone").matches(&m));
@@ -738,9 +735,9 @@ mod tests {
 
     #[test]
     fn filter_pending_ignores_since() {
-        let p = Pending {
+        let p = KafkaPending {
             topic: "oms.fills".into(),
-            kind: Kind::Fills,
+            kind: KafkaKind::Fills,
             key: "k".into(),
             payload: serde_json::json!({"x": 1}),
             queued_since: None,
@@ -748,7 +745,7 @@ mod tests {
         };
         let f = Filter { since: Some(Utc::now()), key: Some("k".into()), ..Default::default() };
         assert!(f.matches_pending(&p));
-        let f = Filter { kind: Some(Kind::Orders), ..Default::default() };
+        let f = Filter { kind: Some(KafkaKind::Orders), ..Default::default() };
         assert!(!f.matches_pending(&p));
         let f = Filter { q: Some("X".into()), ..Default::default() }.lowered();
         assert!(f.matches_pending(&p));
@@ -757,8 +754,8 @@ mod tests {
     #[test]
     fn topic_filter_accepts_kind_or_full_name_and_rejects_others() {
         let c = cfg();
-        assert_eq!(parse_topic_filter("fills", &c), Ok(Kind::Fills));
-        assert_eq!(parse_topic_filter("oms.alerts", &c), Ok(Kind::Alerts));
+        assert_eq!(parse_topic_filter("fills", &c), Ok(KafkaKind::Fills));
+        assert_eq!(parse_topic_filter("oms.alerts", &c), Ok(KafkaKind::Alerts));
         assert!(parse_topic_filter("other", &c).is_err());
     }
 
@@ -778,13 +775,13 @@ mod tests {
         src.fail_topic = Some("oms.fills".into());
         let r = read_window(&src, &cfg(), &Filter::default(), 10, 10, future());
         assert_eq!(r.messages.len(), 3);
-        assert_eq!(r.errors, vec![TopicError { topic: "oms.fills".into(), error: "boom".into() }]);
+        assert_eq!(r.errors, vec![KafkaTopicError { topic: "oms.fills".into(), error: "boom".into() }]);
     }
 
     #[test]
     fn a_kind_filter_reads_only_that_topic() {
         let src = full_source();
-        let f = Filter { kind: Some(Kind::Alerts), ..Default::default() };
+        let f = Filter { kind: Some(KafkaKind::Alerts), ..Default::default() };
         let r = read_window(&src, &cfg(), &f, 10, 10, future());
         assert_eq!(r.messages.len(), 1);
         assert_eq!(*src.calls.lock().unwrap(), vec!["oms.alerts".to_string()]);
@@ -805,7 +802,7 @@ mod tests {
         src.fail_read_topic = Some("oms.orders".into());
         let r = read_window(&src, &cfg(), &Filter::default(), 10, 10, future());
         assert_eq!(r.messages.len(), 3);
-        assert_eq!(r.errors, vec![TopicError { topic: "oms.orders".into(), error: "read failed".into() }]);
+        assert_eq!(r.errors, vec![KafkaTopicError { topic: "oms.orders".into(), error: "read failed".into() }]);
     }
 
     #[test]
@@ -814,7 +811,7 @@ mod tests {
         src.poll_error_topic = Some("oms.orders".into());
         let r = read_window(&src, &cfg(), &Filter::default(), 10, 10, future());
         assert_eq!(r.messages.len(), 4);
-        assert_eq!(r.errors, vec![TopicError { topic: "oms.orders".into(), error: "poll failed".into() }]);
+        assert_eq!(r.errors, vec![KafkaTopicError { topic: "oms.orders".into(), error: "poll failed".into() }]);
     }
 
     #[test]
@@ -884,7 +881,7 @@ mod tests {
         let rec = OutboxRecord { topic: "oms.fills".into(), key: "o1".into(), payload: r#"{"q":2}"#.into() };
         let got = pending_from(vec![rec], &cfg());
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].kind, Kind::Fills);
+        assert_eq!(got[0].kind, KafkaKind::Fills);
         assert_eq!(got[0].payload, serde_json::json!({"q": 2}));
     }
 }
