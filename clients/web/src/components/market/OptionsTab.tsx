@@ -263,9 +263,7 @@ function OptionsMarket({
               </Table>
             )}
           </div>
-          {mode === "single" ? (
-            <p className="text-xs text-muted-foreground">Click an ask to buy or a bid to sell; the contract goes on the ticket at that price (greyed prices are last marks, not live: no price is set).</p>
-          ) : (
+          {mode === "strategy" && (
             <div className="flex flex-wrap items-center gap-2 text-xs">
               {legs.length === 0 ? (
                 <span className="text-muted-foreground">Click asks to buy and bids to sell; each click adds a leg.</span>

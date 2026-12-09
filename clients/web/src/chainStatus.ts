@@ -26,7 +26,6 @@ export const GUIDANCE = {
   200: "IBKR has no such contract. Check the expiry, strike and right.",
   delayed: "Delayed data (about 15 min). Subscribe to OPRA for live prices.",
   closed: "US options trade 09:30 to 16:00 New York time. Prices show the last close.",
-  waiting: "Prices come after IBKR opens the lines. On a market holiday prices may not come.",
 } as const;
 
 const NY = new Intl.DateTimeFormat("en-US", {
@@ -91,5 +90,5 @@ export function chainStatus(quotes: ChainQuote[], now: Date): ChainStatus {
   if (p.length > 0) {
     return { state: "live", label: "Live", headline: "Live prices", guidance: null, tone: "buy" };
   }
-  return { state: "waiting", label: "Waiting", headline: "Waiting for prices", guidance: GUIDANCE.waiting, tone: "muted" };
+  return { state: "waiting", label: "Waiting", headline: "Waiting for prices", guidance: null, tone: "muted" };
 }
