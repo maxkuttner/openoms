@@ -5,6 +5,26 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.37.0 (2026-12-09)
+
+### Feat
+
+- **jobs**: record the slow and daily loops, and panics, in the registry
+- **jobs**: record the fast background loops in the registry
+- **web**: jobs page shows the real scheduled and one-off jobs
+- **jobs**: scheduled jobs and run history endpoints
+- **jobs**: job_run table, writer task and daily prune query
+- **jobs**: in-memory registry for recurring background loops
+
+### Fix
+
+- **jobs**: honest panic docs, merge panic rows, overdue label
+- **jobs**: store every recon run, overlapping runs
+- **jobs**: merge repeated passes, clearer notes
+- **web**: jobs page status tone, loading state
+- **jobs**: filtered prune in tests, index matches sort
+- **jobs**: attach the run writer after start, cap every note
+
 ## v0.36.0 (2026-12-08)
 
 ### Feat
