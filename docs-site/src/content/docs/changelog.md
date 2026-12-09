@@ -5,6 +5,24 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.40.0 (2026-12-09)
+
+### Feat
+
+- **web**: honest price source label; docs for IBKR option prices
+- **web**: options chain status line and ATM fallback
+- **market**: carry IBKR line refusals in the chain quote frames
+- **web**: five quick expiries and a date picker
+- **web**: options chain data status
+
+### Fix
+
+- **web**: closed market wins over stale prices
+- **web**: label only live sides as live
+- **market**: clear refusals without a mark, cap the message
+- **web**: expiry picker review fixes
+- **web**: chain status review fixes
+
 ## v0.39.0 (2026-12-09)
 
 ### Feat
