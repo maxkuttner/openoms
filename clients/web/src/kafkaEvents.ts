@@ -1,7 +1,7 @@
 // Pure helpers for the Kafka tab of the Events page.
 import type { KafkaEndpoint, TopicHealth } from "./api/kafkaEvents.ts";
 
-export type KafkaFilters = { topic: string; key: string; q: string; since: string; limit: number };
+export type KafkaFilters = { topic: string; key: string; q: string; preset: string; limit: number };
 
 /** Query string for the list call. Empty values and `topic=all` are left out. */
 export function buildQuery(f: { topic?: string; key?: string; q?: string; since?: string; limit?: number }): string {
@@ -12,6 +12,11 @@ export function buildQuery(f: { topic?: string; key?: string; q?: string; since?
   if (f.since) p.set("since", f.since);
   if (f.limit) p.set("limit", String(f.limit));
   return p.toString();
+}
+
+/** Query string for the filters. The preset is turned into a time at `now`. */
+export function queryFor(f: KafkaFilters, now: Date): string {
+  return buildQuery({ ...f, since: sinceFromPreset(f.preset, now) });
 }
 
 export const SINCE_PRESETS = [
@@ -39,6 +44,9 @@ export function prettyPayload(payload: unknown): string {
   if (typeof payload === "string") return payload;
   return JSON.stringify(payload, null, 2) ?? "";
 }
+
+/** One line for a topic error. The topic is empty when the whole read failed. */
+export const topicErrorText = (e: { topic: string; error: string }) => (e.topic ? `${e.topic}: ${e.error}` : e.error);
 
 export const rowKey = (m: { topic: string; partition: number; offset: number }) => `${m.topic}:${m.partition}:${m.offset}`;
 export const pendingKey = (p: { topic: string; key: string }, i: number) => `${p.topic}:${p.key}:${i}`;

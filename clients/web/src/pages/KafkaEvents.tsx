@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useDebounced } from "@/lib/useDebounced";
 import { ApiError } from "../api/client";
@@ -10,10 +10,11 @@ import { useKafkaEndpoint, useKafkaEvents, type KafkaHeader } from "../api/kafka
 import { Section } from "../components/common";
 import { Select } from "../components/form";
 import { Pill } from "../components/status";
-import { SINCE_PRESETS, endpointLines, pendingKey, prettyPayload, previewText, rowKey, sinceFromPreset, statusLabel, topicLine } from "../kafkaEvents";
+import { SINCE_PRESETS, endpointLines, pendingKey, prettyPayload, previewText, rowKey, statusLabel, topicErrorText, topicLine } from "../kafkaEvents";
 import { fmtLocal } from "../tradeTimes";
 
 const muted = (text: string) => <p className="text-sm text-muted-foreground">{text}</p>;
+const errorMessage = (e: unknown, fallback: string) => (e instanceof ApiError && e.message ? e.message : fallback);
 const isForbidden = (e: unknown) => e instanceof ApiError && e.status === 403;
 
 type Selected = { title: string; headers: KafkaHeader[]; payload: unknown; truncated: boolean };
@@ -27,14 +28,10 @@ export function KafkaEvents({ tabs }: { tabs: ReactNode }) {
   const [selected, setSelected] = useState<Selected | null>(null);
   const dKey = useDebounced(key, 300);
   const dQ = useDebounced(q, 300);
-  // The window moves only when a filter changes or on refresh.
-  const [anchor, setAnchor] = useState(() => new Date());
-  const since = sinceFromPreset(preset, anchor);
 
   const endpoint = useKafkaEndpoint();
-  const list = useKafkaEvents({ topic, key: dKey, q: dQ, since: since ?? "", limit: 200 });
+  const list = useKafkaEvents({ topic, key: dKey, q: dQ, preset, limit: 200 });
   const refresh = () => {
-    setAnchor(new Date());
     void endpoint.refetch();
     void list.refetch();
   };
@@ -60,7 +57,7 @@ export function KafkaEvents({ tabs }: { tabs: ReactNode }) {
       </div>
 
       <Section title={<>Kafka endpoint {status && <Pill tone={status.tone}>{status.text}</Pill>}</>}>
-        {endpoint.isError ? <p className="text-sm text-sell">Could not load the Kafka endpoint.</p>
+        {endpoint.isError ? <p className="text-sm text-sell">{errorMessage(endpoint.error, "Could not load the Kafka endpoint.")}</p>
           : !ep ? muted("Loading…")
           : !ep.configured ? muted(`Kafka is not configured${ep.reason ? `: ${ep.reason}` : "."}`) : (
           <>
@@ -85,6 +82,29 @@ export function KafkaEvents({ tabs }: { tabs: ReactNode }) {
         )}
       </Section>
 
+      {list.isError && <p className="text-sm text-sell">{errorMessage(list.error, "Could not load Kafka messages.")}</p>}
+      {data?.errors.map((e, i) => <p key={i} className="text-sm text-sell">{topicErrorText(e)}</p>)}
+      {configured && data?.window_capped && muted("Only the newest messages of each partition were read.")}
+
+      {data && (data.pending.length > 0 || data.pending_total > 0) && (
+        <Section title={<>Pending (not sent yet) <Pill tone="warn">{data.pending_total}</Pill></>} className="p-0 [&>div]:gap-0 [&>h2]:m-4">
+          <Table>
+            <TableHeader><TableRow><TableHead>Queued</TableHead><TableHead>Topic</TableHead><TableHead>Key</TableHead><TableHead>Payload</TableHead></TableRow></TableHeader>
+            <TableBody>
+              {data.pending.map((p, i) => (
+                <TableRow key={pendingKey(p, i)} className="cursor-pointer" onClick={() => setSelected({ title: `Pending · ${p.topic}`, headers: [], payload: p.payload, truncated: p.truncated })}>
+                  <TableCell className="num whitespace-nowrap text-muted-foreground">{p.queued_since ? fmtLocal(p.queued_since) : "—"}</TableCell>
+                  <TableCell><Pill tone="warn" className="font-mono">{p.topic}</Pill></TableCell>
+                  <TableCell className="font-mono text-xs">{p.key}</TableCell>
+                  <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">{previewText(p.payload)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+          {data.pending_total > data.pending.length && <p className="p-4 text-xs text-muted-foreground">Showing {data.pending.length} of {data.pending_total}.</p>}
+        </Section>
+      )}
+
       {configured && (
         <>
           <div className="flex flex-wrap items-center gap-2">
@@ -101,35 +121,12 @@ export function KafkaEvents({ tabs }: { tabs: ReactNode }) {
               <Select
                 data={SINCE_PRESETS.map((s) => ({ value: s.value, label: s.label }))}
                 value={preset}
-                onChange={(v) => { setPreset(v ?? "any"); setAnchor(new Date()); }}
+                onChange={(v) => setPreset(v ?? "any")}
               />
             </div>
           </div>
 
-          {list.isError && <p className="text-sm text-sell">Could not load Kafka messages.</p>}
-          {data?.errors.map((e) => <p key={e.topic} className="text-sm text-sell">{e.topic}: {e.error}</p>)}
-          {data?.window_capped && muted("Only the newest messages of each partition were read.")}
-
-          {data && (data.pending.length > 0 || data.pending_total > 0) && (
-            <Section title={<>Pending (not sent yet) <Pill tone="warn">{data.pending_total}</Pill></>} className="p-0 [&>div]:gap-0 [&>h2]:m-4">
-              <Table>
-                <TableHeader><TableRow><TableHead>Queued</TableHead><TableHead>Topic</TableHead><TableHead>Key</TableHead><TableHead>Payload</TableHead></TableRow></TableHeader>
-                <TableBody>
-                  {data.pending.map((p, i) => (
-                    <TableRow key={pendingKey(p, i)} className="cursor-pointer" onClick={() => setSelected({ title: `Pending · ${p.topic}`, headers: [], payload: p.payload, truncated: p.truncated })}>
-                      <TableCell className="num whitespace-nowrap text-muted-foreground">{p.queued_since ? fmtLocal(p.queued_since) : "—"}</TableCell>
-                      <TableCell><Pill tone="warn" className="font-mono">{p.topic}</Pill></TableCell>
-                      <TableCell className="font-mono text-xs">{p.key}</TableCell>
-                      <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">{previewText(p.payload)}</TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-              {data.pending_total > data.pending.length && <p className="p-4 text-xs text-muted-foreground">Showing {data.pending.length} of {data.pending_total}.</p>}
-            </Section>
-          )}
-
-          <Section className="p-0">
+                    <Section className="p-0">
             <Table>
               <TableHeader><TableRow><TableHead>Time</TableHead><TableHead>Topic</TableHead><TableHead>Key</TableHead><TableHead>Partition / offset</TableHead><TableHead>Payload</TableHead></TableRow></TableHeader>
               <TableBody>
@@ -152,7 +149,7 @@ export function KafkaEvents({ tabs }: { tabs: ReactNode }) {
 
       <Sheet open={selected !== null} onOpenChange={(o) => { if (!o) setSelected(null); }}>
         <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
-          <SheetHeader><SheetTitle>{selected?.title}</SheetTitle></SheetHeader>
+          <SheetHeader><SheetTitle>{selected?.title}</SheetTitle><SheetDescription className="sr-only">Message payload and headers</SheetDescription></SheetHeader>
           {selected && (
             <div className="flex flex-col gap-3 px-4 pb-4">
               {selected.truncated && <p className="text-sm text-warn">The payload was cut by the server.</p>}

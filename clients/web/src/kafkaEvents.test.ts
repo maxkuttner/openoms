@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildQuery, endpointLines, previewText, prettyPayload, rowKey, sinceFromPreset, statusLabel, topicLine } from "./kafkaEvents.ts";
+import { buildQuery, endpointLines, previewText, prettyPayload, queryFor, rowKey, sinceFromPreset, statusLabel, topicErrorText, topicLine } from "./kafkaEvents.ts";
 
 test("buildQuery_skips_empty_and_all", () => {
   assert.equal(buildQuery({ topic: "all", key: "", q: "  ", since: undefined, limit: 200 }), "limit=200");
@@ -41,3 +41,15 @@ test("unreachable_summary", () => {
   assert.equal(statusLabel({ configured: true, reachable: false }).text, "Unreachable");
   assert.equal(statusLabel({ configured: true, reachable: true }).text, "Connected");
 });
+test("queryFor_sets_the_time_from_now_on_each_call", () => {
+  const f = { topic: "all", key: "", q: "", preset: "15m", limit: 200 };
+  assert.equal(queryFor(f, new Date("2026-12-09T12:00:00Z")), "since=2026-12-09T11%3A45%3A00.000Z&limit=200");
+  assert.equal(queryFor(f, new Date("2026-12-09T13:00:00Z")), "since=2026-12-09T12%3A45%3A00.000Z&limit=200");
+});
+test("topicErrorText_skips_an_empty_topic", () => {
+  assert.equal(topicErrorText({ topic: "", error: "timed out" }), "timed out");
+  assert.equal(topicErrorText({ topic: "oms.fills", error: "boom" }), "oms.fills: boom");
+});
+test("statusLabel_configured_without_reachable_is_unreachable", () => assert.equal(statusLabel({ configured: true }).text, "Unreachable"));
+test("topicLine_with_no_partitions", () => assert.equal(topicLine({ kind: "fills", topic: "t", partitions: [] }), "t  0 partitions  low 0 / high 0"));
+test("buildQuery_skips_zero_limit", () => assert.equal(buildQuery({ limit: 0 }), ""));

@@ -40,9 +40,10 @@ export function goToLogin(): void {
   window.location.href = loginHref(APP_HOME, window.location.pathname + window.location.search);
 }
 
-function send(method: string, path: string, body?: unknown): Promise<Response> {
+function send(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
   return fetch(`${API_BASE}${path}`, {
     method,
+    signal,
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -60,11 +61,11 @@ async function isMfaRequired(res: Response): Promise<boolean> {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  let res = await send(method, path, body);
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  let res = await send(method, path, body, signal);
 
   if (mfaPrompt && (await isMfaRequired(res)) && (await mfaPrompt())) {
-    res = await send(method, path, body);
+    res = await send(method, path, body, signal);
   }
 
   if (!res.ok) {
@@ -110,7 +111,7 @@ export async function consoleAccess(): Promise<"admin" | "pending" | "change_pas
 }
 
 export const api = {
-  get: <T>(path: string) => request<T>("GET", path),
+  get: <T>(path: string, signal?: AbortSignal) => request<T>("GET", path, undefined, signal),
   post: <T>(path: string, body: unknown) => request<T>("POST", path, body),
   put: <T>(path: string, body: unknown) => request<T>("PUT", path, body),
   patch: <T>(path: string, body: unknown) => request<T>("PATCH", path, body),

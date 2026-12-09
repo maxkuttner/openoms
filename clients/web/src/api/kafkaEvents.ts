@@ -1,7 +1,7 @@
 // Kafka messages and endpoint health (admin API, src/kafka_events_api.rs).
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { api } from "./client";
-import { buildQuery, type KafkaFilters } from "../kafkaEvents";
+import { queryFor, type KafkaFilters } from "../kafkaEvents";
 
 export type KafkaKind = "orders" | "fills" | "positions" | "alerts";
 export type KafkaHeader = { key: string; value: string };
@@ -65,13 +65,20 @@ export type KafkaEndpoint = {
   outbox?: OutboxHealth;
 };
 
-/** Messages, newest first. Polled every 15 s while the page is open. */
+// Each read opens a broker consumer, so poll slowly. Not polled in a hidden tab.
+const POLL_MS = 30000;
+
+/** Messages, newest first. The time of a preset is set on every fetch. */
 export function useKafkaEvents(filters: KafkaFilters) {
-  const qs = buildQuery(filters);
   return useQuery<KafkaEventsResponse>({
-    queryKey: ["/admin/events/kafka", qs],
-    queryFn: () => api.get(`/admin/events/kafka${qs ? `?${qs}` : ""}`),
-    refetchInterval: 15000,
+    queryKey: ["/admin/events/kafka", filters],
+    queryFn: ({ signal }) => {
+      const qs = queryFor(filters, new Date());
+      return api.get(`/admin/events/kafka${qs ? `?${qs}` : ""}`, signal);
+    },
+    placeholderData: keepPreviousData,
+    refetchInterval: POLL_MS,
+    refetchIntervalInBackground: false,
     retry: false,
   });
 }
@@ -79,8 +86,9 @@ export function useKafkaEvents(filters: KafkaFilters) {
 export function useKafkaEndpoint() {
   return useQuery<KafkaEndpoint>({
     queryKey: ["/admin/events/kafka/endpoint"],
-    queryFn: () => api.get("/admin/events/kafka/endpoint"),
-    refetchInterval: 15000,
+    queryFn: ({ signal }) => api.get("/admin/events/kafka/endpoint", signal),
+    refetchInterval: POLL_MS,
+    refetchIntervalInBackground: false,
     retry: false,
   });
 }
