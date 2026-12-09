@@ -5,6 +5,22 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.39.0 (2026-12-09)
+
+### Feat
+
+- **web**: live kafka messages on the events page
+- **kafka**: admin endpoints for kafka messages and endpoint health
+- **kafka**: read-only rdkafka source and outbox status
+- **kafka**: pure window, decode, filter and merge for the events reader
+
+### Fix
+
+- **web**: kafka tab review fixes
+- **kafka**: bound concurrent reads, scrub outbox error
+- **kafka**: keep collected messages on poll error, tidy
+- **kafka**: cap pending payloads, test windows
+
 ## v0.38.0 (2026-12-09)
 
 ### Feat
