@@ -223,6 +223,13 @@ fn payload_text(payload: &serde_json::Value) -> String {
 }
 
 impl Filter {
+    /// Lower-case `q` once. `matches` and `matches_pending` expect this.
+    /// `read_window` does it itself.
+    pub fn lowered(mut self) -> Filter {
+        self.q = self.q.map(|q| q.to_lowercase());
+        self
+    }
+
     pub fn matches(&self, m: &Message) -> bool {
         if self.kind.is_some_and(|k| k != m.kind) {
             return false;
@@ -236,10 +243,9 @@ impl Filter {
             }
         }
         if let Some(q) = &self.q {
-            let q = q.to_lowercase();
-            let found = contains_ci(&payload_text(&m.payload), &q)
-                || m.key.as_deref().is_some_and(|k| contains_ci(k, &q))
-                || m.headers.iter().any(|h| contains_ci(&h.value, &q));
+            let found = contains_ci(&payload_text(&m.payload), q)
+                || m.key.as_deref().is_some_and(|k| contains_ci(k, q))
+                || m.headers.iter().any(|h| contains_ci(&h.value, q));
             if !found {
                 return false;
             }
@@ -256,8 +262,7 @@ impl Filter {
             return false;
         }
         if let Some(q) = &self.q {
-            let q = q.to_lowercase();
-            if !contains_ci(&payload_text(&p.payload), &q) && !contains_ci(&p.key, &q) {
+            if !contains_ci(&payload_text(&p.payload), q) && !contains_ci(&p.key, q) {
                 return false;
             }
         }
@@ -328,6 +333,7 @@ pub fn read_window(
     limit: usize,
     deadline: Instant,
 ) -> Read {
+    let filter = &filter.clone().lowered();
     let per_partition = per_partition.min(MAX_PER_PARTITION);
     let mut rows = Vec::new();
     let mut errors = Vec::new();
@@ -413,6 +419,7 @@ pub struct Pending {
     pub key: String,
     pub payload: serde_json::Value,
     pub queued_since: Option<DateTime<Utc>>,
+    pub truncated: bool,
 }
 
 /// An outbox record has no time of its own, so `queued_since` stays empty here.
@@ -421,8 +428,14 @@ pub fn pending_from(records: Vec<OutboxRecord>, cfg: &KafkaConfig) -> Vec<Pendin
         .into_iter()
         .filter_map(|r| {
             let kind = kind_of(&r.topic, cfg)?;
-            let payload = serde_json::from_str(&r.payload).unwrap_or(serde_json::Value::String(r.payload));
-            Some(Pending { topic: r.topic, kind, key: r.key, payload, queued_since: None })
+            // Too long: cut it and do not parse it, like a decoded message.
+            let (payload, truncated) = if r.payload.len() > MAX_PAYLOAD {
+                (serde_json::Value::String(cut(&r.payload, MAX_PAYLOAD)), true)
+            } else {
+                let value = serde_json::from_str(&r.payload).unwrap_or(serde_json::Value::String(r.payload));
+                (value, false)
+            };
+            Some(Pending { topic: r.topic, kind, key: r.key, payload, queued_since: None, truncated })
         })
         .collect()
 }
@@ -471,6 +484,7 @@ mod tests {
     struct FakeSource {
         data: HashMap<(String, i32), Part>,
         fail_topic: Option<String>,
+    fail_read_topic: Option<String>,
         reads: Mutex<Vec<String>>,
         calls: Mutex<Vec<String>>,
     }
@@ -502,6 +516,9 @@ mod tests {
         }
         fn read(&self, topic: &str, partition: i32, from: i64, max: usize, _d: Instant) -> Result<Vec<RawMessage>, String> {
             self.reads.lock().unwrap().push(topic.to_string());
+            if self.fail_read_topic.as_deref() == Some(topic) {
+                return Err("read failed".into());
+            }
             let (_, _, msgs) = &self.data[&(topic.to_string(), partition)];
             Ok(msgs
                 .iter()
@@ -708,12 +725,13 @@ mod tests {
             key: "k".into(),
             payload: serde_json::json!({"x": 1}),
             queued_since: None,
+            truncated: false,
         };
         let f = Filter { since: Some(Utc::now()), key: Some("k".into()), ..Default::default() };
         assert!(f.matches_pending(&p));
         let f = Filter { kind: Some(Kind::Orders), ..Default::default() };
         assert!(!f.matches_pending(&p));
-        let f = Filter { q: Some("X".into()), ..Default::default() };
+        let f = Filter { q: Some("X".into()), ..Default::default() }.lowered();
         assert!(f.matches_pending(&p));
     }
 
@@ -762,6 +780,47 @@ mod tests {
         assert_eq!(r.errors.iter().filter(|e| e.error == "deadline reached").count(), 1);
     }
 
+    #[test]
+    fn a_partition_read_error_is_reported_and_others_still_read() {
+        let mut src = full_source();
+        src.fail_read_topic = Some("oms.orders".into());
+        let r = read_window(&src, &cfg(), &Filter::default(), 10, 10, future());
+        assert_eq!(r.messages.len(), 3);
+        assert_eq!(r.errors, vec![TopicError { topic: "oms.orders".into(), error: "read failed".into() }]);
+    }
+
+    #[test]
+    fn since_drops_older_rows_and_flags_a_capped_window() {
+        // 10 messages, time = offset * 10. Window of 4, since time 20 (offset 2).
+        let msgs: Vec<RawMessage> = (0..10).map(|i| raw(0, i, Some(i * 10), "{}")).collect();
+        let src = FakeSource::default().with("oms.orders", 0, 0, 10, msgs);
+        let since = DateTime::from_timestamp_millis(20).unwrap();
+        let f = Filter { since: Some(since), ..Default::default() };
+        let r = read_window(&src, &cfg(), &f, 4, 100, future());
+        assert!(r.window_capped);
+        assert_eq!(r.messages.iter().map(|m| m.offset).collect::<Vec<_>>(), vec![9, 8, 7, 6]);
+        // A wide window reaches the since offset: nothing older, no cap.
+        let r = read_window(&src, &cfg(), &f, 100, 100, future());
+        assert!(!r.window_capped);
+        assert_eq!(r.messages.len(), 8);
+        assert_eq!(r.messages.last().unwrap().offset, 2);
+    }
+
+    #[test]
+    fn a_long_pending_payload_is_cut() {
+        let big = format!("\"{}\"", "x".repeat(MAX_PAYLOAD + 10));
+        let rec = OutboxRecord { topic: "oms.fills".into(), key: "o1".into(), payload: big };
+        let got = pending_from(vec![rec], &cfg());
+        assert!(got[0].truncated);
+        assert!(got[0].payload.as_str().unwrap().len() <= MAX_PAYLOAD);
+    }
+
+    #[test]
+    fn filter_lowered_lowercases_q_once() {
+        let f = Filter { q: Some("AbC".into()), ..Default::default() }.lowered();
+        assert_eq!(f.q.as_deref(), Some("abc"));
+    }
+
     // ----- endpoint info -----
 
     #[test]
@@ -769,8 +828,12 @@ mod tests {
         let mut c = cfg();
         c.brokers = "user:pw@host:9092,host2:9093".into();
         let json = serde_json::to_string(&endpoint_info(&c)).unwrap();
-        assert!(!json.contains("user") && !json.contains("pw"));
-        assert!(json.contains("host:9092") && json.contains("host2:9093"));
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        // Only these keys are exposed, so a new field must be added here on purpose.
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, vec!["brokers", "client_id", "security", "topics"]);
+        assert_eq!(v["brokers"], serde_json::json!(["host:9092", "host2:9093"]));
     }
 
     #[test]
