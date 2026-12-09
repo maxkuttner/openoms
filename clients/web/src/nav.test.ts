@@ -1,19 +1,40 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  ADMIN_GROUP, ADMIN_TABS, ACCOUNT_PAGES, MAIN_PAGES, TRADE_GROUP, adminRouteAllowed, adminTabFor, commandItems, legacyRedirect, mainPages, pageFor, sidebarFor,
+  type NavGroup, ADMIN_GROUP, ADMIN_TABS, ACCOUNT_PAGES, TRADE_GROUP, type NavItem, adminRouteAllowed, adminTabFor, commandItems, legacyRedirect, pageFor, sidebarFor,
 } from "./nav.ts";
 
 test("trade group is Trade entry, Strategies, API", () =>
   assert.deepEqual(TRADE_GROUP.pages.map((p) => [p.title, p.path]), [["Trade entry", "/"], ["Strategies", "/strategies"], ["API", "/api"]]));
-test("main pages", () => assert.deepEqual(MAIN_PAGES.map((p) => p.path), ["/portfolios", "/orders", "/allocations", "/tca", "/statements", "/jobs", "/events"]));
+const shape = (items: NavItem[]) => items.map((i) => ("pages" in i ? [i.id, ...i.pages.map((p) => p.path)] : i.path));
+const flat = (items: NavItem[]) => items.flatMap((i) => ("pages" in i ? i.pages : [i]));
+test("sidebar order for a non-admin", () =>
+  assert.deepEqual(shape(sidebarFor(false)), [
+    ["trade", "/", "/strategies", "/api"], ["portfolios", "/portfolios", "/allocations"], ["orders", "/orders"],
+    ["post-trade", "/statements", "/tca"], "/jobs", "/events",
+  ]));
+test("admin sidebar ends with the Admin group", () => {
+  const ids = sidebarFor(true).map((i) => i.id);
+  assert.deepEqual(ids, ["trade", "portfolios", "orders", "post-trade", "jobs", "events", "admin"]);
+});
+test("sidebar labels", () => {
+  const g = sidebarFor(false, true).filter((i): i is NavGroup => "pages" in i);
+  assert.deepEqual(g.flatMap((x) => x.pages).map((p) => p.label ?? p.title), [
+    "Trade entry", "Strategies", "API", "All portfolios", "Allocations", "History", "Approvals", "Statements", "Execution quality",
+  ]);
+});
+test("every page path is in the sidebar exactly once", () => {
+  const paths = flat(sidebarFor(false, true)).map((p) => p.path).sort();
+  assert.deepEqual(paths, ["/", "/allocations", "/api", "/approvals", "/events", "/jobs", "/orders", "/portfolios", "/statements", "/strategies", "/tca"]);
+  assert.equal(new Set(paths).size, paths.length);
+});
 test("admin group deep-links each admin tab's first page", () =>
   assert.deepEqual(ADMIN_GROUP.pages.map((p) => [p.title, p.path]), [
     ["Organisation", "/admin/users"], ["Trading", "/admin/portfolios"], ["Connectivity", "/admin/broker-connections"], ["Reconciliation", "/admin/breaks"], ["Security", "/admin/sign-in"],
   ]));
 test("non-admin sidebar has no Admin group", () => {
-  assert.deepEqual(sidebarFor(false).groups.map((g) => g.id), ["trade"]);
-  assert.deepEqual(sidebarFor(true).groups.map((g) => g.id), ["trade", "admin"]);
+  assert.ok(!sidebarFor(false).some((i) => i.id === "admin"));
+  assert.ok(sidebarFor(true).some((i) => i.id === "admin"));
   assert.ok(commandItems(false).every((p) => !p.path.startsWith("/admin")));
 });
 test("legacy paths map to new pages", () => {
@@ -69,11 +90,16 @@ test("only_admins_see_the_compliance_nav_entry", () => {
   assert.equal(adminTabFor("/admin/compliance")?.id, "setup");
 });
 
-test("approvals is listed only for approvers", () => {
-  assert.ok(!sidebarFor(false).pages.some((p) => p.path === "/approvals"));
-  assert.deepEqual(sidebarFor(false, true).pages.map((p) => p.path), ["/portfolios", "/orders", "/approvals", "/allocations", "/tca", "/statements", "/jobs", "/events"]);
+test("approvals is listed only for approvers, inside Orders", () => {
+  const orders = (c: boolean) => (sidebarFor(false, c).find((i) => i.id === "orders") as NavGroup).pages.map((p) => p.path);
+  assert.deepEqual(orders(false), ["/orders"]);
+  assert.deepEqual(orders(true), ["/orders", "/approvals"]);
   assert.ok(!commandItems(true).some((p) => p.path === "/approvals"));
   assert.ok(commandItems(false, true).some((p) => p.path === "/approvals"));
   assert.equal(pageFor("/approvals")?.title, "Approvals");
-  assert.equal(mainPages(false), MAIN_PAGES);
+});
+test("command menu lists every sidebar page", () => {
+  const cmd = commandItems(false, true).map((p) => p.path);
+  for (const p of flat(sidebarFor(true, true)).filter((p) => !p.path.startsWith("/admin"))) assert.ok(cmd.includes(p.path), p.path);
+  assert.equal(new Set(cmd).size, cmd.length);
 });
