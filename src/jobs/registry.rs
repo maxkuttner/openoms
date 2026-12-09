@@ -115,7 +115,7 @@ impl RunStatus {
     }
 }
 
-/// One stored row: a pass that did something, or an hourly pass.
+/// One stored row: a pass that did something, or an idle pass of a slow job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub started_at: DateTime<Utc>,
@@ -157,7 +157,7 @@ struct Entry {
 
 pub struct Registry {
     jobs: Mutex<HashMap<&'static str, Entry>>,
-    writer: Option<mpsc::Sender<(String, Run)>>,
+    writer: OnceLock<mpsc::Sender<(String, Run)>>,
     dropped: AtomicU64,
 }
 
@@ -177,7 +177,18 @@ impl Drop for RunGuard<'_> {
 
 impl Registry {
     pub fn new(writer: Option<mpsc::Sender<(String, Run)>>) -> Registry {
-        Registry { jobs: Mutex::new(HashMap::new()), writer, dropped: AtomicU64::new(0) }
+        let r = Registry { jobs: Mutex::new(HashMap::new()), writer: OnceLock::new(), dropped: AtomicU64::new(0) };
+        if let Some(w) = writer {
+            let _ = r.writer.set(w);
+        }
+        r
+    }
+
+    /// Sets the writer once. Passes before this only update memory.
+    pub fn attach_writer(&self, writer: mpsc::Sender<(String, Run)>) {
+        if self.writer.set(writer).is_err() {
+            tracing::warn!("job registry already has a writer; the new one is ignored");
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<&'static str, Entry>> {
@@ -200,6 +211,7 @@ impl Registry {
     }
 
     /// Run one pass of `name` and record it. `f` always runs.
+    /// One pass of a name runs at a time: a loop is a single task.
     pub async fn run<F, Fut>(&self, name: &'static str, f: F)
     where
         F: FnOnce() -> Fut,
@@ -220,6 +232,11 @@ impl Registry {
             let mut jobs = self.lock();
             let Some(e) = jobs.get_mut(name) else { return };
             e.last_pass_at = Some(finished_at);
+            let pass = match pass {
+                Pass::Idle => Pass::Idle,
+                Pass::Done(n) => Pass::Done(cap_note(&n)),
+                Pass::Failed(n) => Pass::Failed(cap_note(&n)),
+            };
             let (status, note) = match pass {
                 Pass::Idle if e.spec.schedule.is_slow() => (RunStatus::Ok, Some("nothing to do".to_string())),
                 Pass::Idle => (RunStatus::Ok, None),
@@ -266,8 +283,8 @@ impl Registry {
 
     /// Never waits: a full or closed channel drops the row and counts it.
     fn send(&self, name: &str, row: Run) {
-        let sent = self.writer.as_ref().is_some_and(|w| w.try_send((name.to_string(), row)).is_ok());
-        if !sent && self.writer.is_some() {
+        let Some(w) = self.writer.get() else { return };
+        if w.try_send((name.to_string(), row)).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -332,9 +349,9 @@ pub fn global() -> &'static Registry {
     GLOBAL.get_or_init(|| Registry::new(None))
 }
 
-/// Sets the writer once; later calls are ignored.
+/// Attaches the writer to the global registry, also after loops started.
 pub fn init(writer: mpsc::Sender<(String, Run)>) {
-    let _ = GLOBAL.set(Registry::new(Some(writer)));
+    global().attach_writer(writer);
 }
 
 pub fn register(spec: &JobSpec) {
@@ -615,6 +632,30 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert_ne!(state(&r, Utc::now(), "j").status, PassStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn a_writer_attached_later_gets_the_next_row() {
+        let r = Registry::new(None);
+        r.register(&every("j", 5));
+        r.run("j", || async { Pass::done("before") }).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        r.attach_writer(tx);
+        r.run("j", || async { Pass::done("after") }).await;
+        let (_, row) = rx.try_recv().unwrap();
+        assert_eq!(row.note, "after");
+        assert!(rx.try_recv().is_err());
+        r.attach_writer(mpsc::channel(1).0);
+    }
+
+    #[test]
+    fn record_caps_a_raw_note() {
+        let (r, mut rx) = with_writer(8);
+        r.register_at(&every("j", 5), t(T0));
+        r.record("j", t(T0), t(T0), Pass::Done("a\n".repeat(300)));
+        let (_, row) = rx.try_recv().unwrap();
+        assert_eq!(row.note.chars().count(), 200);
+        assert!(!row.note.contains('\n'));
     }
 
     #[test]
