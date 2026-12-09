@@ -192,6 +192,48 @@ Limits:
 - Option chains are in the Trade page's [Options tab](/trade/order-entry/#options-and-futures-tabs).
 - Perpetual futures are not supported yet.
 
+### Getting option prices from IBKR
+
+Use this list when the Options tab shows no live prices.
+
+1. The IBKR user needs a US options data subscription (OPRA). Add it in IBKR Client
+   Portal, under Settings, **Market Data Subscriptions**. The underlying needs a US
+   equity feed too.
+2. For a paper account, turn on "Share real-time market data subscription with paper
+   trading account" in Client Portal. The paper user must be the user the OMS connects as.
+3. IBKR gives one market data session to each user. Close TWS, Client Portal trading and
+   any other API client that uses the same user. If you do not, IBKR refuses the line
+   (error 10197).
+4. US options trade 09:30 to 16:00 New York time, Monday to Friday. Outside these hours
+   the chain shows the last close and no live prices. The check does not know market
+   holidays.
+5. Read the status line above the chain.
+
+On the Options tab, the expiry buttons are **Next**, **1W**, **1M**, **3M** and **6M**.
+Each picks the first listed date on or after that distance from today. **Other date**
+opens a date picker. The at-the-money strike comes from the underlying's live mid. If
+there is none, it uses the live last trade, then the stored close.
+
+| Status | Meaning |
+| --- | --- |
+| Live | Prices come in real time. |
+| Delayed | All prices are delayed by about 15 minutes. Subscribe to OPRA for live prices. |
+| Not subscribed | IBKR refused the lines with 354 or 10168. |
+| Closed | The US options market is shut. The chain shows the last close. |
+| Waiting | The market is open and no price has come yet. |
+| Refused | IBKR refused the lines with another code. The status shows the code. |
+
+IBKR refusal codes:
+
+- **354**: you are not subscribed to this market data.
+- **10168**: you are not subscribed, and delayed data is not enabled.
+- **10197**: another session uses this login and has the live market data line.
+- **200**: IBKR has no such contract. Check the expiry, strike and right.
+
+The [Data feeds](/concepts/market-data/#data-plans) page and the connection's **Data
+plan** section show what the OMS learned about your subscriptions. `data_plan_detect`
+runs each day. Prices the OMS observes also update the plan.
+
 ### Currencies, P&L and limits
 
 Amounts stay in each instrument's own currency; nothing is converted. Positions and

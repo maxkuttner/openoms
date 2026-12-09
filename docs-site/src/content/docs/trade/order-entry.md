@@ -64,7 +64,11 @@ relays itself. A tab can also say:
 - "No quotes for &lt;market&gt;: set up a source": contracts are listed, but nothing quotes them.
 - "Could not load contracts from &lt;market&gt;", with **Retry**.
 
-**Options.** Pick an expiry (and, where a symbol has several, such as SPX and SPXW, the
+**Options.** The expiry buttons are **Next**, **1W**, **1M**, **3M** and **6M**, with a
+date picker for other dates. A status line above the chain says if prices are live,
+delayed, refused or not there yet; see
+[Getting option prices from IBKR](/integrations/interactive-brokers/#getting-option-prices-from-ibkr).
+Pick an expiry (and, where a symbol has several, such as SPX and SPXW, the
 option root). The chain shows calls and puts side by side around the strike, the
 at-the-money strike marked **ATM** and the in-the-money side shaded. The ten strikes either
 side of the money get live quotes; the others show their last mark, greyed.

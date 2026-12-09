@@ -102,6 +102,7 @@ export function TradePage({ me }: { me: Me }) {
         <AlertBanner me={me} />
         <InstrumentHeader
           quote={quote}
+          stream={stream}
           instrument={selectedInstrument}
           onPick={pickUnderlying}
         />

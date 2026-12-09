@@ -11,7 +11,7 @@ import { useDebounced } from "@/lib/useDebounced";
 import { Link } from "react-router-dom";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "../../api/client";
-import { markPriceFields, priceDetails, priceLabel } from "../../venueSources";
+import { headerPriceSource, markPriceFields } from "../../venueSources";
 import { headerQuote, type HeaderQuote, type StreamState } from "../../marketStream";
 import { rootPick, searchRootEntries } from "../../futures";
 import type { MarkRow } from "./types";
@@ -30,17 +30,16 @@ function Stat({ label, children }: { label: string; children: React.ReactNode })
   );
 }
 
-/** Where the header's price comes from: "IBKR · 2 s", "BINANCE · last · delayed · 5 s",
- *  "close 2026-12-01", or "No price" and why. Same wording as the Positions price; the
- *  age ticks every second and turns amber once the price is over a minute old. */
-function PriceSource({ mark }: { mark: MarkRow | null }) {
+/** Where the header's price comes from: "IBKR · live" or "IBKR · delayed" while the stream
+ *  quotes, else the stored price ("IBKR · close 12-04", "IBKR · 2 s"), or "No price" and why. */
+function PriceSource({ mark, stream }: { mark: MarkRow | null; stream: StreamState }) {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(t);
   }, []);
   const p = markPriceFields(mark);
-  const l = priceLabel(p, now);
+  const l = headerPriceSource(mark, stream, now);
   return (
     <div className="ml-auto flex flex-col items-end gap-0.5">
       <span className="text-xs text-muted-foreground">Price source</span>
@@ -57,7 +56,7 @@ function PriceSource({ mark }: { mark: MarkRow | null }) {
               {l.sub}
             </button>
           </TooltipTrigger>
-          <TooltipContent>{priceDetails(p).map((line) => <div key={line}>{line}</div>)}</TooltipContent>
+          <TooltipContent>{l.details.map((line) => <div key={line}>{line}</div>)}</TooltipContent>
         </Tooltip>
       )}
     </div>
@@ -196,9 +195,10 @@ export function useInstrumentQuote(instrumentId: number | null, stream: StreamSt
 
 /** The trade screen's header strip: the instrument search and the instrument's quote. */
 export function InstrumentHeader({
-  quote, instrument, onPick,
+  quote, stream, instrument, onPick,
 }: {
   quote: InstrumentQuote;
+  stream: StreamState;
   instrument: PickedInstrument | null;
   onPick: (i: PickedInstrument) => void;
 }) {
@@ -217,7 +217,7 @@ export function InstrumentHeader({
             )}
           </div>
           <Stat label="Bid / Ask">{q.bid === null ? "—" : fmt(q.bid)} / {q.ask === null ? "—" : fmt(q.ask)}</Stat>
-          {!quote.loading && <PriceSource mark={quote.mark} />}
+          {!quote.loading && <PriceSource mark={quote.mark} stream={stream} />}
         </>
       )}
     </header>

@@ -11,6 +11,7 @@ import {
   coverText,
   initialOrder,
   moveProduct,
+  headerPriceSource,
   priceDetails,
   priceLabel,
   markPriceFields,
@@ -429,4 +430,48 @@ test("rowWarnings: a source of another kind does not count", () => {
     products: [product({ code: "IBKR_TWS", contracts: ["futures"] })],
   });
   assert.deepEqual(texts(cmeBoth), ["No contract source for CME options: set up a source"]);
+});
+
+// --- headerPriceSource ----------------------------------------------------
+
+const closeMark = { price: 5, step: "close" as const, at_close: false, source: "IBKR_TWS", delayed: false, as_of: "2026-12-04T21:00:00Z", close_date: "2026-12-04", no_price_reason: null };
+const midMark = { ...closeMark, step: "mid" as const, source: "BINANCE", close_date: null };
+const noStream = { book: null, trades: [], bar: null, status: null };
+const liveStream = { ...noStream, book: { delayed: false }, status: { products: [{ label: "IBKR", delayed: false }] } };
+const hNow = new Date("2026-12-09T15:00:00Z");
+
+test("live_stream_beats_a_close_mark", () => {
+  const h = headerPriceSource(closeMark, liveStream, hNow);
+  assert.equal(h.sub, "IBKR · live");
+  assert.ok(!h.sub.includes("close"));
+  assert.equal(h.tone, "muted");
+  assert.ok(h.details.includes("Live stream"));
+});
+
+test("delayed_book_says_delayed_and_warns", () => {
+  const h = headerPriceSource(closeMark, { ...liveStream, book: { delayed: true } }, hNow);
+  assert.equal(h.sub, "IBKR · delayed");
+  assert.equal(h.tone, "warn");
+});
+
+test("a_live_mark_keeps_its_own_source_name", () => {
+  assert.equal(headerPriceSource(midMark, liveStream, hNow).sub, "Binance · live");
+});
+
+test("no_stream_keeps_the_close_label_short", () => {
+  assert.equal(headerPriceSource(closeMark, noStream, hNow).sub, "IBKR · close 12-04");
+  const old = { ...closeMark, close_date: "2025-12-04" };
+  assert.equal(headerPriceSource(old, noStream, hNow).sub, "IBKR · close 2025-12-04");
+});
+
+test("no_mark_and_a_live_stream_uses_the_first_product", () => {
+  const s = { ...noStream, trades: [{}], status: { products: [{ label: "Databento", delayed: true }] } };
+  const h = headerPriceSource(null, s, hNow);
+  assert.equal(h.sub, "Databento · delayed");
+  assert.deepEqual(h.details, ["Live stream"]);
+  assert.equal(headerPriceSource(null, { ...noStream, bar: {} }, hNow).sub, "live");
+});
+
+test("no_mark_and_no_stream_says_no_price", () => {
+  assert.equal(headerPriceSource(null, noStream, hNow).sub, "No price");
 });
