@@ -10,6 +10,13 @@ export function sortJobs(jobs: ScheduledJob[]): ScheduledJob[] {
   return [...jobs].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
 }
 
+/** Tone of a pass or run status; anything unknown is muted. */
+export function statusTone(status: string): Tone {
+  if (status === "failed") return "sell";
+  if (status === "running") return "warn";
+  return status === "ok" ? "buy" : "muted";
+}
+
 export function jobTone(job: ScheduledJob): Tone {
   if (job.stale || job.status === "failed") return "sell";
   if (job.status === "running") return "warn";

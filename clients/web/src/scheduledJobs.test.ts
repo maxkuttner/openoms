@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ScheduledJob } from "./api/jobs.ts";
-import { durationLabel, idleLabel, jobTone, nextRunLabel, sortJobs, staleCount } from "./scheduledJobs.ts";
+import { durationLabel, idleLabel, jobTone, statusTone, nextRunLabel, sortJobs, staleCount } from "./scheduledJobs.ts";
 
 const job = (o: Partial<ScheduledJob>): ScheduledJob => ({
   name: "a", description: "", schedule: "every 30 s", status: "ok", stale: false, passes_since_last_run: 0,
@@ -42,3 +42,8 @@ test("idle_label_singular_and_plural", () => {
   assert.equal(idleLabel(412), "412 idle passes before");
 });
 test("stale_count", () => assert.equal(staleCount([job({ stale: true }), job({}), job({ stale: true })]), 2));
+test("status_tone_mutes_unknown", () => {
+  assert.equal(statusTone("ok"), "buy");
+  assert.equal(statusTone("failed"), "sell");
+  assert.equal(statusTone("weird"), "muted");
+});

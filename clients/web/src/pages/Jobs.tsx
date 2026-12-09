@@ -5,7 +5,7 @@ import { ApiError } from "../api/client";
 import { JOB_KIND_LABEL, JOB_STATUS_TONE, formatDuration, summarize, useJobs, useScheduledJobs, useScheduledRuns } from "../api/jobs";
 import { Section } from "../components/common";
 import { Pill } from "../components/status";
-import { durationLabel, idleLabel, jobTone, nextRunLabel, sortJobs, staleCount } from "../scheduledJobs";
+import { durationLabel, idleLabel, nextRunLabel, sortJobs, staleCount, statusTone } from "../scheduledJobs";
 import { fmtLocal } from "../tradeTimes";
 
 const muted = (text: string) => <p className="text-sm text-muted-foreground">{text}</p>;
@@ -15,7 +15,7 @@ export function JobsPage() {
   const scheduled = useScheduledJobs();
   const [selected, setSelected] = useState("");
   const jobs = sortJobs(scheduled.data?.jobs ?? []);
-  const current = selected || jobs[0]?.name || "";
+  const current = jobs.some((j) => j.name === selected) ? selected : jobs[0]?.name ?? "";
   const runs = useScheduledRuns(current);
   const now = new Date();
   const forbidden = scheduled.error instanceof ApiError && scheduled.error.status === 403;
@@ -37,13 +37,13 @@ export function JobsPage() {
               {jobs.map((j) => (
                 <TableRow key={j.name} className={cn("cursor-pointer", j.name === current && "bg-accent")} onClick={() => setSelected(j.name)}>
                   <TableCell>
-                    <button type="button" className="font-medium" onClick={() => setSelected(j.name)}>{j.name}</button>
+                    <button type="button" className="font-medium">{j.name}</button>
                     <div className="text-xs text-muted-foreground">{j.description}</div>
                   </TableCell>
                   <TableCell className="num text-muted-foreground">{j.schedule}</TableCell>
                   <TableCell className="num">{j.last_run ? fmtLocal(j.last_run.finished_at) : "—"}</TableCell>
                   <TableCell className={cn("num", j.stale && "text-sell")}>{nextRunLabel(j, now)}</TableCell>
-                  <TableCell><Pill tone={jobTone(j)}>{j.status}</Pill></TableCell>
+                  <TableCell><Pill tone={statusTone(j.status)}>{j.status}</Pill></TableCell>
                   <TableCell>{j.stale && <Pill tone="sell">stale</Pill>}</TableCell>
                 </TableRow>
               ))}
@@ -54,13 +54,14 @@ export function JobsPage() {
       {jobs.length > 0 && (
         <Section title={`Runs — ${current}`}>
           {runs.isError ? <p className="text-sm text-sell">Could not load runs.</p>
-            : !runs.data || runs.data.length === 0 ? muted("No runs recorded.") : (
+            : !runs.data ? muted("Loading…")
+            : runs.data.length === 0 ? muted("No runs recorded.") : (
             <Table>
               <TableBody>
                 {runs.data.map((r) => (
                   <TableRow key={r.started_at}>
                     <TableCell className="num text-muted-foreground">{fmtLocal(r.started_at)}</TableCell>
-                    <TableCell><Pill tone={r.status === "ok" ? "buy" : "sell"}>{r.status}</Pill></TableCell>
+                    <TableCell><Pill tone={statusTone(r.status)}>{r.status}</Pill></TableCell>
                     <TableCell className="num">{durationLabel(r.duration_ms)}</TableCell>
                     <TableCell className="text-muted-foreground">{r.note}</TableCell>
                     <TableCell className="text-muted-foreground">{idleLabel(r.skipped_passes)}</TableCell>
