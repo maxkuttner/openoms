@@ -9,9 +9,20 @@ export const QUICK_TARGETS: { tag: string; days?: number; months?: number }[] = 
 
 export type QuickExpiry = { tag: string; date: string };
 
-/** Today as "YYYY-MM-DD" in UTC. */
-export function todayUtc(now: Date = new Date()): string {
-  return now.toISOString().slice(0, 10);
+/** Today as "YYYY-MM-DD" in New York. US options expire at the New York close. */
+export function todayNy(now: Date = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+}
+
+/** A calendar day as "YYYY-MM-DD" from its local parts (no time zone shift). */
+export function toIso(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** "YYYY-MM-DD" as a local date at midnight. */
+export function fromIso(s: string): Date {
+  const [y, m, d] = s.split("-").map(Number);
+  return new Date(y, m - 1, d);
 }
 
 function parts(date: string): [number, number, number] {

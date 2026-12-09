@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { addMonths, quickExpiries, quickLabel, todayUtc } from "./optionExpiries.ts";
+import { addMonths, quickExpiries, fromIso, quickLabel, toIso, todayNy } from "./optionExpiries.ts";
 
 const T = "2026-12-09";
 const tags = (l: string[], t = T) => quickExpiries(l, t).map((q) => `${q.tag}:${q.date}`);
@@ -45,7 +45,14 @@ test("all_dates_in_the_past_give_no_buttons", () => assert.deepEqual(quickExpiri
 test("quickLabel_is_tag_and_month_day", () => {
   assert.equal(quickLabel({ tag: "1W", date: "2026-12-18" }), "1W · 12-18");
 });
-test("todayUtc_uses_utc_not_local", () => {
-  assert.equal(todayUtc(new Date("2026-12-09T23:30:00Z")), "2026-12-09");
-  assert.equal(todayUtc(new Date("2026-12-10T00:30:00Z")), "2026-12-10");
+test("todayNy_follows_the_new_york_date", () => {
+  assert.equal(todayNy(new Date("2026-12-10T03:30:00Z")), "2026-12-09");
+  assert.equal(todayNy(new Date("2026-12-10T05:30:00Z")), "2026-12-10");
+  assert.equal(todayNy(new Date("2026-07-10T03:30:00Z")), "2026-07-09");
+});
+test("toIso_and_fromIso_round_trip_local_parts", () => {
+  assert.equal(toIso(new Date(2026, 0, 5)), "2026-01-05");
+  assert.equal(toIso(new Date(2026, 11, 31, 23, 59)), "2026-12-31");
+  assert.equal(toIso(fromIso("2027-03-19")), "2027-03-19");
+  assert.equal(fromIso("2027-03-19").getDate(), 19);
 });
