@@ -1,5 +1,8 @@
 //! Stored passes of recurring loops (`job_run`). Bounded: 200 rows per job.
 
+// Later tasks of the jobs page use these items; until then nothing calls them.
+#![allow(dead_code)]
+
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
@@ -79,17 +82,22 @@ pub async fn runs(pool: &PgPool, job: &str, limit: i64) -> Result<Vec<StoredRun>
 
 /// Deletes every row past the newest `KEEP_PER_JOB` of its job.
 pub async fn prune(pool: &PgPool) -> Result<u64, sqlx::Error> {
-    sqlx::query(
+    sqlx::query(&prune_sql(""))
+        .bind(KEEP_PER_JOB)
+        .execute(pool)
+        .await
+        .map(|r| r.rows_affected())
+}
+
+/// `filter` limits which rows are ranked; it is empty in production.
+fn prune_sql(filter: &str) -> String {
+    format!(
         "DELETE FROM job_run WHERE id IN (\
            SELECT id FROM (\
              SELECT id, row_number() OVER (PARTITION BY job ORDER BY started_at DESC, id DESC) AS n \
-             FROM job_run) ranked \
-           WHERE n > $1)",
+             FROM job_run {filter}) ranked \
+           WHERE n > $1)"
     )
-    .bind(KEEP_PER_JOB)
-    .execute(pool)
-    .await
-    .map(|r| r.rows_affected())
 }
 
 #[cfg(test)]
@@ -97,6 +105,17 @@ mod tests {
     use super::*;
     use crate::jobs::registry::{self, RunStatus};
     use chrono::Duration;
+
+    /// Like `prune`, for the named jobs only, so tests do not touch other rows.
+    async fn prune_only(pool: &PgPool, jobs: &[&str]) -> Result<u64, sqlx::Error> {
+        let jobs: Vec<String> = jobs.iter().map(|j| j.to_string()).collect();
+        sqlx::query(&prune_sql("WHERE job = ANY($2)"))
+            .bind(KEEP_PER_JOB)
+            .bind(jobs)
+            .execute(pool)
+            .await
+            .map(|r| r.rows_affected())
+    }
 
     async fn pool() -> PgPool {
         crate::strategies::test_support::dev_pool().await
@@ -182,8 +201,7 @@ mod tests {
         for i in 0..10 {
             insert(&pool, &b, &run_at(1000 - i, &i.to_string())).await.unwrap();
         }
-        // Other tests' jobs may also be over the cap, so the count is at least 50.
-        assert!(prune(&pool).await.unwrap() >= 50);
+        assert_eq!(prune_only(&pool, &[&a, &b]).await.unwrap(), 50);
         let kept: Vec<i32> = sqlx::query_scalar::<_, String>(
             "SELECT note FROM job_run WHERE job = $1 ORDER BY started_at",
         )

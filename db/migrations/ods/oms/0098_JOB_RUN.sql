@@ -13,4 +13,4 @@ CREATE TABLE job_run (
     skipped_passes INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX job_run_job_started ON job_run (job, started_at DESC);
+CREATE INDEX job_run_job_started ON job_run (job, started_at DESC, id DESC);
