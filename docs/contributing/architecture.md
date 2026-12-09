@@ -119,6 +119,7 @@ pass and never blocks or fails the loop. Stored runs go through `run_store.rs`.
 | Statements and CSV exports | `src/statements/` (`build.rs`, `export.rs`, `api.rs`), `src/csv.rs` |
 | FIX drop copy | `src/dropcopy/` (`store.rs`, `api.rs`, `send.rs`), `crates/gateway/src/fix_acceptor/` |
 | Bracket and OCO | `src/contingency.rs` |
+| Kafka events page | `src/kafka_events.rs`, `src/kafka_reader.rs`, `src/kafka_events_api.rs`, `src/kafka_outbox.rs` |
 | Background job registry | `src/jobs/registry.rs`, `src/jobs/run_store.rs` |
 | Prices and marks | `src/marks.rs`, `src/mark_router.rs` |
 | Options and futures | `src/contracts.rs`, `src/derivatives_api.rs`, `src/futures/` |
@@ -127,3 +128,22 @@ pass and never blocks or fails the loop. Stored runs go through `run_store.rs`.
 | CLI setup commands | `src/setup/` |
 | Web app | `clients/web/src/` |
 | User documentation | `docs-site/src/content/docs/` |
+
+## Kafka events reader
+
+The Kafka tab of the Events page shows the messages the OMS published.
+
+- `src/kafka_events.rs`: the pure logic. Filters, merge, cuts and the response types.
+- `src/kafka_reader.rs`: the I/O. `RdKafkaSource` implements the `KafkaSource` trait.
+  It only assigns partitions. It uses a throwaway group id and never commits.
+- `src/kafka_outbox.rs`: `OutboxStatus`, the backlog and the last send or error.
+- `src/kafka_events_api.rs`: the admin routes. Two reads run at once at most.
+
+To add a topic, add it to `KafkaConfig`, to `KafkaKind` and to the topic list in the web app.
+
+The broker tests are `#[ignore]` and their names start with `real_kafka`.
+Start a broker, then run:
+
+```sh
+OMS_TEST_KAFKA_BROKER=localhost:9092 cargo test --bin oms real_kafka -- --ignored
+```

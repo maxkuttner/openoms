@@ -175,6 +175,64 @@ Both routes are admin only. They are in the OpenAPI file.
 - `GET /admin/jobs/scheduled` lists the jobs with their state and last run.
 - `GET /admin/jobs/scheduled/{name}/runs` lists the stored runs of one job.
 
+## Kafka events
+
+The **Published (Kafka)** tab on the Events page shows what the OMS sent to
+Kafka. Only an admin can open it. It has three parts.
+
+- The **endpoint panel** shows the brokers, the client id, the security mode, the
+  outbox backlog, the last send and the last error. It lists each topic with its
+  partitions and its low and high offsets.
+- The **messages** list shows the newest messages first. Each row has the topic,
+  partition, offset, time, key, headers and payload. Large payloads and headers are cut.
+- The **pending** group shows messages that are stored but not yet sent. They come
+  from the outbox tables in the database, not from Kafka.
+
+The tab reads again every 30 s. It stops while the browser tab is hidden.
+
+### The read is read only
+
+The OMS reads the topics with a manual partition assignment. It uses a new
+throwaway group id, `oms-events-reader-<uuid>`, for each read. It never commits
+an offset and never contacts the group coordinator. So a read creates no
+consumer group and moves no offset.
+
+- Each partition gives its newest 200 messages by default. The most is 1000.
+- The list shows 200 rows by default. The most is 1000.
+- A read stops after 4 s and returns what it has. The whole request stops after 5 s.
+- At most 2 reads run at once. A third gets a normal answer that says
+  "busy, try again". Try again after a moment.
+
+### Limits
+
+- You see history only as far back as the topic keeps it (its retention).
+- The filters (topic, key, text, time) work on the window that was read. They do
+  not search all history. To look further back, raise the limit or narrow the time.
+- The Kafka user needs Describe and Read on the topics.
+
+### Security
+
+The OMS has no TLS or SASL setting today. The panel says `plaintext`. The OMS
+holds no Kafka credentials, so none can be shown.
+
+### Not configured
+
+Without `KAFKA_BROKER` the tab says "Not configured". Set `KAFKA_BROKER` and
+`KAFKA_TOPIC` and restart the service. See the
+[configuration reference](/configuration/reference/).
+
+### API
+
+Both routes are admin only.
+
+- `GET /admin/events/kafka` lists messages and pending messages. Query:
+  `topic`, `key`, `q`, `since` (RFC 3339), `limit` and `per_partition`.
+- `GET /admin/events/kafka/endpoint` returns the endpoint health.
+
+A fault, such as an unreachable broker, gives status 200 with the text in
+`errors` (list) or in `error` with `reachable: false` (endpoint). Only a bad
+query gives 400.
+
 ## After an update
 
 `oms update` replaces the binary but leaves the running process alone. Migrate, then

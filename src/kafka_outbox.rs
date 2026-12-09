@@ -4,7 +4,9 @@
 //! acked it. The bridge reads both oldest-first, so an outage only delays
 //! events, never drops them.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
 
 use sqlx::{PgPool, Row};
 use tokio::sync::broadcast;
@@ -180,6 +182,43 @@ pub async fn pending_count(pool: &PgPool) -> Result<i64, sqlx::Error> {
     )
         .fetch_one(pool)
         .await
+}
+
+/// What the bridge last did, for the events page. Cheap to clone: clones share one state.
+#[derive(Clone, Default)]
+pub struct OutboxStatus(Arc<Mutex<OutboxSnapshot>>);
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct OutboxSnapshot {
+    pub last_send_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<DateTime<Utc>>,
+    pub published_total: u64,
+}
+
+const MAX_ERROR_CHARS: usize = 200;
+
+impl OutboxStatus {
+    pub fn record_published(&self, n: usize, now: DateTime<Utc>) {
+        let mut s = self.lock();
+        s.published_total += n as u64;
+        s.last_send_at = Some(now);
+    }
+
+    /// Keeps the text up to 200 characters. A later send does not clear it.
+    pub fn record_error(&self, text: &str, now: DateTime<Utc>) {
+        let mut s = self.lock();
+        s.last_error = Some(text.chars().take(MAX_ERROR_CHARS).collect());
+        s.last_error_at = Some(now);
+    }
+
+    pub fn snapshot(&self) -> OutboxSnapshot {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, OutboxSnapshot> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 #[derive(Clone)]
@@ -407,6 +446,7 @@ pub async fn run(
     sink: Arc<dyn OutboxSink>,
     mut order_rx: broadcast::Receiver<OrderLaneEvent>,
     topics: OutboxTopics,
+    status: OutboxStatus,
 ) -> ! {
     let mut outage = OutageLog::default();
     let mut lane_open = true;
@@ -414,6 +454,9 @@ pub async fn run(
     loop {
         let caught_up = match drain(&pool, sink.as_ref(), &topics, BATCH_SIZE).await {
             Ok(published) => {
+                if published > 0 {
+                    status.record_published(published, Utc::now());
+                }
                 if let Some(Transition::Recovered { failed_attempts }) = outage.on_attempt(true) {
                     info!(failed_attempts, published, "kafka outbox: Kafka recovered, caught up");
                 } else if published > 0 {
@@ -422,6 +465,10 @@ pub async fn run(
                 true
             }
             Err(DrainError::Sink { published, stuck_at, error }) => {
+                if published > 0 {
+                    status.record_published(published, Utc::now());
+                }
+                status.record_error(&error, Utc::now());
                 match outage.on_attempt(false) {
                     Some(Transition::WentDown) => {
                         warn!(%error, published, stuck_at, "kafka outbox: Kafka down, events stay queued until it is back")
@@ -438,6 +485,7 @@ pub async fn run(
                 false
             }
             Err(DrainError::Db(e)) => {
+                status.record_error(&e.to_string(), Utc::now());
                 error!(error = %e, "kafka outbox: reading the outbox failed");
                 false
             }
@@ -464,6 +512,35 @@ mod tests {
     use crate::event_store::{NewOrderEvent, OrderEventStore};
     use crate::execution::tests::{remove_seeded, seeded_order};
     use crate::handlers::tests::test_pool;
+
+    #[test]
+    fn status_starts_empty() {
+        assert_eq!(OutboxStatus::default().snapshot(), OutboxSnapshot::default());
+    }
+
+    #[test]
+    fn status_records_send_and_error() {
+        let status = OutboxStatus::default();
+        let t1 = Utc::now();
+        status.record_published(3, t1);
+        status.record_published(2, t1);
+        assert_eq!(status.snapshot().published_total, 5);
+        assert_eq!(status.snapshot().last_send_at, Some(t1));
+
+        // 300 two-byte characters: the cut must fall on a character border.
+        status.record_error(&"é".repeat(300), t1);
+        let snap = status.snapshot();
+        assert_eq!(snap.last_error.as_deref().map(|e| e.chars().count()), Some(200));
+        assert_eq!(snap.last_error_at, Some(t1));
+
+        // A later send keeps the last error.
+        let t2 = t1 + chrono::Duration::seconds(5);
+        status.record_published(1, t2);
+        let snap = status.snapshot();
+        assert!(snap.last_error.is_some());
+        assert_eq!(snap.last_send_at, Some(t2));
+        assert_eq!(snap.published_total, 6);
+    }
 
     fn event(event_type: &str) -> NewOrderEvent {
         NewOrderEvent {

@@ -1315,6 +1315,125 @@
         ]
       }
     },
+    "/admin/events/kafka": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List the newest messages on the OMS Kafka topics",
+        "operationId": "list_kafka_events",
+        "parameters": [
+          {
+            "name": "topic",
+            "in": "path",
+            "description": "A kind (`orders`, `fills`, `positions`, `alerts`) or a configured topic name.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Exact message key.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "q",
+            "in": "path",
+            "description": "Text to find in the payload, key or headers (case does not matter).",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "since",
+            "in": "path",
+            "description": "Only messages at or after this time (RFC 3339).",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "description": "Rows to return, newest first. Default 200, at most 1000.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "nullable": true
+            }
+          },
+          {
+            "name": "per_partition",
+            "in": "path",
+            "description": "Messages read from each partition. Default 200, at most 1000.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Messages, newest first, and the unsent outbox rows. Kafka faults are in `errors`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KafkaEventsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query value is not valid"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/events/kafka/endpoint": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Check the link to Kafka: topics, partitions and offsets",
+        "operationId": "kafka_endpoint",
+        "responses": {
+          "200": {
+            "description": "Always 200. A Kafka fault shows as `reachable: false`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndpointResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/admin/feed-connections": {
       "get": {
         "tags": [
@@ -7881,6 +8000,69 @@
           }
         }
       },
+      "EndpointResponse": {
+        "type": "object",
+        "required": [
+          "configured",
+          "checked_at"
+        ],
+        "properties": {
+          "brokers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Broker list without credentials.",
+            "nullable": true
+          },
+          "checked_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "client_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string",
+            "description": "The first fault, when `reachable` is false.",
+            "nullable": true
+          },
+          "outbox": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/OutboxHealth"
+              }
+            ],
+            "nullable": true
+          },
+          "reachable": {
+            "type": "boolean",
+            "description": "True only if every metadata and watermark call worked.",
+            "nullable": true
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why Kafka is off. Absent when configured.",
+            "nullable": true
+          },
+          "security": {
+            "type": "string",
+            "description": "\"plaintext\": the OMS has no TLS or SASL setting for Kafka.",
+            "nullable": true
+          },
+          "topics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TopicHealth"
+            },
+            "nullable": true
+          }
+        }
+      },
       "ExpirySweepResult": {
         "type": "object",
         "required": [
@@ -8386,6 +8568,183 @@
           "failed",
           "interrupted"
         ]
+      },
+      "KafkaEventsResponse": {
+        "type": "object",
+        "required": [
+          "configured",
+          "generated_at",
+          "messages",
+          "pending",
+          "pending_total",
+          "window_capped",
+          "errors"
+        ],
+        "properties": {
+          "configured": {
+            "type": "boolean",
+            "description": "False when KAFKA_BROKER is not set. Then `messages` is empty."
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KafkaTopicError"
+            },
+            "description": "Faults that left part of the result out. The request still succeeds."
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KafkaMessage"
+            },
+            "description": "Newest first."
+          },
+          "pending": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KafkaPending"
+            },
+            "description": "Events saved in the outbox and not sent yet (filtered, at most `limit`)."
+          },
+          "pending_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "All unsent events, before any filter."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why Kafka is off. Null when configured.",
+            "nullable": true
+          },
+          "window_capped": {
+            "type": "boolean",
+            "description": "A partition had more messages than `per_partition`, so older ones were not read."
+          }
+        }
+      },
+      "KafkaHeader": {
+        "type": "object",
+        "required": [
+          "key",
+          "value"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
+      "KafkaKind": {
+        "type": "string",
+        "enum": [
+          "orders",
+          "fills",
+          "positions",
+          "alerts"
+        ]
+      },
+      "KafkaMessage": {
+        "type": "object",
+        "required": [
+          "topic",
+          "kind",
+          "partition",
+          "offset",
+          "headers",
+          "payload",
+          "payload_is_text",
+          "truncated"
+        ],
+        "properties": {
+          "headers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KafkaHeader"
+            }
+          },
+          "key": {
+            "type": "string",
+            "nullable": true
+          },
+          "kind": {
+            "$ref": "#/components/schemas/KafkaKind"
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "partition": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "payload": {},
+          "payload_is_text": {
+            "type": "boolean"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "topic": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "KafkaPending": {
+        "type": "object",
+        "required": [
+          "topic",
+          "kind",
+          "key",
+          "payload",
+          "truncated"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/KafkaKind"
+          },
+          "payload": {},
+          "queued_since": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "topic": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "KafkaTopicError": {
+        "type": "object",
+        "required": [
+          "topic",
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "topic": {
+            "type": "string"
+          }
+        }
       },
       "KillBody": {
         "type": "object",
@@ -9178,6 +9537,63 @@
           "stop_limit",
           "trailing_stop"
         ]
+      },
+      "OutboxHealth": {
+        "type": "object",
+        "required": [
+          "published_total"
+        ],
+        "properties": {
+          "last_error": {
+            "type": "string",
+            "nullable": true
+          },
+          "last_error_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "last_send_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "pending": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unsent events. Null when the count failed.",
+            "nullable": true
+          },
+          "published_total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "PartitionMarks": {
+        "type": "object",
+        "required": [
+          "partition",
+          "low",
+          "high"
+        ],
+        "properties": {
+          "high": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Offset of the next message."
+          },
+          "low": {
+            "type": "integer",
+            "format": "int64",
+            "description": "First offset still on the broker."
+          },
+          "partition": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
       },
       "PassStatus": {
         "type": "string",
@@ -11186,6 +11602,34 @@
           "ioc",
           "fok"
         ]
+      },
+      "TopicHealth": {
+        "type": "object",
+        "required": [
+          "kind",
+          "topic",
+          "partitions"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "Why this topic could not be read.",
+            "nullable": true
+          },
+          "kind": {
+            "type": "string",
+            "description": "`orders`, `fills`, `positions` or `alerts`."
+          },
+          "partitions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PartitionMarks"
+            }
+          },
+          "topic": {
+            "type": "string"
+          }
+        }
       },
       "TotpEnrollResponse": {
         "type": "object",

@@ -80,7 +80,10 @@ use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 mod kafka;
 mod execution;
 mod event_bus;
+mod kafka_events;
+mod kafka_events_api;
 mod kafka_outbox;
+mod kafka_reader;
 mod live_updates;
 mod order_engine;
 
@@ -194,6 +197,8 @@ mod first_run_tests;
         jobs::api::get_job,
         jobs::api::list_scheduled_jobs,
         jobs::api::list_scheduled_runs,
+        kafka_events_api::list_kafka_events,
+        kafka_events_api::kafka_endpoint,
         admin::test_broker_connection_credentials,
         admin::list_feed_connections,
         admin::get_feed_connection_credentials,
@@ -293,6 +298,9 @@ mod first_run_tests;
         futures::sync::SyncReport, futures::api::FutureRootView, futures::api::RollTargetView, futures::api::ContractRef, futures::front::FutureContract, rolls::RollRequest, rolls::RollIds, alerts::AlertView, instruments_import::SaveRequest, setup::brokers::UniverseLoadReport,
         jobs::api::UniverseStatus, jobs::api::UniverseState, jobs::api::JobStarted, jobs::api::JobDetail,
         jobs::api::ScheduledJobs, jobs::api::ScheduledJob, jobs::api::RunView, jobs::registry::PassStatus,
+        kafka_events_api::KafkaEventsResponse, kafka_events_api::EndpointResponse, kafka_events_api::TopicHealth,
+        kafka_events_api::PartitionMarks, kafka_events_api::OutboxHealth,
+        kafka_events::KafkaMessage, kafka_events::KafkaHeader, kafka_events::KafkaKind, kafka_events::KafkaPending, kafka_events::KafkaTopicError,
         crate::credentials_api::CredentialSubmission, admin::SaveResponse, admin::TestResponse,
         CreateKey, ApiKeyRecord,
         admin::CreateTradingToken, admin::TradingTokenCreated, admin::TradingTokenRow,
@@ -1179,6 +1187,7 @@ fn build_app(
         .route("/admin/recon-breaks/:id/adopt", post(recon_admin_api::adopt_break))
         .route("/admin/recon-breaks/:id/dismiss", post(recon_admin_api::dismiss_break))
         .merge(jobs::api::admin_routes())
+        .merge(kafka_events_api::admin_routes())
         .route("/admin/feed-connections", get(admin::list_feed_connections))
         .route(
             "/admin/feed-connections/:code/credentials",
@@ -1479,11 +1488,21 @@ async fn serve() {
 
     // Init kafka client from .env (optional — publishing is disabled if not configured).
     // The config is kept alongside the client for the outbox bridge's topic names.
+    // The events view is kept even when the producer fails, so the page can show why.
+    let mut kafka_view: Option<app_state::KafkaView> = None;
     let kafka_setup: Option<(kafka::KafkaConfig, kafka::KafkaClient)> = match kafka::KafkaConfig::from_env() {
-        Ok(cfg) => match cfg.create_producer_client() {
-            Ok(client) => { info!("Kafka producer ready (topic: {})", cfg.orders_topic); Some((cfg, client)) }
-            Err(err) => { warn!("Kafka producer failed, publishing disabled: {}", err); None }
-        },
+        Ok(cfg) => {
+            let status = kafka_outbox::OutboxStatus::default();
+            kafka_view = Some(app_state::KafkaView { config: cfg.clone(), status: status.clone() });
+            match cfg.create_producer_client() {
+                Ok(client) => { info!("Kafka producer ready (topic: {})", cfg.orders_topic); Some((cfg, client)) }
+                Err(err) => {
+                    warn!("Kafka producer failed, publishing disabled: {}", err);
+                    status.record_error(&err.to_string(), chrono::Utc::now());
+                    None
+                }
+            }
+        }
         Err(err) => { info!("Kafka not configured ({}), publishing disabled", err); None }
     };
 
@@ -1707,13 +1726,18 @@ async fn serve() {
 
     // Kafka bridge: publishes committed order events from the outbox, catching up
     // after an outage. Without Kafka, events still queue; say how many wait.
+    if let Some(view) = &kafka_view {
+        state.set_kafka(view.clone());
+    }
     match kafka_setup {
         Some((cfg, client)) => {
+            let status = state.kafka().map(|v| v.status.clone()).unwrap_or_default();
             tokio::spawn(kafka_outbox::run(
                 state.pool().clone(),
                 std::sync::Arc::new(kafka::KafkaSink(client)),
                 state.event_bus().subscribe_order(),
                 cfg.topics(),
+                status,
             ));
         }
         None => match kafka_outbox::pending_count(state.pool()).await {
