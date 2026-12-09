@@ -4,7 +4,7 @@ Linear ERO-37 "Show the actual jobs and their state". Date: 2026-12-09. Base: v0
 
 ## Intent
 
-The Jobs page shows five made-up jobs ("Sample data" badge). The OMS runs about 18 real background loops
+The Jobs page shows five made-up jobs ("Sample data" badge). The OMS runs about 19 real background jobs
 that keep it correct: they expire orders, trip loss limits, measure TCA, fetch closes, prune bars.
 Today an operator cannot see if one of them is alive. A dead loop is silent until its symptom shows later.
 The page must show the real loops, when each last ran, what it did, and a flag when one has stopped.
@@ -67,15 +67,16 @@ The task text says `GET /jobs`. The real path is `GET /admin/jobs`. The new path
    | `live_bars` (`spawn`, `store`, `run`) | `live_bars.rs:413` | Builds candles from the trade tap. A stream. |
    | `kafka_outbox::run` | `kafka_outbox.rs:405` | A bridge on the order lane. It has its own outage log. **call** |
    | FIX sessions, `dropcopy::send::report_loop` | `dropcopy/send.rs:209` | Event driven on the order lane. No timer. |
-   | `reconciler::spawn_with` tasks | `reconciler.rs:194` | One set per live venue connection. Tied to the connection. **call** (see open questions) |
+   | `reconciler::spawn_with` tasks | `reconciler.rs:194` | The tasks are tied to a venue connection. Only the order recon pull inside them is a job (`order_recon`, decision 2). |
    | contingency event arm | `contingency.rs` `supervise` | The `rx.recv()` arm does work for one event. Only the sweep arm is a job. |
    | `jobs::universe` | `jobs/universe.rs` | On demand. It is a one-off job in the `job` table. |
 
-2. **Eighteen jobs.** Name, schedule, where the pass is, and the note. "Fast" means the period is under 1 hour.
+2. **Nineteen jobs.** Name, schedule, where the pass is, and the note. "Fast" means the period is under 1 hour.
 
    | Name | Schedule | Pass (file, function) | Note on a pass that did something |
    |---|---|---|---|
-   | `risk_watch` | on event, 30 s fallback | `risk_watch.rs` `run`: the part after the debounce | `1 limit tripped` |
+   | `order_recon` | on event (reconnect, poll, gap) | `reconciler.rs` `spawn_with`: the `pull()` call in the trigger task | `IBKR_TWS: 12 orders checked, 0 mismatches` |
+| `risk_watch` | on event, 30 s fallback | `risk_watch.rs` `run`: the part after the debounce | `1 limit tripped` |
    | `approval_expiry` | every 60 s | `approvals.rs` `run`: `expire_due` | `3 held orders timed out` |
    | `stop_watch` | on event, 30 s fallback | `stop_watch.rs` `run`: `pass` | `2 stops fired` |
    | `contingency_sweep` | every 30 s | `contingency.rs` `supervise`: the `sweep` calls | `1 cancelled, 2 sent` |
@@ -93,6 +94,14 @@ The task text says `GET /jobs`. The real path is `GET /admin/jobs`. The new path
    | `futures_sync` | every 24 h (first run 60 s after start) | `futures/sync.rs` `run`: `sync_roots` | `5 roots, 31 contracts` |
    | `data_plan_detect` | every 24 h (first run at start) | `data_plans.rs` `run`: `detect_all` | `2 detected, 1 failed` |
    | `job_run_prune` | daily 03:30 UTC | new, `jobs/registry.rs` | `300 rows deleted` |
+
+   `order_recon` is a pure event job: it has no period (schedule text `on event`). One pass is one `pull()` of one connection
+   (fills since the cursor, then the open-order snapshot). `pull` returns a report: orders checked by the snapshot, mismatches
+   (orders the snapshot changed or closed, and fill gaps), and the errors. The note starts with the connection code.
+   A pull that came from a reconnect (the `discover` flag), or that found a mismatch, or failed, stores a row. A pull from the poll timer
+   with no mismatch and no error is `Idle` (counted). So there is one row per recon run after a reconnect, and no row per poll.
+   An error in any account makes the pass `Failed` with the first error text.
+   The jobs with a fallback in the table are interval jobs for the stale rule: the fallback is their period.
 
    The sweep `allocations::finalize::sweep` and the TCA sweep are already named "sweep" in code. The job name is the
    same word, so a log line and a job match. A job name is not `expiry_sweep`: that is a `kind` in the `job` table.
@@ -121,17 +130,24 @@ The task text says `GET /jobs`. The real path is `GET /admin/jobs`. The new path
    A guard clears the flag if the pass future is dropped or panics.
 8. **A panic is a failed run.** The supervisors (`risk_watch`, `approvals`, `stop_watch`, `allocations::finalize`, `algos::run`, `tca::sweep`)
    call `registry::panicked(name, &error)` in the `Err` arm that logs "restarting". It stores a failed row, `restarted after panic: ...`.
-   An unsupervised loop that panics cannot record anything. It goes stale after 3 periods. That is why the flag exists.
+   An unsupervised loop that panics cannot record anything. It goes stale by the rule in decision 10. That is why the flag exists.
 
 ### Stale, next run and status
 
-9. **Period.** `Every(d)` has period `d`. `OnEvent { fallback }` has period `fallback` (a pass happens at least that often).
-   `Daily { hour, minute }` has period 24 h. The text is `every 30 s`, `on event, at least every 30 s`, `daily 02:00 UTC`.
-10. **Stale = 3 missed periods.** **call** Reference time is `last_pass_at`, or the registration time if no pass yet.
-    `stale` is true when `now - reference > 3 * period`. A pass that is running for more than 3 periods is stale too (a hung pass).
-    The reference is the last pass, idle or not, so a quiet fast job is not stale. After a restart the registration time gives a fresh grace of 3 periods.
-11. **Next expected run.** For `Every` and `OnEvent`: `reference + period`. For `Daily`: `jobs::schedule::next_run(now, at)`.
-    It can be in the past for a stale job. The page shows it as is. The OMS does not promise the time. It says "expected".
+9. **Schedule kinds.** `Every(d)`: period `d`. `OnEvent { fallback }`: an event loop that also wakes on a timer, so a pass happens at least
+   every `fallback`. It is an interval job for the stale rule. `Daily { hour, minute }`: once a day at a UTC time. `Event`: a pure event job with no timer
+   (`order_recon`). Text: `every 30 s`, `on event, at least every 30 s`, `daily 02:00 UTC`, `on event`.
+10. **Stale rule.** **call**
+    - Interval jobs (`Every`, `OnEvent { fallback }`): stale when no pass ended within `max(3 * period, 60 s)`. Reference time is the end of the
+      last pass (idle or not), or the registration time if none. A pass that runs longer than that is stale too (a hung pass).
+      A quiet fast job is not stale: idle passes count as passes. After a restart the registration time gives a new grace.
+    - Daily jobs: stale when the expected run is more than 1 h late. The expected run is the latest scheduled time at or before `now`
+      (`schedule::prev_run`). Stale when `now > expected + 1 h` and no pass ended at or after `expected`, and the job registered before `expected`.
+      A retry attempt counts as a pass, so the nightly IBKR retry window (2 h) does not make the job stale by itself.
+    - `Event` jobs are never stale. Nothing says when the next event comes.
+11. **Next expected run.** `Every` and `OnEvent`: `reference + period`. `Daily`: `jobs::schedule::next_run(now, at)`.
+    `Event`: none (`null`, the page shows "on event"). It can be in the past for a stale job. The page shows it as is.
+    The OMS does not promise the time. It says "expected".
 12. **Status.** `running` if a pass is in progress. Else the status of the last pass (`ok` or `failed`). An idle pass is `ok`.
     `unknown` if no pass has ended since the start.
 
@@ -153,7 +169,7 @@ The task text says `GET /jobs`. The real path is `GET /admin/jobs`. The new path
 15. **`GET /admin/jobs/scheduled`.** Returns `{ generated_at, jobs: [...] }`. A job:
     `name`, `description`, `schedule` (text), `period_seconds`, `status`, `stale`, `last_run` (the newest stored row, or null:
     `started_at`, `finished_at`, `duration_ms`, `status`, `note`, `skipped_passes`), `last_pass_at` (memory, or null),
-    `passes_since_last_run`, `next_expected_at`. Order: stale first, then failed, then name.
+    `passes_since_last_run`, `next_expected_at` (null for an event job). Order: stale first, then failed, then name.
     The route `/admin/jobs/scheduled` is a fixed segment. It wins over `/admin/jobs/:id`. A test proves it.
 16. **`GET /admin/jobs/scheduled/:name/runs?limit=`.** Newest first. Default 50, at most 200, a bigger value is cut to 200. 404 for a name that is not registered.
     A row: `started_at`, `finished_at`, `duration_ms`, `status`, `note`, `skipped_passes`.
@@ -182,14 +198,15 @@ The task text says `GET /jobs`. The real path is `GET /admin/jobs`. The new path
 | Idle passes | counted in memory, not stored (chosen) | A row for each pass: noise, write load on the hot path. |
 | "Running" | memory only (chosen) | A row at start and an update at end: two writes, half rows after a crash. |
 | Writing | bounded channel and one writer (chosen) | A write in the loop: a slow DB slows an order-path helper loop. |
-| Stale rule | 3 periods since the last pass (chosen) | Since the last stored row: every quiet loop would look dead. |
+| Stale rule | no pass in 3 periods (min 60 s) for interval jobs, run over 1 h late for daily jobs, never for event jobs (chosen) | Since the last stored row: every quiet loop would look dead. |
 | Job list | loops register when they start (chosen) | A static catalog: shows jobs that do not run, and cannot show a dead one differently. |
 | `kafka_outbox`, `reconciler` | not jobs | They are bridges tied to a connection. A fake "pass" per message is noise. |
 
 ## Risks
 
-- A loop passes less often than 3 periods when a pass is very long (a venue call). It then shows as stale. That is a true signal.
-  The slow loops with a retry (`ibkr_instrument_refresh`) count each attempt as a pass.
+- A loop whose pass is longer than its stale limit (a venue call) shows as stale. That is a true signal.
+  A daily job with a retry (`ibkr_instrument_refresh`) counts each attempt as a pass.
+- A dead `order_recon` is not flagged: an event job is never stale. The connection status pages show a dead venue session.
 - A loop edited later and not wrapped is missing from the page. The architecture note says "new loop: register and wrap".
 - Memory state is lost at a restart. The stored rows stay. `last_pass_at` starts empty and the stale grace restarts.
 
