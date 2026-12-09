@@ -64,6 +64,22 @@ impl KafkaConfig {
         }
     }
 
+    /// Settings for the read-only events viewer. It only assigns partitions and
+    /// never commits or subscribes, so it moves no offsets.
+    /// librdkafka refuses `assign` without a `group.id`. The id is new for every
+    /// call, so it names no real group, and no offsets are ever committed to it.
+    pub fn reader_config(&self) -> ClientConfig {
+        let mut c = ClientConfig::new();
+        c.set("bootstrap.servers", &self.brokers)
+            .set("client.id", format!("{}-viewer", self.client_id))
+            .set("broker.address.family", "v4")
+            .set("group.id", format!("oms-events-reader-{}", uuid::Uuid::new_v4()))
+            .set("enable.auto.commit", "false")
+            .set("enable.auto.offset.store", "false")
+            .set("enable.partition.eof", "false");
+        c
+    }
+
     pub fn create_producer_client(&self) -> Result<KafkaClient, KafkaError> {
         KafkaClient::new(self)
     }
@@ -122,6 +138,26 @@ mod tests {
 
     /// `.env.example` ships the topic variables blank; blank must mean "default",
     /// not a topic named "".
+    #[test]
+    fn reader_config_never_commits_and_uses_a_throwaway_group() {
+        let cfg = KafkaConfig {
+            brokers: "host:9092".into(),
+            client_id: "oms".into(),
+            orders_topic: "o".into(),
+            fills_topic: "f".into(),
+            positions_topic: "p".into(),
+            alerts_topic: "a".into(),
+        };
+        let c = cfg.reader_config();
+        assert_eq!(c.get("enable.auto.commit"), Some("false"));
+        assert_eq!(c.get("enable.auto.offset.store"), Some("false"));
+        assert_eq!(c.get("client.id"), Some("oms-viewer"));
+        assert_eq!(c.get("bootstrap.servers"), Some("host:9092"));
+        let group = c.get("group.id").unwrap();
+        assert!(group.starts_with("oms-events-reader-"));
+        assert_ne!(Some(group), cfg.reader_config().get("group.id"));
+    }
+
     #[test]
     fn blank_topic_falls_back_to_default() {
         assert_eq!(or_default(Ok(String::new()), "oms.fills"), "oms.fills");

@@ -82,6 +82,7 @@ mod execution;
 mod event_bus;
 mod kafka_events;
 mod kafka_outbox;
+mod kafka_reader;
 mod live_updates;
 mod order_engine;
 
@@ -1480,11 +1481,21 @@ async fn serve() {
 
     // Init kafka client from .env (optional — publishing is disabled if not configured).
     // The config is kept alongside the client for the outbox bridge's topic names.
+    // The events view is kept even when the producer fails, so the page can show why.
+    let mut kafka_view: Option<app_state::KafkaView> = None;
     let kafka_setup: Option<(kafka::KafkaConfig, kafka::KafkaClient)> = match kafka::KafkaConfig::from_env() {
-        Ok(cfg) => match cfg.create_producer_client() {
-            Ok(client) => { info!("Kafka producer ready (topic: {})", cfg.orders_topic); Some((cfg, client)) }
-            Err(err) => { warn!("Kafka producer failed, publishing disabled: {}", err); None }
-        },
+        Ok(cfg) => {
+            let status = kafka_outbox::OutboxStatus::default();
+            kafka_view = Some(app_state::KafkaView { config: cfg.clone(), status: status.clone() });
+            match cfg.create_producer_client() {
+                Ok(client) => { info!("Kafka producer ready (topic: {})", cfg.orders_topic); Some((cfg, client)) }
+                Err(err) => {
+                    warn!("Kafka producer failed, publishing disabled: {}", err);
+                    status.record_error(&err.to_string(), chrono::Utc::now());
+                    None
+                }
+            }
+        }
         Err(err) => { info!("Kafka not configured ({}), publishing disabled", err); None }
     };
 
@@ -1708,13 +1719,18 @@ async fn serve() {
 
     // Kafka bridge: publishes committed order events from the outbox, catching up
     // after an outage. Without Kafka, events still queue; say how many wait.
+    if let Some(view) = &kafka_view {
+        state.set_kafka(view.clone());
+    }
     match kafka_setup {
         Some((cfg, client)) => {
+            let status = state.kafka().map(|v| v.status.clone()).unwrap_or_default();
             tokio::spawn(kafka_outbox::run(
                 state.pool().clone(),
                 std::sync::Arc::new(kafka::KafkaSink(client)),
                 state.event_bus().subscribe_order(),
                 cfg.topics(),
+                status,
             ));
         }
         None => match kafka_outbox::pending_count(state.pool()).await {

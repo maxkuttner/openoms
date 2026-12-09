@@ -73,6 +73,16 @@ pub struct OidcStatus {
     pub redirect_uri: Option<String>,
 }
 
+/// Kafka as boot found it: the settings and what the outbox bridge last did.
+/// Stored whenever Kafka is configured, even if the producer failed to start.
+#[derive(Clone)]
+pub struct KafkaView {
+    // The events API reads this in the next step.
+    #[allow(dead_code)]
+    pub config: crate::kafka::KafkaConfig,
+    pub status: crate::kafka_outbox::OutboxStatus,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pool: PgPool,
@@ -90,6 +100,8 @@ pub struct AppState {
     pub session_config: crate::sessions::SessionConfig,
     /// What boot learned about OIDC sign-in. Every clone shares it, so the admin console can say why sign-in is on or off.
     oidc_status: Arc<std::sync::RwLock<OidcStatus>>,
+    /// Set once at boot, only when Kafka is configured.
+    kafka: Arc<std::sync::OnceLock<KafkaView>>,
     /// Swappable, so a credential change publishes a new registry without a restart.
     /// Readers on the order path take an atomic load.
     /// An order already routing holds its own `Arc` and finishes with the adapter it started with.
@@ -161,6 +173,7 @@ impl AppState {
             host_token_hash: None,
             session_config,
             oidc_status: Arc::new(std::sync::RwLock::new(OidcStatus::default())),
+            kafka: Arc::new(std::sync::OnceLock::new()),
             registry: Arc::new(ArcSwap::from_pointee(registry)),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             stream_health,
@@ -190,6 +203,15 @@ impl AppState {
 
     pub fn set_oidc_status(&self, status: OidcStatus) {
         *self.oidc_status.write().unwrap_or_else(|e| e.into_inner()) = status;
+    }
+
+    /// Only the first call has an effect.
+    pub fn set_kafka(&self, view: KafkaView) {
+        let _ = self.kafka.set(view);
+    }
+
+    pub fn kafka(&self) -> Option<&KafkaView> {
+        self.kafka.get()
     }
 
     pub fn pool(&self) -> &PgPool {
