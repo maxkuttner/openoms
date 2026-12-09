@@ -55,7 +55,7 @@ The bus is in memory and has two lanes:
 Positions & P&L, UI updates (one WebSocket to every open screen) and the
 strategy reports subscribe to it. The **Kafka outbox** reads the event store
 rather than the bus, so other systems catch up after an outage. Kafka is
-optional; without it the OMS runs fully.
+optional; without it the OMS runs fully. Admins can read the published messages in the web app (see [Kafka events](/operations/service/#kafka-events)).
 
 ## Strategies
 
