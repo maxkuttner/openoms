@@ -1,3 +1,4 @@
+import { shortDate } from "./underlyingPrice.ts";
 /** Quick expiry targets: the nearest listed date, then the first listed date at least this far out. */
 export const QUICK_TARGETS: { tag: string; days?: number; months?: number }[] = [
   { tag: "Next" },
@@ -60,5 +61,5 @@ export function quickExpiries(listed: string[], today: string): QuickExpiry[] {
 
 /** "1W · 12-18": the tag and the month and day. */
 export function quickLabel(q: QuickExpiry): string {
-  return `${q.tag} · ${q.date.slice(5)}`;
+  return `${q.tag} · ${shortDate(q.date)}`;
 }

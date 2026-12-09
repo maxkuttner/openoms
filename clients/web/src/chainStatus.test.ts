@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { StatusQuote } from "./chainStatus.ts";
+import type { ChainQuote } from "./marketStream.ts";
 import { chainStatus, refusedSummary, usOptionsOpen } from "./chainStatus.ts";
 
 const OPEN = new Date("2026-12-09T15:00:00Z");
 const CLOSED = new Date("2026-12-09T22:00:00Z");
-const q = (o: Record<string, unknown> = {}) => ({ bid: null, ask: null, last: null, delayed: false, ...o }) as StatusQuote;
+const q = (o: Record<string, unknown> = {}) => ({ bid: null, ask: null, last: null, delayed: false, ...o }) as ChainQuote;
 const ref = (code: number | null, message = "IBKR: x") => q({ refused: { code, message } });
 
 test("usOptionsOpen_is_true_inside_the_session", () => assert.equal(usOptionsOpen(OPEN), true));

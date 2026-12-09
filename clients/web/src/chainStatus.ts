@@ -9,9 +9,6 @@ export type ChainStatus = {
   tone: "buy" | "warn" | "sell" | "muted";
 };
 
-// Input shape: a chain quote that the server may mark as refused.
-export type StatusQuote = ChainQuote & { refused?: { code: number | null; message: string } | null };
-
 const CODE_WORDS: Record<number, string> = {
   354: "not subscribed",
   10168: "not subscribed",
@@ -49,15 +46,15 @@ export function usOptionsOpen(now: Date): boolean {
   return m >= 9 * 60 + 30 && m < 16 * 60;
 }
 
-const priced = (q: StatusQuote) => q.bid != null || q.ask != null || q.last != null;
+const priced = (q: ChainQuote) => q.bid != null || q.ask != null || q.last != null;
 
-function refusedCounts(quotes: StatusQuote[]): [number | null, number][] {
+function refusedCounts(quotes: ChainQuote[]): [number | null, number][] {
   const n = new Map<number | null, number>();
   for (const q of quotes) if (q.refused) n.set(q.refused.code, (n.get(q.refused.code) ?? 0) + 1);
   return [...n.entries()].sort((a, b) => b[1] - a[1] || (a[0] ?? 0) - (b[0] ?? 0));
 }
 
-export function refusedSummary(quotes: StatusQuote[]): string | null {
+export function refusedSummary(quotes: ChainQuote[]): string | null {
   const counts = refusedCounts(quotes);
   if (counts.length === 0) return null;
   const total = counts.reduce((s, [, c]) => s + c, 0);
@@ -69,7 +66,7 @@ export function refusedSummary(quotes: StatusQuote[]): string | null {
   return `${total} ${total === 1 ? "line" : "lines"} refused: ${parts.join(", ")}`;
 }
 
-export function chainStatus(quotes: StatusQuote[], now: Date): ChainStatus {
+export function chainStatus(quotes: ChainQuote[], now: Date): ChainStatus {
   const counts = refusedCounts(quotes);
   if (counts.length > 0) {
     const top = counts[0][0];
