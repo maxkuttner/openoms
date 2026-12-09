@@ -5,19 +5,24 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Section } from "../components/common";
 import { SampleBadge } from "../components/market/SampleBadge";
 import { Pill } from "../components/status";
-import { sampleEvents, type BusEvent, type EventsSource } from "../sampleFeeds";
+import { sampleEvents, type EventsSource } from "../sampleFeeds";
+import { KafkaEvents } from "./KafkaEvents";
 
-/** Events on the message bus and those published outwards (sample until both exist). */
+/** Message bus events (sample until they exist) and the live Kafka messages. */
 export function EventsPage({ source = sampleEvents }: { source?: EventsSource }) {
-  const [stream, setStream] = useState<BusEvent["stream"]>("bus");
+  const [stream, setStream] = useState<"bus" | "published">("bus");
   const [query, setQuery] = useState("");
-  const rows = source.events(stream, query);
+  const rows = source.events("bus", query);
+  const tabs = (
+    <Tabs value={stream} onValueChange={(v) => setStream(v as "bus" | "published")}>
+      <TabsList><TabsTrigger value="bus">Message bus</TabsTrigger><TabsTrigger value="published">Published (Kafka)</TabsTrigger></TabsList>
+    </Tabs>
+  );
+  if (stream === "published") return <KafkaEvents tabs={tabs} />;
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">
-        <Tabs value={stream} onValueChange={(v) => setStream(v as BusEvent["stream"])}>
-          <TabsList><TabsTrigger value="bus">Message bus</TabsTrigger><TabsTrigger value="published">Published (Kafka)</TabsTrigger></TabsList>
-        </Tabs>
+        {tabs}
         <Input aria-label="Filter events" placeholder="Topic, key…" value={query} onChange={(e) => setQuery(e.currentTarget.value)} className="h-8 w-56" />
         {source.sample && <SampleBadge />}
       </div>
