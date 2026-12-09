@@ -10,6 +10,7 @@ import { OrderTicket } from "../../components/trading/OrderTicket";
 import { StrategyTicket } from "../../components/trading/StrategyTicket";
 import { AlertBanner } from "../../components/trading/AlertBanner";
 import { InstrumentHeader, useInstrumentQuote } from "../../components/trading/InstrumentHeader";
+import { underlyingRef } from "../../underlyingPrice";
 import { OptionsTab } from "../../components/market/OptionsTab";
 import { FuturesTab } from "../../components/market/FuturesTab";
 import { useDerivatives, type ContractPick } from "../../components/market/DerivativesListing";
@@ -101,6 +102,7 @@ export function TradePage({ me }: { me: Me }) {
         <AlertBanner me={me} />
         <InstrumentHeader
           quote={quote}
+          stream={stream}
           instrument={selectedInstrument}
           onPick={pickUnderlying}
         />
@@ -124,7 +126,14 @@ export function TradePage({ me }: { me: Me }) {
                   <OptionsTab
                     underlying={{ id: Number(selectedInstrument.id), symbol: selectedInstrument.symbol }}
                     entries={entries}
-                    underlyingPrice={quote.quote.last}
+                    underlyingRef={underlyingRef({
+                      bid: stream.book?.bids[0]?.price ?? null,
+                      ask: stream.book?.asks[0]?.price ?? null,
+                      delayed: stream.book?.delayed ?? false,
+                      liveLast: stream.trades[0]?.p ?? null,
+                      barClose: stream.bar?.close ?? null,
+                      mark: quote.mark,
+                    })}
                     stream={stream}
                     onPickContract={(pick) => { setPendingLegs(null); setTicketPick(pick); }}
                     onPickLegs={(legs) => { setTicketPick(null); setPendingLegs(legs); }}

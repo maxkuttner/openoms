@@ -143,6 +143,24 @@ pub struct QuoteItem {
     pub ask: Option<f64>,
     pub last: Option<f64>,
     pub delayed: bool,
+    /// Why the source has no line for it, if it refused one.
+    pub refused: Option<Refused>,
+}
+
+/// A source's refusal of a line: its error code (none when we refused it
+/// ourselves, e.g. a line limit) and the message to show.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Refused {
+    pub code: Option<i32>,
+    pub message: String,
+}
+
+/// Finds the refusal of an instrument's line, if any.
+pub type RefusalLookup = fn(i64) -> Option<Refused>;
+
+/// IBKR is the only source that reports refusals today.
+fn ibkr_refusal(id: i64) -> Option<Refused> {
+    gateway::connectors::ibkr_tws::feed::line_refusal(id).map(|r| Refused { code: r.code, message: r.message })
 }
 
 /// What a client may send.
@@ -476,15 +494,22 @@ pub struct ChainQuotes {
     ids: Vec<i64>,
     /// What was last sent per id, so only changes go out.
     sent: HashMap<i64, Sent>,
+    refusals: RefusalLookup,
 }
 
-/// What a socket last sent for one contract: bid, ask, last, and whether
-/// delayed (a flip of the Delayed badge alone is a change worth sending).
-type Sent = (Option<f64>, Option<f64>, Option<f64>, bool);
+/// What a socket last sent for one contract: bid, ask, last, whether
+/// delayed (a flip of the Delayed badge alone is a change worth sending),
+/// and the line refusal.
+type Sent = (Option<f64>, Option<f64>, Option<f64>, bool, Option<Refused>);
 
 impl ChainQuotes {
     pub fn new(owners: Owners, marks: MarkStore) -> Self {
-        Self { owners, marks, owner: format!("chain:{}", Uuid::new_v4()), held: None, ids: Vec::new(), sent: HashMap::new() }
+        Self::with_refusals(owners, marks, ibkr_refusal)
+    }
+
+    /// [`ChainQuotes::new`] with another refusal lookup (for tests).
+    pub fn with_refusals(owners: Owners, marks: MarkStore, refusals: RefusalLookup) -> Self {
+        Self { owners, marks, owner: format!("chain:{}", Uuid::new_v4()), held: None, ids: Vec::new(), sent: HashMap::new(), refusals }
     }
 
     /// Watch exactly `ids`. Only the first [`MAX_WATCH`] count, the rest are
@@ -510,12 +535,19 @@ impl ChainQuotes {
     pub fn changed(&mut self) -> Option<Frame> {
         let mut items = Vec::new();
         for id in &self.ids {
-            let Some(m) = self.marks.get_any(*id) else { continue };
-            let positive = |p: f64| (p > 0.0).then_some(p);
-            let now = (positive(m.bid), positive(m.ask), m.last, m.delayed);
+            let refused = (self.refusals)(*id);
+            let now = match self.marks.get_any(*id) {
+                Some(m) => {
+                    let positive = |p: f64| (p > 0.0).then_some(p);
+                    (positive(m.bid), positive(m.ask), m.last, m.delayed, refused)
+                }
+                // No mark: send a refusal, and send it again when it clears.
+                None if refused.is_some() || self.sent.get(id).is_some_and(|s| s.4.is_some()) => (None, None, None, false, refused),
+                None => continue,
+            };
             if self.sent.get(id) != Some(&now) {
-                self.sent.insert(*id, now);
-                items.push(QuoteItem { id: *id, bid: now.0, ask: now.1, last: now.2, delayed: now.3 });
+                self.sent.insert(*id, now.clone());
+                items.push(QuoteItem { id: *id, bid: now.0, ask: now.1, last: now.2, delayed: now.3, refused: now.4 });
             }
         }
         (!items.is_empty()).then_some(Frame::Quotes { items })
@@ -1248,6 +1280,28 @@ mod tests {
         (ChainQuotes::new(Owners::new(md.clone(), VIEW_GRACE), marks.clone()), md, marks)
     }
 
+    thread_local! {
+        static REFUSALS: std::cell::RefCell<HashMap<i64, Refused>> = Default::default();
+    }
+
+    fn fake_refusal(id: i64) -> Option<Refused> {
+        REFUSALS.with(|r| r.borrow().get(&id).cloned())
+    }
+
+    fn refuse(id: i64, code: Option<i32>, message: &str) {
+        REFUSALS.with(|r| r.borrow_mut().insert(id, Refused { code, message: message.into() }));
+    }
+
+    fn unrefuse(id: i64) {
+        REFUSALS.with(|r| r.borrow_mut().remove(&id));
+    }
+
+    fn refusing_chain() -> (ChainQuotes, MarkStore) {
+        REFUSALS.with(|r| r.borrow_mut().clear());
+        let marks = MarkStore::new();
+        (ChainQuotes::with_refusals(Owners::new(md(), VIEW_GRACE), marks.clone(), fake_refusal), marks)
+    }
+
     async fn load(ids: Vec<i64>) -> Vec<InstrumentRef> {
         ids.into_iter().map(inst).collect()
     }
@@ -1291,8 +1345,8 @@ mod tests {
         assert_eq!(
             items,
             vec![
-                QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: true },
-                QuoteItem { id: 2, bid: None, ask: None, last: Some(9.0), delayed: false },
+                QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: true, refused: None },
+                QuoteItem { id: 2, bid: None, ask: None, last: Some(9.0), delayed: false, refused: None },
             ]
         );
         assert_eq!(chain.changed(), None, "nothing changed, nothing sent");
@@ -1301,7 +1355,7 @@ mod tests {
         assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [2], "only the changed id");
         assert_eq!(
             serde_json::to_value(Frame::Quotes { items }).unwrap(),
-            serde_json::json!({"type":"quotes","items":[{"id":2,"bid":8.0,"ask":9.0,"last":9.0,"delayed":false}]})
+            serde_json::json!({"type":"quotes","items":[{"id":2,"bid":8.0,"ask":9.0,"last":9.0,"delayed":false,"refused":null}]})
         );
     }
 
@@ -1314,7 +1368,72 @@ mod tests {
         // Same prices, now live: the Delayed badge must go.
         marks.set(1, 1.0, 1.5, Some(1.2), "T", false);
         let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
-        assert_eq!(items, vec![QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: false }]);
+        assert_eq!(items, vec![QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: false, refused: None }]);
+    }
+
+    const NO_SUB: &str = "IBKR: no market data subscription";
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_line_without_a_mark_sends_the_refusal() {
+        let (mut chain, _) = refusing_chain();
+        chain.watch(vec![1], load).await;
+        refuse(1, Some(354), NO_SUB);
+        let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
+        let refused = Some(Refused { code: Some(354), message: NO_SUB.into() });
+        assert_eq!(items, vec![QuoteItem { id: 1, bid: None, ask: None, last: None, delayed: false, refused }]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_refusal_sends_nothing() {
+        let (mut chain, _) = refusing_chain();
+        chain.watch(vec![1], load).await;
+        refuse(1, Some(354), NO_SUB);
+        assert!(chain.changed().is_some());
+        assert_eq!(chain.changed(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusal_clears_when_the_line_opens() {
+        let (mut chain, marks) = refusing_chain();
+        chain.watch(vec![1], load).await;
+        refuse(1, Some(354), NO_SUB);
+        assert!(chain.changed().is_some());
+        unrefuse(1);
+        marks.set(1, 1.0, 1.5, Some(1.2), "T", false);
+        let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
+        assert_eq!(items, vec![QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: false, refused: None }]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusal_clears_without_a_mark() {
+        let (mut chain, _) = refusing_chain();
+        chain.watch(vec![1], load).await;
+        refuse(1, Some(354), NO_SUB);
+        assert!(chain.changed().is_some());
+        unrefuse(1);
+        let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
+        assert_eq!(items, vec![QuoteItem { id: 1, bid: None, ask: None, last: None, delayed: false, refused: None }]);
+        assert_eq!(chain.changed(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_mark_and_no_refusal_sends_nothing() {
+        let (mut chain, _) = refusing_chain();
+        chain.watch(vec![1], load).await;
+        assert_eq!(chain.changed(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusal_without_a_code_serialises_null() {
+        let (mut chain, _) = refusing_chain();
+        chain.watch(vec![1], load).await;
+        refuse(1, None, "IBKR line limit");
+        let frame = chain.changed().unwrap();
+        assert_eq!(
+            serde_json::to_value(frame).unwrap(),
+            serde_json::json!({"type":"quotes","items":[{"id":1,"bid":null,"ask":null,"last":null,"delayed":false,
+                "refused":{"code":null,"message":"IBKR line limit"}}]})
+        );
     }
 
     /// A pool on the disposable test database (never the `.env` one).

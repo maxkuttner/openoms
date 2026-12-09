@@ -270,10 +270,12 @@ const STALE_MS = 60_000;
 
 /** A `/marks` row, as the price fields the Positions price uses, so the trade header
  *  and Positions describe a price the same way. No row yet → no price. */
-export function markPriceFields(m: {
+export type MarkRowLike = {
   price: number | null; step: "mid" | "last" | "close" | null; at_close: boolean; source: string | null;
   delayed: boolean; as_of: string | null; close_date: string | null; no_price_reason: string | null;
-} | null): PriceFields {
+};
+
+export function markPriceFields(m: MarkRowLike | null): PriceFields {
   if (!m) {
     return { mark: null, mark_ts: null, mark_step: null, mark_source: null, mark_delayed: false, mark_close_date: null, mark_at_close: false, no_price_reason: null };
   }
@@ -298,6 +300,43 @@ export function priceDetails(p: PriceFields): string[] {
   if (p.mark_delayed) lines.push("Delayed data");
   if (p.mark_ts) lines.push(`${p.mark_step === "close" ? "Session closed" : "As of"} ${new Date(p.mark_ts).toLocaleString()}`);
   return lines;
+}
+
+/** The slice of the market stream the header price source reads. */
+export interface StreamLike {
+  book: { delayed: boolean } | null;
+  trades: unknown[];
+  bar: unknown | null;
+  status: { products: { label: string; delayed: boolean }[] } | null;
+}
+
+/** "close 2026-12-04" -> "close 12-04" when the date is in `now`'s year. */
+function shortClose(sub: string, now: Date): string {
+  const y = String(now.getFullYear());
+  return sub.replace(/close (\d{4})-(\d{2}-\d{2})/, (m, yr, md) => (yr === y ? `close ${md}` : m));
+}
+
+/** The Trade header's "Price source": names the price actually shown. With a live stream
+ *  (book, trade or bar) it reads "<source> · live" or "· delayed"; otherwise the stored
+ *  mark's label, with a close's year dropped when it is the current year. */
+export function headerPriceSource(
+  mark: MarkRowLike | null,
+  stream: StreamLike,
+  now: Date,
+): { sub: string; tone: WarningTone; details: string[] } {
+  const p = markPriceFields(mark);
+  const live = stream.book !== null || stream.trades.length > 0 || stream.bar !== null;
+  if (!live) {
+    if (p.mark === null) return { sub: "No price", tone: "sell", details: priceDetails(p) };
+    const l = priceLabel(p, now);
+    return { sub: shortClose(l.sub, now), tone: l.tone, details: priceDetails(p) };
+  }
+  const first = stream.status?.products[0];
+  const name = p.mark !== null && p.mark_step !== "close" && p.mark_source ? sourceName(p.mark_source) : (first?.label ?? "live");
+  const delayed = stream.book ? stream.book.delayed : (first?.delayed ?? false);
+  const sub = name === "live" ? (delayed ? "live · delayed" : "live") : `${name} · ${delayed ? "delayed" : "live"}`;
+  const details = [...(p.mark !== null ? priceDetails(p) : []), "Live stream"];
+  return { sub, tone: delayed ? "warn" : "muted", details };
 }
 
 /** Totals footnote when some positions have no price; null when every one is priced. */

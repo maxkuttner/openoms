@@ -1,6 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Calendar } from "@/components/ui/calendar";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -10,7 +13,11 @@ import {
   atmIndex, chainIds, chainRoot, isInTheMoney, relayLine, shownQuote, strategyNet, visibleIds,
   type DerivativesEntry, type OptionChainRow,
 } from "../../derivatives";
+import { fromIso, quickExpiries, quickLabel, todayNy, toIso } from "../../optionExpiries";
+import { chainStatus, type ChainStatus } from "../../chainStatus";
 import type { Side, StrategyLeg } from "../trading/types";
+import type { UnderlyingRef } from "../../underlyingPrice";
+import type { ChainQuote } from "../../marketStream";
 import type { LiveStream } from "./useMarketStream";
 import { fmt, ListingNotice, MarketSwitch, PriceButton, useListingLoad, useMarks, type ContractPick } from "./DerivativesListing";
 
@@ -19,12 +26,12 @@ const QUOTED_STRIKES = 10;
 
 /** The Options tab: a market switch when several markets list options, then that market's chain. */
 export function OptionsTab({
-  underlying, entries, underlyingPrice, stream, onPickContract, onPickLegs,
+  underlying, entries, underlyingRef, stream, onPickContract, onPickLegs,
 }: {
   underlying: { id: number; symbol: string };
   entries: DerivativesEntry[];
-  /** The price the Trade header shows; picks the at-the-money strike. */
-  underlyingPrice: number | null;
+  /** The underlying's price and where it came from; picks the at-the-money strike. */
+  underlyingRef: UnderlyingRef | null;
   stream: LiveStream;
   onPickContract: (pick: ContractPick) => void;
   onPickLegs: (legs: StrategyLeg[]) => void;
@@ -38,17 +45,17 @@ export function OptionsTab({
       <MarketSwitch markets={markets} venue={entry.venue} onChange={setVenue} />
       {/* keyed so a new underlying or market starts from its own first expiry, root and no legs */}
       <OptionsMarket key={`${underlying.id}:${entry.venue}`} underlying={underlying} entry={entry}
-        underlyingPrice={underlyingPrice} stream={stream} onPickContract={onPickContract} onPickLegs={onPickLegs} />
+        underlyingRef={underlyingRef} stream={stream} onPickContract={onPickContract} onPickLegs={onPickLegs} />
     </div>
   );
 }
 
 function OptionsMarket({
-  underlying, entry, underlyingPrice, stream, onPickContract, onPickLegs,
+  underlying, entry, underlyingRef, stream, onPickContract, onPickLegs,
 }: {
   underlying: { id: number; symbol: string };
   entry: DerivativesEntry;
-  underlyingPrice: number | null;
+  underlyingRef: UnderlyingRef | null;
   stream: LiveStream;
   onPickContract: (pick: ContractPick) => void;
   onPickLegs: (legs: StrategyLeg[]) => void;
@@ -58,13 +65,29 @@ function OptionsMarket({
   // a new expiry goes back to it, since a root may not list every date (SPX monthlies vs SPXW)
   const [chosenRoot, setRoot] = useState<string | null>(null);
   const [mode, setMode] = useState<"single" | "strategy">("single");
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const [legs, setLegs] = useState<StrategyLeg[]>([]);
 
   const ready = entry.status === "ready" && entry.expiries.length > 0;
 
   // contracts load as the tab opens (this component is keyed per underlying and market)
   const load = useListingLoad(underlying.id, entry);
-  const expiry = chosenExpiry && entry.expiries.includes(chosenExpiry) ? chosenExpiry : entry.expiries[0] ?? null;
+  // New York date, rechecked each minute so a tab left open past midnight moves on.
+  const [today, setToday] = useState(todayNy);
+  useEffect(() => {
+    const t = setInterval(() => setToday(todayNy()), 60_000);
+    return () => clearInterval(t);
+  }, []);
+  // The quick buttons and the calendar's enabled days come from the listed expiries.
+  const quick = useMemo(() => quickExpiries(entry.expiries, today), [entry.expiries, today]);
+  const listed = useMemo(() => new Set(entry.expiries), [entry.expiries]);
+  const firstExpiry = quick[0]?.date ?? entry.expiries[0] ?? null;
+  const expiry = chosenExpiry && entry.expiries.includes(chosenExpiry) ? chosenExpiry : firstExpiry;
+  const otherPicked = expiry !== null && !quick.some((q) => q.date === expiry);
+  function pickExpiry(date: string) {
+    setExpiry(date);
+    setRoot(null);
+  }
 
   const chain = useQuery<OptionChainRow[]>({
     queryKey: ["/instruments", underlying.id, "options", entry.venue, expiry, chosenRoot],
@@ -77,7 +100,7 @@ function OptionsMarket({
   });
   const rows = chain.data ?? [];
   const root = chosenRoot ?? chainRoot(rows);
-  const atm = atmIndex(rows.map((r) => r.strike), underlyingPrice);
+  const atm = atmIndex(rows.map((r) => r.strike), underlyingRef?.price ?? null);
 
   // Live quotes for the rows near the money only; the key keeps an unchanged set from being re-sent.
   const ids = visibleIds(rows, atm, QUOTED_STRIKES);
@@ -90,6 +113,7 @@ function OptionsMarket({
   const marks = useMarks(chainIds(rows));
   const quote = (id: number | undefined) => (id === undefined ? undefined : shownQuote(stream.quotes[id], marks.data?.[id]));
   const delayed = ids.some((id) => stream.quotes[id]?.delayed);
+  const watched = ids.flatMap((id) => (stream.quotes[id] ? [stream.quotes[id]] : []));
 
   // Bring the money into view once per chain, or once the first price arrives (not on every tick).
   const scroller = useRef<HTMLDivElement>(null);
@@ -143,8 +167,8 @@ function OptionsMarket({
   const priceCell = (row: OptionChainRow, side: "call" | "put", field: "bid" | "ask" | "last") => {
     const contract = side === "call" ? row.call : row.put;
     const q = quote(contract?.instrument_id);
-    const itm = isInTheMoney(side, row.strike, underlyingPrice);
-    const base = cn("num py-0.5 text-right", itm && "bg-muted/60", (!contract || !q?.live) && "text-muted-foreground");
+    const itm = isInTheMoney(side, row.strike, underlyingRef?.price ?? null);
+    const base = cn("num py-0.5 text-right", itm && "bg-primary/5", (!contract || !q?.live) && "text-muted-foreground");
     if (field === "last") return <TableCell key={`${side}last`} className={cn(base, "text-muted-foreground")}>{fmt(q?.last)}</TableCell>;
     const tradeSide: Side = field === "ask" ? "buy" : "sell";
     return (
@@ -164,11 +188,24 @@ function OptionsMarket({
       {ready && (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            {/* long chains list dozens of expiries: one row that scrolls sideways */}
-            <div className="min-w-0 flex-1 overflow-x-auto">
-              <ToggleGroup type="single" variant="outline" size="sm" value={expiry ?? ""} onValueChange={(v) => { if (v) { setExpiry(v); setRoot(null); } }} aria-label="Expiry">
-                {entry.expiries.map((e) => <ToggleGroupItem key={e} value={e} className="num">{e}</ToggleGroupItem>)}
-              </ToggleGroup>
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1" role="group" aria-label="Expiry">
+              {quick.map((q) => (
+                <Button key={q.tag} type="button" size="sm" className="num" variant={q.date === expiry ? "default" : "outline"}
+                  aria-pressed={q.date === expiry} onClick={() => pickExpiry(q.date)}>{quickLabel(q)}</Button>
+              ))}
+              <Popover open={calendarOpen} onOpenChange={setCalendarOpen}>
+                <PopoverTrigger asChild>
+                  <Button type="button" size="sm" className="num" variant={otherPicked ? "default" : "outline"}>
+                    {otherPicked ? `Other · ${expiry}` : "Other date…"}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent className="w-auto p-0" align="start">
+                  <Calendar mode="single" selected={expiry ? fromIso(expiry) : undefined}
+                    defaultMonth={fromIso(expiry ?? firstExpiry ?? today)}
+                    disabled={(d) => !listed.has(toIso(d))}
+                    onSelect={(d) => { if (d) { pickExpiry(toIso(d)); setCalendarOpen(false); } }} />
+                </PopoverContent>
+              </Popover>
             </div>
             {entry.roots.length > 1 && (
               <Select value={root ?? ""} onValueChange={(v) => setRoot(v)}>
@@ -182,6 +219,7 @@ function OptionsMarket({
               <ToggleGroupItem value="strategy">Strategy</ToggleGroupItem>
             </ToggleGroup>
           </div>
+          <StatusLine quotes={watched} underlyingRef={underlyingRef} />
           <p className={cn("text-xs", delayed ? "text-warn" : "text-muted-foreground")}>{relayLine(entry, delayed)}</p>
           <div ref={scroller} className="min-h-0 flex-1 overflow-auto">
             {chain.isLoading && <p className="p-3 text-xs text-muted-foreground">Loading the chain…</p>}
@@ -209,11 +247,11 @@ function OptionsMarket({
                 <TableBody>
                   {rows.map((row, i) => (
                     <TableRow key={row.strike} aria-current={i === atm ? "true" : undefined}
-                      className={cn("border-0 hover:bg-transparent", i === atm && "border-y border-primary/60")}>
+                      className={cn("border-0 hover:bg-transparent", i === atm && "border-l-2 border-primary bg-muted font-medium")}>
                       {priceCell(row, "call", "last")}
                       {priceCell(row, "call", "bid")}
                       {priceCell(row, "call", "ask")}
-                      <TableCell className={cn("num py-0.5 text-center font-medium", i === atm && "bg-primary/10 text-primary")}>
+                      <TableCell className={cn("num py-0.5 text-center font-medium", i === atm && "text-primary")}>
                         {row.strike}{i === atm && <span className="ml-1 text-[10px] font-normal">ATM</span>}
                       </TableCell>
                       {priceCell(row, "put", "bid")}
@@ -245,6 +283,36 @@ function OptionsMarket({
           )}
         </>
       )}
+    </div>
+  );
+}
+
+const TONE: Record<ChainStatus["tone"], string> = {
+  buy: "text-buy",
+  warn: "text-warn",
+  sell: "text-sell",
+  muted: "text-muted-foreground",
+};
+
+/** Data state of the chain, the underlying price that picks the ATM row, and what to do about it. */
+function StatusLine({ quotes, underlyingRef }: { quotes: ChainQuote[]; underlyingRef: UnderlyingRef | null }) {
+  // The clock lives here, so the one-second tick re-renders this line only.
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const status = chainStatus(quotes, now);
+  return (
+    <div className="flex flex-col gap-0.5 text-xs" role="status" aria-live="polite">
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge variant="outline" className={TONE[status.tone]}>{status.label}</Badge>
+        <span>{status.headline}</span>
+        <span className="num text-muted-foreground">
+          {underlyingRef ? `Underlying ${fmt(underlyingRef.price)} · ${underlyingRef.basis}` : "Underlying · no price"}
+        </span>
+      </div>
+      {status.guidance && <p className="text-xs text-muted-foreground">{status.guidance}</p>}
     </div>
   );
 }
