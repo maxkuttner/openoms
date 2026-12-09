@@ -47,6 +47,12 @@ pub fn next_run(now: DateTime<Utc>, at: NaiveTime) -> DateTime<Utc> {
     if today > now { today } else { today + chrono::Duration::days(1) }
 }
 
+/// The latest `at` (UTC) at or before `now`.
+pub fn prev_run(now: DateTime<Utc>, at: NaiveTime) -> DateTime<Utc> {
+    let today = now.date_naive().and_time(at).and_utc();
+    if today <= now { today } else { today - chrono::Duration::days(1) }
+}
+
 /// Run `task` until it returns `Done` or the retry time is over.
 /// Returns the outcome of the final attempt.
 pub async fn with_retry<F, Fut>(name: &str, retry: Retry, mut task: F) -> Outcome
@@ -102,6 +108,13 @@ mod tests {
         assert_eq!(next_run(utc("2026-12-03T00:14:00Z"), at(0, 15)), utc("2026-12-03T00:15:00Z"));
         assert_eq!(next_run(utc("2026-12-03T00:15:00Z"), at(0, 15)), utc("2026-12-04T00:15:00Z"));
         assert_eq!(next_run(utc("2026-12-03T23:00:00Z"), at(6, 0)), utc("2026-12-04T06:00:00Z"));
+    }
+
+    #[test]
+    fn prev_run_is_the_latest_time_at_or_before_now() {
+        assert_eq!(prev_run(utc("2026-12-03T01:00:00Z"), at(2, 0)), utc("2026-12-02T02:00:00Z"));
+        assert_eq!(prev_run(utc("2026-12-03T02:00:00Z"), at(2, 0)), utc("2026-12-03T02:00:00Z"));
+        assert_eq!(prev_run(utc("2026-12-03T03:00:00Z"), at(2, 0)), utc("2026-12-03T02:00:00Z"));
     }
 
     /// A task that is not ready for its first `fails` attempts.

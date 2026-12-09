@@ -1,0 +1,657 @@
+//! In-memory registry of recurring background loops.
+//!
+//! Each loop registers a [`JobSpec`] and reports every pass with [`run`].
+//! The registry keeps the last pass, an idle counter and the stale rule.
+//! Rows for passes that did something go to a bounded channel with
+//! `try_send`, so recording never blocks and never fails a loop.
+
+// Later tasks of the jobs page use these items; until then nothing calls them.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use tokio::sync::mpsc;
+
+use super::schedule;
+
+const NOTE_MAX: usize = 200;
+const SLOW_PERIOD: Duration = Duration::from_secs(3600);
+const STALE_FLOOR: Duration = Duration::from_secs(60);
+const DAILY_GRACE: i64 = 3600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Schedule {
+    Every(Duration),
+    /// Wakes on an event, and at least once per `fallback`.
+    OnEvent { fallback: Duration },
+    Daily { hour: u32, minute: u32 },
+    /// Pure event job: no timer.
+    Event,
+}
+
+impl Schedule {
+    pub fn period(&self) -> Option<Duration> {
+        match self {
+            Self::Every(d) => Some(*d),
+            Self::OnEvent { fallback } => Some(*fallback),
+            Self::Daily { .. } => Some(Duration::from_secs(86_400)),
+            Self::Event => None,
+        }
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            Self::Every(d) => format!("every {}", span_text(*d)),
+            Self::OnEvent { fallback } => format!("on event, at least every {}", span_text(*fallback)),
+            Self::Daily { hour, minute } => format!("daily {hour:02}:{minute:02} UTC"),
+            Self::Event => "on event".to_string(),
+        }
+    }
+
+    /// A slow job runs once an hour or less often.
+    pub fn is_slow(&self) -> bool {
+        self.period().is_some_and(|p| p >= SLOW_PERIOD)
+    }
+}
+
+fn span_text(d: Duration) -> String {
+    let s = d.as_secs();
+    if s != 0 && s % 3600 == 0 {
+        format!("{} h", s / 3600)
+    } else if s != 0 && s % 60 == 0 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct JobSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub schedule: Schedule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pass {
+    /// Nothing to do this time.
+    Idle,
+    Done(String),
+    Failed(String),
+}
+
+impl Pass {
+    pub fn done(note: impl Into<String>) -> Pass {
+        Pass::Done(cap_note(&note.into()))
+    }
+
+    pub fn failed(note: impl Into<String>) -> Pass {
+        Pass::Failed(cap_note(&note.into()))
+    }
+}
+
+/// At most 200 characters; line breaks become spaces.
+pub fn cap_note(s: &str) -> String {
+    s.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).take(NOTE_MAX).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStatus {
+    Ok,
+    Failed,
+}
+
+impl RunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// One stored row: a pass that did something, or an hourly pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub status: RunStatus,
+    pub note: String,
+    pub skipped_passes: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassStatus {
+    Running,
+    Ok,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobState {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub schedule_text: String,
+    pub period_seconds: Option<u64>,
+    pub status: PassStatus,
+    pub stale: bool,
+    pub last_pass_at: Option<DateTime<Utc>>,
+    pub passes_since_last_run: u32,
+    pub next_expected_at: Option<DateTime<Utc>>,
+}
+
+struct Entry {
+    spec: JobSpec,
+    registered_at: DateTime<Utc>,
+    running_since: Option<DateTime<Utc>>,
+    last_pass_at: Option<DateTime<Utc>>,
+    last_status: Option<RunStatus>,
+    idle_count: u32,
+}
+
+pub struct Registry {
+    jobs: Mutex<HashMap<&'static str, Entry>>,
+    writer: Option<mpsc::Sender<(String, Run)>>,
+    dropped: AtomicU64,
+}
+
+/// Clears `running_since` when the pass ends, also when it is dropped.
+struct RunGuard<'a> {
+    registry: &'a Registry,
+    name: &'static str,
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(e) = self.registry.lock().get_mut(self.name) {
+            e.running_since = None;
+        }
+    }
+}
+
+impl Registry {
+    pub fn new(writer: Option<mpsc::Sender<(String, Run)>>) -> Registry {
+        Registry { jobs: Mutex::new(HashMap::new()), writer, dropped: AtomicU64::new(0) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<&'static str, Entry>> {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn register(&self, spec: &JobSpec) {
+        self.register_at(spec, Utc::now());
+    }
+
+    fn register_at(&self, spec: &JobSpec, now: DateTime<Utc>) {
+        self.lock().entry(spec.name).or_insert(Entry {
+            spec: *spec,
+            registered_at: now,
+            running_since: None,
+            last_pass_at: None,
+            last_status: None,
+            idle_count: 0,
+        });
+    }
+
+    /// Run one pass of `name` and record it. `f` always runs.
+    pub async fn run<F, Fut>(&self, name: &'static str, f: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Pass>,
+    {
+        let started = Utc::now();
+        if let Some(e) = self.lock().get_mut(name) {
+            e.running_since = Some(started);
+        }
+        let guard = RunGuard { registry: self, name };
+        let pass = f().await;
+        self.record(name, started, Utc::now(), pass);
+        drop(guard);
+    }
+
+    pub fn record(&self, name: &str, started_at: DateTime<Utc>, finished_at: DateTime<Utc>, pass: Pass) {
+        let row = {
+            let mut jobs = self.lock();
+            let Some(e) = jobs.get_mut(name) else { return };
+            e.last_pass_at = Some(finished_at);
+            let (status, note) = match pass {
+                Pass::Idle if e.spec.schedule.is_slow() => (RunStatus::Ok, Some("nothing to do".to_string())),
+                Pass::Idle => (RunStatus::Ok, None),
+                Pass::Done(note) => (RunStatus::Ok, Some(note)),
+                Pass::Failed(note) => (RunStatus::Failed, Some(note)),
+            };
+            e.last_status = Some(status);
+            match note {
+                None => {
+                    e.idle_count = e.idle_count.saturating_add(1);
+                    None
+                }
+                Some(note) => {
+                    let skipped_passes = i32::try_from(e.idle_count).unwrap_or(i32::MAX);
+                    e.idle_count = 0;
+                    Some(Run { started_at, finished_at, status, note, skipped_passes })
+                }
+            }
+        };
+        if let Some(row) = row {
+            self.send(name, row);
+        }
+    }
+
+    pub fn panicked(&self, name: &str, error: &str) {
+        let now = Utc::now();
+        let row = {
+            let mut jobs = self.lock();
+            let Some(e) = jobs.get_mut(name) else { return };
+            e.running_since = None;
+            e.last_status = Some(RunStatus::Failed);
+            let skipped_passes = i32::try_from(e.idle_count).unwrap_or(i32::MAX);
+            e.idle_count = 0;
+            Run {
+                started_at: now,
+                finished_at: now,
+                status: RunStatus::Failed,
+                note: cap_note(&format!("restarted after panic: {error}")),
+                skipped_passes,
+            }
+        };
+        self.send(name, row);
+    }
+
+    /// Never waits: a full or closed channel drops the row and counts it.
+    fn send(&self, name: &str, row: Run) {
+        let sent = self.writer.as_ref().is_some_and(|w| w.try_send((name.to_string(), row)).is_ok());
+        if !sent && self.writer.is_some() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn dropped_rows(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn snapshot(&self, now: DateTime<Utc>) -> Vec<JobState> {
+        let jobs = self.lock();
+        let mut out: Vec<JobState> = jobs.values().map(|e| state_of(e, now)).collect();
+        out.sort_by_key(|s| s.name);
+        out
+    }
+}
+
+fn state_of(e: &Entry, now: DateTime<Utc>) -> JobState {
+    let reference = e.last_pass_at.unwrap_or(e.registered_at);
+    let secs = |d: Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+    let (stale, next_expected_at) = match e.spec.schedule {
+        Schedule::Every(p) | Schedule::OnEvent { fallback: p } => {
+            let limit = secs((p * 3).max(STALE_FLOOR));
+            ((now - reference).num_seconds() > limit, Some(reference + chrono::Duration::seconds(secs(p))))
+        }
+        Schedule::Daily { hour, minute } => {
+            let at = schedule::at(hour, minute);
+            let expected = schedule::prev_run(now, at);
+            let ran = e.last_pass_at.is_some_and(|t| t >= expected);
+            let stale = now > expected + chrono::Duration::seconds(DAILY_GRACE)
+                && !ran
+                && e.registered_at < expected;
+            (stale, Some(schedule::next_run(now, at)))
+        }
+        Schedule::Event => (false, None),
+    };
+    let status = if e.running_since.is_some() {
+        PassStatus::Running
+    } else {
+        match e.last_status {
+            Some(RunStatus::Ok) => PassStatus::Ok,
+            Some(RunStatus::Failed) => PassStatus::Failed,
+            None => PassStatus::Unknown,
+        }
+    };
+    JobState {
+        name: e.spec.name,
+        description: e.spec.description,
+        schedule_text: e.spec.schedule.text(),
+        period_seconds: e.spec.schedule.period().map(|p| p.as_secs()),
+        status,
+        stale,
+        last_pass_at: e.last_pass_at,
+        passes_since_last_run: e.idle_count,
+        next_expected_at,
+    }
+}
+
+static GLOBAL: OnceLock<Registry> = OnceLock::new();
+
+/// The process-wide registry. Without `init` it has no writer.
+pub fn global() -> &'static Registry {
+    GLOBAL.get_or_init(|| Registry::new(None))
+}
+
+/// Sets the writer once; later calls are ignored.
+pub fn init(writer: mpsc::Sender<(String, Run)>) {
+    let _ = GLOBAL.set(Registry::new(Some(writer)));
+}
+
+pub fn register(spec: &JobSpec) {
+    global().register(spec);
+}
+
+pub async fn run<F, Fut>(name: &'static str, f: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Pass>,
+{
+    global().run(name, f).await;
+}
+
+pub fn panicked(name: &str, error: &str) {
+    global().panicked(name, error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn t(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    fn secs(n: i64) -> chrono::Duration {
+        chrono::Duration::seconds(n)
+    }
+
+    const T0: &str = "2026-12-03T10:00:00Z";
+
+    fn every(name: &'static str, s: u64) -> JobSpec {
+        JobSpec { name, description: "d", schedule: Schedule::Every(Duration::from_secs(s)) }
+    }
+
+    fn daily(name: &'static str) -> JobSpec {
+        JobSpec { name, description: "d", schedule: Schedule::Daily { hour: 2, minute: 0 } }
+    }
+
+    fn event(name: &'static str) -> JobSpec {
+        JobSpec { name, description: "d", schedule: Schedule::Event }
+    }
+
+    fn with_writer(cap: usize) -> (Registry, mpsc::Receiver<(String, Run)>) {
+        let (tx, rx) = mpsc::channel(cap);
+        (Registry::new(Some(tx)), rx)
+    }
+
+    fn state(r: &Registry, now: DateTime<Utc>, name: &str) -> JobState {
+        r.snapshot(now).into_iter().find(|s| s.name == name).unwrap()
+    }
+
+    #[test]
+    fn schedule_text_and_period() {
+        let s30 = Schedule::Every(Duration::from_secs(30));
+        let h1 = Schedule::Every(Duration::from_secs(3600));
+        let on = Schedule::OnEvent { fallback: Duration::from_secs(30) };
+        let d = Schedule::Daily { hour: 2, minute: 0 };
+        assert_eq!(s30.text(), "every 30 s");
+        assert_eq!(h1.text(), "every 1 h");
+        assert_eq!(on.text(), "on event, at least every 30 s");
+        assert_eq!(d.text(), "daily 02:00 UTC");
+        assert_eq!(Schedule::Event.text(), "on event");
+        assert_eq!(s30.period(), Some(Duration::from_secs(30)));
+        assert_eq!(on.period(), Some(Duration::from_secs(30)));
+        assert_eq!(Schedule::Event.period(), None);
+        assert!(!s30.is_slow());
+        assert!(h1.is_slow());
+        assert!(d.is_slow());
+        assert!(!Schedule::Event.is_slow());
+    }
+
+    #[test]
+    fn cap_note_cuts_on_a_char_border() {
+        let long = format!("{}é{}", "a".repeat(199), "b".repeat(50));
+        let cut = cap_note(&long);
+        assert_eq!(cut.chars().count(), 200);
+        assert!(cut.ends_with('é'));
+        assert_eq!(cap_note("a\nb\r\nc"), "a b  c");
+        assert_eq!(Pass::done("x\ny"), Pass::Done("x y".into()));
+    }
+
+    #[test]
+    fn idle_passes_of_a_fast_job_write_no_row() {
+        let (r, mut rx) = with_writer(8);
+        r.register_at(&every("j", 5), t(T0));
+        let end = t(T0) + secs(10);
+        for _ in 0..1000 {
+            r.record("j", t(T0), end, Pass::Idle);
+        }
+        assert!(rx.try_recv().is_err());
+        let s = state(&r, end, "j");
+        assert_eq!(s.passes_since_last_run, 1000);
+        assert_eq!(s.last_pass_at, Some(end));
+        assert_eq!(s.status, PassStatus::Ok);
+    }
+
+    #[test]
+    fn a_row_keeps_the_idle_pass_count() {
+        let (r, mut rx) = with_writer(8);
+        r.register_at(&every("j", 5), t(T0));
+        let end = t(T0) + secs(10);
+        for _ in 0..3 {
+            r.record("j", t(T0), end, Pass::Idle);
+        }
+        r.record("j", t(T0), end, Pass::done("2 orders measured"));
+        let (name, row) = rx.try_recv().unwrap();
+        assert_eq!(name, "j");
+        assert_eq!(row.skipped_passes, 3);
+        assert_eq!(row.note, "2 orders measured");
+        assert_eq!(row.status, RunStatus::Ok);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(state(&r, end, "j").passes_since_last_run, 0);
+    }
+
+    #[test]
+    fn idle_pass_of_a_slow_job_writes_nothing_to_do() {
+        let (r, mut rx) = with_writer(8);
+        r.register_at(&every("j", 3600), t(T0));
+        r.record("j", t(T0), t(T0) + secs(1), Pass::Idle);
+        let (_, row) = rx.try_recv().unwrap();
+        assert_eq!(row.status, RunStatus::Ok);
+        assert_eq!(row.note, "nothing to do");
+    }
+
+    #[test]
+    fn a_failed_pass_stores_a_failed_row() {
+        let (r, mut rx) = with_writer(8);
+        r.register_at(&every("j", 5), t(T0));
+        r.record("j", t(T0), t(T0) + secs(1), Pass::failed("boom"));
+        let (_, row) = rx.try_recv().unwrap();
+        assert_eq!(row.status, RunStatus::Failed);
+        assert_eq!(row.status.as_str(), "failed");
+        assert_eq!(RunStatus::Ok.as_str(), "ok");
+        assert_eq!(row.note, "boom");
+        assert_eq!(state(&r, t(T0) + secs(2), "j").status, PassStatus::Failed);
+    }
+
+    #[test]
+    fn interval_stale_after_three_periods() {
+        let r = Registry::new(None);
+        r.register_at(&every("j", 300), t(T0));
+        r.record("j", t(T0), t(T0), Pass::Idle);
+        assert!(!state(&r, t(T0) + secs(900), "j").stale);
+        assert!(state(&r, t(T0) + secs(901), "j").stale);
+    }
+
+    #[test]
+    fn interval_stale_limit_has_a_60_s_floor() {
+        let r = Registry::new(None);
+        r.register_at(&every("j", 5), t(T0));
+        r.record("j", t(T0), t(T0), Pass::Idle);
+        assert!(!state(&r, t(T0) + secs(59), "j").stale);
+        assert!(state(&r, t(T0) + secs(61), "j").stale);
+    }
+
+    #[test]
+    fn a_quiet_fast_job_is_not_stale() {
+        let r = Registry::new(None);
+        r.register_at(&every("j", 5), t(T0));
+        for i in 0..100 {
+            r.record("j", t(T0), t(T0) + secs(i * 5), Pass::Idle);
+        }
+        assert!(!state(&r, t(T0) + secs(99 * 5 + 5), "j").stale);
+    }
+
+    #[test]
+    fn a_hung_pass_goes_stale() {
+        let r = Registry::new(None);
+        r.register_at(&every("j", 5), t(T0));
+        r.lock().get_mut("j").unwrap().running_since = Some(t(T0));
+        let s = state(&r, t(T0) + secs(30), "j");
+        assert_eq!(s.status, PassStatus::Running);
+        assert!(!s.stale);
+        assert!(state(&r, t(T0) + secs(61), "j").stale);
+    }
+
+    #[test]
+    fn never_run_interval_job_is_stale_only_after_the_limit_from_registration() {
+        let r = Registry::new(None);
+        r.register_at(&every("j", 300), t(T0));
+        let s = state(&r, t(T0) + secs(900), "j");
+        assert_eq!(s.status, PassStatus::Unknown);
+        assert!(!s.stale);
+        assert!(state(&r, t(T0) + secs(901), "j").stale);
+    }
+
+    #[test]
+    fn daily_is_stale_only_when_the_run_is_over_an_hour_late() {
+        let r = Registry::new(None);
+        r.register_at(&daily("d"), t("2026-12-02T12:00:00Z"));
+        assert!(!state(&r, t("2026-12-03T02:59:00Z"), "d").stale);
+        assert!(state(&r, t("2026-12-03T03:01:00Z"), "d").stale);
+        r.record("d", t("2026-12-03T02:00:00Z"), t("2026-12-03T02:00:05Z"), Pass::Idle);
+        assert!(!state(&r, t("2026-12-03T09:00:00Z"), "d").stale);
+    }
+
+    #[test]
+    fn daily_registered_after_the_expected_time_is_not_stale() {
+        let r = Registry::new(None);
+        r.register_at(&daily("d"), t("2026-12-03T04:00:00Z"));
+        assert!(!state(&r, t("2026-12-03T05:30:00Z"), "d").stale);
+    }
+
+    #[test]
+    fn a_daily_retry_attempt_counts_as_a_pass() {
+        let r = Registry::new(None);
+        r.register_at(&daily("d"), t("2026-12-02T12:00:00Z"));
+        r.record("d", t("2026-12-03T06:00:00Z"), t("2026-12-03T06:00:00Z"), Pass::Idle);
+        assert!(!state(&r, t("2026-12-03T08:30:00Z"), "d").stale);
+    }
+
+    #[test]
+    fn event_jobs_are_never_stale_and_have_no_next_run() {
+        let r = Registry::new(None);
+        r.register_at(&event("e"), t(T0));
+        let s = state(&r, t(T0) + secs(7 * 86_400), "e");
+        assert!(!s.stale);
+        assert_eq!(s.next_expected_at, None);
+        assert_eq!(s.period_seconds, None);
+    }
+
+    #[test]
+    fn daily_next_run_comes_from_the_clock() {
+        let r = Registry::new(None);
+        r.register_at(&daily("d"), t("2026-12-02T00:00:00Z"));
+        assert_eq!(state(&r, t("2026-12-03T01:00:00Z"), "d").next_expected_at, Some(t("2026-12-03T02:00:00Z")));
+        assert_eq!(state(&r, t("2026-12-03T03:00:00Z"), "d").next_expected_at, Some(t("2026-12-04T02:00:00Z")));
+    }
+
+    #[test]
+    fn interval_next_run_is_the_last_pass_plus_period() {
+        let r = Registry::new(None);
+        r.register_at(&every("j", 30), t(T0));
+        assert_eq!(state(&r, t(T0), "j").next_expected_at, Some(t(T0) + secs(30)));
+        r.record("j", t(T0), t(T0) + secs(7), Pass::Idle);
+        assert_eq!(state(&r, t(T0), "j").next_expected_at, Some(t(T0) + secs(37)));
+    }
+
+    #[tokio::test]
+    async fn a_full_channel_drops_the_row_and_counts_it() {
+        let (r, _rx) = with_writer(1);
+        r.register_at(&every("j", 5), t(T0));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for _ in 0..3 {
+                r.record("j", t(T0), t(T0), Pass::done("x"));
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(r.dropped_rows(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_returns_unit_and_survives_a_missing_writer() {
+        let r = Registry::new(None);
+        r.register(&every("j", 5));
+        r.run("j", || async { Pass::done("x") }).await;
+        let s = state(&r, Utc::now(), "j");
+        assert!(s.last_pass_at.is_some());
+        assert_eq!(s.status, PassStatus::Ok);
+        assert_eq!(r.dropped_rows(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_pass_clears_running() {
+        let r = Arc::new(Registry::new(None));
+        r.register(&every("j", 5));
+        let r2 = r.clone();
+        let task = tokio::spawn(async move {
+            r2.run("j", || std::future::pending::<Pass>()).await;
+        });
+        while state(&r, Utc::now(), "j").status != PassStatus::Running {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        let _ = task.await;
+        assert_ne!(state(&r, Utc::now(), "j").status, PassStatus::Running);
+    }
+
+    #[test]
+    fn panicked_stores_a_failed_row() {
+        let (r, mut rx) = with_writer(8);
+        r.register_at(&every("j", 5), t(T0));
+        r.panicked("j", &"x".repeat(500));
+        let (_, row) = rx.try_recv().unwrap();
+        assert!(row.note.starts_with("restarted after panic:"));
+        assert_eq!(row.note.chars().count(), 200);
+        assert_eq!(row.status, RunStatus::Failed);
+        assert_eq!(state(&r, t(T0), "j").status, PassStatus::Failed);
+    }
+
+    #[test]
+    fn register_twice_keeps_the_first() {
+        let r = Registry::new(None);
+        r.register(&JobSpec { name: "j", description: "first", schedule: Schedule::Event });
+        r.register(&JobSpec { name: "j", description: "second", schedule: Schedule::Event });
+        let s = r.snapshot(Utc::now());
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].description, "first");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_name_is_ignored() {
+        let (r, mut rx) = with_writer(8);
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        r.run("nope", || async {
+            ran.store(true, Ordering::SeqCst);
+            Pass::done("x")
+        })
+        .await;
+        r.record("nope", t(T0), t(T0), Pass::done("x"));
+        r.panicked("nope", "e");
+        assert!(ran.load(Ordering::SeqCst));
+        assert!(rx.try_recv().is_err());
+        assert!(r.snapshot(t(T0)).is_empty());
+    }
+}
