@@ -199,15 +199,18 @@ Use this list when the Options tab shows no live prices.
 1. The IBKR user needs a US options data subscription (OPRA). Add it in IBKR Client
    Portal, under Settings, **Market Data Subscriptions**. The underlying needs a US
    equity feed too.
-2. For a paper account, turn on "Share real-time market data subscription with paper
+2. Sign the **Market Data API Acknowledgement** in Client Portal, under Settings,
+   **Market Data Subscriptions**. Without it, the API gets no live data, even when TWS
+   shows prices. Sign it as the live user.
+3. For a paper account, turn on "Share real-time market data subscription with paper
    trading account" in Client Portal. The paper user must be the user the OMS connects as.
-3. IBKR gives one market data session to each user. Close TWS, Client Portal trading and
+4. IBKR gives one market data session to each user. Close TWS, Client Portal trading and
    any other API client that uses the same user. If you do not, IBKR refuses the line
    (error 10197).
-4. US options trade 09:30 to 16:00 New York time, Monday to Friday. Outside these hours
+5. US options trade 09:30 to 16:00 New York time, Monday to Friday. Outside these hours
    the chain shows the last close and no live prices. The check does not know market
    holidays.
-5. Read the status line above the chain.
+6. Read the status line above the chain.
 
 On the Options tab, the expiry buttons are **Next**, **1W**, **1M**, **3M** and **6M**.
 Each picks the first listed date on or after that distance from today. **Other date**
@@ -233,6 +236,24 @@ IBKR refusal codes:
 The [Data feeds](/concepts/market-data/#data-plans) page and the connection's **Data
 plan** section show what the OMS learned about your subscriptions. `data_plan_detect`
 runs each day. Prices the OMS observes also update the plan.
+
+### Market data licence
+
+IBKR market data comes with your IBKR account, under IBKR's terms. OpenOMS does not
+include or resell any market data. Read the terms that you signed with IBKR. In short:
+
+- **Bring your own data.** Each OMS connects to its own IBKR account and uses that
+  account's subscriptions.
+- **One subscription for each person.** Non-professional subscriptions are for one
+  person. If several OMS users see prices from one IBKR account, each user usually
+  needs their own subscription, often a professional one. Ask IBKR which one applies
+  to you.
+- **Do not share the data.** Do not publish IBKR prices, charts or exports, or put
+  them on systems that other parties can open.
+- **Own trading only.** The Market Data API Acknowledgement allows use for trading
+  in your own IBKR accounts.
+
+This is a summary, not legal advice. IBKR's agreements apply.
 
 ### Currencies, P&L and limits
 
