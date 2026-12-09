@@ -209,19 +209,31 @@ pub fn listings() -> Arc<Listings> {
 
 /// Held listings left without a line, by instrument id, with why.
 #[derive(Default)]
-pub struct LineBook(Mutex<HashMap<i64, String>>);
+pub struct LineBook(Mutex<HashMap<i64, (Option<i32>, String)>>);
+
+/// Why a line was refused: IBKR's error code (none for our own line limit)
+/// and the message to show.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineRefusal {
+    pub code: Option<i32>,
+    pub message: String,
+}
 
 impl LineBook {
     fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
 
-    fn refuse(&self, instrument_id: i64, why: impl Into<String>) {
-        self.0.lock().unwrap().insert(instrument_id, why.into());
+    fn refuse(&self, instrument_id: i64, code: Option<i32>, why: impl Into<String>) {
+        self.0.lock().unwrap().insert(instrument_id, (code, why.into()));
+    }
+
+    fn refusal(&self, instrument_id: i64) -> Option<LineRefusal> {
+        self.0.lock().unwrap().get(&instrument_id).map(|(code, message)| LineRefusal { code: *code, message: message.clone() })
     }
 
     fn reason(&self, instrument_id: i64) -> Option<String> {
-        self.0.lock().unwrap().get(&instrument_id).cloned()
+        self.refusal(instrument_id).map(|r| r.message)
     }
 
     /// `instrument_id` has a line again, or nobody wants it: no reason.
@@ -251,6 +263,11 @@ fn lines() -> Arc<LineBook> {
 /// [`refusal_reason`]); `None` when it has one or never tried.
 pub fn unsubscribed_reason(instrument_id: i64) -> Option<String> {
     lines().reason(instrument_id)
+}
+
+/// Like [`unsubscribed_reason`], with IBKR's error code (none for the line limit).
+pub fn line_refusal(instrument_id: i64) -> Option<LineRefusal> {
+    lines().refusal(instrument_id)
 }
 
 /// Forget every line refusal of the process-wide book: the quote feed was
@@ -665,6 +682,11 @@ impl IbkrQuotes {
         self.lines.reason(instrument_id)
     }
 
+    /// See [`line_refusal`]; this feed's own book.
+    pub fn line_refusal(&self, instrument_id: i64) -> Option<LineRefusal> {
+        self.lines.refusal(instrument_id)
+    }
+
     /// Open a line for each of `wanted` (instrument id → priority) not yet
     /// open, best priority first (then by id). An open one only takes its new
     /// priority. At the cap a listing takes the line of the worst open one
@@ -695,13 +717,13 @@ impl IbkrQuotes {
             if s.open.len() >= IBKR_MAX_LINES {
                 let Some((victim, was)) = s.victim(p) else {
                     s.capped.insert(id, p);
-                    self.lines.refuse(id, LINE_LIMIT_REASON);
+                    self.lines.refuse(id, None, LINE_LIMIT_REASON);
                     continue;
                 };
                 info!(instrument = id, priority = ?p, bumped = victim, bumped_priority = ?was, "IBKR quotes: line limit; a better listing takes a line");
                 s.cancel(victim).await;
                 s.capped.insert(victim, was);
-                self.lines.refuse(victim, LINE_LIMIT_REASON);
+                self.lines.refuse(victim, None, LINE_LIMIT_REASON);
             }
             match client.quote_stream(l.con_id, l.sec_type, &l.exchange).await {
                 Ok(line) => {
@@ -913,7 +935,7 @@ impl IbkrQuotes {
                         warn!(instrument = id, code, %message, "IBKR quotes: IBKR refused this line");
                         // IBKR ended it: dropped, no cancel.
                         let priority = s.ended(id);
-                        self.lines.refuse(id, refusal_reason(code, &message));
+                        self.lines.refuse(id, Some(code), refusal_reason(code, &message));
                         if code == TICKER_LIMIT {
                             // IBKR's own line limit: retried like ours when a
                             // line frees up, not now (it would only be refused again).
@@ -1732,6 +1754,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn line_refusal_keeps_the_code() {
+        let (fake, feed, _) = rig(vec![(1, stk(AAPL))]);
+        let _quotes = run_on_gateway(feed.clone(), vec![inst(1, "AAPL", "SPOT", "XNAS")]);
+        lines_open(&fake, 1).await;
+        fake.tick(AAPL, TwsTick::Ended { code: Some(354), message: "Requested market data is not subscribed".into() });
+        until("reported", || feed.line_refusal(1).is_some()).await;
+        let message = "IBKR: no market data subscription";
+        assert_eq!(feed.line_refusal(1), Some(LineRefusal { code: Some(354), message: message.into() }));
+        assert_eq!(feed.unsubscribed_reason(1).as_deref(), Some(message));
+    }
+
+    #[test]
+    fn line_limit_refusal_has_no_code() {
+        let id = 987_654_322;
+        lines().refuse(id, None, LINE_LIMIT_REASON);
+        assert_eq!(line_refusal(id), Some(LineRefusal { code: None, message: LINE_LIMIT_REASON.into() }));
+        lines().forget(id);
+    }
+
+    #[tokio::test]
     async fn a_refused_line_is_reported_and_frees_its_slot() {
         let (fake, feed, _) = rig(vec![(1, stk(AAPL)), (2, fut(ESZ6))]);
         let mut quotes = run_on_gateway(feed.clone(), vec![inst(1, "AAPL", "SPOT", "XNAS"), inst(2, "ESZ6", "FUTURE", "XCME")]);
@@ -2018,7 +2060,7 @@ mod tests {
     #[test]
     fn stopping_the_feed_clears_the_process_wide_refusals() {
         let id = 987_654_321;
-        lines().refuse(id, LINE_LIMIT_REASON);
+        lines().refuse(id, None, LINE_LIMIT_REASON);
         assert_eq!(unsubscribed_reason(id).as_deref(), Some(LINE_LIMIT_REASON));
         let feed = crate::connectors::Connector::connection_feed(&crate::connectors::ibkr_tws::IbkrTws).expect("IBKR serves a connection feed");
         (feed.stopped)();

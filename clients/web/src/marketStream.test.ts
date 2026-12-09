@@ -91,3 +91,13 @@ test("watch message carries at most the server's limit of ids", () => {
   assert.equal(JSON.parse(watchMessage(many)).instrument_ids.length, MAX_WATCH);
   assert.equal(MAX_WATCH, 50);
 });
+
+test("quotes_frame_keeps_the_refusal_and_a_later_frame_clears_it", () => {
+  const base = { bid: null, ask: null, last: null, delayed: false };
+  const refused = { code: 354, message: "IBKR: no market data subscription" };
+  let s = reduceFrame(emptyStream(), { type: "quotes", items: [{ id: 1, ...base, refused }] });
+  assert.deepEqual(s.quotes[1].refused, refused);
+  s = reduceFrame(s, { type: "quotes", items: [{ id: 1, ...base, last: 2, refused: null }] });
+  assert.equal(s.quotes[1].refused, null);
+  assert.equal(s.quotes[1].last, 2);
+});
