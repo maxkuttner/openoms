@@ -5,6 +5,8 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.40.4 (2026-12-09)
+
 ## v0.40.3 (2026-12-09)
 
 ### Fix
