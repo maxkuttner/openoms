@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.38.0 (2026-12-09)
+
+### Feat
+
+- **web**: group the sidebar into portfolios, orders and post-trade
+
 ## v0.37.0 (2026-12-09)
 
 ### Feat
