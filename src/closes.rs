@@ -182,7 +182,7 @@ pub async fn tick(
     held: &[InstrumentRef],
     retries: &mut Retries,
     now: DateTime<Utc>,
-) -> usize {
+) -> (usize, usize) {
     let wanted: HashMap<i64, Vec<NaiveDate>> = held
         .iter()
         .map(|inst| (inst.id, wanted_sessions(inst.venue.as_deref().and_then(|v| cals.get(v)), now)))
@@ -210,10 +210,11 @@ pub async fn tick(
         Ok(t) => t,
         Err(e) => {
             warn!(error = %e, "closes: could not check the stored closes");
-            return 0;
+            return (0, 0);
         }
     };
     let mut stored = 0;
+    let mut failed = 0;
     for (inst, session) in todo {
         match fetch_outcome(pool, sources, policy, inst, session).await {
             Ok(Fetched::Stored) => {
@@ -229,12 +230,13 @@ pub async fn tick(
                 retries.insert((inst.id, session), now);
             }
             Err(e) => {
+                failed += 1;
                 warn!(instrument = inst.id, symbol = %inst.symbol, session = %session, error = %e, "fetching the official close failed; will retry");
                 retries.insert((inst.id, session), now);
             }
         }
     }
-    stored
+    (stored, failed)
 }
 
 pub(crate) const JOB: JobSpec = JobSpec {
@@ -243,10 +245,12 @@ pub(crate) const JOB: JobSpec = JobSpec {
     schedule: Schedule::Every(std::time::Duration::from_secs(TICK_SECS)),
 };
 
-fn pass_of(result: Result<usize, String>) -> Pass {
+/// `Ok((stored, failed))` of a tick, or the error that stopped it.
+fn pass_of(result: Result<(usize, usize), String>) -> Pass {
     match result {
-        Ok(0) => Pass::Idle,
-        Ok(n) => Pass::done(format!("{n} closes stored")),
+        Ok((0, 0)) => Pass::Idle,
+        Ok((n, 0)) => Pass::done(format!("{n} closes stored")),
+        Ok((n, failed)) => Pass::failed(format!("{failed} close fetches failed, {n} stored")),
         Err(e) => Pass::failed(e),
     }
 }
@@ -328,19 +332,20 @@ pub async fn backfill(pool: PgPool, sources: CloseSources, policy: PolicyHandle,
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn closes_pass_maps_to_idle_done_failed() {
-        assert_eq!(pass_of(Ok(0)), Pass::Idle);
-        assert_eq!(pass_of(Ok(3)), Pass::Done("3 closes stored".into()));
-        assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
-    }
     use async_trait::async_trait;
     use chrono::{NaiveTime, TimeZone};
     use gateway::md::closes::{CloseKind, CloseSource};
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn closes_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(Ok((0, 0))), Pass::Idle);
+        assert_eq!(pass_of(Ok((3, 0))), Pass::Done("3 closes stored".into()));
+        assert_eq!(pass_of(Ok((1, 2))), Pass::Failed("2 close fetches failed, 1 stored".into()));
+        assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
+    }
 
     fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> { Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap() }
     fn date(y: i32, m: u32, d: u32) -> NaiveDate { NaiveDate::from_ymd_opt(y, m, d).unwrap() }
@@ -535,13 +540,13 @@ mod tests {
 
         let n = tick(&pool, &sources, &policy, &cals, &[inst.clone()], &mut retries, utc(2026, 12, 5, 15, 0)).await;
 
-        assert_eq!(n, 1, "one close stored");
+        assert_eq!(n, (1, 0), "one close stored");
         assert_eq!(src.calls(), 1);
         let days: Vec<NaiveDate> = stored(&pool, inst.id).await.iter().map(|r| r.0).collect();
         assert_eq!(days, vec![date(2026, 12, 3), date(2026, 12, 4)]);
         assert!(retries.is_empty());
         let again = tick(&pool, &sources, &policy, &cals, &[inst.clone()], &mut retries, utc(2026, 12, 5, 15, 0)).await;
-        assert_eq!(again, 0, "nothing missing, nothing stored");
+        assert_eq!(again, (0, 0), "nothing missing, nothing stored");
         drop_inst(&pool, inst.id).await;
     }
 

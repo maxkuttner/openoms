@@ -456,6 +456,14 @@ impl Job<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algos::child::tests::{limit, world, W};
+    use chrono::{Duration as Span, TimeZone};
+    use gateway::adapter::{BrokerAdapter, BrokerError, BrokerOrderRequest, BrokerOrderResponse};
+    use gateway::md::bars::{Bar, BarOrigin, BarTier};
+    use std::collections::BTreeSet;
+    use std::ops::Deref;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
 
     #[test]
     fn algo_pass_maps_to_idle_done_failed() {
@@ -463,14 +471,6 @@ mod tests {
         assert_eq!(pass_of(Ok(3)), Pass::Done("3 children sent".into()));
         assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
     }
-    use crate::algos::child::tests::{limit, world, W};
-    use gateway::adapter::{BrokerAdapter, BrokerError, BrokerOrderRequest, BrokerOrderResponse};
-    use std::ops::Deref;
-    use chrono::{Duration as Span, TimeZone};
-    use gateway::md::bars::{Bar, BarOrigin, BarTier};
-    use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    use std::sync::Arc;
 
     /// A venue that gives every order its own id and counts what it gets.
     #[derive(Default)]

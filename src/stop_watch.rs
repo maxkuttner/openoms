@@ -238,13 +238,6 @@ async fn move_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stop_watch_pass_maps_to_idle_done_failed() {
-        assert_eq!(pass_of(Ok(0)), Pass::Idle);
-        assert_eq!(pass_of(Ok(3)), Pass::Done("3 stops fired".into()));
-        assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
-    }
     use crate::auth::AuthContext;
     use crate::order_entry::tests::{stop_request, synthetic_world, CountingVenue};
     use crate::order_entry::{cancel_checked, submit, Origin};
@@ -254,6 +247,13 @@ mod tests {
     use risk::TradingState;
     use std::sync::atomic::Ordering::SeqCst;
     use std::sync::Arc;
+
+    #[test]
+    fn stop_watch_pass_maps_to_idle_done_failed() {
+        assert_eq!(pass_of(Ok(0)), Pass::Idle);
+        assert_eq!(pass_of(Ok(3)), Pass::Done("3 stops fired".into()));
+        assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
+    }
 
     struct World {
         state: AppState,

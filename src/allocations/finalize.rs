@@ -301,6 +301,10 @@ pub async fn run(state: AppState, poke: Poke) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::allocations::plan::save_plan;
+    use crate::allocations::split::{Leg, Mode};
+    use crate::execution::tests::{remove_seeded, seeded_order};
+    use crate::handlers::tests::test_pool;
 
     #[test]
     fn finalize_pass_maps_to_idle_done_failed() {
@@ -308,10 +312,6 @@ mod tests {
         assert_eq!(pass_of(Ok(3)), Pass::Done("3 orders allocated".into()));
         assert_eq!(pass_of(Err("db down".to_string())), Pass::Failed("db down".into()));
     }
-    use crate::allocations::plan::save_plan;
-    use crate::allocations::split::{Leg, Mode};
-    use crate::execution::tests::{remove_seeded, seeded_order};
-    use crate::handlers::tests::test_pool;
 
     struct Seed {
         order: Uuid,

@@ -251,6 +251,11 @@ async fn trip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authz_schema_tests::migrated_db;
+    use crate::marks::MarkStore;
+    use crate::strategies::test_support::state;
+    use chrono::Duration as Days;
+    use sqlx::PgPool;
 
     #[test]
     fn risk_watch_pass_maps_to_idle_done_failed() {
@@ -260,11 +265,6 @@ mod tests {
         // A check error fails the pass even when another portfolio tripped.
         assert_eq!(pass_of(1, Some("db down".into())), Pass::Failed("db down".into()));
     }
-    use crate::authz_schema_tests::migrated_db;
-    use crate::marks::MarkStore;
-    use crate::strategies::test_support::state;
-    use chrono::Duration as Days;
-    use sqlx::PgPool;
 
     #[tokio::test]
     async fn mark_set_pokes_the_watcher() {

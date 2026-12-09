@@ -23,6 +23,8 @@ const NOTE_MAX: usize = 200;
 const SLOW_PERIOD: Duration = Duration::from_secs(3600);
 const STALE_FLOOR: Duration = Duration::from_secs(60);
 const DAILY_GRACE: i64 = 3600;
+/// Seconds in which a repeat of the last stored status is merged.
+const MERGE_WINDOW: i64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Schedule {
@@ -155,6 +157,10 @@ struct Entry {
     last_pass_at: Option<DateTime<Utc>>,
     last_status: Option<RunStatus>,
     idle_count: u32,
+    /// The last stored row: when it finished and its status.
+    last_stored: Option<(DateTime<Utc>, RunStatus)>,
+    /// Passes not stored since then, because they repeated that row.
+    merged: u32,
 }
 
 pub struct Registry {
@@ -209,6 +215,8 @@ impl Registry {
             last_pass_at: None,
             last_status: None,
             idle_count: 0,
+            last_stored: None,
+            merged: 0,
         });
     }
 
@@ -251,7 +259,25 @@ impl Registry {
                     e.idle_count = e.idle_count.saturating_add(1);
                     None
                 }
+                Some(_) if repeats_last(e, status, finished_at) => {
+                    e.merged = e.merged.saturating_add(1);
+                    None
+                }
                 Some(note) => {
+                    let note = if e.merged > 0 {
+                        // Keep the room for the count inside the note limit.
+                        let tail = format!(" (+{} similar passes)", e.merged);
+                        let head: String = note
+                            .chars()
+                            .take(NOTE_MAX - tail.chars().count().min(NOTE_MAX))
+                            .collect();
+                        format!("{head}{tail}")
+                    } else {
+                        note
+                    };
+                    e.merged = 0;
+                    // Without a writer nothing is stored, so nothing is merged later.
+                    e.last_stored = self.writer.get().map(|_| (finished_at, status));
                     let skipped_passes = i32::try_from(e.idle_count).unwrap_or(i32::MAX);
                     e.idle_count = 0;
                     Some(Run { started_at, finished_at, status, note, skipped_passes })
@@ -270,6 +296,8 @@ impl Registry {
             let Some(e) = jobs.get_mut(name) else { return };
             e.running_since = None;
             e.last_status = Some(RunStatus::Failed);
+            e.last_stored = Some((now, RunStatus::Failed));
+            e.merged = 0;
             let skipped_passes = i32::try_from(e.idle_count).unwrap_or(i32::MAX);
             e.idle_count = 0;
             Run {
@@ -301,6 +329,12 @@ impl Registry {
         out.sort_by_key(|s| s.name);
         out
     }
+}
+
+/// A pass with the same status as the last stored row, within the merge window.
+fn repeats_last(e: &Entry, status: RunStatus, at: DateTime<Utc>) -> bool {
+    e.last_stored
+        .is_some_and(|(t, s)| s == status && (at - t).num_seconds() < MERGE_WINDOW)
 }
 
 fn state_of(e: &Entry, now: DateTime<Utc>) -> JobState {
@@ -670,8 +704,9 @@ mod tests {
         let (r, _rx) = with_writer(1);
         r.register_at(&every("j", 5), t(T0));
         tokio::time::timeout(Duration::from_secs(1), async {
-            for _ in 0..3 {
-                r.record("j", t(T0), t(T0), Pass::done("x"));
+            for i in 0..3 {
+                let at = t(T0) + secs(i * 61);
+                r.record("j", at, at, Pass::done("x"));
             }
         })
         .await
@@ -718,6 +753,49 @@ mod tests {
         assert_eq!(row.note, "after");
         assert!(rx.try_recv().is_err());
         r.attach_writer(mpsc::channel(1).0);
+    }
+
+    #[test]
+    fn repeated_failures_within_a_minute_store_one_row() {
+        let (r, mut rx) = with_writer(8);
+        r.register_at(&every("j", 5), t(T0));
+        for i in 0..5 {
+            let at = t(T0) + secs(i * 5);
+            r.record("j", at, at, Pass::Failed("db down".into()));
+        }
+        assert_eq!(rx.try_recv().unwrap().1.note, "db down");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_status_flip_is_stored_at_once() {
+        let (r, mut rx) = with_writer(8);
+        r.register_at(&every("j", 5), t(T0));
+        r.record("j", t(T0), t(T0), Pass::done("a"));
+        r.record("j", t(T0) + secs(1), t(T0) + secs(1), Pass::failed("b"));
+        r.record("j", t(T0) + secs(2), t(T0) + secs(2), Pass::done("c"));
+        let notes: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|(_, r)| r.note)
+            .collect();
+        assert_eq!(notes, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn after_a_minute_the_row_is_stored_with_the_merged_count() {
+        let (r, mut rx) = with_writer(8);
+        r.register_at(&every("j", 5), t(T0));
+        for i in 0..4 {
+            let at = t(T0) + secs(i * 20);
+            r.record("j", at, at, Pass::Failed("db down".into()));
+        }
+        // Rows at 0 s and 60 s; the passes at 20 s and 40 s were merged.
+        let first = rx.try_recv().unwrap().1;
+        let second = rx.try_recv().unwrap().1;
+        assert_eq!(
+            (first.note.as_str(), second.note.as_str()),
+            ("db down", "db down (+2 similar passes)")
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

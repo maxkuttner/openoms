@@ -429,7 +429,7 @@ fn pass_of((cancelled, sent): (usize, usize)) -> Pass {
     if cancelled + sent == 0 {
         Pass::Idle
     } else {
-        Pass::done(format!("{cancelled} cancelled, {sent} sent"))
+        Pass::done(format!("{cancelled} cancel started, {sent} sent"))
     }
 }
 
@@ -975,12 +975,6 @@ pub(crate) async fn send_native(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn contingency_sweep_pass_maps_to_idle_done() {
-        assert_eq!(pass_of((0, 0)), Pass::Idle);
-        assert_eq!(pass_of((1, 2)), Pass::Done("1 cancelled, 2 sent".into()));
-    }
     use crate::domain::orders::commands::ExecutionReport;
     use crate::execution::process_execution_report;
     use crate::order_entry::tests::synthetic_world;
@@ -988,6 +982,15 @@ mod tests {
     use gateway::adapter::{BrokerAdapter, BrokerError, BrokerOrderRequest, BrokerOrderResponse};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::Arc;
+
+    #[test]
+    fn contingency_sweep_pass_maps_to_idle_done() {
+        assert_eq!(pass_of((0, 0)), Pass::Idle);
+        assert_eq!(
+            pass_of((1, 2)),
+            Pass::Done("1 cancel started, 2 sent".into())
+        );
+    }
 
     /// A venue that gives each order its own id and counts sends and cancels.
     #[derive(Default)]

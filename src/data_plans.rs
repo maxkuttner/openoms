@@ -371,6 +371,7 @@ pub async fn run(state: AppState, master: Option<crate::secrets::MasterKey>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authz_schema_tests::migrated_db;
 
     #[test]
     fn flush_pass_maps_to_idle_done_failed() {
@@ -379,7 +380,6 @@ mod tests {
         assert_eq!(flush_pass_of((2, 1)), Pass::Failed("1 of 3 observations not written".into()));
         assert_eq!(flush_pass_of((0, 1)), Pass::Failed("1 of 1 observations not written".into()));
     }
-    use crate::authz_schema_tests::migrated_db;
 
     const MICS: &[&str] = &["XNAS", "XNYS"];
     static PLANS: [Plan; 2] = [
