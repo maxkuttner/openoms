@@ -84,6 +84,21 @@ The order state machine lives in `src/domain/orders/`.
 `npm run build` writes `clients/web/dist`. `src/cockpit.rs` embeds that folder in the binary and serves it at `/app/`.
 Trading screens are for every user. The Admin Panel is for admins.
 
+## Background jobs
+
+Each recurring loop is a job in the registry (`src/jobs/registry.rs`). The Jobs
+page and `/admin/jobs/scheduled` read it. To add a loop:
+
+1. Add a `JOB` const (`JobSpec`: name, description, schedule) to the loop file.
+2. Call `registry::register` when the loop starts.
+3. Wrap each pass in `registry::run`. Return `Idle` when nothing changed. Idle
+   passes are counted, not stored.
+4. In the supervisor that restarts the loop, call `registry::panicked`.
+
+Do not wrap a stream (order engine, market data, FIX session, outbox). A stream
+has no passes. Keep the hot path free of the registry: it only records after a
+pass and never blocks or fails the loop. Stored runs go through `run_store.rs`.
+
 ## Where things live
 
 | To change | Look in |
@@ -104,6 +119,7 @@ Trading screens are for every user. The Admin Panel is for admins.
 | Statements and CSV exports | `src/statements/` (`build.rs`, `export.rs`, `api.rs`), `src/csv.rs` |
 | FIX drop copy | `src/dropcopy/` (`store.rs`, `api.rs`, `send.rs`), `crates/gateway/src/fix_acceptor/` |
 | Bracket and OCO | `src/contingency.rs` |
+| Background job registry | `src/jobs/registry.rs`, `src/jobs/run_store.rs` |
 | Prices and marks | `src/marks.rs`, `src/mark_router.rs` |
 | Options and futures | `src/contracts.rs`, `src/derivatives_api.rs`, `src/futures/` |
 | Sign-in and permissions | `src/auth.rs`, `src/authz.rs`, `src/local_auth.rs` |
