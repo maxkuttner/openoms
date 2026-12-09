@@ -1,11 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import type { StatusQuote } from "./chainStatus.ts";
 import { chainStatus, refusedSummary, usOptionsOpen } from "./chainStatus.ts";
 
 const OPEN = new Date("2026-12-09T15:00:00Z");
 const CLOSED = new Date("2026-12-09T22:00:00Z");
-const q = (o: Record<string, unknown> = {}) => ({ bid: null, ask: null, last: null, delayed: false, ...o }) as never;
-const ref = (code: number, message = "IBKR: x") => q({ refused: { code, message } });
+const q = (o: Record<string, unknown> = {}) => ({ bid: null, ask: null, last: null, delayed: false, ...o }) as StatusQuote;
+const ref = (code: number | null, message = "IBKR: x") => q({ refused: { code, message } });
 
 test("usOptionsOpen_is_true_inside_the_session", () => assert.equal(usOptionsOpen(OPEN), true));
 test("usOptionsOpen_is_false_before_the_open", () => assert.equal(usOptionsOpen(new Date("2026-12-09T14:29:00Z")), false));
@@ -27,7 +28,7 @@ test("refused_354_everywhere_is_not_subscribed", () => {
 test("refused_10197_is_refused_with_code_and_meaning", () => {
   const s = chainStatus([ref(10197)], OPEN);
   assert.equal(s.state, "refused");
-  assert.equal(s.headline, "1 lines refused: 10197 competing session");
+  assert.equal(s.headline, "1 line refused: 10197 competing session");
   assert.match(s.guidance ?? "", /one session/i);
 });
 test("mixed_codes_list_the_most_frequent_first", () => {
@@ -37,10 +38,10 @@ test("mixed_codes_list_the_most_frequent_first", () => {
 test("refusal_beats_a_priced_line", () => {
   const s = chainStatus([ref(354), q({ bid: 1 })], OPEN);
   assert.equal(s.state, "not_subscribed");
-  assert.equal(s.headline, "1 lines refused: 354 not subscribed");
+  assert.equal(s.headline, "1 line refused: 354 not subscribed");
 });
 test("unknown_code_uses_server_message", () => {
-  assert.equal(refusedSummary([ref(999, "IBKR: odd thing")]), "1 lines refused: 999 odd thing");
+  assert.equal(refusedSummary([ref(999, "IBKR: odd thing")]), "1 line refused: 999 odd thing");
 });
 
 test("delayed_when_all_priced_lines_are_delayed", () =>
@@ -55,3 +56,23 @@ test("a_line_with_no_price_does_not_count_as_priced", () =>
 test("closed_when_nothing_is_priced_outside_hours", () => assert.equal(chainStatus([], CLOSED).state, "closed"));
 test("waiting_when_nothing_is_priced_inside_hours", () => assert.equal(chainStatus([q()], OPEN).state, "waiting"));
 test("closed_but_priced_is_live", () => assert.equal(chainStatus([q({ last: 3 })], CLOSED).state, "live"));
+
+test("null_code_shows_only_the_message", () => {
+  const s = chainStatus([ref(null, "IBKR: line limit reached")], OPEN);
+  assert.equal(s.headline, "1 line refused: line limit reached");
+  assert.equal(s.state, "refused");
+  assert.equal(s.guidance, null);
+});
+test("delayed_has_guidance", () =>
+  assert.match(chainStatus([q({ bid: 1, delayed: true })], OPEN).guidance ?? "", /Subscribe to OPRA/));
+test("10168_and_354_stay_not_subscribed", () =>
+  assert.equal(chainStatus([ref(10168), ref(354)], OPEN).state, "not_subscribed"));
+test("code_200_has_summary_and_guidance", () => {
+  const s = chainStatus([ref(200)], OPEN);
+  assert.equal(s.headline, "1 line refused: 200 no such contract");
+  assert.match(s.guidance ?? "", /no such contract/);
+});
+test("usOptionsOpen_sunday_false_friday_1559_true", () => {
+  assert.equal(usOptionsOpen(new Date("2026-12-13T15:00:00Z")), false);
+  assert.equal(usOptionsOpen(new Date("2026-12-11T20:59:00Z")), true);
+});
