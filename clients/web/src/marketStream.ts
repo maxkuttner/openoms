@@ -9,7 +9,7 @@ export type ProductStatus = { code: string; label: string; rank: number; bars: s
 export type Session = { tz: string; open: string; close: string };
 export type TradeItem = { p: number; s: number; side: string | null; t: number };
 /** One watched contract's latest prices (an options chain row); a side without a price is null. */
-export type QuoteItem = { id: number; bid: number | null; ask: number | null; last: number | null; delayed: boolean; refused?: { code: number | null; message: string } | null };
+export type QuoteItem = { id: number; bid: number | null; ask: number | null; last: number | null; delayed: boolean; refused: { code: number | null; message: string } | null };
 export type ChainQuote = Omit<QuoteItem, "id">;
 export type MarketFrame =
   | { type: "status"; products: ProductStatus[]; note: string | null; session?: Session | null }

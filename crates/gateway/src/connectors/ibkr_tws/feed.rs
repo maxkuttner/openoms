@@ -249,9 +249,16 @@ pub fn refusal_reason(code: i32, message: &str) -> String {
         10168 => "IBKR: no market data subscription and delayed data not enabled".into(),
         10197 => "IBKR: market data taken by a competing live session".into(),
         200 => "IBKR: no such contract".into(),
-        _ => format!("IBKR refused the line ({code}): {message}"),
+        _ => {
+            // IBKR's text goes to browsers: keep it short.
+            let message: String = message.chars().take(MAX_REFUSAL_TEXT).collect();
+            format!("IBKR refused the line ({code}): {message}")
+        }
     }
 }
+
+/// Most characters of IBKR's own error text kept in a refusal.
+const MAX_REFUSAL_TEXT: usize = 160;
 
 fn lines() -> Arc<LineBook> {
     static LINES: OnceLock<Arc<LineBook>> = OnceLock::new();
@@ -1767,10 +1774,16 @@ mod tests {
 
     #[test]
     fn line_limit_refusal_has_no_code() {
-        let id = 987_654_322;
-        lines().refuse(id, None, LINE_LIMIT_REASON);
-        assert_eq!(line_refusal(id), Some(LineRefusal { code: None, message: LINE_LIMIT_REASON.into() }));
-        lines().forget(id);
+        let book = LineBook::default();
+        book.refuse(7, None, LINE_LIMIT_REASON);
+        assert_eq!(book.refusal(7), Some(LineRefusal { code: None, message: LINE_LIMIT_REASON.into() }));
+    }
+
+    #[test]
+    fn a_long_ibkr_message_is_capped_on_a_char_boundary() {
+        let long = "é".repeat(500);
+        let why = refusal_reason(101, &long);
+        assert_eq!(why, format!("IBKR refused the line (101): {}", "é".repeat(MAX_REFUSAL_TEXT)));
     }
 
     #[tokio::test]

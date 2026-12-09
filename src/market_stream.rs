@@ -541,8 +541,8 @@ impl ChainQuotes {
                     let positive = |p: f64| (p > 0.0).then_some(p);
                     (positive(m.bid), positive(m.ask), m.last, m.delayed, refused)
                 }
-                // No mark: a refusal is still worth sending.
-                None if refused.is_some() => (None, None, None, false, refused),
+                // No mark: send a refusal, and send it again when it clears.
+                None if refused.is_some() || self.sent.get(id).is_some_and(|s| s.4.is_some()) => (None, None, None, false, refused),
                 None => continue,
             };
             if self.sent.get(id) != Some(&now) {
@@ -1402,6 +1402,18 @@ mod tests {
         marks.set(1, 1.0, 1.5, Some(1.2), "T", false);
         let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
         assert_eq!(items, vec![QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: false, refused: None }]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusal_clears_without_a_mark() {
+        let (mut chain, _) = refusing_chain();
+        chain.watch(vec![1], load).await;
+        refuse(1, Some(354), NO_SUB);
+        assert!(chain.changed().is_some());
+        unrefuse(1);
+        let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
+        assert_eq!(items, vec![QuoteItem { id: 1, bid: None, ask: None, last: None, delayed: false, refused: None }]);
+        assert_eq!(chain.changed(), None);
     }
 
     #[tokio::test(start_paused = true)]
