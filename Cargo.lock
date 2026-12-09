@@ -3391,7 +3391,7 @@ dependencies = [
 
 [[package]]
 name = "rustoms"
-version = "0.40.2"
+version = "0.40.3"
 dependencies = [
  "aes-gcm",
  "arc-swap",
