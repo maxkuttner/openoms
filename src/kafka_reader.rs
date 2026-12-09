@@ -17,7 +17,7 @@ use rdkafka::message::{Headers, Message};
 use rdkafka::{Offset, TopicPartitionList};
 
 use crate::kafka::KafkaConfig;
-use crate::kafka_events::{KafkaSource, RawMessage};
+use crate::kafka_events::{Chunk, KafkaSource, RawMessage};
 
 /// Limit for one metadata, watermark or offset-by-time call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -83,7 +83,7 @@ impl KafkaSource for RdKafkaSource {
         from: i64,
         max: usize,
         deadline: Instant,
-    ) -> Result<Vec<RawMessage>, String> {
+    ) -> Result<Chunk, String> {
         // Stop at the end offset seen now, so new traffic cannot extend the read.
         let (_, high) = self.watermarks(topic, partition)?;
         let end = high.min(from.saturating_add(max as i64));
@@ -94,12 +94,12 @@ impl KafkaSource for RdKafkaSource {
         let result = self.poll_until(from, end, max, deadline);
         // The next read assigns again. A failed unassign changes nothing here.
         let _ = self.consumer.unassign();
-        result
+        Ok(result)
     }
 }
 
 impl RdKafkaSource {
-    fn poll_until(&self, from: i64, end: i64, max: usize, deadline: Instant) -> Result<Vec<RawMessage>, String> {
+    fn poll_until(&self, from: i64, end: i64, max: usize, deadline: Instant) -> Chunk {
         let mut out = Vec::new();
         let mut next = from;
         while next < end && out.len() < max {
@@ -110,7 +110,8 @@ impl RdKafkaSource {
             let wait = POLL_TIMEOUT.min(deadline - now);
             match self.consumer.poll(wait) {
                 None => continue,
-                Some(Err(e)) => return Err(e.to_string()),
+                // Keep what was read. Report the error with it.
+                Some(Err(e)) => return Chunk { messages: out, error: Some(e.to_string()) },
                 Some(Ok(m)) => {
                     next = m.offset() + 1;
                     let headers = m
@@ -135,7 +136,7 @@ impl RdKafkaSource {
                 }
             }
         }
-        Ok(out)
+        Chunk { messages: out, error: None }
     }
 }
 
@@ -206,7 +207,7 @@ mod tests {
         let src = RdKafkaSource::connect(&cfg(&broker())).unwrap();
         let (low, high) = src.watermarks(&topic, 0).unwrap();
         assert_eq!((low, high), (0, 5));
-        let got = src.read(&topic, 0, 2, 10, soon()).unwrap();
+        let got = src.read(&topic, 0, 2, 10, soon()).unwrap().messages;
         assert_eq!(got.iter().map(|m| m.offset).collect::<Vec<_>>(), vec![2, 3, 4]);
         assert_eq!(got[0].key.as_deref(), Some(&b"k2"[..]));
         // The reader's group has committed nothing for this topic.

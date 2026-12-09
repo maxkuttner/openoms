@@ -68,6 +68,7 @@ pub fn parse_topic_filter(value: &str, cfg: &KafkaConfig) -> Result<Kind, String
 
 // ---------- the I/O trait ----------
 
+#[derive(Debug)]
 pub struct RawMessage {
     pub partition: i32,
     pub offset: i64,
@@ -83,6 +84,8 @@ pub trait KafkaSource: Send {
     fn watermarks(&self, topic: &str, partition: i32) -> Result<(i64, i64), String>;
     /// The first offset at or after the time. `None` when all messages are older.
     fn offset_for_time(&self, topic: &str, partition: i32, ms: i64) -> Result<Option<i64>, String>;
+    /// `Err` when nothing could be read. A poll error after some messages
+    /// came in is returned in `Chunk::error`, so those messages are kept.
     fn read(
         &self,
         topic: &str,
@@ -90,7 +93,14 @@ pub trait KafkaSource: Send {
         from: i64,
         max: usize,
         deadline: Instant,
-    ) -> Result<Vec<RawMessage>, String>;
+    ) -> Result<Chunk, String>;
+}
+
+/// Messages from one `read` call, and the error that stopped it, if any.
+#[derive(Debug, Default)]
+pub struct Chunk {
+    pub messages: Vec<RawMessage>,
+    pub error: Option<String>,
 }
 
 // ---------- decode ----------
@@ -306,7 +316,7 @@ fn read_partition(
     filter: &Filter,
     per_partition: usize,
     deadline: Instant,
-) -> Result<(Vec<Message>, bool), String> {
+) -> Result<(Vec<Message>, bool, Option<String>), String> {
     let (low, high) = source.watermarks(topic, partition)?;
     let since_offset = match filter.since {
         Some(t) => Some(source.offset_for_time(topic, partition, t.timestamp_millis())?),
@@ -314,15 +324,16 @@ fn read_partition(
     };
     let window = plan_window(low, high, per_partition, since_offset);
     if window.count == 0 {
-        return Ok((Vec::new(), window.capped));
+        return Ok((Vec::new(), window.capped, None));
     }
-    let raw = source.read(topic, partition, window.from, window.count, deadline)?;
-    let rows = raw
+    let chunk = source.read(topic, partition, window.from, window.count, deadline)?;
+    let rows = chunk
+        .messages
         .into_iter()
         .map(|r| decode(topic, kind, r))
         .filter(|m| filter.matches(m))
         .collect();
-    Ok((rows, window.capped))
+    Ok((rows, window.capped, chunk.error))
 }
 
 pub fn read_window(
@@ -358,9 +369,14 @@ pub fn read_window(
                 break 'kinds;
             }
             match read_partition(source, topic, kind, partition, filter, per_partition, deadline) {
-                Ok((found, was_capped)) => {
+                Ok((found, was_capped, read_error)) => {
                     rows.extend(found);
                     capped |= was_capped;
+                    // Messages read before the error stay in the result.
+                    if let Some(error) = read_error {
+                        errors.push(TopicError { topic: topic.to_string(), error });
+                        break;
+                    }
                 }
                 Err(error) => {
                     errors.push(TopicError { topic: topic.to_string(), error });
@@ -485,6 +501,7 @@ mod tests {
         data: HashMap<(String, i32), Part>,
         fail_topic: Option<String>,
     fail_read_topic: Option<String>,
+    poll_error_topic: Option<String>,
         reads: Mutex<Vec<String>>,
         calls: Mutex<Vec<String>>,
     }
@@ -514,13 +531,13 @@ mod tests {
             let (_, _, msgs) = &self.data[&(topic.to_string(), partition)];
             Ok(msgs.iter().find(|m| m.timestamp_ms.is_some_and(|t| t >= ms)).map(|m| m.offset))
         }
-        fn read(&self, topic: &str, partition: i32, from: i64, max: usize, _d: Instant) -> Result<Vec<RawMessage>, String> {
+        fn read(&self, topic: &str, partition: i32, from: i64, max: usize, _d: Instant) -> Result<Chunk, String> {
             self.reads.lock().unwrap().push(topic.to_string());
             if self.fail_read_topic.as_deref() == Some(topic) {
                 return Err("read failed".into());
             }
             let (_, _, msgs) = &self.data[&(topic.to_string(), partition)];
-            Ok(msgs
+            let messages = msgs
                 .iter()
                 .filter(|m| m.offset >= from)
                 .take(max)
@@ -532,7 +549,9 @@ mod tests {
                     headers: m.headers.clone(),
                     payload: m.payload.clone(),
                 })
-                .collect())
+                .collect();
+            let error = (self.poll_error_topic.as_deref() == Some(topic)).then(|| "poll failed".to_string());
+            Ok(Chunk { messages, error })
         }
     }
 
@@ -787,6 +806,15 @@ mod tests {
         let r = read_window(&src, &cfg(), &Filter::default(), 10, 10, future());
         assert_eq!(r.messages.len(), 3);
         assert_eq!(r.errors, vec![TopicError { topic: "oms.orders".into(), error: "read failed".into() }]);
+    }
+
+    #[test]
+    fn a_poll_error_keeps_the_messages_already_read() {
+        let mut src = full_source();
+        src.poll_error_topic = Some("oms.orders".into());
+        let r = read_window(&src, &cfg(), &Filter::default(), 10, 10, future());
+        assert_eq!(r.messages.len(), 4);
+        assert_eq!(r.errors, vec![TopicError { topic: "oms.orders".into(), error: "poll failed".into() }]);
     }
 
     #[test]

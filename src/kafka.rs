@@ -136,8 +136,6 @@ impl OutboxSink for KafkaSink {
 mod tests {
     use super::*;
 
-    /// `.env.example` ships the topic variables blank; blank must mean "default",
-    /// not a topic named "".
     #[test]
     fn reader_config_never_commits_and_uses_a_throwaway_group() {
         let cfg = KafkaConfig {
@@ -158,6 +156,8 @@ mod tests {
         assert_ne!(Some(group), cfg.reader_config().get("group.id"));
     }
 
+    /// `.env.example` ships the topic variables blank; blank must mean "default",
+    /// not a topic named "".
     #[test]
     fn blank_topic_falls_back_to_default() {
         assert_eq!(or_default(Ok(String::new()), "oms.fills"), "oms.fills");

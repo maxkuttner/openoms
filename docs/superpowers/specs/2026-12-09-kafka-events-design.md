@@ -60,7 +60,7 @@ Conflicts with the task text:
 
 1. **A consumer per request.** **call** Each request builds a `BaseConsumer` (rdkafka), reads, and drops it. Cost is a few connections,
    fine for one admin user. No pooling, no background task.
-2. **No group, no offsets.** `group.id` is set to a fixed name only because librdkafka wants one. The consumer never calls `subscribe`
+2. **No group, no offsets.** `group.id` is a throwaway `oms-events-reader-<uuid>`, new for each read, only because librdkafka wants one. `assign` never contacts the group coordinator, so no group exists on the broker and nothing is committed. The consumer never calls `subscribe`
    and never commits. Settings: `enable.auto.commit=false`, `enable.auto.offset.store=false`, `enable.partition.eof=false`.
    It uses `assign` with explicit offsets. A group member never exists, so no one's offsets move and no rebalance happens.
 3. **Same settings as the producer, which means no security settings.** **call** The reader copies `bootstrap.servers`, `client.id`
@@ -171,7 +171,7 @@ Conflicts with the task text:
 
 - A topic with a huge partition count or slow broker eats the 5 s. The result then reports errors per topic, not nothing.
 - Messages in the window can be compacted or expired between the watermark call and the read. The reader treats a read that starts below `low` as starting at `low`.
-- librdkafka may log a warning about a missing `group.id` or an unused one. A fixed `group.id` is set; the group is never joined.
+- librdkafka may log a warning about a missing `group.id` or an unused one. The `group.id` is a throwaway `oms-events-reader-<uuid>`; the group is never joined.
 - A payload is shown to an admin as stored. Order events can hold client data. This is an admin-only page, as the order event API is.
 - No integration test with a broker runs in CI. The real source has `#[ignore]` tests named `real_kafka` for a manual run against a local broker.
 - Memory state (`OutboxStatus`) resets at restart, so `last_send_at` is empty until the first publish.

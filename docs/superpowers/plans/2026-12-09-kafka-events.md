@@ -4,7 +4,7 @@
 
 **Goal:** The "Published (Kafka)" tab of the Events page shows what the OMS really published: the newest messages of the four OMS topics, the endpoint and its health, and the outbox rows that wait. The sample Kafka rows go.
 
-**Architecture:** A pure module (`src/kafka_events.rs`) holds the types, window planning, payload decoding, filtering and merging, and a sync trait `KafkaSource` for the I/O. `src/kafka_reader.rs` implements the trait with a read-only rdkafka `BaseConsumer` (explicit `assign`, no group, no commit), made per request and run in `spawn_blocking` under a 5 s deadline. The outbox loop writes a small in-memory `OutboxStatus` (last send, last error). Two admin routes read them. The web tab renders an endpoint panel, a filtered table, a pending group and a payload side panel.
+**Architecture:** A pure module (`src/kafka_events.rs`) holds the types, window planning, payload decoding, filtering and merging, and a sync trait `KafkaSource` for the I/O. `src/kafka_reader.rs` implements the trait with a read-only rdkafka `BaseConsumer` (explicit `assign`, no group join, no commit, throwaway `oms-events-reader-<uuid>` group.id), made per request and run in `spawn_blocking` under a 5 s deadline. The outbox loop writes a small in-memory `OutboxStatus` (last send, last error). Two admin routes read them. The web tab renders an endpoint panel, a filtered table, a pending group and a payload side panel.
 
 **Tech Stack:** Rust (axum, rdkafka 0.34, sqlx, tokio, utoipa), React + TS with shadcn/ui, Astro docs.
 
@@ -100,7 +100,7 @@
 
 **Interfaces:**
 - Produces:
-  - `kafka::KafkaConfig::reader_config(&self) -> ClientConfig`: `bootstrap.servers`, `client.id = <client_id>-viewer`, `broker.address.family = v4`, `group.id = oms-events-viewer`, `enable.auto.commit = false`, `enable.auto.offset.store = false`, `enable.partition.eof = false`, `session.timeout.ms` left at default. A pure function; tests read the map back with `get`.
+  - `kafka::KafkaConfig::reader_config(&self) -> ClientConfig`: `bootstrap.servers`, `client.id = <client_id>-viewer`, `broker.address.family = v4`, `group.id = oms-events-reader-<uuid>` (new per call; assign-only, no coordinator contact, nothing committed), `enable.auto.commit = false`, `enable.auto.offset.store = false`, `enable.partition.eof = false`, `session.timeout.ms` left at default. A pure function; tests read the map back with `get`.
   - `kafka_reader::RdKafkaSource` (holds one `BaseConsumer`), `RdKafkaSource::connect(&KafkaConfig) -> Result<Self, String>`, and `impl KafkaSource`:
     `partitions` from `fetch_metadata(Some(topic), 1 s)`; `watermarks` from `fetch_watermarks(topic, p, 1 s)`; `offset_for_time` from `offsets_for_times` (the offset `End` or an error means `None`); `read` does `assign` of one partition at `Offset::Offset(from)`, polls with a 200 ms timeout until `max` messages, the end offset or the deadline, then `unassign`. A message error ends the read with that error text.
   - `kafka_outbox::OutboxStatus` (cheap `Clone`, inside an `Arc<Mutex<..>>`): `record_published(n, now)`, `record_error(text, now)` (cut to 200 characters), `snapshot() -> OutboxSnapshot { last_send_at, last_error, last_error_at, published_total }`.
