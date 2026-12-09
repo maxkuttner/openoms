@@ -150,7 +150,10 @@ pub struct JobState {
 struct Entry {
     spec: JobSpec,
     registered_at: DateTime<Utc>,
+    /// Since when a pass runs (the oldest of the running ones).
     running_since: Option<DateTime<Utc>>,
+    /// Passes running now. More than one only for a job several tasks share.
+    running: u32,
     last_pass_at: Option<DateTime<Utc>>,
     last_status: Option<RunStatus>,
     idle_count: u32,
@@ -175,7 +178,10 @@ struct RunGuard<'a> {
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
         if let Some(e) = self.registry.lock().get_mut(self.name) {
-            e.running_since = None;
+            e.running = e.running.saturating_sub(1);
+            if e.running == 0 {
+                e.running_since = None;
+            }
         }
     }
 }
@@ -209,6 +215,7 @@ impl Registry {
             spec: *spec,
             registered_at: now,
             running_since: None,
+            running: 0,
             last_pass_at: None,
             last_status: None,
             idle_count: 0,
@@ -226,7 +233,8 @@ impl Registry {
     {
         let started = Utc::now();
         if let Some(e) = self.lock().get_mut(name) {
-            e.running_since = Some(started);
+            e.running += 1;
+            e.running_since.get_or_insert(started);
         }
         let guard = RunGuard { registry: self, name };
         let pass = f().await;
@@ -299,6 +307,7 @@ impl Registry {
         let row = {
             let mut jobs = self.lock();
             let Some(e) = jobs.get_mut(name) else { return };
+            e.running = 0;
             e.running_since = None;
             e.last_status = Some(RunStatus::Failed);
             e.last_stored = Some((now, RunStatus::Failed));
@@ -339,7 +348,9 @@ impl Registry {
 
 /// A pass with the same status as the last stored row, within the merge window.
 fn repeats_last(e: &Entry, status: RunStatus, at: DateTime<Utc>) -> bool {
-    e.last_stored
+    // An event job runs rarely and one run is one fact: every run is stored.
+    e.spec.schedule != Schedule::Event
+        && e.last_stored
         .is_some_and(|(t, s)| s == status && (at - t).num_seconds() < MERGE_WINDOW)
 }
 
@@ -662,6 +673,41 @@ mod tests {
             r.record("j", t(T0), t(T0) + secs(i * 5), Pass::Idle);
         }
         assert!(!state(&r, t(T0) + secs(99 * 5 + 5), "j").stale);
+    }
+
+    #[tokio::test]
+    async fn overlapping_runs_do_not_clear_each_other() {
+        let r = Arc::new(Registry::new(None));
+        r.register(&event("j"));
+        let (a, b) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+        let (a, b) = (Arc::new(a), Arc::new(b));
+        let t1 = {
+            let (r, a) = (r.clone(), a.clone());
+            tokio::spawn(async move { r.run("j", || async move { a.notified().await; Pass::Idle }).await })
+        };
+        let t2 = {
+            let (r, b) = (r.clone(), b.clone());
+            tokio::spawn(async move { r.run("j", || async move { b.notified().await; Pass::Idle }).await })
+        };
+        while r.lock().get("j").unwrap().running < 2 {
+            tokio::task::yield_now().await;
+        }
+        a.notify_one();
+        t1.await.unwrap();
+        assert_eq!(state(&r, Utc::now(), "j").status, PassStatus::Running);
+        b.notify_one();
+        t2.await.unwrap();
+        assert_ne!(state(&r, Utc::now(), "j").status, PassStatus::Running);
+    }
+
+    #[test]
+    fn event_runs_are_never_merged() {
+        let (r, mut rx) = with_writer(8);
+        r.register(&event("j"));
+        for i in 0..3 {
+            r.record("j", t(T0), t(T0) + secs(i), Pass::done("x"));
+        }
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 3);
     }
 
     #[test]

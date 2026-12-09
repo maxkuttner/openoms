@@ -791,6 +791,7 @@ fn pull_pass_maps_reconnect_poll_and_error() {
     assert_eq!(super::pass_of_pull("IBKR_TWS", &r(true, 12, 0, &[])), Pass::done("IBKR_TWS: 12 orders checked, 0 mismatches"));
     assert_eq!(super::pass_of_pull("IBKR_TWS", &r(false, 12, 0, &[])), Pass::Idle);
     assert_eq!(super::pass_of_pull("IBKR_TWS", &r(false, 12, 2, &[])), Pass::done("IBKR_TWS: 12 orders checked, 2 mismatches"));
+    assert_eq!(super::pass_of_pull("IBKR_TWS", &r(false, 12, 1, &[])), Pass::done("IBKR_TWS: 12 orders checked, 1 mismatch"));
     assert_eq!(super::pass_of_pull("BINANCE", &r(true, 1, 1, &["acc: snapshot: down", "second"])), Pass::failed("BINANCE: acc: snapshot: down"));
 }
 

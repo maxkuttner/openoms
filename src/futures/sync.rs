@@ -141,14 +141,6 @@ pub async fn sync_now(State(state): State<AppState>) -> Result<Json<SyncReport>,
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn futures_sync_note_lists_skipped() {
-        let r = |skipped: &[&str]| SyncReport { roots: 5, contracts: 31, skipped: skipped.iter().map(|s| s.to_string()).collect() };
-        assert_eq!(pass_of(&Ok(r(&[]))), Pass::done("5 roots, 31 contracts"));
-        assert_eq!(pass_of(&Ok(r(&["ES: no source", "NQ: x"]))), Pass::done("5 roots, 31 contracts, 2 skipped"));
-        assert_eq!(pass_of(&Err("db down".into())), Pass::failed("db down"));
-    }
     use std::sync::Arc;
 
     use chrono::{DateTime, NaiveDate, Utc};
@@ -157,6 +149,14 @@ mod tests {
     use sqlx::PgPool;
 
     use crate::venue_sources::VenuePolicy;
+
+    #[test]
+    fn futures_sync_note_lists_skipped() {
+        let r = |skipped: &[&str]| SyncReport { roots: 5, contracts: 31, skipped: skipped.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(pass_of(&Ok(r(&[]))), Pass::done("5 roots, 31 contracts"));
+        assert_eq!(pass_of(&Ok(r(&["ES: no source", "NQ: x"]))), Pass::done("5 roots, 31 contracts, 2 skipped"));
+        assert_eq!(pass_of(&Err("db down".into())), Pass::failed("db down"));
+    }
 
     /// A state whose XCME order is IBKR, its contract source answering from `fake`.
     fn state(pool: &PgPool, fake: Listed) -> AppState {

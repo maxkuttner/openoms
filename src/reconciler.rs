@@ -45,13 +45,14 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use gateway::adapter::{BrokerAdapter, InstrumentProvider};
 use gateway::contract::{BrokerOrderOutcome, EngineHandle, IngestOutcome};
-use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 use gateway::venue_event::{Cursor, ExecutionSource, VenueEvent, VenueOrderStatus, VenueOrderUpdate};
 use sqlx::PgPool;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+use crate::jobs::registry::{self, JobSpec, Pass, Schedule};
 
 /// How far before an empty cursor's stamp a pull reaches back, against clock
 /// skew between us and the venue; overlap is free (ingest dedupes).
@@ -72,7 +73,8 @@ pub(crate) struct PullReport {
     pub discover: bool,
     /// Orders the snapshots compared.
     pub checked: usize,
-    /// Orders a snapshot closed, found with a gap, or could not book.
+    /// Orders a snapshot closed, found with a fill gap, or could not book.
+    /// An order whose fields changed at the venue (price, quantity) is not counted.
     pub mismatches: usize,
     pub errors: Vec<String>,
 }
@@ -84,7 +86,8 @@ pub(crate) fn pass_of_pull(connection: &str, r: &PullReport) -> Pass {
         return Pass::failed(format!("{connection}: {e}"));
     }
     if r.discover || r.mismatches > 0 {
-        Pass::done(format!("{connection}: {} orders checked, {} mismatches", r.checked, r.mismatches))
+        let m = if r.mismatches == 1 { "mismatch" } else { "mismatches" };
+        Pass::done(format!("{connection}: {} orders checked, {} {m}", r.checked, r.mismatches))
     } else {
         Pass::Idle
     }
