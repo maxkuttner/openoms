@@ -138,7 +138,7 @@
   - `run_blocking(f, secs)` helper: `spawn_blocking` inside `tokio::time::timeout`; a timeout or a join error becomes an error string.
 - Behaviour:
   - Not configured (`state.kafka()` is `None`): list returns 200 with `configured: false`, `reason: "KAFKA_BROKER is not set"` (the real reason from `KafkaConfig::from_env` is not kept, so the text is fixed), no messages, and still the pending rows. Endpoint returns `configured: false` and nothing else.
-  - Configured: the list builds an `RdKafkaSource` inside `spawn_blocking`, runs `read_window` with a 5 s deadline, then reads pending rows with the existing `fetch_*` functions (100 each, errors become an entry in `errors`), then applies the filters to pending. A connect error or a timeout with nothing read: 504 with a short text. A partial result is a 200 with `errors`.
+  - Configured: the list builds an `RdKafkaSource` inside `spawn_blocking`, runs `read_window` with a 5 s deadline, then reads pending rows with the existing `fetch_*` functions (100 each, errors become an entry in `errors`), then applies the filters to pending. A connect error, a timeout or a partial result: 200 with `errors` (as built; the 504 was dropped).
   - Endpoint never returns 5xx for a Kafka fault: `reachable: false` and `error`. `outbox.pending` is `null` when the DB count fails.
   - No secret in any field (spec decision 3 and 15).
 

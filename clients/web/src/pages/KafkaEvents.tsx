@@ -126,7 +126,7 @@ export function KafkaEvents({ tabs }: { tabs: ReactNode }) {
             </div>
           </div>
 
-                    <Section className="p-0">
+          <Section className="p-0">
             <Table>
               <TableHeader><TableRow><TableHead>Time</TableHead><TableHead>Topic</TableHead><TableHead>Key</TableHead><TableHead>Partition / offset</TableHead><TableHead>Payload</TableHead></TableRow></TableHeader>
               <TableBody>

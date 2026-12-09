@@ -69,7 +69,7 @@ Conflicts with the task text:
    this function and the reader config are the only places to extend. The view never carries a username, password or key.
    No secrets at all, not even a SASL user name.
 4. **Never block the runtime.** The reader is plain blocking rdkafka code. The handler runs it in `tokio::task::spawn_blocking`
-   inside `tokio::time::timeout` (total 5 s). On timeout the handler returns what it has as a failure with a clear error (504 for the list, `reachable: false` for the endpoint).
+   inside `tokio::time::timeout` (total 5 s). On timeout the handler returns 200 with what it has and a clear entry in `errors` (list) or `reachable: false` plus `error` (endpoint). The API never returns 5xx for a Kafka fault.
    A blocking thread that outlives the timeout stops by itself: every rdkafka call inside has its own short timeout and a deadline check.
 5. **A thin trait for the I/O.** **call** `trait KafkaSource` has four sync methods: `partitions(topic)`, `watermarks(topic, partition)`,
    `offset_for_time(topic, partition, ms)` and `read(topic, partition, from_offset, max, deadline)`. The real type `RdKafkaSource` wraps a `BaseConsumer`.
@@ -133,7 +133,7 @@ Conflicts with the task text:
 17. **`GET /admin/events/kafka?topic=&key=&q=&since=&limit=&per_partition=`** returns
     `{ configured, reason, generated_at, messages: [...], pending: [...], pending_total, window_capped, errors: [..] }`.
     A topic that fails to read adds an entry to `errors` (`{ topic, error }`) and the other topics still return. 400 for a bad `since`, `topic` or `limit`
-    (limit above 1000 is cut to 1000, 0 is a 400). 504 when the 5 s deadline passes before anything was read.
+    (limit above 1000 is cut to 1000, 0 is a 400). A deadline or connect error gives 200 with an `errors` entry.
 18. **`GET /admin/events/kafka/endpoint`** returns the view of decision 15. Never fails with 5xx for a Kafka fault: that is `reachable: false` with `error`.
 19. **Admin only, read only, no MFA.** Both routes sit in the `/admin` group. OpenAPI paths and schemas go into `ApiDoc`. `docs/openapi.json` is regenerated.
 
