@@ -1729,6 +1729,86 @@
         ]
       }
     },
+    "/admin/jobs/scheduled": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List scheduled jobs with their state and last run",
+        "operationId": "list_scheduled_jobs",
+        "responses": {
+          "200": {
+            "description": "Stale first, then failed, then by name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduledJobs"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/admin/jobs/scheduled/{name}/runs": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List the stored runs of a scheduled job",
+        "operationId": "list_scheduled_runs",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Scheduled job name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "description": "How many, newest first: default 50, at most 200.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RunView"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No scheduled job of this name"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/admin/jobs/{id}": {
       "get": {
         "tags": [
@@ -9099,6 +9179,16 @@
           "trailing_stop"
         ]
       },
+      "PassStatus": {
+        "type": "string",
+        "description": "Where a job stands now.",
+        "enum": [
+          "running",
+          "ok",
+          "failed",
+          "unknown"
+        ]
+      },
       "Pending": {
         "type": "object",
         "required": [
@@ -10309,6 +10399,45 @@
           "LONG_ONLY"
         ]
       },
+      "RunView": {
+        "type": "object",
+        "description": "One stored pass of a scheduled job.",
+        "required": [
+          "started_at",
+          "finished_at",
+          "duration_ms",
+          "status",
+          "note",
+          "skipped_passes"
+        ],
+        "properties": {
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "finished_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "note": {
+            "type": "string",
+            "description": "What the pass did, or why it failed."
+          },
+          "skipped_passes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Idle passes since the run before this one (a slow job stores only\npasses that did something)."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "status": {
+            "type": "string",
+            "description": "\"ok\" or \"failed\"."
+          }
+        }
+      },
       "SaveRequest": {
         "type": "object",
         "required": [
@@ -10375,6 +10504,91 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ScheduledJob": {
+        "type": "object",
+        "description": "A scheduled job: its live state from this process and its last stored run.",
+        "required": [
+          "name",
+          "description",
+          "schedule",
+          "status",
+          "stale",
+          "passes_since_last_run"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "last_pass_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The end of the last pass of this process, also an idle one. Null since boot if none.",
+            "nullable": true
+          },
+          "last_run": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RunView"
+              }
+            ],
+            "nullable": true
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique job name."
+          },
+          "next_expected_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next pass is due. Null for an event job.",
+            "nullable": true
+          },
+          "passes_since_last_run": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Idle passes since the last stored run.",
+            "minimum": 0
+          },
+          "period_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds between passes. Null for a job that runs only on an event.",
+            "nullable": true,
+            "minimum": 0
+          },
+          "schedule": {
+            "type": "string",
+            "description": "The schedule in words, for example \"every 30 s\" or \"daily 07:00 UTC\"."
+          },
+          "stale": {
+            "type": "boolean",
+            "description": "The job missed its schedule: no pass for more than 3 periods (at least\n60 s), or a daily job past its time plus a 1 h grace. A job that was\nnever run is not stale until that time is over."
+          },
+          "status": {
+            "$ref": "#/components/schemas/PassStatus"
+          }
+        }
+      },
+      "ScheduledJobs": {
+        "type": "object",
+        "required": [
+          "generated_at",
+          "jobs"
+        ],
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScheduledJob"
+            },
+            "description": "Stale first, then failed, then by name."
           }
         }
       },

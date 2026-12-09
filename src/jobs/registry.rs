@@ -125,7 +125,9 @@ pub struct Run {
     pub skipped_passes: i32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a job stands now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum PassStatus {
     Running,
     Ok,

@@ -192,6 +192,8 @@ mod first_run_tests;
         jobs::api::load_connection_universe,
         jobs::api::list_jobs,
         jobs::api::get_job,
+        jobs::api::list_scheduled_jobs,
+        jobs::api::list_scheduled_runs,
         admin::test_broker_connection_credentials,
         admin::list_feed_connections,
         admin::get_feed_connection_credentials,
@@ -290,6 +292,7 @@ mod first_run_tests;
         instruments_import::Contract, instruments_import::ImportResolveRequest, instruments_import::ResolvedRow,
         futures::sync::SyncReport, futures::api::FutureRootView, futures::api::RollTargetView, futures::api::ContractRef, futures::front::FutureContract, rolls::RollRequest, rolls::RollIds, alerts::AlertView, instruments_import::SaveRequest, setup::brokers::UniverseLoadReport,
         jobs::api::UniverseStatus, jobs::api::UniverseState, jobs::api::JobStarted, jobs::api::JobDetail,
+        jobs::api::ScheduledJobs, jobs::api::ScheduledJob, jobs::api::RunView, jobs::registry::PassStatus,
         crate::credentials_api::CredentialSubmission, admin::SaveResponse, admin::TestResponse,
         CreateKey, ApiKeyRecord,
         admin::CreateTradingToken, admin::TradingTokenCreated, admin::TradingTokenRow,
@@ -1175,8 +1178,7 @@ fn build_app(
         .route("/admin/recon-breaks", get(recon_admin_api::list_breaks))
         .route("/admin/recon-breaks/:id/adopt", post(recon_admin_api::adopt_break))
         .route("/admin/recon-breaks/:id/dismiss", post(recon_admin_api::dismiss_break))
-        .route("/admin/jobs", get(jobs::api::list_jobs))
-        .route("/admin/jobs/:id", get(jobs::api::get_job))
+        .merge(jobs::api::admin_routes())
         .route("/admin/feed-connections", get(admin::list_feed_connections))
         .route(
             "/admin/feed-connections/:code/credentials",
@@ -1558,6 +1560,7 @@ async fn serve() {
     // before any connector, though its channel would buffer either way.
     let (engine, engine_rx) = gateway::contract::EngineHandle::new();
     tokio::spawn(order_engine::run(engine_rx, pool.clone(), event_bus.clone()));
+    jobs::registry::start(pool.clone());
 
     // The market data gateway, and the one receiver of every quote it emits.
     // Created here, ahead of `AppState`, for the same reason: a runtime reload
@@ -2032,6 +2035,24 @@ mod tests {
                 expected,
                 "any_configured={any_configured} any_error={any_error}"
             );
+        }
+    }
+
+    #[test]
+    fn openapi_lists_the_scheduled_routes() {
+        use utoipa::OpenApi;
+        let spec = serde_json::to_value(super::ApiDoc::openapi()).unwrap();
+        for path in ["/admin/jobs/scheduled", "/admin/jobs/scheduled/{name}/runs"] {
+            let op = &spec["paths"][path]["get"];
+            assert_eq!(op["tags"][0], "admin", "{path}");
+            assert!(op["security"].is_array(), "{path}");
+        }
+        for schema in ["ScheduledJobs", "ScheduledJob", "RunView"] {
+            assert!(spec["components"]["schemas"][schema]["properties"].is_object(), "{schema}");
+        }
+        let job = &spec["components"]["schemas"]["ScheduledJob"]["properties"];
+        for field in ["schedule", "period_seconds", "status", "stale", "last_run", "last_pass_at", "passes_since_last_run", "next_expected_at"] {
+            assert!(job[field].is_object(), "{field}");
         }
     }
 
