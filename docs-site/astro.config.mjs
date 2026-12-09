@@ -26,7 +26,7 @@ export default defineConfig({
         starlightOpenAPI([{ base: "api", schema: "./.generated/openapi.json", sidebar: { label: "API Reference" } }]),
         // Generated API pages are invisible to the validator; test/dist.test.mjs
         // checks links into them against the built files instead.
-        starlightLinksValidator({ exclude: ["/api", "/api/**"] }),
+        starlightLinksValidator({ exclude: ["/api", "/api/**", "/diagrams/**"] }),
       ],
       sidebar: [
         {

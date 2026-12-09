@@ -1,0 +1,42 @@
+---
+// One diagram on its own page, at full screen width, with no sidebar.
+// Each .mmd file in src/diagrams gets a page at /diagrams/<name>/.
+import Mermaid from "../../components/Mermaid.astro";
+
+const sources = import.meta.glob<string>("../../diagrams/*.mmd", { query: "?raw", import: "default", eager: true });
+
+export function getStaticPaths() {
+  const files = import.meta.glob<string>("../../diagrams/*.mmd", { query: "?raw", import: "default", eager: true });
+  return Object.keys(files).map((path) => ({ params: { name: path.split("/").pop()!.replace(/\.mmd$/, "") } }));
+}
+
+const { name } = Astro.params;
+const code = sources[`../../diagrams/${name}.mmd`];
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Diagram: {name} | openoms</title>
+    <link rel="icon" href="/favicon.svg" />
+    <script is:inline>
+      // Same colour scheme as the docs pages.
+      const stored = localStorage.getItem("starlight-theme");
+      const dark = stored ? stored === "dark" : !matchMedia("(prefers-color-scheme: light)").matches;
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    </script>
+  </head>
+  <body>
+    <a class="back" href="javascript:history.back()">← Back</a>
+    <Mermaid name={name!} code={code} />
+  </body>
+</html>
+
+<style is:global>
+  html { color-scheme: dark; background: #0d1117; color: #d7dce3; }
+  html[data-theme="light"] { color-scheme: light; background: #ffffff; color: #1f2328; }
+  body { margin: 0; padding: 1rem 1.5rem; font-family: ui-sans-serif, system-ui, sans-serif; }
+  .back { color: inherit; font-size: 0.875rem; }
+</style>

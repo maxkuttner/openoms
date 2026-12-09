@@ -165,6 +165,23 @@ test("the architecture page renders all three diagrams", () => {
   assert.ok(html.includes("flowchart LR") && html.includes("erDiagram"), "diagram source not shipped");
 });
 
+test("every diagram link opens its own full-screen page", () => {
+  const pages = ["concepts/architecture", "concepts/market-data"].map((p) => readFileSync(join(DIST, p, "index.html"), "utf8"));
+  const links = pages.flatMap((html) => [...html.matchAll(/href="\/diagrams\/([\w-]+)\/"/g)].map((m) => m[1]));
+  assert.deepEqual([...new Set(links)].sort(), ["er", "market-data", "overview", "runtime"]);
+  for (const name of links) {
+    const html = readFileSync(join(DIST, "diagrams", name, "index.html"), "utf8");
+    assert.ok(html.includes(`data-diagram="${name}"`), `full page for "${name}" has no diagram`);
+    assert.equal(html.match(/<pre class="mermaid\b/g)?.length, 1, `full page for "${name}" ships no source`);
+  }
+});
+
+test("the market data page shows the small overview", () => {
+  const html = readFileSync(join(DIST, "concepts/market-data/index.html"), "utf8");
+  assert.ok(html.includes('data-diagram="market-data-overview"'));
+  assert.ok(html.includes("flowchart TB"), "overview source not shipped");
+});
+
 // The old hand-built site's pages. Every shipped cockpit links to
 // /architecture.html, so these must keep resolving.
 for (const [old, target] of [

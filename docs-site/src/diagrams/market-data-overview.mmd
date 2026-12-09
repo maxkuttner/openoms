@@ -1,0 +1,10 @@
+flowchart TB
+  SRC["Sources<br/>exchange feeds · broker relay · vendors"]:::feed
+  GW["Market data gateway<br/>what to subscribe, with which source"]:::feed
+  CORE["Inside the OMS<br/>marks · live book and trades · stored bars"]:::core
+  UI["Cockpit<br/>Positions · Portfolios · Trade"]:::exec
+  POL{{"Data feeds order + data plans"}}:::core
+
+  SRC --> GW --> CORE --> UI
+  POL -.-> GW
+  POL -.-> CORE

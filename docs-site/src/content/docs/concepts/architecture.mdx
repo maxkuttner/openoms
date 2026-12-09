@@ -91,7 +91,7 @@ sync that adds instruments needs no follow-up step to make them priceable, and
 why nothing can go stale. Each adapter owns its own symbology, so neither end
 knows the other exists.
 
-<Mermaid name="overview" code={overview} caption="Brokers write the catalog; feeds read it and rename in memory." />
+<Mermaid name="overview" code={overview} full="overview" caption="Brokers write the catalog; feeds read it and rename in memory." />
 
 ## Tables and relationships
 
@@ -101,7 +101,7 @@ Two links are soft, by code rather than foreign key: `broker_code` →
 `broker_connection`, and the venue's data products, ordered per venue in
 `venue_source` (see [Market data](/concepts/market-data/)).
 
-<Mermaid name="er" code={er} caption="Tables and foreign keys, with instrument at the centre." />
+<Mermaid name="er" code={er} full="er" caption="Tables and foreign keys, with instrument at the centre." />
 
 ## Runtime — the two paths
 
@@ -109,6 +109,6 @@ Pricing derives its symbols through `FeedSymbology`; order routing reads
 `broker_instrument`. The two never cross — a feed can price an instrument no
 broker trades, and a broker can trade an instrument no feed prices.
 
-<Mermaid name="runtime" code={runtime} caption="The pricing path and the execution path never cross." />
+<Mermaid name="runtime" code={runtime} full="runtime" caption="The pricing path and the execution path never cross." />
 
 See also the [API reference](/api/).

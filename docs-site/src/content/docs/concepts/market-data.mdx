@@ -4,13 +4,13 @@ description: How market data flows through the OMS, how it picks a price for eac
 ---
 
 import Mermaid from "../../../components/Mermaid.astro";
-import flow from "../../../diagrams/market-data.mmd?raw";
+import overview from "../../../diagrams/market-data-overview.mmd?raw";
 
 ## How market data flows
 
 Market data passes through four layers, from the provider to your screen.
 
-<Mermaid name="market-data" code={flow} caption="Sources feed the gateway; the OMS turns their data into marks, live book and trades, and stored bars; the cockpit reads them. The Data feeds order and data plans decide which source may serve each venue." />
+<Mermaid name="market-data-overview" code={overview} fit full="market-data" caption="Sources feed the gateway; the OMS turns their data into marks, live book and trades, and stored bars; the cockpit reads them." />
 
 1. **Sources.** Exchange feeds (Binance, Bybit, OKX, Coinbase) relay their own
    market. A broker relays the exchanges you trade there (IBKR). A vendor sells data per

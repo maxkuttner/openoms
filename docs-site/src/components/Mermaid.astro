@@ -8,13 +8,18 @@ interface Props {
   name: string;
   code: string;
   caption?: string;
+  /** Scale down to the column width instead of scrolling. For small diagrams. */
+  fit?: boolean;
+  /** Name of a diagram to open on its own full-screen page. */
+  full?: string;
 }
-const { name, code, caption } = Astro.props;
+const { name, code, caption, fit = false, full } = Astro.props;
 ---
 
-<figure class="diagram" data-diagram={name}>
+<figure class:list={["diagram", { fit }]} data-diagram={name}>
   <pre class="mermaid" data-source={code}>{code}</pre>
   {caption && <figcaption>{caption}</figcaption>}
+  {full && <a class="full" href={`/diagrams/${full}/`}>Open the full diagram →</a>}
 </figure>
 
 <script>
@@ -95,6 +100,16 @@ const { name, code, caption } = Astro.props;
   /* Starlight caps content SVGs at the column width; a diagram scrolls instead. */
   .diagram :global(svg) {
     max-width: none;
+  }
+  .diagram.fit :global(svg) {
+    max-width: 100%;
+    height: auto;
+  }
+  .full {
+    display: block;
+    margin-top: 0.5rem;
+    font-size: var(--sl-text-sm);
+    text-align: center;
   }
   figcaption {
     color: var(--sl-color-gray-3);
