@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
-import { Activity, BriefcaseBusiness, CandlestickChart, ChevronRight, Clock, ListOrdered, Shield } from "lucide-react";
+import { Activity, BriefcaseBusiness, CandlestickChart, ChevronRight, Clock, FileCheck, ListOrdered, Shield } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton,
@@ -19,10 +19,10 @@ import { KillButton } from "../components/risk/KillButton";
 import { RiskStatusButton } from "../components/risk/RiskStatus";
 import { useSession } from "./session";
 
-const PAGE_ICONS: Record<string, typeof Shield> = {
-  portfolios: BriefcaseBusiness, orders: ListOrdered, jobs: Clock, events: Activity,
+const PAGE_ICONS: Record<string, typeof Shield> = { jobs: Clock, events: Activity };
+const GROUP_ICONS: Record<NavGroup["id"], typeof Shield> = {
+  trade: CandlestickChart, portfolios: BriefcaseBusiness, orders: ListOrdered, "post-trade": FileCheck, admin: Shield,
 };
-const GROUP_ICONS: Record<NavGroup["id"], typeof Shield> = { trade: CandlestickChart, admin: Shield };
 
 /** Admin items stand for a whole Admin Panel tab; other items for their own path. */
 function isActive(page: Page, pathname: string, group?: NavGroup["id"]): boolean {
@@ -49,7 +49,7 @@ function Group({ group, pathname }: { group: NavGroup; pathname: string }) {
             {group.pages.map((p) => (
               <SidebarMenuSubItem key={p.path}>
                 <SidebarMenuSubButton asChild isActive={isActive(p, pathname, group.id)}>
-                  <NavLink to={p.path} end={p.path === "/"}>{p.title}</NavLink>
+                  <NavLink to={p.path} end={p.path === "/"}>{p.label ?? p.title}</NavLink>
                 </SidebarMenuSubButton>
               </SidebarMenuSubItem>
             ))}
@@ -60,7 +60,7 @@ function Group({ group, pathname }: { group: NavGroup; pathname: string }) {
   );
 }
 
-/** shadcn sidebar (Trade group, main pages, Admin group for admins) + top bar + page. */
+/** shadcn sidebar (groups, top-level links, Admin group for admins) + top bar + page. */
 export function Shell() {
   const { admin, me } = useSession();
   const { pathname } = useLocation();
@@ -89,18 +89,17 @@ export function Shell() {
         <SidebarContent>
           <SidebarGroup>
             <SidebarMenu>
-              <Group group={nav.groups[0]} pathname={pathname} />
-              {nav.pages.map((p) => {
-                const Icon = PAGE_ICONS[p.id];
+              {nav.map((item) => {
+                if ("pages" in item) return <Group key={item.id} group={item} pathname={pathname} />;
+                const Icon = PAGE_ICONS[item.id];
                 return (
-                  <SidebarMenuItem key={p.path}>
-                    <SidebarMenuButton asChild isActive={isActive(p, pathname)} tooltip={p.title}>
-                      <NavLink to={p.path}>{Icon && <Icon />}<span>{p.title}</span></NavLink>
+                  <SidebarMenuItem key={item.path}>
+                    <SidebarMenuButton asChild isActive={isActive(item, pathname)} tooltip={item.title}>
+                      <NavLink to={item.path}>{Icon && <Icon />}<span>{item.title}</span></NavLink>
                     </SidebarMenuButton>
                   </SidebarMenuItem>
                 );
               })}
-              {nav.groups.slice(1).map((g) => <Group key={g.id} group={g} pathname={pathname} />)}
             </SidebarMenu>
           </SidebarGroup>
         </SidebarContent>
