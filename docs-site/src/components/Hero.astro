@@ -1,0 +1,87 @@
+---
+// Starlight's hero, with the product clip beside the headline on the home
+// page (text and buttons left, clip right; stacked on phones). Any other page
+// with a hero keeps Starlight's own.
+import Default from "@astrojs/starlight/components/Hero.astro";
+import { LinkButton } from "@astrojs/starlight/components";
+import PlatformDemo from "./PlatformDemo.astro";
+
+const isHome = Astro.url.pathname === import.meta.env.BASE_URL;
+const { data } = Astro.locals.starlightRoute.entry;
+const { title = data.title, tagline, actions = [] } = data.hero || {};
+---
+
+{
+  isHome ? (
+    <div class="home-hero">
+      <div class="copy">
+        <h1 id="_top" data-page-title set:html={title} />
+        {tagline && <div class="tagline" set:html={tagline} />}
+        {actions.length > 0 && (
+          <div class="actions">
+            {actions.map(({ attrs: { class: className, ...attrs } = {}, icon, link: href, text, variant }) => (
+              <LinkButton {href} {variant} icon={icon?.name} class:list={[className]} {...attrs}>
+                {text}
+                {icon?.html && <Fragment set:html={icon.html} />}
+              </LinkButton>
+            ))}
+          </div>
+        )}
+      </div>
+      <PlatformDemo />
+    </div>
+  ) : (
+    <Default />
+  )
+}
+
+<style>
+  .home-hero {
+    display: grid;
+    grid-template-columns: 100%;
+    align-items: center;
+    gap: 2.5rem;
+    padding-block: 2rem 1rem;
+  }
+  .copy {
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+    align-items: center;
+    text-align: center;
+  }
+  .copy > * {
+    max-width: 34ch;
+  }
+  h1 {
+    font-size: clamp(var(--sl-text-3xl), calc(0.25rem + 4.5vw), var(--sl-text-5xl));
+    line-height: var(--sl-line-height-headings);
+    font-weight: 600;
+    color: var(--sl-color-white);
+  }
+  .tagline {
+    color: var(--docs-muted);
+    font-size: clamp(var(--sl-text-base), calc(0.0625rem + 1.6vw), var(--sl-text-lg));
+  }
+  .actions {
+    display: flex;
+    gap: 1rem 2rem;
+    flex-wrap: wrap;
+    justify-content: center;
+    max-width: none;
+  }
+  @media (min-width: 50rem) {
+    .home-hero {
+      grid-template-columns: 4fr 7fr;
+      gap: 3rem;
+      padding-block: clamp(2.5rem, calc(1rem + 8vmin), 7rem);
+    }
+    .copy {
+      align-items: flex-start;
+      text-align: start;
+    }
+    .actions {
+      justify-content: flex-start;
+    }
+  }
+</style>

@@ -204,6 +204,40 @@ test("operation pages show cURL, Python and Rust samples, not JavaScript", () =>
   assert.ok(!html.includes("fetch(url, options)"), "JavaScript sample still present");
 });
 
+test("the home page hero plays the product clip beside the headline", () => {
+  const html = readFileSync(join(DIST, "index.html"), "utf8");
+  const hero = html.match(/<div class="home-hero[\s\S]*?<\/figure>/)?.[0] ?? "";
+  assert.ok(hero, "no home hero with the clip");
+  assert.match(hero, /<h1[^>]*data-page-title/, "the hero lost its headline");
+  const video = hero.match(/<video[^>]*>/)?.[0] ?? "";
+  for (const attr of ["autoplay", "muted", "loop", "playsinline"]) {
+    assert.match(video, new RegExp(`\\s${attr}[\\s>=]`), `the clip is not ${attr}`);
+  }
+  const poster = video.match(/poster="([^"]+)"/)?.[1];
+  const sources = [...hero.matchAll(/<source src="([^"]+)" type="video\/(webm|mp4)"/g)];
+  assert.deepEqual(sources.map((s) => s[2]), ["webm", "mp4"], "the clip needs a WebM and an MP4 source");
+  for (const url of [poster, ...sources.map((s) => s[1])]) {
+    assert.ok(url?.startsWith(BASE), `${url} is not under ${BASE}`);
+    const file = join(DIST, url.slice(BASE.length));
+    assert.ok(existsSync(file), `${url} is not built`);
+    assert.ok(statSync(file).size < 3_000_000, `${url} is over 3 MB`);
+  }
+  const other = readFileSync(join(DIST, "getting-started/index.html"), "utf8");
+  assert.ok(!other.includes("platform-demo"), "the clip leaked onto a docs page");
+});
+
+test("with reduced motion the clip waits on its poster", () => {
+  const html = readFileSync(join(DIST, "index.html"), "utf8");
+  const inline = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  const bundled = [...html.matchAll(/<script[^>]*src="\/(_astro\/[^"]+\.js)"/g)].map((m) =>
+    readFileSync(join(DIST, m[1]), "utf8"),
+  );
+  const script = inline.concat(bundled).find((src) => src.includes("platform-demo"));
+  assert.ok(script, "no script handling the clip");
+  assert.match(script, /prefers-reduced-motion/, "the clip ignores reduced motion");
+  assert.match(script, /\.pause\(\)/, "the clip keeps playing with reduced motion");
+});
+
 test("the landing page has its background image, in dark mode only", () => {
   const css = readdirSync(join(DIST, "_astro"))
     .filter((f) => f.endsWith(".css"))
