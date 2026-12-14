@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.43.0 (2026-12-14)
+
+### Feat
+
+- Hyperliquid perpetuals and funding booking (ERO-42)
+
 ## v0.42.0 (2026-12-14)
 
 ### Feat
