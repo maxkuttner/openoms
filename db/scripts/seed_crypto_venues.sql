@@ -14,7 +14,8 @@ INSERT INTO venue (code, name, mic, status) VALUES
     ('BINANCE', 'Binance', NULL, 'ACTIVE'),
     ('BYBIT',   'Bybit',   NULL, 'ACTIVE'),
     ('COINBASE', 'Coinbase', NULL, 'ACTIVE'),
-    ('OKX',      'OKX',      NULL, 'ACTIVE')
+    ('OKX',      'OKX',      NULL, 'ACTIVE'),
+    ('HYPERLIQUID', 'Hyperliquid', NULL, 'ACTIVE')
 ON CONFLICT (code) DO NOTHING;
 
 RESET ROLE;

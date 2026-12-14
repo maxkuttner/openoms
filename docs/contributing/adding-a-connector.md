@@ -90,7 +90,7 @@ Other connectors to copy:
    Migrations live in `db/migrations/ods/`. Use the next free number in each folder.
    - `public/NNNN_INSERT_<NAME>_VENUE.sql`: the venue row (see `0026_INSERT_OKX_VENUE.sql`).
      Instruments load with this venue, so it must exist first.
-   - `oms/NNNN_INSERT_<NAME>_FEED_POLICY.sql`: the `provider_feed_policy` row (see `0032_INSERT_OKX_FEED_POLICY.sql`).
+     No feed migration: the `venue_source` rows come from the product list (step 8).
    - For a new database, also add the venue to `db/scripts/seed_crypto_venues.sql` and its calendar to `db/scripts/seed_calendars.sql`.
 
 10. **Add the tests.** Use fakes and saved responses. Never call the network.
@@ -137,7 +137,7 @@ These tests in `src/boundary_tests.rs` keep the structure true:
 - [ ] `connectors/<name>/` with manifest, adapter and stream (and feed, if public)
 - [ ] `pub mod` and an entry in `all()`
 - [ ] A `Product` in `md/products.rs`, if the feed marks instruments
-- [ ] Venue and feed policy migrations, and the seed scripts
+- [ ] Venue migration and the seed scripts
 - [ ] Tests with saved responses, and the pinned lists updated
 - [ ] A docs page, in the sidebar, matching `docs_url`
 - [ ] `cargo test -p gateway` and `cargo test --bin oms` pass

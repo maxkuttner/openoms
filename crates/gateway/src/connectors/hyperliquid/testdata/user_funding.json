@@ -1,0 +1,5 @@
+[
+ {"delta":{"coin":"ETH","fundingRate":"0.0000417","szi":"49.1477","type":"funding","usdc":" -3.625312","nSamples":null},"hash":"0xa166e3fa63c25663024b03f2e0da011a00307e4017465df020210d3d432e7cb8","time":1681222254710},
+ {"delta":{"type":"funding","coin":"xyz:XYZ100","usdc":"2.378343","szi":"-15.0","fundingRate":"0.00000625","nSamples":null},"hash":"0xa166e3fa63c25663024b03f2e0da011a00307e4017465df020210d3d432e7cb9","time":1681222254710},
+ {"delta":{"coin":"BTC","fundingRate":"-0.00001","szi":"-0.5","type":"funding","usdc":"1.5","nSamples":null},"hash":"0xa166e3fa63c25663024b03f2e0da011a00307e4017465df020210d3d432e7cba","time":1681225854710}
+]

@@ -1,0 +1,5 @@
+[
+ {"coin":"BTC","isPositionTpsl":false,"isTrigger":false,"limitPx":"29792.0","oid":91490942,"orderType":"Limit","origSz":"5.0","reduceOnly":false,"side":"A","sz":"4.0","timestamp":1681247412573,"triggerCondition":"N/A","triggerPx":"0.0","cloid":"0x3f6b1c2e8a4d4e5f9b211c2d3e4f5a6b"},
+ {"coin":"BTC","isPositionTpsl":false,"isTrigger":true,"limitPx":"85500.0","oid":91490943,"orderType":"Stop Market","origSz":"0.01","reduceOnly":true,"side":"A","sz":"0.01","timestamp":1681247412574,"triggerCondition":"Price below 90000","triggerPx":"90000.0","cloid":null},
+ {"coin":"@107","isPositionTpsl":false,"isTrigger":false,"limitPx":"18.0","oid":91490944,"orderType":"Limit","origSz":"1.0","reduceOnly":false,"side":"B","sz":"1.0","timestamp":1681247412575,"triggerCondition":"N/A","triggerPx":"0.0"}
+]

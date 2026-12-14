@@ -343,6 +343,7 @@ impl Reconciler {
             VenueEvent::Fill(f) => &mut f.account_ref,
             VenueEvent::Order(o) => &mut o.account_ref,
             VenueEvent::Fee { account_ref, .. } => account_ref,
+            VenueEvent::Funding(f) => &mut f.account_ref,
             VenueEvent::Connected | VenueEvent::Disconnected => return,
         };
         if !slot.is_empty() {
@@ -506,6 +507,10 @@ impl Reconciler {
                     report.errors.push(format!("{account_ref}: scopes: {e}"));
                 }
             }
+            if let Err(e) = self.pull_funding(account_id, &account_ref, None).await {
+                warn!(connection = %self.connection, account = %account_ref, error = %e, "reconciler: funding pull failed");
+                report.errors.push(format!("{account_ref}: funding: {e}"));
+            }
             match self.snapshot(account_id, &account_ref, &gap).await {
                 Ok((checked, mismatches)) => {
                     report.checked += checked;
@@ -519,6 +524,30 @@ impl Reconciler {
         }
         report.gap = gap.load(Ordering::Relaxed);
         report
+    }
+
+    /// Pulls the account's funding payments and books each once.
+    /// It resumes an hour before the newest booked payment; the first pull reads a week back.
+    /// A sweep passes its own start (`from`).
+    async fn pull_funding(&self, account_id: Uuid, account_ref: &str, from: Option<DateTime<Utc>>) -> Result<usize, String> {
+        let since = match from {
+            Some(t) => t,
+            None => crate::funding::resume_from(&self.pool, &self.connection, account_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or_else(|| Utc::now() - chrono::Duration::days(7)),
+        };
+        let payments = self.source.fundings_since(account_ref, since).await.map_err(|e| e.to_string())?;
+        let mut booked = 0;
+        for f in payments {
+            let id = f.funding_id.clone();
+            match self.ingest(VenueEvent::Funding(f)).await {
+                Ok(out) if out.duplicate => {}
+                Ok(_) => booked += 1,
+                Err(e) => warn!(connection = %self.connection, account = account_ref, funding_id = id, error = %e, "reconciler: funding not booked"),
+            }
+        }
+        Ok(booked)
     }
 
     async fn pull_scope(&self, account_id: Uuid, account_ref: &str, scope: &str, gap: &AtomicBool) -> Result<(), String> {
@@ -744,6 +773,9 @@ impl Reconciler {
             }
         };
         for (account_id, account_ref) in accounts {
+            if let Err(e) = self.pull_funding(account_id, &account_ref, Some(obtained_from)).await {
+                report.errors.push(format!("{account_ref}: funding: {e}"));
+            }
             let scopes = match self.scopes(account_id, &account_ref, true).await {
                 Ok(s) => s,
                 Err(e) => {

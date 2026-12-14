@@ -1294,3 +1294,58 @@ async fn a_child_fill_racing_a_parent_cancel_completes() {
         assert_eq!(algo_progress(&w, p).await.1, 2.0);
     }
 }
+
+fn funding(id: &str, amount: f64, position_qty: Option<f64>) -> VenueEvent {
+    VenueEvent::Funding(gateway::venue_event::VenueFunding {
+        funding_id: id.into(),
+        account_ref: "acc".into(),
+        symbol: "BTCUSDT".into(),
+        amount,
+        currency: "USDT".into(),
+        rate: Some(0.0001),
+        position_qty,
+        paid_at: chrono::Utc::now(),
+    })
+}
+
+async fn realized(w: &World) -> f64 {
+    sqlx::query_scalar("SELECT realized_pnl::float8 FROM position WHERE portfolio_id = $1 AND instrument_id = $2")
+        .bind(w.portfolio)
+        .bind(w.instrument.to_string())
+        .fetch_optional(&w.pool)
+        .await
+        .unwrap()
+        .unwrap_or(0.0)
+}
+
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn funding_books_once_on_the_holder_and_survives_a_rebuild() {
+    let w = world().await;
+    ingest(&w.pool, &w.bus, &w.conn, fill("e1", "v1", None, 2.0), None).await.unwrap();
+    // paid 1.5
+    let d = ingest(&w.pool, &w.bus, &w.conn, funding("f1", 1.5, Some(2.0)), None).await.unwrap().decision;
+    assert_eq!(d, Decision::Ignore);
+    assert!((realized(&w).await - -1.5).abs() < 1e-9);
+    // received 0.5; a redelivery is a duplicate
+    ingest(&w.pool, &w.bus, &w.conn, funding("f2", -0.5, Some(2.0)), None).await.unwrap();
+    let d = ingest(&w.pool, &w.bus, &w.conn, funding("f2", -0.5, Some(2.0)), None).await.unwrap().decision;
+    assert_eq!(d, Decision::Duplicate);
+    assert!((realized(&w).await - -1.0).abs() < 1e-9);
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM funding_payment").await, 2);
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM funding_share").await, 2);
+    assert_eq!(position(&w).await, 2.0);
+    // the replay reproduces the incremental result
+    let mut conn = w.pool.acquire().await.unwrap();
+    crate::positions::rebuild_position(&mut conn, w.portfolio, &w.instrument.to_string()).await.unwrap();
+    drop(conn);
+    assert!((realized(&w).await - -1.0).abs() < 1e-9);
+}
+
+#[tokio::test]
+#[ignore = "needs OMS_RELOAD_TEST_DATABASE_URL"]
+async fn funding_with_no_holder_goes_to_the_default_portfolio() {
+    let w = world().await;
+    ingest(&w.pool, &w.bus, &w.conn, funding("f1", 2.0, None), None).await.unwrap();
+    assert!((realized(&w).await - -2.0).abs() < 1e-9);
+}

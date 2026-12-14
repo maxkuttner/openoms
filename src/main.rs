@@ -16,6 +16,7 @@ mod approvals;
 mod compliance_api;
 mod positions;
 mod fees;
+mod funding;
 mod ingest;
 mod reported;
 mod reconciler;

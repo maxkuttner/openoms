@@ -71,6 +71,9 @@ fn bybit(v: &str) -> bool {
 fn okx(v: &str) -> bool {
     v == "OKX"
 }
+fn hyperliquid(v: &str) -> bool {
+    v == "HYPERLIQUID"
+}
 fn coinbase(v: &str) -> bool {
     v == "COINBASE"
 }
@@ -104,6 +107,7 @@ pub fn products() -> Vec<Product> {
         own("BYBIT", "Bybit", "Bybit", bybit),
         own("OKX", "OKX", "OKX", okx),
         own("COINBASE", "Coinbase", "Coinbase", coinbase),
+        own("HYPERLIQUID", "Hyperliquid", "Hyperliquid", hyperliquid),
         Product { code: "IBKR_TWS", provider: "Interactive Brokers", label: "IBKR (TWS)", covers: Covers::By(ibkr), quotes: true, closes: true, kind: ProductKind::BrokerRelay, bars: ALL_TIERS, trades: true, depth: 1, contracts: &[ContractKindTag::Options, ContractKindTag::Futures] },
         // Databento OPRA keeps its original code.
         // The `venue_source` rows and the OPRA feed's `source_code` already use it.

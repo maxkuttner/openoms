@@ -250,6 +250,47 @@
     ]
   },
   {
+    "code": "HYPERLIQUID",
+    "name": "Hyperliquid",
+    "description": "Crypto perpetuals, settled in USDC",
+    "docs_url": "https://openoms.dev/integrations/hyperliquid/",
+    "universe": "About 200 perpetuals",
+    "environments": [
+      {
+        "code": "PAPER",
+        "label": "testnet",
+        "keys_url": "https://app.hyperliquid-testnet.xyz/API"
+      },
+      {
+        "code": "LIVE",
+        "label": "live account",
+        "keys_url": "https://app.hyperliquid.xyz/API"
+      }
+    ],
+    "fields": [
+      {
+        "name": "account_address",
+        "label": "Account address",
+        "secret": false,
+        "input": "text",
+        "section": null,
+        "paper": null,
+        "live": null,
+        "optional": false
+      },
+      {
+        "name": "agent_private_key",
+        "label": "API wallet private key",
+        "secret": true,
+        "input": "text",
+        "section": null,
+        "paper": null,
+        "live": null,
+        "optional": false
+      }
+    ]
+  },
+  {
     "code": "IBKR_TWS",
     "name": "Interactive Brokers (TWS API)",
     "description": "Stocks, futures and options via your IB Gateway or TWS",

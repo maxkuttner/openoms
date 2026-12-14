@@ -1,0 +1,6 @@
+[
+ {"closedPnl":"0.0","coin":"AVAX","crossed":false,"dir":"Open Long","hash":"0xa166e3fa63c25663024b03f2e0da011a00307e4017465df020210d3d432e7cb8","oid":90542681,"px":"18.435","side":"B","startPosition":"26.86","sz":"93.53","time":1681222254710,"fee":"0.01","feeToken":"USDC","tid":118906512037719},
+ {"closedPnl":"12.5","coin":"BTC","crossed":true,"dir":"Close Long","hash":"0xb166e3fa63c25663024b03f2e0da011a00307e4017465df020210d3d432e7cb8","oid":90542690,"px":"95000.0","side":"A","startPosition":"0.002","sz":"0.001","time":1681222255710,"fee":"0.0","feeToken":" USDC","tid":118906512037720,"cloid":"0x3f6b1c2e8a4d4e5f9b211c2d3e4f5a6b"},
+ {"coin":"xyz:XYZ100","px":"25372.0","sz":"0.0353","side":"B","time":1767651180109,"startPosition":"0.7045","dir":"Open Long","closedPnl":"0.0","hash":"0xa166e3fa63c25663024b03f2e0da011a00307e4017465df020210d3d432e7cb9","oid":287286372177,"crossed":false,"fee":"0.026868","tid":164087028129848,"feeToken":" USDC"},
+ {"coin":"@107","px":"18.62041381","sz":"43.84","side":"A","time":1735969713869,"startPosition":"10659.65434798","dir":"Sell","closedPnl":"8722.988077","hash":"0x2222138cc516e3fe746c0411dd733f02e60086f43205af2ae37c93f6a792430b","oid":59071663721,"crossed":true,"fee":"0.304521","tid":907359904431134,"feeToken":"USDC"}
+]

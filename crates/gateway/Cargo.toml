@@ -26,6 +26,9 @@ hmac = "0.12"
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
 ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
 rand = "0.8"
+# Hyperliquid signs actions as EIP-712 typed data: secp256k1 over keccak-256.
+k256 = { version = "0.13", features = ["ecdsa"] }
+sha3 = "0.10"
 # Interactive Brokers TWS API client (the IBKR_TWS connector).
 ibapi = "=5.7.0"
 # ibapi's timestamp type (a history request ends at one).

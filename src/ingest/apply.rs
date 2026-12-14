@@ -137,6 +137,11 @@ async fn ingest_as(
             ingest_fee(pool, bus, connection, account, exec_id, *amount, currency).await?;
             return Ok(Ingested::plain(Decision::Ignore));
         }
+        VenueEvent::Funding(f) => {
+            let account = resolve_account(pool, connection, &f.account_ref).await?;
+            let booked = crate::funding::book(pool, Some(bus), connection, account, f).await?;
+            return Ok(Ingested::plain(if booked == crate::funding::FundingBooked::Duplicate { Decision::Duplicate } else { Decision::Ignore }));
+        }
         VenueEvent::Connected | VenueEvent::Disconnected => return Ok(Ingested::plain(Decision::Ignore)),
     };
     let account = resolve_account(pool, connection, &account_ref).await?;

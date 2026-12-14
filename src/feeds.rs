@@ -32,11 +32,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn public_feeds_are_the_four_crypto_venues() {
+    fn public_feeds_are_the_crypto_venues() {
         let mut codes: Vec<&str> =
             gateway::connectors::all().iter().filter(|c| c.public_feed().is_some()).map(|c| c.manifest().code).collect();
         codes.sort_unstable();
-        assert_eq!(codes, ["BINANCE", "BYBIT", "COINBASE", "OKX"]);
+        assert_eq!(codes, ["BINANCE", "BYBIT", "COINBASE", "HYPERLIQUID", "OKX"]);
         for code in ["DATABENTO", "BINANCE", "BYBIT", "COINBASE", "OKX"] {
             assert!(by_code(code).is_some(), "{code} still resolves");
         }

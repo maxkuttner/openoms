@@ -380,10 +380,11 @@ pub(crate) fn fill_time_sql(order: &str, exec: &str) -> String {
 }
 
 /// Every input the incremental path applies, in [`CANONICAL_ORDER`].
-/// Inputs are fills, fees, allocation transfers and allocation fee shares, for one portfolio ($1, NULL = all)
+/// Inputs are fills, fees, allocation transfers, allocation fee shares and funding shares, for one portfolio ($1, NULL = all)
 /// and one instrument ($2, NULL = all).
 /// A transfer sits at its own time and touches both sides.
 /// A fee share is a quote fee that moves between two sides. It commutes and takes no ordering key.
+/// A funding share is a quote fee at its payment time. It commutes too.
 /// A reported fill (and its Quote or Base fees) joins at its trade time.
 /// It uses its own pinned portfolio (an admin rebook), else the portfolio of its strategy.
 /// Reported fills and transfers carry no global_position.
@@ -437,6 +438,11 @@ fn replay_sql() -> String {
            FROM reported_fill rf JOIN strategy s ON s.code = rf.strategy_code \
            WHERE rf.fee IS NOT NULL AND rf.fee_effect IN ('Quote', 'Base') \
              AND ($1::uuid IS NULL OR COALESCE(rf.portfolio_id, s.portfolio_id) = $1) AND ($2::text IS NULL OR rf.instrument_id::text = $2) \
+           UNION ALL \
+           SELECT fs.portfolio_id, fs.instrument_id, 'buy', 'funding', NULL, \
+                  fs.amount::float8, NULL, fp.paid_at, NULL, true, NULL \
+           FROM funding_share fs JOIN funding_payment fp ON fp.id = fs.funding_payment_id \
+           WHERE ($1::uuid IS NULL OR fs.portfolio_id = $1) AND ($2::text IS NULL OR fs.instrument_id = $2) \
          ) r ORDER BY {CANONICAL_ORDER}"
     )
 }
@@ -529,7 +535,7 @@ fn replay(rows: &[sqlx::postgres::PgRow]) -> HashMap<(Uuid, String), Replayed> {
                 let amount: f64 = r.get("qty");
                 Box::new(move |p| p.apply_fee(-amount, FeeEffect::Quote))
             }
-            "fee_in" => {
+            "fee_in" | "funding" => {
                 let amount: f64 = r.get("qty");
                 Box::new(move |p| p.apply_fee(amount, FeeEffect::Quote))
             }
@@ -786,6 +792,20 @@ pub async fn persist_fee(
     Ok(false)
 }
 
+/// Applies one funding share to its position inside the caller's transaction.
+/// The caller inserts the `funding_share` row first.
+/// Funding changes realized P&L only (like a quote fee), so its place in the order does not matter.
+pub async fn persist_funding(
+    conn: &mut PgConnection,
+    portfolio_id: Uuid,
+    instrument_id: &str,
+    amount: f64,
+) -> Result<(), sqlx::Error> {
+    lock_position(conn, portfolio_id, instrument_id).await?;
+    let next = load(conn, portfolio_id, instrument_id).await?.apply_fee(amount, FeeEffect::Quote);
+    upsert(conn, portfolio_id, instrument_id, next).await
+}
+
 /// Like [`persist_fee`], for the fee of a reported fill, which has no order.
 /// The caller inserts the `reported_fill` row first.
 /// A base fee sits at the key `(trade_time, exec_id)` of its fill and rebuilds when late.
@@ -904,7 +924,8 @@ const INPUT_KEYS: &str = "SELECT os.instrument_id, os.portfolio_id FROM order_st
      UNION SELECT instrument_id, from_portfolio_id FROM allocation_fee WHERE ($1::uuid IS NULL OR from_portfolio_id = $1) \
      UNION SELECT instrument_id, to_portfolio_id FROM allocation_fee WHERE ($1::uuid IS NULL OR to_portfolio_id = $1) \
      UNION SELECT rf.instrument_id::text, COALESCE(rf.portfolio_id, s.portfolio_id) FROM reported_fill rf JOIN strategy s ON s.code = rf.strategy_code \
-       WHERE ($1::uuid IS NULL OR COALESCE(rf.portfolio_id, s.portfolio_id) = $1)";
+       WHERE ($1::uuid IS NULL OR COALESCE(rf.portfolio_id, s.portfolio_id) = $1) \
+     UNION SELECT instrument_id, portfolio_id FROM funding_share WHERE ($1::uuid IS NULL OR portfolio_id = $1)";
 
 /// Boot repair. Rebuilds every position that has booked inputs but no row.
 /// For example, migration 0034 (public) merged two instruments and dropped their positions.

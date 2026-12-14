@@ -52,6 +52,7 @@ export default defineConfig({
             "integrations/bybit",
             "integrations/coinbase",
             "integrations/okx",
+            "integrations/hyperliquid",
             "integrations/databento",
           ],
         },

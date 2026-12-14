@@ -60,11 +60,29 @@ pub struct VenueOrderUpdate {
     pub created_at: Option<DateTime<Utc>>,
 }
 
+/// One funding payment on a perpetual position, identified by `funding_id`.
+/// `amount` uses the fee sign: positive when the account paid, negative when it received.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VenueFunding {
+    pub funding_id: String,
+    pub account_ref: String,
+    /// The venue's symbol of the perpetual (the routing symbol of `broker_instrument`).
+    pub symbol: String,
+    pub amount: f64,
+    pub currency: String,
+    /// The funding rate of the interval, where the venue says.
+    pub rate: Option<f64>,
+    /// The signed position the payment was on, where the venue says.
+    pub position_qty: Option<f64>,
+    pub paid_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum VenueEvent {
     Order(VenueOrderUpdate),
     Fill(VenueFill),
     Fee { exec_id: String, account_ref: String, amount: f64, currency: String },
+    Funding(VenueFunding),
     /// The stream is (re)connected: time to fill any gap.
     Connected,
     Disconnected,
@@ -115,6 +133,11 @@ pub trait ExecutionSource: Send + Sync {
     /// while the stream was down). Costly on some venues: call it on reconnect
     /// and in the EOD sweep, not on every intraday pull. Empty by default.
     async fn held_assets(&self, _account_ref: &str) -> Result<Vec<String>, BrokerError> {
+        Ok(Vec::new())
+    }
+    /// Funding payments on perpetual positions paid at or after `since`, oldest first.
+    /// Re-reads are duplicates by `funding_id`. Empty by default (no perpetuals).
+    async fn fundings_since(&self, _account_ref: &str, _since: DateTime<Utc>) -> Result<Vec<VenueFunding>, BrokerError> {
         Ok(Vec::new())
     }
     fn hints(&self) -> PullHints;

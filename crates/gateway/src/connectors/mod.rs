@@ -21,6 +21,7 @@ pub mod alpaca;
 pub mod binance;
 pub mod bybit;
 pub mod coinbase;
+pub mod hyperliquid;
 #[cfg(feature = "fix")]
 pub mod ibkr;
 pub mod ibkr_tws;
@@ -267,9 +268,9 @@ pub fn exec_stream_code(code: &str, env: &str) -> String {
 /// Every connector, in the order that the cockpit lists them.
 pub fn all() -> &'static [&'static dyn Connector] {
     #[cfg(feature = "fix")]
-    return &[&alpaca::Alpaca, &binance::Binance, &bybit::Bybit, &coinbase::Coinbase, &okx::Okx, &ibkr_tws::IbkrTws, &ibkr::Ibkr];
+    return &[&alpaca::Alpaca, &binance::Binance, &bybit::Bybit, &coinbase::Coinbase, &okx::Okx, &hyperliquid::Hyperliquid, &ibkr_tws::IbkrTws, &ibkr::Ibkr];
     #[cfg(not(feature = "fix"))]
-    return &[&alpaca::Alpaca, &binance::Binance, &bybit::Bybit, &coinbase::Coinbase, &okx::Okx, &ibkr_tws::IbkrTws];
+    return &[&alpaca::Alpaca, &binance::Binance, &bybit::Bybit, &coinbase::Coinbase, &okx::Okx, &hyperliquid::Hyperliquid, &ibkr_tws::IbkrTws];
 }
 
 pub fn by_code(code: &str) -> Option<&'static dyn Connector> {
@@ -304,7 +305,7 @@ mod tests {
             let m = c.manifest();
             let held = (m.native_order_types.contains(&Stop), m.native_order_types.contains(&StopLimit));
             let want = match m.code {
-                "IBKR_TWS" | "ALPACA" => (true, true),
+                "IBKR_TWS" | "ALPACA" | "HYPERLIQUID" => (true, true),
                 "BINANCE" => (false, true),
                 _ => (false, false),
             };
@@ -367,7 +368,7 @@ mod tests {
     #[test]
     fn every_public_feed_keeps_its_label() {
         let labels: Vec<&str> = all().iter().filter_map(|c| c.public_feed()).map(|f| f.label).collect();
-        assert_eq!(labels, ["BINANCE/SPOT", "BYBIT/SPOT", "COINBASE/SPOT", "OKX/SPOT"]);
+        assert_eq!(labels, ["BINANCE/SPOT", "BYBIT/SPOT", "COINBASE/SPOT", "OKX/SPOT", "HYPERLIQUID/PERP"]);
     }
 
     /// A credential stored under another broker's row must not work as this broker's key.
