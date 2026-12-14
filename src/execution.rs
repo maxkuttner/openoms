@@ -96,7 +96,7 @@ pub(crate) async fn load_state(
             stop_price::double precision AS stop_price,
             synthetic, trail_amount::double precision AS trail_amount,
             trail_percent::double precision AS trail_percent,
-            trail_ref::double precision AS trail_ref, armed_at,
+            trail_ref::double precision AS trail_ref, armed_at, reduce_only, post_only,
             original_qty::double precision AS original_qty,
             leaves_qty::double precision AS leaves_qty,
             cum_qty::double precision AS cum_qty,
@@ -146,6 +146,8 @@ pub(crate) async fn load_state(
         trail_percent: row.get("trail_percent"),
         trail_ref: row.get("trail_ref"),
         armed_at: row.get("armed_at"),
+        reduce_only: row.get("reduce_only"),
+        post_only: row.get("post_only"),
     };
     Ok(Some(state))
 }

@@ -311,6 +311,8 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         parent_order_id: parent.map(|p| p.to_string()),
         // only the parent is priced, as a net spread price
         spread_price: parent.is_none(),
+        reduce_only: false,
+        post_only: false,
     };
     let parent_cmd = order(parent_id, parent_id.to_string(), spread, OrderSide::Buy, req.order_type, req.limit_price, None);
     let legs = [(&from, from_side), (&to, to_side)];
@@ -463,6 +465,8 @@ pub async fn submit_roll(state: &AppState, auth: &AuthContext, req: RollRequest)
         stop_price: None,
         external_account_ref: route.external_account_ref.clone(),
         legs: broker_legs,
+        reduce_only: false,
+        post_only: false,
     };
     match order_entry::route_stored(state, auth, parent_id, &route.broker_code, &route.environment, &broker_req, "").await? {
         Routing::Taken(RouteResult::Terminal(status), _) => {

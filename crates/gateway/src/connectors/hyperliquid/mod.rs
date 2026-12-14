@@ -36,6 +36,7 @@ static MANIFEST: Manifest = Manifest {
     instrument_classes: &["PERPETUAL"],
     native_order_types: super::MARKET_LIMIT_STOPS,
     native_contingencies: super::NO_GROUPS,
+    order_flags: &[crate::runtime::OrderFlag::ReduceOnly, crate::runtime::OrderFlag::PostOnly],
     validate: super::no_validation,
 };
 

@@ -352,6 +352,7 @@ pub(crate) fn venue_order_type(binance_type: &str) -> String {
 impl BrokerAdapter for BinanceAdapter {
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
         crate::adapter::refuse_legs(req, "BINANCE")?;
+        crate::adapter::refuse_flags(req, "BINANCE")?;
         let params = order_params(req)?;
 
         info!(symbol = %req.symbol, side = %req.side, "submitting order to Binance");
@@ -374,6 +375,9 @@ impl BrokerAdapter for BinanceAdapter {
     }
 
     async fn submit_group(&self, group: &crate::adapter::BrokerGroup) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+        for req in &group.orders {
+            crate::adapter::refuse_flags(req, "BINANCE")?;
+        }
         if group.kind != crate::runtime::Contingency::Oco {
             return Err(BrokerError::BrokerRejected("Binance spot holds an OCO only, not a bracket".into()));
         }
@@ -1084,6 +1088,8 @@ mod tests {
             stop_price: Some(60000.0),
             external_account_ref: "acc".into(),
             legs: vec![],
+            reduce_only: false,
+            post_only: false,
         }
     }
 

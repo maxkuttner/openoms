@@ -359,12 +359,14 @@ pub(crate) async fn insert_order_state(
             armed_at,
             contingency,
             release_on_fill,
-            native_group
+            native_group,
+            reduce_only,
+            post_only
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
             -- a strategy's order answers to its responsible user; anyone else's to themselves
             COALESCE((SELECT owner_principal_id FROM strategy WHERE principal_id = $3 LIMIT 1), $3),
-            $22, $23, $24, $25, $26, $27, $28, $29, $30
+            $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32
         )
         "#
     )
@@ -398,6 +400,8 @@ pub(crate) async fn insert_order_state(
     .bind(link.contingency)
     .bind(link.release_on_fill)
     .bind(link.native)
+    .bind(s.reduce_only)
+    .bind(s.post_only)
     .execute(&mut *conn)
     .await
     .map_err(|err| ApiError {
@@ -552,7 +556,7 @@ pub(crate) const STATE_COLUMNS: &str = "order_id, client_order_id, portfolio_id,
      stop_price::double precision AS stop_price, \
      synthetic, trail_amount::double precision AS trail_amount, \
      trail_percent::double precision AS trail_percent, \
-     trail_ref::double precision AS trail_ref, armed_at, \
+     trail_ref::double precision AS trail_ref, armed_at, reduce_only, post_only, \
      original_qty::double precision AS original_qty, \
      leaves_qty::double precision AS leaves_qty, \
      cum_qty::double precision AS cum_qty, \
@@ -585,6 +589,8 @@ pub(crate) fn state_from_row(row: &sqlx::postgres::PgRow) -> Result<OrderAggrega
         trail_percent: row.get("trail_percent"),
         trail_ref: row.get("trail_ref"),
         armed_at: row.get("armed_at"),
+        reduce_only: row.get("reduce_only"),
+        post_only: row.get("post_only"),
     })
 }
 
@@ -843,6 +849,73 @@ pub enum Placement {
     Synthetic,
     /// No path can take the order.
     Refused,
+}
+
+/// Refuses a reduce-only or post-only order on a venue that does not take that flag.
+pub(crate) fn venue_takes_flags(broker_code: &str, cmd: &SubmitOrder) -> Result<(), ApiError> {
+    use gateway::runtime::OrderFlag;
+    let taken = gateway::connectors::by_code(broker_code).map_or(&[][..], |c| c.manifest().order_flags);
+    for (wanted, flag, name) in [(cmd.reduce_only, OrderFlag::ReduceOnly, "reduce-only"), (cmd.post_only, OrderFlag::PostOnly, "post-only")] {
+        if wanted && !taken.contains(&flag) {
+            return Err(ApiError {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                message: format!("{broker_code} does not take {name} orders"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The longest the margin check waits for the venue.
+/// A late answer lets the order through: the venue checks margin itself.
+const MARGIN_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Checks the order against the margin the venue says is free.
+/// `None`: it fits, it only reduces, the venue has no margin account, or the venue did not answer.
+async fn margin_refusal(
+    state: &AppState,
+    broker_code: &str,
+    environment: &str,
+    account_ref: &str,
+    broker_symbol: &str,
+    cmd: &SubmitOrder,
+) -> Option<RiskRejection> {
+    if cmd.reduce_only {
+        return None;
+    }
+    let adapter = state.registry().get(broker_code, environment)?;
+    match tokio::time::timeout(MARGIN_CHECK_TIMEOUT, adapter.order_capacity(account_ref, broker_symbol)).await {
+        Ok(Ok(Some(capacity))) => over_capacity(&capacity, cmd),
+        Ok(Ok(None)) => None,
+        Ok(Err(err)) => {
+            warn!(broker_code, symbol = broker_symbol, error = %err, "margin check skipped: the venue gave no trade sizes");
+            None
+        }
+        Err(_) => {
+            warn!(broker_code, symbol = broker_symbol, "margin check skipped: the venue did not answer in time");
+            None
+        }
+    }
+}
+
+/// The refusal of an order larger than the venue's free margin allows on its side.
+pub(crate) fn over_capacity(capacity: &gateway::margin::OrderCapacity, cmd: &SubmitOrder) -> Option<RiskRejection> {
+    let side = cmd.side.as_str();
+    let max = capacity.max_for(side);
+    if cmd.quantity <= max * (1.0 + 1e-9) {
+        return None;
+    }
+    let mode = match capacity.leverage.mode {
+        gateway::margin::MarginMode::Cross => "cross",
+        gateway::margin::MarginMode::Isolated => "isolated",
+    };
+    Some(RiskRejection {
+        code: "insufficient_margin".into(),
+        message: format!(
+            "not enough free margin: the account can {side} at most {max} {} at {}x {mode}",
+            capacity.symbol, capacity.leverage.value
+        ),
+    })
 }
 
 /// Market and limit: always Native. Stop-limit: Native or Refused.
@@ -1256,6 +1329,12 @@ async fn submit_inner(
     // Boundary to domain: put the resolved account into the pure SubmitOrder command.
     let mut cmd = req.into_command(account_id.to_string(), instrument_id_bigint);
     cmd.parent_order_id = link.parent.map(|p| p.to_string());
+    if (cmd.reduce_only || cmd.post_only) && (algo_req.is_some() || allocation.is_some()) {
+        return Err(ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "reduce-only and post-only apply to single orders, not to algo or block orders".to_string(),
+        });
+    }
     let block = match &allocation {
         Some(request) => {
             let grouped = link.parent.is_some() || link.contingency.is_some() || exits.is_some();
@@ -1313,6 +1392,7 @@ async fn submit_inner(
     }
 
     connector_trades(&broker_code, &instrument_class)?;
+    venue_takes_flags(&broker_code, &cmd)?;
     let placed = placement(&broker_code, cmd.order_type);
     if placed == Placement::Refused {
         let kind = if cmd.order_type == OrderType::StopLimit { "stop-limit" } else { "stop" };
@@ -1460,6 +1540,15 @@ async fn submit_inner(
         }
         None => None,
     };
+
+    // The venue's margin, before the transaction: the call never holds a lock.
+    // A held stop and an algo parent send later, so the venue checks them then.
+    if !synthetic && algo.is_none() && !matches!(origin, Origin::Flatten) {
+        if let Some(rejection) = margin_refusal(state, &broker_code, &environment, &external_account_ref, &broker_symbol, &cmd).await {
+            record_rejection(state, auth, order_id, cmd.clone(), &broker_connection_code, &origin, &fix_cl_ord_id, &rejection).await?;
+            return Err(risk_api_error(order_id, rejection));
+        }
+    }
 
     // Start TX1.
     let mut tx = pool.begin().await.map_err(|err| ApiError {
@@ -1758,6 +1847,8 @@ async fn submit_inner(
         stop_price: state_after_submit.stop_price,
         external_account_ref,
         legs: vec![],
+        reduce_only: state_after_submit.reduce_only,
+        post_only: state_after_submit.post_only,
     };
     match route_stored(state, auth, order_id, &broker_code, &environment, &broker_req, &broker_symbol).await? {
         Routing::Taken(..) => {}
@@ -1851,6 +1942,8 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
                 quantity: stop.leaves_qty,
                 parent_order_id: None,
                 spread_price: false,
+                reduce_only: stop.reduce_only,
+                post_only: stop.post_only,
             };
             let facts = GateFacts {
                 quote_currency: &quote_currency,
@@ -1934,6 +2027,8 @@ pub(crate) async fn trigger_stop(state: &AppState, order_id: Uuid, fired_at: f64
         stop_price: None,
         external_account_ref,
         legs: vec![],
+        reduce_only: triggered.reduce_only,
+        post_only: triggered.post_only,
     };
     Ok(send_held(state, &auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol, alerts::STOP_NOT_SENT).await)
 }
@@ -2111,6 +2206,8 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
                 quantity: leg.leaves_qty,
                 parent_order_id: None,
                 spread_price: false,
+                reduce_only: leg.reduce_only,
+                post_only: leg.post_only,
             };
             let facts = GateFacts {
                 quote_currency: &quote_currency,
@@ -2164,6 +2261,8 @@ pub(crate) async fn route_released(state: &AppState, order_id: Uuid) -> Result<(
         stop_price: leg.stop_price,
         external_account_ref,
         legs: vec![],
+        reduce_only: leg.reduce_only,
+        post_only: leg.post_only,
     };
     send_held(state, &auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol, alerts::STOP_NOT_SENT).await;
     Ok(())
@@ -2255,7 +2354,7 @@ pub(crate) async fn cancel_one(app_state: &AppState, auth: &AuthContext, order_i
             stop_price::double precision AS stop_price,
             synthetic, trail_amount::double precision AS trail_amount,
             trail_percent::double precision AS trail_percent,
-            trail_ref::double precision AS trail_ref, armed_at,
+            trail_ref::double precision AS trail_ref, armed_at, reduce_only, post_only,
             original_qty::double precision AS original_qty,
             leaves_qty::double precision AS leaves_qty,
             cum_qty::double precision AS cum_qty,
@@ -2587,6 +2686,8 @@ pub(crate) mod tests {
                 resume_to_status: None,
                 version: 1,
                 observed: false,
+                reduce_only: false,
+                post_only: false,
             };
             let id = Uuid::parse_str(&state.order_id).unwrap();
             let mut conn = pool.acquire().await.unwrap();
@@ -4196,5 +4297,133 @@ pub(crate) mod tests {
             // The test venue may reuse an external id; only a deadlock fails this test.
             assert!(!format!("{x:?}{y:?}").contains("deadlock"), "{x:?} {y:?}");
         }
+    }
+
+    fn flagged(reduce_only: bool, post_only: bool) -> SubmitOrder {
+        let mut cmd = g_request(Uuid::new_v4(), 1).into_command(Uuid::new_v4().to_string(), 1);
+        cmd.reduce_only = reduce_only;
+        cmd.post_only = post_only;
+        cmd
+    }
+
+    #[test]
+    fn flags_go_only_to_a_venue_that_takes_them() {
+        assert!(venue_takes_flags("BINANCE", &flagged(false, false)).is_ok());
+        let err = venue_takes_flags("BINANCE", &flagged(true, false)).unwrap_err();
+        assert_eq!(err.message, "BINANCE does not take reduce-only orders");
+        let err = venue_takes_flags("ALPACA", &flagged(false, true)).unwrap_err();
+        assert_eq!(err.message, "ALPACA does not take post-only orders");
+        assert!(venue_takes_flags("HYPERLIQUID", &flagged(true, true)).is_ok());
+    }
+
+    fn capacity(max_buy: f64, max_sell: f64) -> gateway::margin::OrderCapacity {
+        gateway::margin::OrderCapacity {
+            symbol: "BTC".into(),
+            leverage: gateway::margin::Leverage { value: 10.0, mode: gateway::margin::MarginMode::Cross },
+            max_buy,
+            max_sell,
+            mark_price: Some(100.0),
+        }
+    }
+
+    #[test]
+    fn an_order_above_the_free_margin_on_its_side_is_refused() {
+        let buy = flagged(false, false);
+        assert!(over_capacity(&capacity(1.0, 0.0), &buy).is_none());
+        let refused = over_capacity(&capacity(0.5, 9.0), &buy).unwrap();
+        assert_eq!(refused.code, "insufficient_margin");
+        assert_eq!(refused.message, "not enough free margin: the account can buy at most 0.5 BTC at 10x cross");
+        let sell = SubmitOrder { side: crate::domain::orders::state::OrderSide::Sell, ..buy };
+        assert!(over_capacity(&capacity(0.5, 9.0), &sell).is_none());
+    }
+
+    /// A margin venue: it records each order's flags and allows buying 2 and selling 5.
+    #[derive(Default)]
+    struct MarginVenue(std::sync::Mutex<Vec<(String, bool, bool)>>);
+
+    #[async_trait::async_trait]
+    impl gateway::adapter::BrokerAdapter for MarginVenue {
+        async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<gateway::adapter::BrokerOrderResponse, BrokerError> {
+            self.0.lock().unwrap().push((req.side.clone(), req.reduce_only, req.post_only));
+            Ok(gateway::adapter::BrokerOrderResponse { external_order_id: Uuid::new_v4().to_string() })
+        }
+        async fn cancel_order(&self, _: &str, _: &str) -> Result<(), BrokerError> {
+            Ok(())
+        }
+        async fn order_capacity(&self, _: &str, symbol: &str) -> Result<Option<gateway::margin::OrderCapacity>, BrokerError> {
+            Ok(Some(gateway::margin::OrderCapacity { symbol: symbol.into(), ..capacity(2.0, 5.0) }))
+        }
+    }
+
+    async fn margin_world(suffix: &str) -> (AppState, AuthContext, Uuid, i64, Arc<MarginVenue>) {
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let pf = crate::groups_api::tests::portfolio(&pool).await;
+        let me = g_trader(&pool, pf).await;
+        let inst = g_instrument(&pool, suffix).await;
+        sqlx::query("UPDATE instrument SET instrument_class = 'PERPETUAL' WHERE id = $1").bind(inst).execute(&pool).await.unwrap();
+        let conn = g_connection(&pool, "HYPERLIQUID").await;
+        g_list(&pool, inst, "HYPERLIQUID").await;
+        grant_venues(&pool, pf, &[&conn]).await;
+        g_defaults(&pool, &[crate::access_grants::GrantKey::Orders]).await;
+        let venue = Arc::new(MarginVenue::default());
+        let mut registry = gateway::adapter::BrokerRegistry::new();
+        registry.register("HYPERLIQUID", "PAPER", venue.clone());
+        state.swap_registry(registry);
+        (state, me, pf, inst, venue)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_buy_above_the_free_margin_is_refused_and_kept_on_record() {
+        let (state, me, pf, inst, venue) = margin_world("MRG1").await;
+        let req = SubmitOrderRequest { quantity: 3.0, ..g_request(pf, inst) };
+        let id = req.order_id.clone();
+        let err = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert!(err.message.contains("not enough free margin: the account can buy at most 2 GT"), "{}", err.message);
+        assert!(venue.0.lock().unwrap().is_empty());
+        let status: String = sqlx::query_scalar("SELECT status FROM order_state WHERE order_id = $1::uuid")
+            .bind(&id)
+            .fetch_one(state.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "rejected");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn reduce_only_skips_the_margin_check_and_both_flags_reach_the_venue() {
+        let (state, me, pf, inst, venue) = margin_world("MRG2").await;
+        // Larger than the buy side allows, but it only reduces.
+        let reduce = SubmitOrderRequest { quantity: 3.0, reduce_only: true, ..g_request(pf, inst) };
+        let reduce_id = reduce.order_id.clone();
+        submit(&state, &me, reduce, Origin::Api).await.unwrap();
+        let maker = SubmitOrderRequest { post_only: true, ..g_request(pf, inst) };
+        submit(&state, &me, maker, Origin::Api).await.unwrap();
+        assert_eq!(*venue.0.lock().unwrap(), [("buy".to_string(), true, false), ("buy".to_string(), false, true)]);
+        let row = sqlx::query(&format!("SELECT {STATE_COLUMNS} FROM order_state WHERE order_id = $1::uuid"))
+            .bind(&reduce_id)
+            .fetch_one(state.pool())
+            .await
+            .unwrap();
+        let stored = state_from_row(&row).unwrap();
+        assert_eq!((stored.reduce_only, stored.post_only), (true, false));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_flag_the_venue_does_not_take_is_refused_before_anything_is_written() {
+        let (state, me, pf, inst, venue) = synthetic_world("FLG1").await;
+        let req = SubmitOrderRequest { reduce_only: true, ..g_request(pf, inst) };
+        let id = req.order_id.clone();
+        let err = submit(&state, &me, req, Origin::Api).await.unwrap_err();
+        assert_eq!(err.message, "BYBIT does not take reduce-only orders");
+        assert_eq!(venue.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let stored: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM order_state WHERE order_id = $1::uuid)")
+            .bind(&id)
+            .fetch_one(state.pool())
+            .await
+            .unwrap();
+        assert!(!stored);
     }
 }

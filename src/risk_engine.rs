@@ -539,6 +539,8 @@ mod tests {
             quantity,
             parent_order_id: None,
             spread_price: false,
+            reduce_only: false,
+            post_only: false,
         }
     }
 
@@ -1162,6 +1164,8 @@ mod tests {
             quantity: 60.0,
             parent_order_id: None,
             spread_price: false,
+            reduce_only: false,
+            post_only: false,
         };
 
         let first_pool = pool.clone();

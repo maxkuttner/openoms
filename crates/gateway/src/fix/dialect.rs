@@ -334,6 +334,8 @@ pub(crate) mod tests {
             stop_price: None,
             external_account_ref: "acct".to_string(),
             legs: vec![],
+            reduce_only: false,
+            post_only: false,
         }
     }
 

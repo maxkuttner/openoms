@@ -40,6 +40,16 @@ pub enum OrderType {
     StopLimit,
 }
 
+/// An order instruction a venue may take besides its type and time in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderFlag {
+    /// The order may only shrink the position.
+    ReduceOnly,
+    /// The order must rest on the book (maker only).
+    PostOnly,
+}
+
 /// A group of orders that a venue can hold as one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

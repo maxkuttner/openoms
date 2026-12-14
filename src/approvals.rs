@@ -270,6 +270,8 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
             quantity: order.leaves_qty,
             parent_order_id: None,
             spread_price: false,
+            reduce_only: order.reduce_only,
+            post_only: order.post_only,
         };
         let rules = venue_rules(&broker_code);
         // The whole size, at the live mid, else the arrival price.
@@ -359,6 +361,8 @@ pub async fn approve(state: &AppState, auth: &AuthContext, order_id: Uuid) -> Re
         stop_price: next.stop_price,
         external_account_ref,
         legs: vec![],
+        reduce_only: next.reduce_only,
+        post_only: next.post_only,
     };
     let sent = send_held(state, &order_auth, order_id, portfolio_id, instrument_id, (&broker_code, &environment), &broker_req, &broker_symbol, alerts::ORDER_NOT_SENT).await;
     Ok(match sent {

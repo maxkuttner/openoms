@@ -15,8 +15,12 @@ Open **Trade → Order entry**.
    (Day, GTC, IOC, FOK). Open **Advanced** for stop, stop-limit and trailing orders,
    and for bracket and OCO. See [Stop orders and contingencies](/trade/stop-orders/).
    To work a large order over a window, use the **Algo** section: see [Execution algorithms](/trade/algos/).
+   On a venue that takes them (Hyperliquid), the ticket offers **Reduce-only** and
+   **Post-only** for a single order. Post-only needs a limit order, GTC or Day.
 3. Submit. The order passes the portfolio's pre-trade checks (size, notional, price
-   band); a rejection shows the reason.
+   band); a rejection shows the reason. On a margin venue the ticket shows the account's
+   margin, and an order larger than the free margin allows is refused before it is sent
+   (unless it is reduce-only).
 
 A portfolio with no granted venue cannot trade; ask an admin to
 [grant one](/configuration/login/#grants).

@@ -5647,6 +5647,73 @@
         ]
       }
     },
+    "/portfolios/{id}/margin": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "The venue's margin for one of the portfolio's accounts",
+        "operationId": "get_portfolio_margin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Portfolio ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "path",
+            "description": "An account of the portfolio, as `GET /portfolios/{id}/venues` lists it.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "instrument_id",
+            "in": "path",
+            "description": "Also return what this instrument can be traded for.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarginView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No view grant for principal/portfolio"
+          },
+          "404": {
+            "description": "The account is not one of the portfolio's venues"
+          },
+          "502": {
+            "description": "The venue did not answer"
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/portfolios/{id}/positions": {
       "get": {
         "tags": [
@@ -6161,6 +6228,54 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "AccountMargin": {
+        "type": "object",
+        "description": "The venue account's margin, in `currency`. The account may serve several portfolios.",
+        "required": [
+          "currency",
+          "account_value",
+          "margin_used",
+          "maintenance_margin",
+          "available",
+          "position_notional",
+          "positions"
+        ],
+        "properties": {
+          "account_value": {
+            "type": "number",
+            "format": "double",
+            "description": "Collateral plus unrealized P&L."
+          },
+          "available": {
+            "type": "number",
+            "format": "double",
+            "description": "What the account can withdraw or use for new positions."
+          },
+          "currency": {
+            "type": "string"
+          },
+          "maintenance_margin": {
+            "type": "number",
+            "format": "double",
+            "description": "Below this account value, positions are liquidated."
+          },
+          "margin_used": {
+            "type": "number",
+            "format": "double",
+            "description": "Initial margin held by open positions."
+          },
+          "position_notional": {
+            "type": "number",
+            "format": "double"
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PositionMarginView"
+            }
           }
         }
       },
@@ -8402,6 +8517,46 @@
           }
         }
       },
+      "InstrumentMargin": {
+        "type": "object",
+        "description": "What the account can trade of one instrument now.",
+        "required": [
+          "symbol",
+          "leverage",
+          "margin_mode",
+          "max_buy",
+          "max_sell"
+        ],
+        "properties": {
+          "leverage": {
+            "type": "number",
+            "format": "double"
+          },
+          "margin_mode": {
+            "type": "string",
+            "description": "`cross` or `isolated`."
+          },
+          "mark_price": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "max_buy": {
+            "type": "number",
+            "format": "double",
+            "description": "The largest buy the free margin allows, in units. Order entry refuses a larger one."
+          },
+          "max_sell": {
+            "type": "number",
+            "format": "double",
+            "description": "The largest sell the free margin allows, in units."
+          },
+          "symbol": {
+            "type": "string",
+            "description": "The broker's symbol."
+          }
+        }
+      },
       "InstrumentSummary": {
         "type": "object",
         "required": [
@@ -8944,6 +9099,28 @@
           }
         }
       },
+      "MarginView": {
+        "type": "object",
+        "description": "The venue's margin. Both parts are null on a venue without a margin account.",
+        "properties": {
+          "account": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AccountMargin"
+              }
+            ],
+            "nullable": true
+          },
+          "instrument": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/InstrumentMargin"
+              }
+            ],
+            "nullable": true
+          }
+        }
+      },
       "Marked": {
         "type": "object",
         "description": "The mark-dependent fields of a position row.",
@@ -9205,6 +9382,14 @@
           },
           "portfolio_id": {
             "type": "string"
+          },
+          "post_only": {
+            "type": "boolean",
+            "description": "The order must rest on the book (maker only)."
+          },
+          "reduce_only": {
+            "type": "boolean",
+            "description": "The order may only shrink the position at the venue."
           },
           "resume_to_status": {
             "allOf": [
@@ -10000,6 +10185,55 @@
           }
         ],
         "description": "A position row as returned by the API.\n\n`realized_pnl` comes from the projection.\nThe mark-dependent fields come from the valuation ladder at request time (see [`crate::pricing`]).\nThe ladder uses the mid, the last trade, or the last official close.\nThe fields are `None` when the ladder finds no price.\nA position that cannot be valued is a normal state, not an error.\nIt shows as a gap with `no_price_reason`, not as a zero."
+      },
+      "PositionMarginView": {
+        "type": "object",
+        "description": "One open position of the venue account.",
+        "required": [
+          "symbol",
+          "quantity",
+          "leverage",
+          "margin_mode",
+          "margin_used",
+          "unrealized_pnl"
+        ],
+        "properties": {
+          "entry_price": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "leverage": {
+            "type": "number",
+            "format": "double"
+          },
+          "liquidation_price": {
+            "type": "number",
+            "format": "double",
+            "nullable": true
+          },
+          "margin_mode": {
+            "type": "string",
+            "description": "`cross` or `isolated`."
+          },
+          "margin_used": {
+            "type": "number",
+            "format": "double"
+          },
+          "quantity": {
+            "type": "number",
+            "format": "double",
+            "description": "Signed: negative is short."
+          },
+          "symbol": {
+            "type": "string",
+            "description": "The broker's symbol."
+          },
+          "unrealized_pnl": {
+            "type": "number",
+            "format": "double"
+          }
+        }
       },
       "Principal": {
         "type": "object",
@@ -11423,10 +11657,18 @@
             "description": "Portfolio UUID the order books against.",
             "example": "b2c3d4e5-6f70-4812-93a4-556677889900"
           },
+          "post_only": {
+            "type": "boolean",
+            "description": "The order must rest on the book: the venue cancels it rather than let it fill at once.\nLimit orders, `gtc` or `day`, on venues that list `post_only` in `order_flags`."
+          },
           "quantity": {
             "type": "number",
             "format": "double",
             "example": 1.0
+          },
+          "reduce_only": {
+            "type": "boolean",
+            "description": "The order may only shrink the position at the venue. Only venues that list\n`reduce_only` in `order_flags` take it."
           },
           "side": {
             "$ref": "#/components/schemas/OrderSide"
@@ -12036,7 +12278,8 @@
           "broker_code",
           "eligible",
           "native_order_types",
-          "native_contingencies"
+          "native_contingencies",
+          "order_flags"
         ],
         "properties": {
           "account_id": {
@@ -12071,6 +12314,13 @@
               "type": "string"
             },
             "description": "The order types the venue holds itself."
+          },
+          "order_flags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The order flags (`reduce_only`, `post_only`) the venue takes."
           },
           "reason": {
             "type": "string",

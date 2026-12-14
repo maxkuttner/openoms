@@ -17,6 +17,7 @@ mod compliance_api;
 mod positions;
 mod fees;
 mod funding;
+mod margin_api;
 mod ingest;
 mod reported;
 mod reconciler;
@@ -157,6 +158,7 @@ mod first_run_tests;
         statements::api::export_trades,
         statements::api::export_fees,
         handlers::get_portfolio_venues,
+        margin_api::get_portfolio_margin,
         allocations::api::create_allocations,
         allocations::api::list_allocations,
         allocations::api::allocation_report,
@@ -285,6 +287,10 @@ mod first_run_tests;
         crate::positions::PortfolioTotals, crate::positions::CurrencyTotals,
         statements::build::Statement, statements::build::Line, statements::build::Trade, statements::build::Fee, statements::build::CurrencySummary,
         handlers::VenueOption,
+        margin_api::MarginView,
+        margin_api::AccountMargin,
+        margin_api::PositionMarginView,
+        margin_api::InstrumentMargin,
         tca::store::OrderTca, tca::measure::Row, tca::api::Pending,
         Allocation, CreateAllocations, AllocationSplit, BlockSummary, Report, ReportLeg, CurrencyAmount, BlotterRow, crate::fees::FeeAmount,
         order_events::OrderEventView,
@@ -1056,6 +1062,7 @@ fn build_app(
         .route("/portfolios/:id/exports/trades", get(statements::api::export_trades))
         .route("/portfolios/:id/exports/fees", get(statements::api::export_fees))
         .route("/portfolios/:id/venues", get(handlers::get_portfolio_venues))
+        .route("/portfolios/:id/margin", get(margin_api::get_portfolio_margin))
         .route("/portfolios/:id/limits", get(limits_api::list_limits))
         .route(
             "/portfolios/:id/limits/:instrument_id",

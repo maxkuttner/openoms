@@ -5,7 +5,7 @@ command -> check domain invariant -> valid? or not? -> emit event or reject comm
 */
 
 use super::errors::{CommandRejection, RejectionCode};
-use super::state::{OrderAggregateState, OrderType};
+use super::state::{OrderAggregateState, OrderType, TimeInForce};
 
 #[cfg(test)]
 pub fn validate_submit(
@@ -91,6 +91,20 @@ pub fn validate_trail(
         (_, None, None) => Ok(()),
         _ => bad("only trailing stops take trail_amount or trail_percent"),
     }
+}
+
+/// Post-only orders rest on the book: a limit order, good till canceled or day.
+pub fn validate_post_only(post_only: bool, order_type: OrderType, time_in_force: TimeInForce) -> Result<(), CommandRejection> {
+    if !post_only {
+        return Ok(());
+    }
+    if order_type != OrderType::Limit {
+        return Err(CommandRejection::new(RejectionCode::CommandNotAllowed, "post-only applies to limit orders only"));
+    }
+    if !matches!(time_in_force, TimeInForce::Gtc | TimeInForce::Day) {
+        return Err(CommandRejection::new(RejectionCode::CommandNotAllowed, "a post-only order rests on the book: use gtc or day"));
+    }
+    Ok(())
 }
 
 pub fn require_existing_order(
@@ -179,3 +193,19 @@ mod stop_tests {
         assert!(!check(OrderType::TrailingStop, Some(9.0), None));
     }
 }
+
+#[cfg(test)]
+mod post_only_tests {
+    use super::*;
+
+    #[test]
+    fn post_only_needs_a_resting_limit_order() {
+        assert!(validate_post_only(false, OrderType::Market, TimeInForce::Ioc).is_ok());
+        assert!(validate_post_only(true, OrderType::Limit, TimeInForce::Gtc).is_ok());
+        assert!(validate_post_only(true, OrderType::Limit, TimeInForce::Day).is_ok());
+        assert_eq!(validate_post_only(true, OrderType::Market, TimeInForce::Day).unwrap_err().message, "post-only applies to limit orders only");
+        assert!(validate_post_only(true, OrderType::Limit, TimeInForce::Ioc).is_err());
+        assert!(validate_post_only(true, OrderType::StopLimit, TimeInForce::Gtc).is_err());
+    }
+}
+

@@ -335,6 +335,7 @@ impl BrokerAdapter for IbkrTwsAdapter {
     }
 
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
+        crate::adapter::refuse_flags(req, "IBKR_TWS")?;
         if !req.legs.is_empty() {
             return self.submit_bag(req).await;
         }
@@ -356,6 +357,7 @@ impl BrokerAdapter for IbkrTwsAdapter {
         let client = self.client()?;
         let mut orders = Vec::with_capacity(group.orders.len());
         for req in &group.orders {
+            crate::adapter::refuse_flags(req, "IBKR_TWS")?;
             let con_id = Self::con_id(req)?;
             orders.push(self.build(client.as_ref(), req, con_id).await?);
         }
@@ -701,6 +703,8 @@ pub(crate) mod tests {
             stop_price: None,
             external_account_ref: "DU123".into(),
             legs: vec![],
+            reduce_only: false,
+            post_only: false,
         }
     }
 

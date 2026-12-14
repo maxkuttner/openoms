@@ -34,6 +34,7 @@ Other connectors to copy:
    `instrument_classes` lists what order entry accepts (`&["SPOT"]`).
    `native_order_types` lists the order types the venue holds itself: `MARKET_LIMIT`, `MARKET_LIMIT_STOPS`, or your own list.
    `native_contingencies` lists the bracket or OCO groups the venue holds itself (`NO_GROUPS` if none). A connector that lists one overrides `BrokerAdapter::submit_group`.
+   `order_flags` lists the order flags the venue takes (`ReduceOnly`, `PostOnly`; `NO_FLAGS` if none). A connector without them calls `adapter::refuse_flags` in `submit_order`. A margin venue also overrides `BrokerAdapter::margin` and `order_capacity`: the ticket shows them and order entry checks the order against `order_capacity`.
    List a stop type only if the adapter sends it to the venue and parses it back from open orders and the stream.
    An order type that is not listed is refused at order entry.
    A limit that depends on the instrument or the time in force (Alpaca: no plain stop on crypto, stops take day or gtc only) is refused in the adapter's `submit_order`.

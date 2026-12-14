@@ -58,6 +58,8 @@ export interface VenueOption {
   native_order_types: string[];
   /** The groups (bracket, oco) the venue holds itself. */
   native_contingencies: string[];
+  /** The order flags (reduce_only, post_only) the venue takes. */
+  order_flags: string[];
 }
 
 // Mirrors src/admin.rs's InstrumentSummary (GET /instruments).

@@ -248,6 +248,8 @@ pub(crate) async fn flatten_positions(state: &AppState, plan: &FlattenPlan<'_>) 
             trail_amount: None,
             trail_percent: None,
             quantity,
+            reduce_only: false,
+            post_only: false,
             contingency: None,
             allocation: None,
             algo: None,

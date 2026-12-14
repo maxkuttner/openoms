@@ -71,7 +71,28 @@ connection under **Portfolios → Venues**.
   Quantities are rounded to the coin's size step.
 - A **stop** or **stop-limit** order is a Hyperliquid stop-loss trigger. A stop triggers a
   market order; a stop-limit triggers a limit at your price.
+- **Reduce-only**: the order can only shrink the account's position on Hyperliquid. Any type.
+- **Post-only**: a limit order (GTC or Day) that Hyperliquid cancels rather than let it fill at
+  once (Hyperliquid's add-liquidity-only).
 - Hyperliquid refuses orders worth less than 10 USDC.
+
+Reduce-only applies to the whole Hyperliquid account. If several portfolios share the account,
+an order that reduces one portfolio can still open a position on Hyperliquid, and then
+Hyperliquid refuses it.
+
+## Margin
+
+When the venue is Hyperliquid, the ticket shows the account's margin in USDC: account value,
+available, margin used and maintenance margin. For the chosen perpetual it shows the leverage and
+margin mode (cross or isolated), the largest buy and sell the free margin allows, and the
+account's position with its liquidation price.
+
+Before an order is sent, the OMS asks Hyperliquid how much the account can buy or sell of that
+perpetual. A larger order is refused with `insufficient_margin` and stays on record as a risk
+rejection. A reduce-only order skips the check. If Hyperliquid does not answer within 2 seconds,
+the order goes on and Hyperliquid checks the margin itself.
+
+The API is `GET /portfolios/{id}/margin?account_id=…&instrument_id=…`.
 
 ## Funding
 
@@ -89,8 +110,9 @@ It uses them to mark Hyperliquid positions. Testnet positions are marked at main
 ## Limits
 
 - Perpetuals of the main perp dex only. Spot pairs and HIP-3 dexes are not loaded.
-- Leverage and margin mode are set on Hyperliquid; the OMS does not show margin yet.
-- No reduce-only or post-only orders, no take-profit triggers, and no fill-or-kill (Hyperliquid has none).
+- Leverage and margin mode are set on Hyperliquid; the OMS shows them but does not change them.
+- No take-profit triggers, and no fill-or-kill (Hyperliquid has none).
+- Bracket and OCO exit legs are not sent reduce-only.
 - A liquidation arrives as fills of an order the OMS did not place. Reconciliation handles it
   like any other outside order; see [Reconciliation](/concepts/reconciliation/).
 - Fees: booked per fill, in the token Hyperliquid charges; see [Fees](/concepts/fees/).

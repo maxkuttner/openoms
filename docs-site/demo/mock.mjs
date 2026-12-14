@@ -322,11 +322,11 @@ function markRow(ctx, id) {
 
 const VENUE_ALPACA = {
   broker_code: "ALPACA", environment: "PAPER", broker_connection_code: "alpaca-paper", account_id: ACCOUNT_ID, eligible: true, reason: null,
-  native_order_types: ["market", "limit", "stop", "stop_limit", "trailing_stop"], native_contingencies: ["bracket", "oco"],
+  native_order_types: ["market", "limit", "stop", "stop_limit", "trailing_stop"], native_contingencies: ["bracket", "oco"], order_flags: [],
 };
 const VENUE_BINANCE = {
   broker_code: "BINANCE", environment: "TESTNET", broker_connection_code: "binance-testnet", account_id: BINANCE_ACCOUNT_ID, eligible: true, reason: null,
-  native_order_types: ["market", "limit", "stop_limit"], native_contingencies: ["oco"],
+  native_order_types: ["market", "limit", "stop_limit"], native_contingencies: ["oco"], order_flags: [],
 };
 const venueOptions = (ctx, iid) => {
   const i = byId(iid);
@@ -399,6 +399,8 @@ const fixtures = {
     return out;
   },
   "GET /portfolios/:pid/venues": (u, req, ctx) => venueOptions(ctx, u.searchParams.get("instrument_id")),
+  // The demo venues (Alpaca, Binance spot) have no margin account.
+  "GET /portfolios/:pid/margin": { account: null, instrument: null },
   "GET /portfolios/:pid/positions": (u, req, ctx) => positionRows(ctx),
   "GET /portfolios/:pid/totals": (u, req, ctx) => totals(ctx),
   "GET /futures/roll-targets": [],

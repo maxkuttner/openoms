@@ -321,6 +321,8 @@ mod tests {
             quantity: 1.0,
             parent_order_id: None,
             spread_price: false,
+            reduce_only: false,
+            post_only: false,
         };
         let run = |pool: sqlx::PgPool, s: Strategy, cmd: crate::domain::orders::commands::SubmitOrder| async move {
             let mut tx = pool.begin().await.unwrap();
@@ -368,6 +370,8 @@ mod tests {
             quantity: 3.0,
             parent_order_id: None,
             spread_price: false,
+            reduce_only: false,
+            post_only: false,
         };
         // 3 x mark 100 = 300 passes; 3 x stop 200 = 600 breaches the 500 cap.
         let mut tx = pool.begin().await.unwrap();

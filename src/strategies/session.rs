@@ -468,6 +468,8 @@ async fn handle(state: &AppState, strategy: &Strategy, request: ClientRequest) -
                 trail_amount: None,
                 trail_percent: None,
                 quantity: qty,
+                reduce_only: false,
+                post_only: false,
                 contingency: None,
                 allocation: None,
                 algo: None,

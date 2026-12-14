@@ -602,6 +602,8 @@ pub(crate) async fn insert_exits(
             quantity: entry.original_qty,
             parent_order_id: Some(entry.order_id.clone()),
             spread_price: false,
+            reduce_only: false,
+            post_only: false,
         };
         let (submitted, mut events) = submitted_order(auth, cmd)?;
         let state = if native {
@@ -837,6 +839,8 @@ async fn stored_request(pool: &sqlx::PgPool, order_id: Uuid) -> Result<Stored, A
             stop_price: row.get("stop_price"),
             external_account_ref: row.get("external_account_ref"),
             legs: vec![],
+            reduce_only: false,
+            post_only: false,
         },
         broker_code: row.get("broker_code"),
         environment: row.get("environment"),

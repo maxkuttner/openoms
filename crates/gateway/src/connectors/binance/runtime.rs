@@ -719,6 +719,8 @@ mod tests {
                 stop_price: None,
                 external_account_ref: String::new(),
                 legs: vec![],
+                reduce_only: false,
+                post_only: false,
             };
             match adapter.submit_order(&request).await {
                 Ok(response) => {

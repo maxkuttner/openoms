@@ -72,6 +72,7 @@ impl OrderAggregate {
             OrderCommand::SubmitOrder(cmd) => {
                 invariants::validate_priced_submit(cmd.quantity, cmd.order_type, cmd.limit_price, cmd.stop_price, cmd.spread_price)?;
                 invariants::validate_trail(cmd.order_type, cmd.trail_amount, cmd.trail_percent)?;
+                invariants::validate_post_only(cmd.post_only, cmd.order_type, cmd.time_in_force)?;
 
                 Ok(vec![OrderDomainEvent {
                     event_id: metadata.event_id,
@@ -94,6 +95,8 @@ impl OrderAggregate {
                         trail_percent: cmd.trail_percent,
                         quantity: cmd.quantity,
                         parent_order_id: cmd.parent_order_id,
+                        reduce_only: cmd.reduce_only,
+                        post_only: cmd.post_only,
                     },
                     version: 1,
                     status_after: OrderStatus::Submitted,
@@ -559,6 +562,8 @@ impl OrderAggregate {
                 trail_amount,
                 trail_percent,
                 quantity,
+                reduce_only,
+                post_only,
                 ..
             } => {
                 self.state = Some(OrderAggregateState {
@@ -585,6 +590,8 @@ impl OrderAggregate {
                     trail_percent: *trail_percent,
                     trail_ref: None,
                     armed_at: None,
+                    reduce_only: *reduce_only,
+                    post_only: *post_only,
                 });
             }
             OrderEventPayload::OrderObserved {
@@ -624,6 +631,8 @@ impl OrderAggregate {
                     trail_percent: None,
                     trail_ref: None,
                     armed_at: None,
+                    reduce_only: false,
+                    post_only: false,
                 });
             }
             OrderEventPayload::OrderAmended {
@@ -1368,6 +1377,8 @@ mod tests {
                     quantity: 10.0,
                     parent_order_id: None,
                     spread_price: false,
+                    reduce_only: false,
+                    post_only: false,
                 }),
                 metadata("ev-1"),
             )

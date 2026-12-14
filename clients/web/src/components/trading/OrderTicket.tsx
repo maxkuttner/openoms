@@ -13,6 +13,10 @@ import type { GrantedPortfolio } from "../../access";
 import { AdvancedOrder } from "./AdvancedOrder";
 import { AllocationPlan } from "./AllocationPlan";
 import { AlgoSection } from "./AlgoSection";
+import { MarginPanel } from "./MarginPanel";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
+import { NO_FLAGS, flagsConfirmText, flagsOffered, flagsSent, type OrderFlags } from "../../margin";
 import { allocateOffered, allocationBody, childChoices, planProblem, refusalText, type AllocationPlanValue } from "../../allocations";
 import { EMPTY_ALGO, algoBody, algoErrors, algoOffered, algoRefusalText, durationLabel, windowSecs, type AlgoForm } from "../../algos";
 import { advancedProblem, contingencyFor, effectiveTif as pickTif, orderFields, placementFor, ORDER_TYPE_LABEL } from "./advanced";
@@ -195,6 +199,7 @@ export function OrderTicket({
   const [orderId, setOrderId] = useState(() => crypto.randomUUID());
 
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [flags, setFlags] = useState<OrderFlags>(NO_FLAGS);
   const [submitting, setSubmitting] = useState(false);
 
   // "SYMBOL@VENUE" for the confirmation text, from the row InstrumentSelect
@@ -223,6 +228,10 @@ export function OrderTicket({
   const hasAccount = eligible.some((v) => v.account_id === selectedAccountId);
   const stopOnly = orderType === "stop" || orderType === "stop_limit";
   const problem = advancedProblem(orderType, adv, limitPrice, { side, hasAccount });
+  // Reduce-only and post-only: single orders on a venue that takes them.
+  const singleOrder = !algoActive && plan === null && !adv.oco && !adv.takeProfit && !adv.stopLoss;
+  const offeredFlags = flagsOffered(venue, orderType, effectiveTif, singleOrder);
+  const sentFlags = flagsSent(flags, offeredFlags);
 
   // Allocate needs can_allocate on the chosen portfolio and a plain market or limit order.
   // The server checks again (403 without the grant).
@@ -268,6 +277,7 @@ export function OrderTicket({
     setAdv(EMPTY_ADVANCED);
     setPlan(null);
     setAlgo(EMPTY_ALGO);
+    setFlags(NO_FLAGS);
     setOtherOrderId(crypto.randomUUID());
     setOrderId(crypto.randomUUID());
   }
@@ -298,6 +308,8 @@ export function OrderTicket({
         }),
         allocation: activePlan ? allocationBody(activePlan) : undefined,
         algo: algoActive ? (algoBody(algo) ?? undefined) : undefined,
+        reduceOnly: sentFlags.reduceOnly,
+        postOnly: sentFlags.postOnly,
       });
 
       switch (outcome.kind) {
@@ -494,12 +506,40 @@ export function OrderTicket({
         <NumberInput label="Limit price" required min={0} step={0.0001} value={limitPrice} onChange={setLimitPrice} />
       )}
 
+      {(offeredFlags.reduceOnly || offeredFlags.postOnly) && (
+        <div className="flex gap-4">
+          {offeredFlags.reduceOnly && (
+            <Label className="flex items-center gap-2 text-sm font-normal">
+              <Checkbox checked={flags.reduceOnly} onCheckedChange={(c) => setFlags((f) => ({ ...f, reduceOnly: c === true }))} />
+              Reduce-only
+            </Label>
+          )}
+          {offeredFlags.postOnly && (
+            <Label className="flex items-center gap-2 text-sm font-normal">
+              <Checkbox checked={flags.postOnly} onCheckedChange={(c) => setFlags((f) => ({ ...f, postOnly: c === true }))} />
+              Post-only
+            </Label>
+          )}
+        </div>
+      )}
+
       {!algoActive && <AdvancedOrder venue={venue} orderType={orderType} value={adv} onChange={setAdv} onOrderType={setOrderType} />}
       {problem && <p className="text-xs text-muted-foreground">{problem}</p>}
       {algoAllowed && canAllocate && <p className="text-xs text-muted-foreground">Algo and Allocate can't be combined.</p>}
       {algoAllowed && <AlgoSection value={algo} onChange={setAlgo} errors={algoProblems} />}
       {canAllocate && !algoActive && (
         <AllocationPlan portfolios={children} quantity={quantity} value={plan} onChange={setPlan} />
+      )}
+
+      {portfolioId && instrumentId && venue?.account_id && (
+        <MarginPanel
+          portfolioId={portfolioId}
+          accountId={venue.account_id}
+          instrumentId={instrumentId}
+          side={side}
+          quantity={Number(quantity)}
+          reduceOnly={sentFlags.reduceOnly}
+        />
       )}
 
       {Number(quantity) > 0 && (
@@ -545,6 +585,7 @@ export function OrderTicket({
                 return venue ? ` · via ${venue.broker_code}${venue.environment ? ` (${venue.environment})` : ""}` : "";
               })()}
             {notional !== null && ` · est. notional ${notional.toFixed(2)}`}
+            {flagsConfirmText(sentFlags)}
           </p>
           <DialogFooter>
             <Button variant="outline" onClick={() => setConfirmOpen(false)} disabled={submitting}>Cancel</Button>

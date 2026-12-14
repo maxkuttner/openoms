@@ -285,6 +285,9 @@ impl BrokerAdapter for AlpacaAdapter {
 
     /// One `POST /v2/orders` with `order_class` bracket or oco. The reply names the child orders.
     async fn submit_group(&self, group: &crate::adapter::BrokerGroup) -> Result<Vec<BrokerOrderResponse>, BrokerError> {
+        for req in &group.orders {
+            crate::adapter::refuse_flags(req, "ALPACA")?;
+        }
         let body = group_body(group)?;
         let url = format!("{}/v2/orders", self.base_url);
         info!(url = %url, kind = ?group.kind, "submitting order group to Alpaca");
@@ -308,6 +311,7 @@ impl BrokerAdapter for AlpacaAdapter {
 
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
         crate::adapter::refuse_legs(req, "ALPACA")?;
+        crate::adapter::refuse_flags(req, "ALPACA")?;
         let url = format!("{}/v2/orders", self.base_url);
 
         let alpaca_order = order_body(req)?;
@@ -693,6 +697,8 @@ mod tests {
             stop_price: None,
             external_account_ref: "acc".into(),
             legs: vec![crate::adapter::BrokerLeg { native_id: "1".into(), side: "sell".into(), ratio: 1 }],
+            reduce_only: false,
+            post_only: false,
         };
         let err = adapter.submit_order(&req).await.err().unwrap();
         assert!(
@@ -714,6 +720,8 @@ mod tests {
             stop_price: stop,
             external_account_ref: "acc".into(),
             legs: vec![],
+            reduce_only: false,
+            post_only: false,
         }
     }
 

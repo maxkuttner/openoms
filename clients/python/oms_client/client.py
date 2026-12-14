@@ -114,8 +114,13 @@ class OMS:
         account_id: Optional[str] = None,
         client_order_id: Optional[str] = None,
         order_id: Optional[str] = None,
+        reduce_only: bool = False,
+        post_only: bool = False,
     ) -> str:
         """Submit an order. Returns its `order_id`.
+
+        `reduce_only` and `post_only` go only to venues that take them (Hyperliquid);
+        any other venue answers 422. Post-only needs a limit order, ``gtc`` or ``day``.
 
         Name the instrument any of three ways: `instrument_id`, `symbol` + `venue`, or
         `symbol` alone as ``SYMBOL@VENUE``. A bare `symbol` works only when it is
@@ -150,6 +155,10 @@ class OMS:
             body["limit_price"] = limit_price
         if account_id is not None:
             body["account_id"] = account_id
+        if reduce_only:
+            body["reduce_only"] = True
+        if post_only:
+            body["post_only"] = True
 
         try:
             self._request("POST", "/orders/submit", json=body)

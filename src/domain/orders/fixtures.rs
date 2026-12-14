@@ -52,6 +52,8 @@ impl OrderTestData {
             quantity,
             parent_order_id: None,
             spread_price: false,
+            reduce_only: false,
+            post_only: false,
         }
     }
 

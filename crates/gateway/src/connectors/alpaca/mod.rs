@@ -45,6 +45,7 @@ static MANIFEST: Manifest = Manifest {
     // Equity takes all four. Crypto has no plain stop, and a stop takes day or gtc only: the adapter refuses those.
     native_order_types: super::MARKET_LIMIT_STOPS,
     native_contingencies: &[crate::runtime::Contingency::Bracket, crate::runtime::Contingency::Oco],
+    order_flags: super::NO_FLAGS,
     validate: super::no_validation,
 };
 

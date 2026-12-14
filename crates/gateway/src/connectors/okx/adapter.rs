@@ -579,6 +579,7 @@ impl ExecutionSource for OkxAdapter {
 impl BrokerAdapter for OkxAdapter {
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
         crate::adapter::refuse_legs(req, "OKX")?;
+        crate::adapter::refuse_flags(req, "OKX")?;
         let body = order_body(req)?;
         info!(symbol = %req.symbol, side = %req.side, "submitting order to OKX");
         let data = self.post("/api/v5/trade/order", &body).await?;
@@ -738,6 +739,8 @@ mod tests {
             stop_price: None,
             external_account_ref: String::new(),
             legs: vec![],
+            reduce_only: false,
+            post_only: false,
         }
     }
 

@@ -169,6 +169,8 @@ async fn place(
         quantity: qty,
         parent_order_id: Some(parent.to_string()),
         spread_price: false,
+        reduce_only: false,
+        post_only: false,
     };
 
     let refusal = refusal(state, &mut tx, &auth, portfolio_id, &cmd, &facts, parent, price, instrument_id).await?;
@@ -212,6 +214,8 @@ async fn send_child(state: &AppState, auth: &AuthContext, child: &OrderAggregate
         stop_price: None,
         external_account_ref: facts.route.external_account_ref,
         legs: vec![],
+        reduce_only: false,
+        post_only: false,
     };
     let route = (facts.route.broker_code.as_str(), facts.route.environment.as_str());
     deliver(state, auth, child_id, portfolio_id, instrument_id, route, &req, &broker_symbol, alerts::ORDER_NOT_SENT).await

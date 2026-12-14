@@ -28,6 +28,7 @@ use tracing::{info, warn};
 use super::sign::{self, float_to_wire, Msg};
 use crate::adapter::{BrokerAdapter, BrokerError, BrokerInstrument, BrokerOrderRequest, BrokerOrderResponse, InstrumentProvider};
 use crate::contract::{BrokerOpenOrder, BrokerOrderOutcome, BrokerOrderState};
+use crate::margin::{Leverage, MarginMode, OrderCapacity, PositionMargin, VenueMargin};
 use crate::venue_event::{Cursor, ExecutionSource, PullHints, PullPage, VenueFill, VenueFunding, VenueOrderStatus, VenueOrderUpdate};
 
 pub const VENUE: &str = "HYPERLIQUID";
@@ -353,6 +354,9 @@ pub(crate) fn order_action(req: &BrokerOrderRequest, asset: Asset, mid: Option<f
         )])
     };
     let need = |v: Option<f64>, what: &str| v.ok_or_else(|| BrokerError::BrokerRejected(format!("{} order missing {what}", req.order_type)));
+    if req.post_only && req.order_type != "limit" {
+        return Err(BrokerError::BrokerRejected("post-only applies to limit orders only".into()));
+    }
     let (px, kind) = match req.order_type.as_str() {
         "market" => {
             let mid = need(mid, "a mid price")?;
@@ -360,6 +364,10 @@ pub(crate) fn order_action(req: &BrokerOrderRequest, asset: Asset, mid: Option<f
         }
         "limit" => {
             let tif = match req.time_in_force.to_lowercase().as_str() {
+                "ioc" if req.post_only => return Err(BrokerError::BrokerRejected("a post-only order rests on the book; use GTC".into())),
+                "fok" if req.post_only => return Err(BrokerError::BrokerRejected("a post-only order rests on the book; use GTC".into())),
+                // Add-liquidity-only: the venue cancels the order rather than let it cross.
+                _ if req.post_only => "Alo",
                 "ioc" => "Ioc",
                 "fok" => return Err(BrokerError::BrokerRejected("Hyperliquid has no fill-or-kill; use IOC".into())),
                 // Day has no meaning on a 24/7 venue.
@@ -382,7 +390,7 @@ pub(crate) fn order_action(req: &BrokerOrderRequest, asset: Asset, mid: Option<f
         ("b", Msg::Bool(buy)),
         ("p", Msg::str(float_to_wire(px))),
         ("s", Msg::str(float_to_wire(size))),
-        ("r", Msg::Bool(false)),
+        ("r", Msg::Bool(req.reduce_only)),
         ("t", kind),
     ];
     if let Some(c) = cloid(&req.order_id) {
@@ -573,6 +581,57 @@ pub(crate) fn instruments(meta: &serde_json::Value) -> Vec<BrokerInstrument> {
         })
         .collect()
 }
+fn leverage(v: &serde_json::Value) -> Option<Leverage> {
+    let mode = match v["type"].as_str()? {
+        "isolated" => MarginMode::Isolated,
+        _ => MarginMode::Cross,
+    };
+    Some(Leverage { value: v["value"].as_f64()?, mode })
+}
+
+/// The account's margin from a `clearinghouseState` answer.
+pub(crate) fn margin(state: &serde_json::Value) -> Option<VenueMargin> {
+    let summary = &state["marginSummary"];
+    let positions = state["assetPositions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let p = &p["position"];
+            Some(PositionMargin {
+                symbol: p["coin"].as_str()?.to_string(),
+                quantity: num(&p["szi"])?,
+                entry_price: num(&p["entryPx"]),
+                leverage: leverage(&p["leverage"])?,
+                liquidation_price: num(&p["liquidationPx"]),
+                margin_used: num(&p["marginUsed"]).unwrap_or(0.0),
+                unrealized_pnl: num(&p["unrealizedPnl"]).unwrap_or(0.0),
+            })
+        })
+        .collect();
+    Some(VenueMargin {
+        currency: "USDC".into(),
+        account_value: num(&summary["accountValue"])?,
+        margin_used: num(&summary["totalMarginUsed"]).unwrap_or(0.0),
+        maintenance_margin: num(&state["crossMaintenanceMarginUsed"]).unwrap_or(0.0),
+        available: num(&state["withdrawable"]).unwrap_or(0.0),
+        position_notional: num(&summary["totalNtlPos"]).unwrap_or(0.0),
+        positions,
+    })
+}
+
+/// What one coin can be traded for, from an `activeAssetData` answer.
+/// `maxTradeSzs` is [buy, sell] in coin units, at the coin's leverage and the account's free margin.
+pub(crate) fn capacity(data: &serde_json::Value) -> Option<OrderCapacity> {
+    let sizes = data["maxTradeSzs"].as_array()?;
+    Some(OrderCapacity {
+        symbol: data["coin"].as_str()?.to_string(),
+        leverage: leverage(&data["leverage"])?,
+        max_buy: num(sizes.first()?)?,
+        max_sell: num(sizes.get(1)?)?,
+        mark_price: num(&data["markPx"]),
+    })
+}
 
 #[async_trait::async_trait]
 impl BrokerAdapter for HyperliquidAdapter {
@@ -583,6 +642,16 @@ impl BrokerAdapter for HyperliquidAdapter {
         let action = order_action(req, asset, mid)?;
         info!(symbol = %req.symbol, side = %req.side, "submitting order to Hyperliquid");
         placed(&self.exchange(action).await?)
+    }
+
+    async fn margin(&self, _account_ref: &str) -> Result<Option<VenueMargin>, BrokerError> {
+        let state = self.info(serde_json::json!({"type": "clearinghouseState", "user": self.account})).await?;
+        margin(&state).map(Some).ok_or_else(|| BrokerError::BrokerRejected("Hyperliquid sent no margin summary".into()))
+    }
+
+    async fn order_capacity(&self, _account_ref: &str, symbol: &str) -> Result<Option<OrderCapacity>, BrokerError> {
+        let data = self.info(serde_json::json!({"type": "activeAssetData", "user": self.account, "coin": symbol})).await?;
+        capacity(&data).map(Some).ok_or_else(|| BrokerError::BrokerRejected(format!("Hyperliquid sent no trade sizes for {symbol}")))
     }
 
     async fn cancel_order(&self, external_order_id: &str, symbol: &str) -> Result<(), BrokerError> {
@@ -737,6 +806,8 @@ mod tests {
             "funding" => include_str!("testdata/user_funding.json"),
             "open_orders" => include_str!("testdata/frontend_open_orders.json"),
             "order_status" => include_str!("testdata/order_status.json"),
+            "clearinghouse" => include_str!("testdata/clearinghouse_state.json"),
+            "active_asset" => include_str!("testdata/active_asset_data.json"),
             other => panic!("no sample {other}"),
         };
         serde_json::from_str(text).unwrap()
@@ -755,7 +826,38 @@ mod tests {
             stop_price: stop,
             external_account_ref: String::new(),
             legs: vec![],
+            reduce_only: false,
+            post_only: false,
         }
+    }
+
+    #[test]
+    fn reduce_only_and_post_only_go_on_the_wire() {
+        let reduce = BrokerOrderRequest { reduce_only: true, ..req("stop", "sell", 0.01, None, Some(90000.0), "gtc") };
+        assert_eq!(first_order(&order_action(&reduce, BTC, None).unwrap())["r"], true);
+        let maker = BrokerOrderRequest { post_only: true, ..req("limit", "buy", 0.01, Some(90000.0), None, "day") };
+        let o = first_order(&order_action(&maker, BTC, None).unwrap());
+        assert_eq!((o["t"].clone(), o["r"].clone()), (serde_json::json!({"limit": {"tif": "Alo"}}), false.into()));
+        let crossing = BrokerOrderRequest { post_only: true, ..req("limit", "buy", 0.01, Some(90000.0), None, "ioc") };
+        assert!(order_action(&crossing, BTC, None).is_err());
+        let market = BrokerOrderRequest { post_only: true, ..req("market", "buy", 0.01, None, None, "ioc") };
+        assert!(order_action(&market, BTC, Some(90000.0)).is_err());
+    }
+
+    #[test]
+    fn margin_reads_the_account_and_each_position() {
+        let m = margin(&sample("clearinghouse")).unwrap();
+        assert_eq!((m.account_value, m.margin_used, m.maintenance_margin, m.available), (13109.482328, 4.967826, 0.0, 13104.514502));
+        let eth = &m.positions[0];
+        assert_eq!((eth.symbol.as_str(), eth.quantity, eth.liquidation_price), ("ETH", 0.0335, Some(2866.26936529)));
+        assert_eq!(eth.leverage, Leverage { value: 20.0, mode: MarginMode::Isolated });
+    }
+
+    #[test]
+    fn capacity_is_the_max_trade_size_per_side() {
+        let c = capacity(&sample("active_asset")).unwrap();
+        assert_eq!((c.symbol.as_str(), c.leverage, c.mark_price), ("APT", Leverage { value: 3.0, mode: MarginMode::Cross }, Some(4.4716)));
+        assert_eq!((c.max_for("buy"), c.max_for("sell")), (24_836_370.44, 24_836_370.44));
     }
 
     fn first_order(action: &Msg) -> serde_json::Value {

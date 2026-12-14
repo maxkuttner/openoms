@@ -68,6 +68,7 @@ static MANIFEST: Manifest = Manifest {
     instrument_classes: &["SPOT"],
     native_order_types: &[crate::runtime::OrderType::Market, crate::runtime::OrderType::Limit, crate::runtime::OrderType::StopLimit],
     native_contingencies: &[crate::runtime::Contingency::Oco],
+    order_flags: super::NO_FLAGS,
     validate: super::no_validation,
 };
 

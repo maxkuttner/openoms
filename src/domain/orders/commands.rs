@@ -31,6 +31,12 @@ pub struct SubmitOrder {
     /// internal command is not in the API schema (no endpoint takes it).
     #[serde(default)]
     pub spread_price: bool,
+    /// The order may only shrink the position at the venue.
+    #[serde(default)]
+    pub reduce_only: bool,
+    /// The order must rest on the book: limit orders, good till canceled or day.
+    #[serde(default)]
+    pub post_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -87,6 +87,8 @@ pub struct Manifest {
     pub native_order_types: &'static [crate::runtime::OrderType],
     /// The groups the venue holds itself (bracket, OCO). The OMS links any other group.
     pub native_contingencies: &'static [crate::runtime::Contingency],
+    /// The order flags (reduce-only, post-only) the venue takes. Order entry refuses any other.
+    pub order_flags: &'static [crate::runtime::OrderFlag],
     /// A save-time check of the whole credential for the connection's environment.
     /// It goes beyond each field's type. On error it returns the field to flag and the reason.
     /// Most connectors use [`no_validation`].
@@ -103,6 +105,9 @@ pub const MARKET_LIMIT_STOPS: &[crate::runtime::OrderType] = &[
     crate::runtime::OrderType::Stop,
     crate::runtime::OrderType::StopLimit,
 ];
+
+/// No order flags.
+pub const NO_FLAGS: &[crate::runtime::OrderFlag] = &[];
 
 /// No native groups.
 pub const NO_GROUPS: &[crate::runtime::Contingency] = &[];

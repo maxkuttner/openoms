@@ -42,6 +42,7 @@ static MANIFEST: Manifest = Manifest {
     instrument_classes: &["SPOT"],
     native_order_types: super::MARKET_LIMIT,
     native_contingencies: super::NO_GROUPS,
+    order_flags: super::NO_FLAGS,
     validate: super::no_validation,
 };
 

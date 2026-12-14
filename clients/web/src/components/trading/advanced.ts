@@ -139,6 +139,10 @@ export type SubmitBodyParams = OrderFields & {
   allocation?: { mode: string; legs: { portfolio_id: string; weight: number; residual?: boolean }[] };
   /** An execution algorithm: the OMS cuts the order into children over a window. */
   algo?: AlgoRequest;
+  /** The order may only shrink the position (venues that take reduce_only). */
+  reduceOnly?: boolean;
+  /** The order must rest on the book (venues that take post_only). */
+  postOnly?: boolean;
 };
 
 /** The POST /orders/submit body. Absent fields are undefined, so JSON drops them. */
@@ -160,6 +164,8 @@ export function submitBody(p: SubmitBodyParams) {
     contingency: p.contingency,
     allocation: p.allocation,
     algo: p.algo,
+    reduce_only: p.reduceOnly || undefined,
+    post_only: p.postOnly || undefined,
   };
 }
 

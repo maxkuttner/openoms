@@ -156,6 +156,14 @@ pub struct SubmitOrderRequest {
     pub trail_percent: Option<f64>,
     #[schema(example = 1.0)]
     pub quantity: f64,
+    /// The order may only shrink the position at the venue. Only venues that list
+    /// `reduce_only` in `order_flags` take it.
+    #[serde(default)]
+    pub reduce_only: bool,
+    /// The order must rest on the book: the venue cancels it rather than let it fill at once.
+    /// Limit orders, `gtc` or `day`, on venues that list `post_only` in `order_flags`.
+    #[serde(default)]
+    pub post_only: bool,
     /// Links this order to others. `bracket`: this order is the entry, and two exit legs wait for it.
     /// `oco`: this order and `other` cancel each other when one fills.
     #[serde(default)]
@@ -247,6 +255,8 @@ impl SubmitOrderRequest {
             quantity: self.quantity,
             parent_order_id: None,
             spread_price: false,
+            reduce_only: self.reduce_only,
+            post_only: self.post_only,
         }
     }
 }
@@ -547,7 +557,7 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
             os.stop_price::double precision AS stop_price,
             os.synthetic, os.trail_amount::double precision AS trail_amount,
             os.trail_percent::double precision AS trail_percent,
-            os.trail_ref::double precision AS trail_ref, os.armed_at,
+            os.trail_ref::double precision AS trail_ref, os.armed_at, os.reduce_only, os.post_only,
             os.original_qty::double precision AS original_qty,
             os.leaves_qty::double precision AS leaves_qty,
             os.cum_qty::double precision AS cum_qty,
@@ -598,6 +608,8 @@ async fn load_order_detail(pool: &PgPool, order_id: Uuid) -> Result<OrderDetail,
         trail_percent: row.get("trail_percent"),
         trail_ref: row.get("trail_ref"),
         armed_at: row.get("armed_at"),
+        reduce_only: row.get("reduce_only"),
+        post_only: row.get("post_only"),
     };
 
     let mut conn = pool.acquire().await.map_err(|e| internal("failed to load the algo", e))?;
@@ -826,12 +838,24 @@ pub struct VenueOption {
     pub native_order_types: Vec<String>,
     /// The groups (`bracket`, `oco`) the venue holds itself.
     pub native_contingencies: Vec<String>,
+    /// The order flags (`reduce_only`, `post_only`) the venue takes.
+    pub order_flags: Vec<String>,
 }
 
 /// The contingency groups a broker holds itself, as the API names them.
 fn native_contingencies(broker_code: &str) -> Vec<String> {
     gateway::connectors::by_code(broker_code)
         .map(|c| c.manifest().native_contingencies)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| serde_json::to_value(t).ok()?.as_str().map(str::to_string))
+        .collect()
+}
+
+/// The order flags a broker takes, as the API names them.
+fn order_flags(broker_code: &str) -> Vec<String> {
+    gateway::connectors::by_code(broker_code)
+        .map(|c| c.manifest().order_flags)
         .unwrap_or_default()
         .iter()
         .filter_map(|t| serde_json::to_value(t).ok()?.as_str().map(str::to_string))
@@ -907,6 +931,7 @@ pub async fn get_portfolio_venues(
             VenueOption {
                 native_order_types: native_order_types(&v.broker_code),
                 native_contingencies: native_contingencies(&v.broker_code),
+                order_flags: order_flags(&v.broker_code),
                 broker_code: v.broker_code.clone(),
                 environment: v.environment.clone(),
                 broker_connection_code: Some(v.connection_code.clone()),
@@ -1547,6 +1572,8 @@ pub(crate) mod tests {
     fn venue_lists_its_native_order_types() {
         assert_eq!(native_order_types("BINANCE"), ["market", "limit", "stop_limit"]);
         assert!(native_order_types("NO_SUCH_BROKER").is_empty());
+        assert_eq!(order_flags("HYPERLIQUID"), ["reduce_only", "post_only"]);
+        assert!(order_flags("BINANCE").is_empty());
     }
 
     /// User text echoed into an error (e.g. a symbol) may start with '{';
@@ -1816,6 +1843,8 @@ pub(crate) mod tests {
             contingency: None,
             allocation: None,
             algo: None,
+            reduce_only: false,
+            post_only: false,
         };
 
         let auth = AuthContext::machine(principal_id, principal_code.clone());
@@ -1957,6 +1986,8 @@ pub(crate) mod tests {
             contingency: None,
             allocation: None,
             algo: None,
+            reduce_only: false,
+            post_only: false,
         };
 
         let result = orders_submit(
@@ -2058,6 +2089,8 @@ pub(crate) mod tests {
             contingency: None,
             allocation: None,
             algo: None,
+            reduce_only: false,
+            post_only: false,
         };
 
         let result = orders_submit(State(state), Extension(auth), Json(request)).await;

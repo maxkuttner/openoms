@@ -30,6 +30,10 @@ pub struct BrokerOrderRequest {
     /// Only IBKR TWS routes legs, as one BAG order.
     /// Every other connector refuses legs ([`refuse_legs`]).
     pub legs: Vec<BrokerLeg>,
+    /// The order may only shrink the account's position at the venue.
+    pub reduce_only: bool,
+    /// The order must rest on the book: the venue cancels it rather than let it take liquidity.
+    pub post_only: bool,
 }
 
 /// One leg of a multi-leg order: the broker's id for the leg, its direction,
@@ -59,6 +63,16 @@ pub fn refuse_legs(req: &BrokerOrderRequest, connector: &str) -> Result<(), Brok
         Ok(())
     } else {
         Err(BrokerError::BrokerRejected(format!("multi-leg orders are not supported on {connector}")))
+    }
+}
+
+/// Refuses a reduce-only or post-only request.
+/// A connector that does not send these flags calls it, so the order never goes out without them.
+pub fn refuse_flags(req: &BrokerOrderRequest, connector: &str) -> Result<(), BrokerError> {
+    match (req.reduce_only, req.post_only) {
+        (false, false) => Ok(()),
+        (true, _) => Err(BrokerError::BrokerRejected(format!("reduce-only orders are not supported on {connector}"))),
+        (false, true) => Err(BrokerError::BrokerRejected(format!("post-only orders are not supported on {connector}"))),
     }
 }
 
@@ -202,6 +216,18 @@ pub trait BrokerAdapter: Send + Sync {
         ))
     }
 
+    /// The account's margin at the venue: collateral, margin in use and each position's leverage.
+    /// The default is `None`: the venue has no margin account (cash and spot venues).
+    async fn margin(&self, _account_ref: &str) -> Result<Option<crate::margin::VenueMargin>, BrokerError> {
+        Ok(None)
+    }
+
+    /// How much of `symbol` the account can buy or sell now, at its leverage on that symbol.
+    /// Order entry refuses an order above it. The default is `None`: no limit is known.
+    async fn order_capacity(&self, _account_ref: &str, _symbol: &str) -> Result<Option<crate::margin::OrderCapacity>, BrokerError> {
+        Ok(None)
+    }
+
     /// The contracts this broker can list (option chains, futures months) on this connection.
     /// The default is `None`: the broker lists none.
     fn contract_source(&self) -> Option<Arc<dyn crate::md::contracts::ContractSource>> {
@@ -247,6 +273,12 @@ impl BrokerAdapter for SplitAdapter {
         symbol: &str,
     ) -> Result<crate::contract::BrokerOrderState, BrokerError> {
         self.reader.order_status(client_order_id, external_order_id, symbol).await
+    }
+    async fn margin(&self, account_ref: &str) -> Result<Option<crate::margin::VenueMargin>, BrokerError> {
+        self.reader.margin(account_ref).await
+    }
+    async fn order_capacity(&self, account_ref: &str, symbol: &str) -> Result<Option<crate::margin::OrderCapacity>, BrokerError> {
+        self.reader.order_capacity(account_ref, symbol).await
     }
 }
 

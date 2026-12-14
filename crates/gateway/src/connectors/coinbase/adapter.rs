@@ -560,6 +560,7 @@ impl ExecutionSource for CoinbaseAdapter {
 impl BrokerAdapter for CoinbaseAdapter {
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
         crate::adapter::refuse_legs(req, "COINBASE")?;
+        crate::adapter::refuse_flags(req, "COINBASE")?;
         let body = order_body(req)?;
         info!(symbol = %req.symbol, side = %req.side, "submitting order to Coinbase");
         let external_order_id = parse_create(&self.post("/orders", &body).await?)?;
@@ -710,6 +711,8 @@ mod tests {
             stop_price: None,
             external_account_ref: String::new(),
             legs: vec![],
+            reduce_only: false,
+            post_only: false,
         }
     }
 

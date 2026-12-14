@@ -565,6 +565,7 @@ impl ExecutionSource for BybitAdapter {
 impl BrokerAdapter for BybitAdapter {
     async fn submit_order(&self, req: &BrokerOrderRequest) -> Result<BrokerOrderResponse, BrokerError> {
         crate::adapter::refuse_legs(req, "BYBIT")?;
+        crate::adapter::refuse_flags(req, "BYBIT")?;
         let body = order_body(req)?;
         info!(symbol = %req.symbol, side = %req.side, "submitting order to Bybit");
         let result = self.post("/v5/order/create", &body).await?;
@@ -716,6 +717,8 @@ mod tests {
             stop_price: None,
             external_account_ref: String::new(),
             legs: vec![],
+            reduce_only: false,
+            post_only: false,
         }
     }
 

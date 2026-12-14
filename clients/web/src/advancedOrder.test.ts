@@ -6,7 +6,7 @@ import { EMPTY_ADVANCED, type AdvancedState, type VenueOption } from "./componen
 
 const venue = (native: string[]): VenueOption => ({
   broker_code: "X", environment: null, broker_connection_code: null, account_id: "a1",
-  eligible: true, reason: null, native_order_types: native, native_contingencies: [],
+  eligible: true, reason: null, native_order_types: native, native_contingencies: [], order_flags: [],
 });
 const adv = (p: Partial<AdvancedState>): AdvancedState => ({ ...EMPTY_ADVANCED, ...p });
 const base = {

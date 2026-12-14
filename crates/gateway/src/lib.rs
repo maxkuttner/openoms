@@ -11,6 +11,7 @@ pub mod credentials;
 pub mod fix;
 #[cfg(feature = "fix")]
 pub mod fix_acceptor;
+pub mod margin;
 pub mod md;
 pub mod routing;
 pub mod runtime;

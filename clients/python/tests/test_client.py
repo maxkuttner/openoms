@@ -156,6 +156,18 @@ def test_submit_passes_limit_price_and_venue_when_given():
     assert body["order_type"] == "limit"
 
 
+def test_submit_sends_reduce_only_and_post_only_only_when_set():
+    oms, session = client(FakeResponse(204), FakeResponse(204))
+    oms.submit(portfolio="pf", symbol="BTC-PERP@HYPERLIQUID", side="sell", quantity=1)
+    oms.submit(
+        portfolio="pf", symbol="BTC-PERP@HYPERLIQUID", side="sell", quantity=1,
+        order_type="limit", limit_price=90000, time_in_force="gtc", reduce_only=True, post_only=True,
+    )
+    plain, flagged = session.calls[0][2]["json"], session.calls[1][2]["json"]
+    assert "reduce_only" not in plain and "post_only" not in plain
+    assert flagged["reduce_only"] is True and flagged["post_only"] is True
+
+
 # ── cancel ───────────────────────────────────────────────────────────────────
 
 

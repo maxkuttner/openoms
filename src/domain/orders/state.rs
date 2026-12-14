@@ -143,4 +143,10 @@ pub struct OrderAggregateState {
     pub trail_ref: Option<f64>,
     #[serde(default)]
     pub armed_at: Option<DateTime<Utc>>,
+    /// The order may only shrink the position at the venue.
+    #[serde(default)]
+    pub reduce_only: bool,
+    /// The order must rest on the book (maker only).
+    #[serde(default)]
+    pub post_only: bool,
 }

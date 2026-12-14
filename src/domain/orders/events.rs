@@ -87,6 +87,11 @@ pub enum OrderEventPayload {
         /// Absent on every ordinary order, so their payload is unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_order_id: Option<String>,
+        /// Absent unless set, so other orders' payload is unchanged.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reduce_only: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        post_only: bool,
     },
     /// The OMS holds the stop from this moment.
     StopArmed {
@@ -245,5 +250,21 @@ mod tests {
         assert!(matches!(p, OrderEventPayload::OrderObserved { stop_price: None, .. }));
         let back = serde_json::to_value(&p).unwrap();
         assert!(back.get("stop_price").is_none());
+    }
+
+    #[test]
+    fn a_submitted_event_carries_the_flags_only_when_set() {
+        let plain = serde_json::json!({
+            "event_type": "order_submitted", "client_order_id": "c", "portfolio_id": "p", "account_id": "a",
+            "instrument_id": "1", "side": "sell", "order_type": "limit", "time_in_force": "gtc",
+            "limit_price": 1.0, "quantity": 2.0
+        });
+        let p: OrderEventPayload = serde_json::from_value(plain.clone()).unwrap();
+        assert!(matches!(p, OrderEventPayload::OrderSubmitted { reduce_only: false, post_only: false, .. }));
+        assert_eq!(serde_json::to_value(&p).unwrap(), plain);
+        let mut flagged = plain;
+        flagged["reduce_only"] = true.into();
+        let p: OrderEventPayload = serde_json::from_value(flagged.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&p).unwrap(), flagged);
     }
 }
