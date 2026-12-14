@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.47.0 (2026-12-14)
+
+### Feat
+
+- option IV sweep, term structure and volatility surface (ERO-45)
+
 ## v0.46.0 (2026-12-14)
 
 ### Feat
