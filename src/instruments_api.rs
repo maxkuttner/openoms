@@ -61,7 +61,8 @@ pub async fn search_instruments(
          ) \
          SELECT i.id, i.symbol, i.name, i.venue, i.asset_class, i.instrument_class, i.status, \
                 EXISTS (SELECT 1 FROM public.instrument_derivative d \
-                        WHERE d.underlying_id = i.id OR d.underlying_symbol = i.symbol) AS has_options \
+                        WHERE d.underlying_id = i.id OR d.underlying_symbol = i.symbol) AS has_options, \
+                i.dividend_yield::float8 AS dividend_yield \
          FROM public.instrument i \
          WHERE i.status = 'ACTIVE' \
            AND NOT EXISTS (SELECT 1 FROM public.future_spread s WHERE s.instrument_id = i.id) \

@@ -2148,6 +2148,51 @@ pub struct InstrumentSummary {
     /// underlying — lets a search UI offer "view option chain" without a
     /// second round trip.
     pub has_options: bool,
+    /// Continuous dividend yield the option model uses for options on it (0.013 = 1.3 %).
+    pub dividend_yield: f64,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct DividendYieldUpdate {
+    /// Continuous annual yield, 0 ≤ yield < 1 (0.013 = 1.3 %).
+    pub dividend_yield: f64,
+}
+
+/// Set an instrument's dividend yield
+///
+/// The option model discounts the underlying by it when it solves implied
+/// volatility and greeks for options on this instrument. Open chains pick it up on their next watch.
+#[utoipa::path(
+    put, path = "/admin/instruments/{id}/dividend-yield", tag = "admin",
+    params(("id" = i64, Path, description = "Instrument id")),
+    request_body = DividendYieldUpdate,
+    responses(
+        (status = 204, description = "Saved"),
+        (status = 404, description = "No such instrument"),
+        (status = 422, description = "Not between 0 and 1"),
+    ),
+    security(("bearer_token" = []))
+)]
+pub async fn set_dividend_yield(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    Json(body): Json<DividendYieldUpdate>,
+) -> Result<StatusCode, AdminError> {
+    let y = body.dividend_yield;
+    if !y.is_finite() || !(0.0..1.0).contains(&y) {
+        return Err(AdminError { status: StatusCode::UNPROCESSABLE_ENTITY, message: "dividend_yield must be at least 0 and below 1 (0.013 = 1.3 %)".into() });
+    }
+    let done = sqlx::query("UPDATE public.instrument SET dividend_yield = $2 WHERE id = $1")
+        .bind(id)
+        .bind(y)
+        .execute(state.pool())
+        .await
+        .map_err(map_db_error)?;
+    if done.rows_affected() == 0 {
+        return Err(AdminError { status: StatusCode::NOT_FOUND, message: format!("no instrument {id}") });
+    }
+    info!(instrument_id = id, dividend_yield = y, "admin set dividend yield");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]

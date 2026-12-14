@@ -2,6 +2,7 @@
 //! reservations, and persistence.
 
 pub mod compliance;
+pub mod options;
 mod evaluate;
 mod types;
 

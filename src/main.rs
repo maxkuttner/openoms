@@ -174,6 +174,7 @@ mod first_run_tests;
         derivatives_api::get_derivatives,
         derivatives_api::load_derivatives,
         derivatives_api::get_options,
+        derivatives_api::get_option_model,
         derivatives_api::get_futures,
         admin::create_trading_token,
         admin::list_trading_tokens,
@@ -215,6 +216,7 @@ mod first_run_tests;
         admin::update_risk_limit,
         admin::delete_risk_limit,
         admin::list_instruments,
+        admin::set_dividend_yield,
         instruments_import::resolve_csv,
         instruments_import::save,
         instruments_import::search,
@@ -319,13 +321,13 @@ mod first_run_tests;
         compliance_api::RuleKind, compliance_api::RuleBody, compliance_api::ApprovalBody,
         compliance_api::PortfolioCompliance, compliance_api::PutPortfolioCompliance, compliance_api::RejectBody,
         approvals::ApprovalOutcome, approvals::PendingOrder,
-        admin::InstrumentSummary, admin::FeedConnectionSummary,
+        admin::InstrumentSummary, admin::DividendYieldUpdate, admin::FeedConnectionSummary,
         venue_sources_api::VenueSources, venue_sources_api::VenueProduct, venue_sources_api::ContractMarket, venue_sources_api::PlanInfo, venue_sources_api::SourceStatus, venue_sources_api::SourceKind,
         venue_sources_api::SaveVenueSources, venue_sources_api::SourceCheck, venue_sources_api::CheckedListing,
         venue_sources_api::CheckedProduct, venue_sources_api::SkippedProduct, venue_sources_api::CheckPricing,
         data_plans_api::DataPlanView, data_plans_api::PlanRef, data_plans_api::PlanEvidence, data_plans_api::ResolvedEntitlement, data_plans_api::SetDataPlan, admin::TestedPlan,
         currencies_api::Currency, currencies_api::NewCurrency, currencies_api::CurrencyUpdate,
-        instruments_api::ChainLeg, instruments_api::ChainRow,
+        instruments_api::ChainLeg, instruments_api::ChainRow, derivatives_api::OptionModelInputs,
         derivatives_api::DerivativesEntry, derivatives_api::ListingStatus, derivatives_api::Relay,
         derivatives_api::LoadStarted, derivatives_api::FutureContractRow,
         admin::ExpirySweepResult,
@@ -1088,6 +1090,7 @@ fn build_app(
         .route("/instruments/:id/derivatives", get(derivatives_api::get_derivatives))
         .route("/instruments/:id/derivatives/:venue/:kind/load", post(derivatives_api::load_derivatives))
         .route("/instruments/:id/options", get(derivatives_api::get_options))
+        .route("/instruments/:id/options/model", get(derivatives_api::get_option_model))
         .route("/instruments/:id/futures", get(derivatives_api::get_futures))
         .route("/futures/roots", get(futures::api::list_roots))
         .route("/futures/roll-targets", get(futures::api::list_roll_targets))
@@ -1237,6 +1240,7 @@ fn build_app(
         .route("/admin/strategies/:code/handover", post(strategies::admin::handover))
         .route("/admin/strategies/:code/flatten", post(strategies::admin::flatten_strategy))
         .route("/admin/instruments", get(admin::list_instruments))
+        .route("/admin/instruments/:id/dividend-yield", axum::routing::put(admin::set_dividend_yield))
         .merge(compliance_api::admin_routes())
         .merge(dropcopy::api::admin_routes())
         .merge(instruments_import::routes())

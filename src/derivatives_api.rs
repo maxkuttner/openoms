@@ -27,7 +27,7 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use dataprovider::InstrumentRef;
 use gateway::md::contracts::{ContractKindTag, ContractSource};
 use gateway::md::products::products;
@@ -792,6 +792,60 @@ pub async fn get_options(
         .ok_or_else(not_found)
 }
 
+/// The option model's inputs for one expiry of an underlying's options.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct OptionModelInputs {
+    /// Continuous risk-free rate (0.04 = 4 %): `OMS_RISK_FREE_RATE`, else `[options].risk_free_rate`, else 4 %.
+    pub risk_free_rate: f64,
+    /// The underlying's continuous dividend yield, set by an admin (0 when not).
+    pub dividend_yield: f64,
+    /// When the contracts of this expiry stop trading: the venue's instant, else 16:00 New York on the date.
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ModelParams {
+    /// The options market's venue, e.g. `OPRA`.
+    pub venue: String,
+    pub expiry: NaiveDate,
+}
+
+/// Get the option model's inputs for one expiry
+///
+/// The rate, the underlying's dividend yield and the expiry instant that the chain's greeks
+/// were computed with, so a client can price the same contracts at another date or volatility.
+#[utoipa::path(
+    get, path = "/instruments/{id}/options/model", tag = "orders",
+    params(("id" = i64, Path, description = "Underlying instrument id"), ModelParams),
+    responses(
+        (status = 200, description = "The model inputs", body = OptionModelInputs),
+        (status = 404, description = "Unknown instrument"),
+    ),
+    security(("basic_auth" = []), ("bearer_token" = []))
+)]
+pub async fn get_option_model(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<ModelParams>,
+) -> Result<Json<OptionModelInputs>, ApiError> {
+    let row: Option<(f64, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT u.dividend_yield::float8, \
+                COALESCE((SELECT min(d.expires_at) FROM instrument_derivative d JOIN instrument i ON i.id = d.instrument_id \
+                           WHERE d.underlying_id = u.id AND i.venue = $2 AND d.expiry_date = $3 AND i.instrument_class = 'OPTION'), \
+                         ($3::date + time '16:00') AT TIME ZONE 'America/New_York') \
+           FROM instrument u WHERE u.id = $1",
+    )
+    .bind(id)
+    .bind(&q.venue)
+    .bind(q.expiry)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(internal)?;
+    let (dividend_yield, expires_at) = row.ok_or_else(not_found)?;
+    Ok(Json(OptionModelInputs { risk_free_rate: crate::config::risk_free_rate(), dividend_yield, expires_at }))
+}
+
 /// List the futures a market lists on an instrument's root
 #[utoipa::path(
     get, path = "/instruments/{id}/futures", tag = "orders",
@@ -1401,6 +1455,47 @@ mod tests {
         assert!(rows[2].call.is_some() && rows[2].put.is_none());
         // Another expiry has no rows.
         assert!(option_chain(&pool, u.id, "OPRA", expiry().succ_opt().unwrap(), None).await.unwrap().is_empty());
+
+        cleanup(&pool, u.id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn the_model_reads_the_dividend_yield_and_the_new_york_close() {
+        let pool = test_pool().await;
+        let u = equity(&pool).await;
+        let contracts = vec![option(&u.symbol, OptionKind::Call, 100.0), option(&u.symbol, OptionKind::Put, 95.0)];
+        let state = state(&pool, &["FAKE_MODEL"], vec![Fake::new("FAKE_MODEL", Answer::Contracts(contracts))]);
+        let (_, handle) = start_load(&state, opra_key(u.id), u.clone(), opra_market(&pool).await);
+        handle.unwrap().await.unwrap();
+
+        let status = crate::admin::set_dividend_yield(
+            State(state.clone()),
+            Path(u.id),
+            Json(crate::admin::DividendYieldUpdate { dividend_yield: 0.013 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let refused = crate::admin::set_dividend_yield(State(state.clone()), Path(u.id), Json(crate::admin::DividendYieldUpdate { dividend_yield: 1.5 })).await;
+        assert_eq!(refused.unwrap_err().status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let Json(inputs) = get_option_model(State(state.clone()), Path(u.id), Query(ModelParams { venue: "OPRA".into(), expiry: expiry() }))
+            .await
+            .unwrap();
+        assert_eq!(inputs.dividend_yield, 0.013);
+        // No venue instant stored: 16:00 New York, which is 21:00 UTC in January.
+        assert_eq!(inputs.expires_at, "2027-01-15T21:00:00Z".parse::<DateTime<Utc>>().unwrap());
+
+        let rows = option_chain(&pool, u.id, "OPRA", expiry(), None).await.unwrap();
+        let call = rows.iter().find_map(|r| r.call.as_ref()).unwrap().instrument_id;
+        let put = rows.iter().find_map(|r| r.put.as_ref()).unwrap().instrument_id;
+        let terms = crate::market_stream::contract_terms(&pool, &[call, put, u.id]).await;
+        assert_eq!(terms.len(), 2, "the underlying itself has no terms");
+        let c = terms[&call];
+        assert_eq!((c.kind, c.strike, c.underlying_id, c.div), (risk::options::OptionKind::Call, 100.0, u.id, 0.013));
+        assert_eq!(c.expires_at, inputs.expires_at);
+        assert_eq!(terms[&put].kind, risk::options::OptionKind::Put);
 
         cleanup(&pool, u.id).await;
     }

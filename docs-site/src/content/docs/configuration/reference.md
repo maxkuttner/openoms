@@ -67,6 +67,16 @@ credential can drop the database — so those commands prompt for it or take it 
 `port`, `certificate` and `private_key` set the TLS port where strategies and [FIX drop copy](/integrations/drop-copy/) sessions log on. Set all three, or no acceptor runs.
 The OMS does not check the client IP address of a FIX session (the `allowed_addresses` of a strategy has no effect). Restrict access to the port with a firewall.
 
+## `[options]`
+
+| Key | Environment | Default |
+|---|---|---|
+| `risk_free_rate` | `OMS_RISK_FREE_RATE` | `0.04` |
+
+- **`risk_free_rate`** — the continuous annual rate (0.04 = 4 %) the option model uses for
+  implied volatility and greeks. The environment variable wins over the file. A value
+  outside −10 % to 100 % is ignored. Read once at start.
+
 ## `[auth]`
 
 How people sign in. Local accounts work with no configuration; everything here is optional.

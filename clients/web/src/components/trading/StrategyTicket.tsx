@@ -9,112 +9,10 @@ import { api } from "../../api/client";
 import { submitOrder, RECORDED_NOT_ROUTED, type SubmitOutcome } from "../../api/submitOrder";
 import type { GrantedPortfolio } from "../../access";
 import type { StrategyLeg, VenueOption, OrderType, TimeInForce } from "./types";
+import type { Market } from "../../strategyModel";
+import { StrategyPayoff } from "./StrategyPayoff";
 
 type LegStatus = "pending" | "sending" | SubmitOutcome["kind"];
-
-type Payoff = {
-  points: { s: number; pnl: number }[];
-  loRange: number;
-  hiRange: number;
-  maxLoss: number | "unlimited";
-  maxProfit: number | "unlimited";
-  breakevens: number[];
-};
-
-const PAYOFF_STEPS = 120;
-
-// Payoff-at-expiry is pure algebra from strike/side/kind/premium — no greeks
-// or IV needed, so it stays correct even though those stay out of scope.
-// Only called once every leg has a real premium (see allLegsPriced below).
-function computePayoff(legs: StrategyLeg[]): Payoff {
-  const strikes = legs.map((l) => l.strike);
-  const minStrike = Math.min(...strikes);
-  const maxStrike = Math.max(...strikes);
-  const span = Math.max(maxStrike - minStrike, minStrike * 0.1, 10);
-  const loRange = Math.max(0, minStrike - span);
-  const hiRange = maxStrike + span;
-
-  function legPnl(leg: StrategyLeg, s: number): number {
-    const intrinsic = leg.optionKind === "CALL" ? Math.max(s - leg.strike, 0) : Math.max(leg.strike - s, 0);
-    const premium = leg.referencePrice!;
-    return leg.side === "buy" ? intrinsic - premium : premium - intrinsic;
-  }
-
-  function totalPnl(s: number): number {
-    return legs.reduce((sum, l) => sum + legPnl(l, s), 0);
-  }
-
-  const points = Array.from({ length: PAYOFF_STEPS + 1 }, (_, i) => {
-    const s = loRange + ((hiRange - loRange) * i) / PAYOFF_STEPS;
-    return { s, pnl: totalPnl(s) };
-  });
-
-  // Exact asymptotic slopes (not finite-differenced): below every strike only
-  // puts move (call intrinsic is flat at 0 there); above every strike only
-  // calls move (put intrinsic is flat at 0 there).
-  let lowSlope = 0;
-  let highSlope = 0;
-  for (const leg of legs) {
-    const sign = leg.side === "buy" ? 1 : -1;
-    if (leg.optionKind === "CALL") highSlope += sign;
-    else lowSlope += -sign;
-  }
-
-  const sampledPnls = points.map((p) => p.pnl);
-  const maxProfit = highSlope > 0 || lowSlope < 0 ? "unlimited" : Math.max(...sampledPnls);
-  const maxLoss = highSlope < 0 || lowSlope > 0 ? "unlimited" : Math.min(...sampledPnls);
-
-  const breakevens: number[] = [];
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1];
-    const b = points[i];
-    if ((a.pnl <= 0 && b.pnl > 0) || (a.pnl >= 0 && b.pnl < 0)) {
-      const t = a.pnl === b.pnl ? 0 : -a.pnl / (b.pnl - a.pnl);
-      breakevens.push(a.s + t * (b.s - a.s));
-    }
-  }
-
-  return { points, loRange, hiRange, maxLoss, maxProfit, breakevens };
-}
-
-function money(v: number | "unlimited"): string {
-  return v === "unlimited" ? "Unlimited" : `$${Math.abs(v).toFixed(2)}`;
-}
-
-function PayoffDiagram({ payoff }: { payoff: Payoff }) {
-  const W = 400;
-  const H = 140;
-  const pad = 4;
-  const pnls = payoff.points.map((p) => p.pnl);
-  const minPnl = Math.min(...pnls, 0);
-  const maxPnl = Math.max(...pnls, 0);
-  const pnlRange = Math.max(maxPnl - minPnl, 0.01);
-
-  const x = (s: number) => pad + ((s - payoff.loRange) / (payoff.hiRange - payoff.loRange)) * (W - 2 * pad);
-  const y = (pnl: number) => H - pad - ((pnl - minPnl) / pnlRange) * (H - 2 * pad);
-
-  const path = payoff.points.map((p, i) => `${i === 0 ? "M" : "L"}${x(p.s).toFixed(1)},${y(p.pnl).toFixed(1)}`).join(" ");
-  const zeroY = y(0);
-
-  return (
-    <svg width="100%" height={H} viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label="Payoff at expiry">
-      <line x1={0} y1={zeroY} x2={W} y2={zeroY} stroke="var(--border)" strokeWidth={1} />
-      {payoff.breakevens.map((be) => (
-        <line
-          key={be}
-          x1={x(be)}
-          y1={0}
-          x2={x(be)}
-          y2={H}
-          stroke="var(--muted-foreground)"
-          strokeWidth={1}
-          strokeDasharray="3 3"
-        />
-      ))}
-      <path d={path} fill="none" stroke="var(--buy)" strokeWidth={2} strokeLinejoin="round" />
-    </svg>
-  );
-}
 
 // Outcomes where the order is actually live at the venue — the only ones
 // worth calling "sent" in the summary toast/title.
@@ -156,11 +54,14 @@ function describeOutcome(outcome: SubmitOutcome): { color: string; message: stri
 export function StrategyTicket({
   portfolios,
   legs,
+  market,
   onCancel,
   onSubmitted,
 }: {
   portfolios: GrantedPortfolio[];
   legs: StrategyLeg[];
+  /** The model market the legs were picked in; without it only the expiry payoff is drawn. */
+  market: Market | null;
   onCancel: () => void;
   onSubmitted: (orderIds: string[]) => void;
 }) {
@@ -204,11 +105,10 @@ export function StrategyTicket({
   // total unknowable, never silently 0 (see types.ts's MarkRow contract note).
   const pricedLegs = legs.filter((l) => l.referencePrice != null);
   const netPremium = pricedLegs.reduce(
-    (sum, l) => sum + (l.side === "buy" ? l.referencePrice! : -l.referencePrice!),
+    (sum, l) => sum + (l.side === "buy" ? l.referencePrice! : -l.referencePrice!) * (l.quantity ?? 1),
     0,
   );
   const allLegsPriced = pricedLegs.length === legs.length;
-  const payoff = allLegsPriced && legs.length > 0 ? computePayoff(legs) : null;
 
   async function confirmSubmit() {
     if (!portfolioId) return;
@@ -229,7 +129,7 @@ export function StrategyTicket({
         accountId: eligibleAccountId,
         instrumentId: leg.instrumentId,
         side: leg.side,
-        quantity: 1,
+        quantity: leg.quantity ?? 1,
         orderType,
         timeInForce: tif,
       });
@@ -290,11 +190,14 @@ export function StrategyTicket({
             <div className="flex items-center gap-2">
               <SideBadge side={leg.side} />
               <span>
+                {(leg.quantity ?? 1) > 1 && <span className="num">{leg.quantity}× </span>}
                 {leg.optionKind} <span className="num">{leg.strike}</span> · <span className="num">{leg.expiry}</span>
               </span>
             </div>
             <div className="flex items-center gap-2">
-              <span className="num text-muted-foreground">{leg.referencePrice != null ? leg.referencePrice.toFixed(2) : "—"}</span>
+              <span className="num text-muted-foreground">
+                {leg.referencePrice != null ? leg.referencePrice.toFixed(2) : "—"}
+              </span>
               {status === "sending" && <span className="text-xs text-muted-foreground">Sending…</span>}
               {status && status !== "sending" && (
                 <span className={`text-xs ${TONE_CLASS[colors[key]] ?? "text-muted-foreground"}`}>{messages[key]}</span>
@@ -304,32 +207,19 @@ export function StrategyTicket({
         );
       })}
 
-      {payoff ? (
-        <>
-          <PayoffDiagram payoff={payoff} />
-          <div className="grid grid-cols-4 gap-2 text-center">
-            <div>
-              <div className="text-xs text-muted-foreground">Max loss</div>
-              <div className="num font-semibold text-sell">{money(payoff.maxLoss)}</div>
-            </div>
-            <div>
-              <div className="text-xs text-muted-foreground">Max profit</div>
-              <div className="num font-semibold text-buy">{money(payoff.maxProfit)}</div>
-            </div>
-            <div>
-              <div className="text-xs text-muted-foreground">Breakeven{payoff.breakevens.length === 1 ? "" : "s"}</div>
-              <div className="num font-semibold">
-                {payoff.breakevens.length > 0 ? payoff.breakevens.map((b) => b.toFixed(2)).join(" / ") : "—"}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-muted-foreground">Net {netPremium >= 0 ? "debit" : "credit"}</div>
-              <div className="num font-semibold">${Math.abs(netPremium).toFixed(2)}</div>
-            </div>
-          </div>
-        </>
+      {legs.length > 0 && (
+        <div className="flex items-center justify-between border-t pt-1.5">
+          <span className="font-medium">Net {allLegsPriced ? (netPremium >= 0 ? "debit" : "credit") : ""}</span>
+          <span className="num font-semibold">
+            {allLegsPriced ? `${Math.abs(netPremium).toFixed(2)} ($${(Math.abs(netPremium) * 100).toFixed(0)})` : "—"}
+          </span>
+        </div>
+      )}
+
+      {allLegsPriced && legs.length > 0 ? (
+        <StrategyPayoff legs={legs} market={market} />
       ) : (
-        <p className="text-muted-foreground">Payoff diagram needs a live price on every leg — unavailable right now.</p>
+        <p className="text-muted-foreground">Payoff needs a price on every leg.</p>
       )}
 
       {phase !== "done" && (

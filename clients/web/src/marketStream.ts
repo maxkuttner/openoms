@@ -9,7 +9,14 @@ export type ProductStatus = { code: string; label: string; rank: number; bars: s
 export type Session = { tz: string; open: string; close: string };
 export type TradeItem = { p: number; s: number; side: string | null; t: number };
 /** One watched contract's latest prices (an options chain row); a side without a price is null. */
-export type QuoteItem = { id: number; bid: number | null; ask: number | null; last: number | null; delayed: boolean; refused: { code: number | null; message: string } | null };
+/** An option's Black-Scholes values at its current price (theta per day, vega per volatility point). */
+export type ModelQuote = { iv: number; delta: number; gamma: number; theta: number; vega: number; from: "mid" | "last" };
+export type QuoteItem = {
+  id: number; bid: number | null; ask: number | null; last: number | null; delayed: boolean;
+  refused: { code: number | null; message: string } | null;
+  /** Absent when the option or its underlying has no price. */
+  model?: ModelQuote;
+};
 export type ChainQuote = Omit<QuoteItem, "id">;
 export type MarketFrame =
   | { type: "status"; products: ProductStatus[]; note: string | null; session?: Session | null }

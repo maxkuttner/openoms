@@ -366,7 +366,7 @@ const fixtures = {
   "GET /instruments": (u) => {
     const term = (u.searchParams.get("search") ?? "").toLowerCase();
     return INSTRUMENTS.filter((i) => !term || i.symbol.toLowerCase().includes(term) || i.name.toLowerCase().includes(term))
-      .map(({ px, prev, vol, ...rest }) => rest);
+      .map(({ px, prev, vol, ...rest }) => ({ ...rest, dividend_yield: 0 }));
   },
   "GET /watchlist": () => INSTRUMENTS.slice(0, 4).map((i) => ({ instrument_id: String(i.id), symbol: i.symbol, venue: i.venue, name: i.name })),
   "GET /futures/roots": [],
@@ -381,6 +381,9 @@ const fixtures = {
     Number(p.id) === 1001
       ? [{ kind: "options", venue: "OPRA", market_label: "OPRA", relay: { product: "ALPACA", label: "Alpaca" }, status: "ready", error: null, expiries: ctx.expiries, roots: ["ANT"], quotes_available: true }]
       : [],
+  // The mock prices options at a 4 % rate, no dividend, expiring 21:00 UTC (16:00 New York).
+  "GET /instruments/:id/options/model": (u) =>
+    ({ risk_free_rate: 0.04, dividend_yield: 0, expires_at: `${u.searchParams.get("expiry")}T21:00:00Z` }),
   "GET /instruments/:id/options": (u, req, ctx, p) => {
     const eIdx = ctx.expiries.indexOf(u.searchParams.get("expiry"));
     if (Number(p.id) !== 1001 || eIdx < 0) return [];

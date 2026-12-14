@@ -145,6 +145,50 @@ pub struct QuoteItem {
     pub delayed: bool,
     /// Why the source has no line for it, if it refused one.
     pub refused: Option<Refused>,
+    /// An option's implied volatility and greeks, from the model. Absent when the
+    /// option or its underlying has no price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelQuote>,
+}
+
+/// Black-Scholes values of one option at its current price ("model": US equity options are American).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ModelQuote {
+    pub iv: f64,
+    pub delta: f64,
+    pub gamma: f64,
+    /// Per calendar day.
+    pub theta: f64,
+    /// Per volatility point.
+    pub vega: f64,
+    /// The option price the IV was solved from: `mid`, else `last`.
+    pub from: &'static str,
+}
+
+/// What an option needs for the model besides its price.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Terms {
+    pub kind: risk::options::OptionKind,
+    pub strike: f64,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub underlying_id: i64,
+    /// The underlying's continuous dividend yield.
+    pub div: f64,
+}
+
+/// The model values of an option priced at `mark`, its underlying at `spot`, at `now`.
+pub fn model_quote(terms: &Terms, mark: &crate::marks::Mark, spot: f64, rate: f64, now: chrono::DateTime<chrono::Utc>) -> Option<ModelQuote> {
+    let (price, from) = if mark.is_two_sided() { (mark.mid(), "mid") } else { (mark.last?, "last") };
+    let years = (terms.expires_at - now).num_seconds() as f64 / (365.0 * 86_400.0);
+    let input = risk::options::ModelInput { kind: terms.kind, spot, strike: terms.strike, years, vol: 0.0, rate, div: terms.div };
+    let iv = risk::options::implied_vol(&input, price)?;
+    let g = risk::options::greeks(&risk::options::ModelInput { vol: iv, ..input });
+    Some(ModelQuote { iv, delta: g.delta, gamma: g.gamma, theta: g.theta, vega: g.vega, from })
+}
+
+/// The underlying's price for the model: its mid when two-sided, else its last.
+fn spot_of(mark: &crate::marks::Mark) -> Option<f64> {
+    if mark.is_two_sided() { Some(mark.mid()) } else { mark.last }
 }
 
 /// A source's refusal of a line: its error code (none when we refused it
@@ -495,12 +539,15 @@ pub struct ChainQuotes {
     /// What was last sent per id, so only changes go out.
     sent: HashMap<i64, Sent>,
     refusals: RefusalLookup,
+    /// Each watched option's model terms. A contract without them gets no greeks.
+    terms: HashMap<i64, Terms>,
+    rate: f64,
 }
 
 /// What a socket last sent for one contract: bid, ask, last, whether
 /// delayed (a flip of the Delayed badge alone is a change worth sending),
-/// and the line refusal.
-type Sent = (Option<f64>, Option<f64>, Option<f64>, bool, Option<Refused>);
+/// the line refusal, and the model's IV and delta rounded to what is shown.
+type Sent = (Option<f64>, Option<f64>, Option<f64>, bool, Option<Refused>, Option<(i64, i64)>);
 
 impl ChainQuotes {
     pub fn new(owners: Owners, marks: MarkStore) -> Self {
@@ -509,7 +556,28 @@ impl ChainQuotes {
 
     /// [`ChainQuotes::new`] with another refusal lookup (for tests).
     pub fn with_refusals(owners: Owners, marks: MarkStore, refusals: RefusalLookup) -> Self {
-        Self { owners, marks, owner: format!("chain:{}", Uuid::new_v4()), held: None, ids: Vec::new(), sent: HashMap::new(), refusals }
+        Self {
+            owners,
+            marks,
+            owner: format!("chain:{}", Uuid::new_v4()),
+            held: None,
+            ids: Vec::new(),
+            sent: HashMap::new(),
+            refusals,
+            terms: HashMap::new(),
+            rate: crate::config::risk_free_rate(),
+        }
+    }
+
+    /// The model terms of the watched options (from [`contract_terms`]).
+    pub fn set_terms(&mut self, terms: HashMap<i64, Terms>) {
+        self.terms = terms;
+    }
+
+    fn model(&self, id: i64, mark: &crate::marks::Mark) -> Option<ModelQuote> {
+        let terms = self.terms.get(&id)?;
+        let spot = spot_of(&self.marks.get_any(terms.underlying_id)?)?;
+        model_quote(terms, mark, spot, self.rate, chrono::Utc::now())
     }
 
     /// Watch exactly `ids`. Only the first [`MAX_WATCH`] count, the rest are
@@ -536,18 +604,21 @@ impl ChainQuotes {
         let mut items = Vec::new();
         for id in &self.ids {
             let refused = (self.refusals)(*id);
-            let now = match self.marks.get_any(*id) {
+            let (now, model) = match self.marks.get_any(*id) {
                 Some(m) => {
                     let positive = |p: f64| (p > 0.0).then_some(p);
-                    (positive(m.bid), positive(m.ask), m.last, m.delayed, refused)
+                    let model = self.model(*id, &m);
+                    // IV to 0.01 %, delta to 0.001: finer moves are not shown, so not sent.
+                    let shown = model.map(|q| ((q.iv * 1e4).round() as i64, (q.delta * 1e3).round() as i64));
+                    ((positive(m.bid), positive(m.ask), m.last, m.delayed, refused, shown), model)
                 }
                 // No mark: send a refusal, and send it again when it clears.
-                None if refused.is_some() || self.sent.get(id).is_some_and(|s| s.4.is_some()) => (None, None, None, false, refused),
+                None if refused.is_some() || self.sent.get(id).is_some_and(|s| s.4.is_some()) => ((None, None, None, false, refused, None), None),
                 None => continue,
             };
             if self.sent.get(id) != Some(&now) {
                 self.sent.insert(*id, now.clone());
-                items.push(QuoteItem { id: *id, bid: now.0, ask: now.1, last: now.2, delayed: now.3, refused: now.4 });
+                items.push(QuoteItem { id: *id, bid: now.0, ask: now.1, last: now.2, delayed: now.3, refused: now.4, model });
             }
         }
         (!items.is_empty()).then_some(Frame::Quotes { items })
@@ -689,6 +760,32 @@ async fn watchlist(pool: &sqlx::PgPool, principal_id: Uuid) -> Result<Vec<Instru
         .into_iter()
         .map(|(id, symbol, instrument_class, asset_class, venue)| InstrumentRef { id, symbol, instrument_class, asset_class, venue })
         .collect())
+}
+
+/// The model terms of the options among `ids`: kind, strike, expiry instant (16:00 New York
+/// on the expiry date when the venue gave none), underlying and its dividend yield.
+pub(crate) async fn contract_terms(pool: &sqlx::PgPool, ids: &[i64]) -> HashMap<i64, Terms> {
+    let rows = sqlx::query_as::<_, (i64, String, f64, chrono::DateTime<chrono::Utc>, i64, f64)>(
+        "SELECT d.instrument_id, d.option_kind, d.strike_price::float8, \
+                COALESCE(d.expires_at, (d.expiry_date + time '16:00') AT TIME ZONE 'America/New_York'), \
+                d.underlying_id, COALESCE(u.dividend_yield, 0)::float8 \
+           FROM instrument_derivative d JOIN instrument u ON u.id = d.underlying_id \
+          WHERE d.instrument_id = ANY($1) AND d.option_kind IN ('CALL', 'PUT') AND d.strike_price IS NOT NULL \
+            AND (d.expires_at IS NOT NULL OR d.expiry_date IS NOT NULL)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "market stream: could not load the watched options' terms");
+        Vec::new()
+    });
+    rows.into_iter()
+        .map(|(id, kind, strike, expires_at, underlying_id, div)| {
+            let kind = if kind == "CALL" { risk::options::OptionKind::Call } else { risk::options::OptionKind::Put };
+            (id, Terms { kind, strike, expires_at, underlying_id, div })
+        })
+        .collect()
 }
 
 async fn instruments(pool: &sqlx::PgPool, ids: Vec<i64>) -> Vec<InstrumentRef> {
@@ -888,7 +985,9 @@ async fn serve_socket<R, Fut>(
                 Some(Ok(Message::Text(text))) => {
                     // anything we do not understand is ignored
                     if let Ok(ClientMessage::Watch { instrument_ids }) = serde_json::from_str(&text) {
+                        let terms = contract_terms(&pool, &instrument_ids).await;
                         chain.watch(instrument_ids, |ids| instruments(&pool, ids)).await;
+                        chain.set_terms(terms);
                     }
                 }
                 Some(Ok(_)) => {}
@@ -1274,6 +1373,49 @@ mod tests {
         assert!(md.wanted_ids().is_empty(), "a late refresh never resurrects a released owner");
     }
 
+    fn call_terms(underlying_id: i64, years: f64) -> Terms {
+        Terms {
+            kind: risk::options::OptionKind::Call,
+            strike: 100.0,
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds((years * 365.0 * 86_400.0) as i64),
+            underlying_id,
+            div: 0.0,
+        }
+    }
+
+    #[test]
+    fn the_model_solves_iv_from_the_mid_and_falls_back_to_the_last() {
+        let now = chrono::Utc::now();
+        let terms = call_terms(9, 1.0);
+        // Haug's at-the-money call: 10.4506 at 20 % volatility and a 5 % rate.
+        let two_sided = crate::marks::Mark { bid: 10.40, ask: 10.5012, last: None, ts: now, source: "T", delayed: false };
+        let q = model_quote(&terms, &two_sided, 100.0, 0.05, now).unwrap();
+        assert_eq!(q.from, "mid");
+        assert!((q.iv - 0.2).abs() < 1e-4, "{}", q.iv);
+        assert!((q.delta - 0.6368).abs() < 1e-3, "{}", q.delta);
+        let last_only = crate::marks::Mark { bid: 0.0, ask: 0.0, last: Some(10.4506), ..two_sided };
+        assert_eq!(model_quote(&terms, &last_only, 100.0, 0.05, now).unwrap().from, "last");
+        let no_price = crate::marks::Mark { last: None, ..last_only };
+        assert_eq!(model_quote(&terms, &no_price, 100.0, 0.05, now), None);
+        // Below intrinsic value: no volatility gives it.
+        assert_eq!(model_quote(&terms, &two_sided, 150.0, 0.05, now), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chain_quotes_carry_greeks_once_the_underlying_has_a_price() {
+        let (mut chain, _, marks) = chain();
+        chain.watch(vec![1], load).await;
+        chain.set_terms(HashMap::from([(1, call_terms(9, 0.5))]));
+        marks.set(1, 6.0, 6.2, None, "T", false);
+        let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
+        assert_eq!(items[0].model, None, "no underlying price yet");
+        marks.set(9, 99.9, 100.1, None, "T", false);
+        let Some(Frame::Quotes { items }) = chain.changed() else { panic!("the underlying's price is a change") };
+        let model = items[0].model.expect("greeks");
+        assert!(model.iv > 0.0 && model.delta > 0.4 && model.delta < 0.7, "{model:?}");
+        assert_eq!(chain.changed(), None, "nothing moved");
+    }
+
     fn chain() -> (ChainQuotes, MdHandle, MarkStore) {
         let md = md();
         let marks = MarkStore::new();
@@ -1345,8 +1487,8 @@ mod tests {
         assert_eq!(
             items,
             vec![
-                QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: true, refused: None },
-                QuoteItem { id: 2, bid: None, ask: None, last: Some(9.0), delayed: false, refused: None },
+                QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: true, refused: None, model: None },
+                QuoteItem { id: 2, bid: None, ask: None, last: Some(9.0), delayed: false, refused: None, model: None },
             ]
         );
         assert_eq!(chain.changed(), None, "nothing changed, nothing sent");
@@ -1368,7 +1510,7 @@ mod tests {
         // Same prices, now live: the Delayed badge must go.
         marks.set(1, 1.0, 1.5, Some(1.2), "T", false);
         let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
-        assert_eq!(items, vec![QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: false, refused: None }]);
+        assert_eq!(items, vec![QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: false, refused: None, model: None }]);
     }
 
     const NO_SUB: &str = "IBKR: no market data subscription";
@@ -1380,7 +1522,7 @@ mod tests {
         refuse(1, Some(354), NO_SUB);
         let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
         let refused = Some(Refused { code: Some(354), message: NO_SUB.into() });
-        assert_eq!(items, vec![QuoteItem { id: 1, bid: None, ask: None, last: None, delayed: false, refused }]);
+        assert_eq!(items, vec![QuoteItem { id: 1, bid: None, ask: None, last: None, delayed: false, refused, model: None }]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1401,7 +1543,7 @@ mod tests {
         unrefuse(1);
         marks.set(1, 1.0, 1.5, Some(1.2), "T", false);
         let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
-        assert_eq!(items, vec![QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: false, refused: None }]);
+        assert_eq!(items, vec![QuoteItem { id: 1, bid: Some(1.0), ask: Some(1.5), last: Some(1.2), delayed: false, refused: None, model: None }]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1412,7 +1554,7 @@ mod tests {
         assert!(chain.changed().is_some());
         unrefuse(1);
         let Some(Frame::Quotes { items }) = chain.changed() else { panic!("expected quotes") };
-        assert_eq!(items, vec![QuoteItem { id: 1, bid: None, ask: None, last: None, delayed: false, refused: None }]);
+        assert_eq!(items, vec![QuoteItem { id: 1, bid: None, ask: None, last: None, delayed: false, refused: None, model: None }]);
         assert_eq!(chain.changed(), None);
     }
 

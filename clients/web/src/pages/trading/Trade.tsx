@@ -23,6 +23,7 @@ import { useMarketStream } from "../../components/market/useMarketStream";
 import { StatusNote, useBookView } from "../../components/market/OrderBook";
 import { PositionsPage } from "./Positions";
 import type { Side, StrategyLeg } from "../../components/trading/types";
+import type { Market } from "../../strategyModel";
 
 export function TradePage({ me }: { me: Me }) {
   const queryClient = useQueryClient();
@@ -61,6 +62,8 @@ export function TradePage({ me }: { me: Me }) {
   // OrderTicket. A single pick (search, Watchlist, a clicked contract) always
   // goes through OrderTicket.
   const [pendingLegs, setPendingLegs] = useState<StrategyLeg[] | null>(null);
+  // The model market the legs were picked in: spot, rate, dividend yield, expiry instant.
+  const [pendingMarket, setPendingMarket] = useState<Market | null>(null);
   const instrumentId = selectedInstrument ? Number(selectedInstrument.id) : null;
   const stream = useMarketStream(instrumentId);
   const bookView = useBookView(instrumentId, stream.book);
@@ -136,7 +139,7 @@ export function TradePage({ me }: { me: Me }) {
                     })}
                     stream={stream}
                     onPickContract={(pick) => { setPendingLegs(null); setTicketPick(pick); }}
-                    onPickLegs={(legs) => { setTicketPick(null); setPendingLegs(legs); }}
+                    onPickLegs={(legs, market) => { setTicketPick(null); setPendingLegs(legs); setPendingMarket(market); }}
                   />
                 </TabsContent>
                 <TabsContent value="futures" className="min-h-0 flex-1">
@@ -181,6 +184,7 @@ export function TradePage({ me }: { me: Me }) {
               key={pendingLegs.map((l) => l.instrumentId + l.side).join(",")}
               portfolios={me.portfolios}
               legs={pendingLegs}
+              market={pendingMarket}
               onCancel={() => setPendingLegs(null)}
               onSubmitted={(orderIds) => {
                 if (orderIds.length > 0) onOrdersSubmitted(orderIds[orderIds.length - 1]);

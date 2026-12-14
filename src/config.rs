@@ -74,10 +74,43 @@ pub struct FileConfig {
     pub auth: AuthSection,
     #[serde(default)]
     pub fix_acceptor: FixAcceptorSection,
+    #[serde(default)]
+    pub options: OptionsSection,
     /// Removed with co-located strategies. Still accepted (and dropped) so an
     /// oms.toml written before then keeps loading.
     #[serde(default, skip_serializing, rename = "control_link")]
     _control_link: Option<toml::Value>,
+}
+
+/// The option model's inputs.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionsSection {
+    /// Continuous risk-free rate, 0.04 = 4 %. `OMS_RISK_FREE_RATE` wins over it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk_free_rate: Option<f64>,
+}
+
+/// The rate the option model uses when nothing sets one.
+pub const DEFAULT_RISK_FREE_RATE: f64 = 0.04;
+
+/// The option model's risk-free rate: `OMS_RISK_FREE_RATE`, else `[options].risk_free_rate`,
+/// else 4 %. Read once.
+pub fn risk_free_rate() -> f64 {
+    static RATE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| {
+        let file = load().and_then(|c| c.options.risk_free_rate);
+        rate_from(std::env::var("OMS_RISK_FREE_RATE").ok().as_deref(), file)
+    })
+}
+
+/// A finite rate between -10 % and 100 % from the environment, else the file's, else the default.
+fn rate_from(env: Option<&str>, file: Option<f64>) -> f64 {
+    let sane = |r: f64| r.is_finite() && (-0.1..1.0).contains(&r);
+    env.and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|r| sane(*r))
+        .or(file.filter(|r| sane(*r)))
+        .unwrap_or(DEFAULT_RISK_FREE_RATE)
 }
 
 /// Where strategies log on over FIX (TLS only). All three set, or no acceptor.
@@ -623,6 +656,16 @@ mod tests {
         let partial = super::parse("[fix_acceptor]\nport = 9878\n").unwrap();
         assert!(partial.fix_acceptor().is_none());
         assert!(super::parse("").unwrap().fix_acceptor().is_none());
+    }
+
+    #[test]
+    fn the_risk_free_rate_comes_from_the_environment_then_the_file() {
+        assert_eq!(super::rate_from(Some("0.05"), Some(0.03)), 0.05);
+        assert_eq!(super::rate_from(Some("five"), Some(0.03)), 0.03);
+        assert_eq!(super::rate_from(None, Some(7.0)), super::DEFAULT_RISK_FREE_RATE);
+        assert_eq!(super::rate_from(None, None), 0.04);
+        let parsed = super::parse("[options]\nrisk_free_rate = 0.045\n").unwrap();
+        assert_eq!(parsed.options.risk_free_rate, Some(0.045));
     }
 
     use super::*;

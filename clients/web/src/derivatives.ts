@@ -156,9 +156,9 @@ export function shownQuote(
 
 /** A strategy's net price: positive a debit, negative a credit; null when any leg has no
  *  price yet (a missing price is not zero). */
-export function strategyNet(legs: { side: "buy" | "sell"; referencePrice: number | null }[]): number | null {
+export function strategyNet(legs: { side: "buy" | "sell"; referencePrice: number | null; quantity?: number }[]): number | null {
   if (legs.length === 0 || legs.some((l) => l.referencePrice === null)) return null;
-  return legs.reduce((sum, l) => sum + (l.referencePrice ?? 0) * (l.side === "buy" ? 1 : -1), 0);
+  return legs.reduce((sum, l) => sum + (l.referencePrice ?? 0) * (l.side === "buy" ? 1 : -1) * (l.quantity ?? 1), 0);
 }
 
 /** A call is in the money below the underlying's price, a put above it. */

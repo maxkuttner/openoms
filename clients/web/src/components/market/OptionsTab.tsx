@@ -8,6 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
+import { notify } from "../notify";
 import { api } from "../../api/client";
 import {
   atmIndex, chainIds, chainRoot, isInTheMoney, relayLine, shownQuote, strategyNet, visibleIds,
@@ -17,7 +18,13 @@ import { fromIso, quickExpiries, quickLabel, todayNy, toIso } from "../../option
 import { chainStatus, type ChainStatus } from "../../chainStatus";
 import type { Side, StrategyLeg } from "../trading/types";
 import type { UnderlyingRef } from "../../underlyingPrice";
-import type { ChainQuote } from "../../marketStream";
+import type { ChainQuote, ModelQuote } from "../../marketStream";
+import { greeks as modelGreeks, impliedVol, yearsTo } from "../../optionModel";
+import {
+  atmIv, expectedMove, marketOf, PRESETS, presetLegs, skew25, smile,
+  type Market, type ModelInputs, type PresetName,
+} from "../../strategyModel";
+import { SmileChart } from "./SmileChart";
 import type { LiveStream } from "./useMarketStream";
 import { fmt, ListingNotice, MarketSwitch, PriceButton, useListingLoad, useMarks, type ContractPick } from "./DerivativesListing";
 
@@ -34,7 +41,7 @@ export function OptionsTab({
   underlyingRef: UnderlyingRef | null;
   stream: LiveStream;
   onPickContract: (pick: ContractPick) => void;
-  onPickLegs: (legs: StrategyLeg[]) => void;
+  onPickLegs: (legs: StrategyLeg[], market: Market | null) => void;
 }) {
   const markets = entries.filter((e) => e.kind === "options");
   const [venue, setVenue] = useState<string | null>(null);
@@ -58,7 +65,7 @@ function OptionsMarket({
   underlyingRef: UnderlyingRef | null;
   stream: LiveStream;
   onPickContract: (pick: ContractPick) => void;
-  onPickLegs: (legs: StrategyLeg[]) => void;
+  onPickLegs: (legs: StrategyLeg[], market: Market | null) => void;
 }) {
   const [chosenExpiry, setExpiry] = useState<string | null>(null);
   // null = the server's default root for the expiry (the underlying's own, if it lists it);
@@ -67,6 +74,8 @@ function OptionsMarket({
   const [mode, setMode] = useState<"single" | "strategy">("single");
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [legs, setLegs] = useState<StrategyLeg[]>([]);
+  const [view, setView] = useState<"prices" | "greeks" | "smile">("prices");
+  const [width, setWidth] = useState(2);
 
   const ready = entry.status === "ready" && entry.expiries.length > 0;
 
@@ -102,6 +111,15 @@ function OptionsMarket({
   const root = chosenRoot ?? chainRoot(rows);
   const atm = atmIndex(rows.map((r) => r.strike), underlyingRef?.price ?? null);
 
+  // The rate, dividend yield and expiry instant the server prices this expiry with.
+  const inputs = useQuery<ModelInputs>({
+    queryKey: ["/instruments", underlying.id, "options/model", entry.venue, expiry],
+    queryFn: () => api.get<ModelInputs>(`/instruments/${underlying.id}/options/model?${new URLSearchParams({ venue: entry.venue, expiry: expiry! })}`),
+    enabled: ready && expiry !== null,
+    staleTime: 60_000,
+  });
+  const market = inputs.data && underlyingRef ? marketOf(inputs.data, underlyingRef.price) : null;
+
   // Live quotes for the rows near the money only; the key keeps an unchanged set from being re-sent.
   const ids = visibleIds(rows, atm, QUOTED_STRIKES);
   const idsKey = ids.join(",");
@@ -114,6 +132,33 @@ function OptionsMarket({
   const quote = (id: number | undefined) => (id === undefined ? undefined : shownQuote(stream.quotes[id], marks.data?.[id]));
   const delayed = ids.some((id) => stream.quotes[id]?.delayed);
   const watched = ids.flatMap((id) => (stream.quotes[id] ? [stream.quotes[id]] : []));
+
+  // The smile from every strike with a two-sided price (live, else the last mark).
+  const now = new Date();
+  const two = (id: number | undefined) => {
+    const q = quote(id);
+    return q && q.bid != null && q.ask != null ? { bid: q.bid, ask: q.ask } : null;
+  };
+  const smilePoints = market
+    ? smile(rows.map((r) => ({ strike: r.strike, call: two(r.call?.instrument_id), put: two(r.put?.instrument_id) })), market, now)
+    : [];
+  const atmVol = market ? atmIv(smilePoints, market.spot) : null;
+  const years = market ? yearsTo(market.expiresAt, now) : 0;
+  const move = market && atmVol !== null ? expectedMove(market.spot, atmVol, years) : null;
+  const skew = view === "smile" && market ? skew25(smilePoints, market, now) : null;
+
+  /** The server's model values for a contract, else the same model run here on its mid. */
+  function modelOf(id: number | undefined, kind: "call" | "put", strike: number): ModelQuote | null {
+    if (id === undefined) return null;
+    const live = stream.quotes[id]?.model;
+    if (live) return live;
+    const q = two(id);
+    if (!q || !market) return null;
+    const input = { kind, spot: market.spot, strike, years, rate: market.rate, div: market.div };
+    const iv = impliedVol(input, (q.bid + q.ask) / 2);
+    if (iv === null) return null;
+    return { iv, ...modelGreeks({ ...input, vol: iv }), from: "mid" };
+  }
 
   // Bring the money into view once per chain, or once the first price arrives (not on every tick).
   const scroller = useRef<HTMLDivElement>(null);
@@ -149,6 +194,25 @@ function OptionsMarket({
   };
 
   /** A bid or ask click: Single puts the contract on the ticket at that price; Strategy adds or removes a leg. */
+  /** Replace the legs with a preset built around the at-the-money strike, `width` strikes apart. */
+  function applyPreset(name: PresetName) {
+    if (atm === null) {
+      notify({ color: "amber", title: "No at-the-money strike", message: "Presets need the underlying's price." });
+      return;
+    }
+    const built: StrategyLeg[] = [];
+    for (const p of presetLegs(name, width)) {
+      const row = rows[atm + p.offset];
+      const leg = row ? legFor(row, p.kind, p.side) : null;
+      if (!leg) {
+        notify({ color: "amber", title: "Not enough strikes", message: "This chain has no contract that far from the money; try a smaller width." });
+        return;
+      }
+      built.push({ ...leg, quantity: p.quantity });
+    }
+    setLegs(built);
+  }
+
   function onCell(row: OptionChainRow, side: "call" | "put", tradeSide: Side) {
     const leg = legFor(row, side, tradeSide);
     if (!leg) return;
@@ -178,6 +242,26 @@ function OptionsMarket({
       </TableCell>
     );
   };
+
+  const greekCell = (row: OptionChainRow, side: "call" | "put", field: "iv" | "delta" | "theta") => {
+    const contract = side === "call" ? row.call : row.put;
+    const m = modelOf(contract?.instrument_id, side, row.strike);
+    const itm = isInTheMoney(side, row.strike, underlyingRef?.price ?? null);
+    const text = !m ? "—" : field === "iv" ? `${(m.iv * 100).toFixed(1)}%` : field === "delta" ? m.delta.toFixed(2) : m.theta.toFixed(3);
+    return <TableCell key={`${side}${field}`} className={cn("num py-0.5 text-right text-muted-foreground", itm && "bg-primary/5")}>{text}</TableCell>;
+  };
+  const sideCells = (row: OptionChainRow, side: "call" | "put") => {
+    const cells = view === "greeks"
+      ? [greekCell(row, side, "iv"), greekCell(row, side, "delta"), greekCell(row, side, "theta"), priceCell(row, side, "bid"), priceCell(row, side, "ask")]
+      : [priceCell(row, side, "last"), priceCell(row, side, "bid"), priceCell(row, side, "ask")];
+    return side === "call" ? cells : cells.reverse();
+  };
+  const sideHeads = (side: "call" | "put") => {
+    const heads = view === "greeks" ? ["IV", "Δ", "Θ/day", "Bid", "Ask"] : ["Last", "Bid", "Ask"];
+    const ordered = side === "call" ? heads : [...heads].reverse();
+    return ordered.map((h) => <TableHead key={side + h} className="h-6 text-right">{h}</TableHead>);
+  };
+  const span = view === "greeks" ? 5 : 3;
 
   // No net while any leg lacks a price: summing it as 0 would show a wrong debit or credit.
   const net = strategyNet(legs);
@@ -213,6 +297,12 @@ function OptionsMarket({
                 <SelectContent>{entry.roots.map((r) => <SelectItem key={r} value={r}>{r}</SelectItem>)}</SelectContent>
               </Select>
             )}
+            <ToggleGroup type="single" variant="outline" size="sm" value={view}
+              onValueChange={(v) => { if (v) setView(v as typeof view); }} aria-label="Chain view">
+              <ToggleGroupItem value="prices">Prices</ToggleGroupItem>
+              <ToggleGroupItem value="greeks">Greeks</ToggleGroupItem>
+              <ToggleGroupItem value="smile">Smile</ToggleGroupItem>
+            </ToggleGroup>
             <ToggleGroup type="single" variant="outline" size="sm" value={mode}
               onValueChange={(v) => { if (v) { setMode(v as "single" | "strategy"); setLegs([]); } }} aria-label="Order mode">
               <ToggleGroupItem value="single">Single</ToggleGroupItem>
@@ -220,8 +310,17 @@ function OptionsMarket({
             </ToggleGroup>
           </div>
           <StatusLine quotes={watched} underlyingRef={underlyingRef} />
+          {atmVol !== null && move !== null && (
+            <div className="num flex flex-wrap gap-3 text-xs" aria-label="Volatility">
+              <span>ATM IV {(atmVol * 100).toFixed(1)}%</span>
+              <span>Expected move ±{fmt(move)} ({((move / market!.spot) * 100).toFixed(1)}%) by expiry</span>
+            </div>
+          )}
           <p className={cn("text-xs", delayed ? "text-warn" : "text-muted-foreground")}>{relayLine(entry, delayed)}</p>
-          <div ref={scroller} className="min-h-0 flex-1 overflow-auto">
+          {view === "smile" && (
+            <SmileChart points={smilePoints} spot={market?.spot ?? null} skew={skew} />
+          )}
+          <div ref={scroller} className={cn("min-h-0 flex-1 overflow-auto", view === "smile" && "hidden")}>
             {chain.isLoading && <p className="p-3 text-xs text-muted-foreground">Loading the chain…</p>}
             {chain.isSuccess && rows.length === 0 && (
               <p className="p-3 text-xs text-muted-foreground">{root ? `No ${root} contracts on ${expiry}` : `No contracts on ${expiry}`}</p>
@@ -230,33 +329,25 @@ function OptionsMarket({
               <Table className="text-xs">
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    <TableHead colSpan={3} className="h-6 text-center">Calls</TableHead>
+                    <TableHead colSpan={span} className="h-6 text-center">Calls</TableHead>
                     <TableHead className="h-6" />
-                    <TableHead colSpan={3} className="h-6 text-center">Puts</TableHead>
+                    <TableHead colSpan={span} className="h-6 text-center">Puts</TableHead>
                   </TableRow>
                   <TableRow className="hover:bg-transparent">
-                    <TableHead className="h-6 text-right">Last</TableHead>
-                    <TableHead className="h-6 text-right">Bid</TableHead>
-                    <TableHead className="h-6 text-right">Ask</TableHead>
+                    {sideHeads("call")}
                     <TableHead className="h-6 text-center">Strike</TableHead>
-                    <TableHead className="h-6 text-right">Bid</TableHead>
-                    <TableHead className="h-6 text-right">Ask</TableHead>
-                    <TableHead className="h-6 text-right">Last</TableHead>
+                    {sideHeads("put")}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {rows.map((row, i) => (
                     <TableRow key={row.strike} aria-current={i === atm ? "true" : undefined}
                       className={cn("border-0 hover:bg-transparent", i === atm && "border-l-2 border-primary bg-muted font-medium")}>
-                      {priceCell(row, "call", "last")}
-                      {priceCell(row, "call", "bid")}
-                      {priceCell(row, "call", "ask")}
+                      {sideCells(row, "call")}
                       <TableCell className={cn("num py-0.5 text-center font-medium", i === atm && "text-primary")}>
                         {row.strike}{i === atm && <span className="ml-1 text-[10px] font-normal">ATM</span>}
                       </TableCell>
-                      {priceCell(row, "put", "bid")}
-                      {priceCell(row, "put", "ask")}
-                      {priceCell(row, "put", "last")}
+                      {sideCells(row, "put")}
                     </TableRow>
                   ))}
                 </TableBody>
@@ -265,16 +356,24 @@ function OptionsMarket({
           </div>
           {mode === "strategy" && (
             <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Select value="" onValueChange={(v) => applyPreset(v as PresetName)}>
+                <SelectTrigger size="sm" className="w-40" aria-label="Strategy preset"><SelectValue placeholder="Preset…" /></SelectTrigger>
+                <SelectContent>{PRESETS.map((p) => <SelectItem key={p.name} value={p.name}>{p.label}</SelectItem>)}</SelectContent>
+              </Select>
+              <Select value={String(width)} onValueChange={(v) => setWidth(Number(v))}>
+                <SelectTrigger size="sm" className="w-36" aria-label="Preset width"><SelectValue /></SelectTrigger>
+                <SelectContent>{[1, 2, 3, 4, 5].map((w) => <SelectItem key={w} value={String(w)}>{w} {w === 1 ? "strike" : "strikes"} wide</SelectItem>)}</SelectContent>
+              </Select>
               {legs.length === 0 ? (
-                <span className="text-muted-foreground">Click asks to buy and bids to sell; each click adds a leg.</span>
+                <span className="text-muted-foreground">or click asks to buy and bids to sell.</span>
               ) : (
                 <>
                   <span>{legs.length} {legs.length === 1 ? "leg" : "legs"}</span>
                   <span className="num text-muted-foreground">
-                    {net === null ? "net —" : `net ${fmt(Math.abs(net))} ${net >= 0 ? "debit" : "credit"}`}
+                    {net === null ? "net —" : `net ${fmt(Math.abs(net))} ${net >= 0 ? "debit" : "credit"} · $${(Math.abs(net) * 100).toFixed(0)}`}
                   </span>
                   <Button variant="ghost" size="sm" onClick={() => setLegs([])}>Clear</Button>
-                  <Button size="sm" className="ml-auto" onClick={() => onPickLegs(legs)}>Open strategy ticket</Button>
+                  <Button size="sm" className="ml-auto" onClick={() => onPickLegs(legs, market)}>Open strategy ticket</Button>
                 </>
               )}
             </div>

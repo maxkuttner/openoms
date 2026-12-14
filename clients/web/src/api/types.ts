@@ -265,6 +265,8 @@ export interface InstrumentSummary {
   venue: string;
   asset_class: string;
   status: string;
+  /** Continuous dividend yield the option model uses (0.013 = 1.3 %). */
+  dividend_yield: number;
 }
 
 /** One listed futures contract of a root (GET /futures/roots). */

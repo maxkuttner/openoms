@@ -79,9 +79,32 @@ side of the money get live quotes; the others show their last mark, greyed.
 
 - **Single:** click an ask to buy or a bid to sell. The contract goes on the ticket; a live
   price starts a limit order at that price, a greyed one sets no price.
-- **Strategy:** each click adds a leg (ask buys, bid sells; click again to remove it). The
-  footer shows the legs and the net debit or credit; **Open strategy ticket** sends the
-  legs to the strategy ticket.
+- **Strategy:** each click adds a leg (ask buys, bid sells; click again to remove it), or
+  pick a **preset** (long call or put, bull call or bear put spread, straddle, strangle,
+  short iron condor, call butterfly) built around the at-the-money strike, as many strikes
+  wide as the width you choose. The footer shows the legs and the net debit or credit, per
+  share and per contract (×100); **Open strategy ticket** sends the legs to the strategy ticket.
+
+**Prices, Greeks, Smile.** **Greeks** adds each contract's implied volatility, delta and
+theta per day to the chain. **Smile** draws the expiry's implied volatility by strike,
+from the out-of-the-money side (puts below the underlying, calls above), with the
+bid–ask band and the spot marked, plus the 25-delta risk reversal (call IV − put IV) and
+butterfly. Above the chain: the at-the-money IV and the expected move by expiry (one
+standard deviation: price × IV × √years).
+
+These values come from the Black-Scholes model, solved from each contract's mid (else its
+last trade), the underlying's price, the risk-free rate (see
+[`[options]`](/configuration/reference/#options)), the underlying's dividend yield (set by
+an admin, 0 by default) and the time to expiry (to the venue's close, else 16:00 New York).
+US equity options are American; the model treats them as European, which underprices
+early exercise, mostly on deep in-the-money puts and calls before a dividend.
+
+**Strategy ticket.** The payoff chart shows the strategy's P&L in dollars by underlying
+price: at expiry and on the date the **Date** slider picks, with every leg's IV moved by
+the **IV shift** slider (each leg starts at the IV its price implies). Below it: max
+loss and max profit at expiry, the breakevens, the chance of profit (the model's
+probability of ending above or below the breakevens, at the legs' average IV) and the
+net greeks (delta in shares, gamma per $1, theta per day and vega per volatility point, in dollars).
 
 **Futures.** One row per contract of the root on that market: contract, expiry, bid, ask,
 last and **basis**, the contract's price (its last, else its mark) minus the front

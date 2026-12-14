@@ -87,4 +87,6 @@ export interface StrategyLeg {
   // never sent to the server. submitOrder always trades at whatever
   // order type/price the ticket itself is set to.
   referencePrice: number | null;
+  /** Contracts; 1 when absent (a butterfly's body is 2). */
+  quantity?: number;
 }
