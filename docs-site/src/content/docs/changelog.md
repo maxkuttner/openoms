@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.46.0 (2026-12-14)
+
+### Feat
+
+- the 3D mark is the only logo, with a light variant (ERO-46)
+
 ## v0.45.0 (2026-12-14)
 
 ### Feat
