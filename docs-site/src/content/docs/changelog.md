@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.44.0 (2026-12-14)
+
+### Feat
+
+- margin view, pre-trade margin check, reduce-only and post-only (ERO-42)
+
 ## v0.43.0 (2026-12-14)
 
 ### Feat
