@@ -64,12 +64,17 @@ test("the app's colour tokens match the docs' brand colours", () => {
   }
 });
 
-// brand/ holds the logos. The favicons are copies (each build only sees its own
-// folder), so they must stay byte-equal to brand/logo.svg.
-test("the favicons are copies of brand/logo.svg", () => {
-  const logo = readFileSync(new URL("../../brand/logo.svg", import.meta.url), "utf8");
-  for (const f of ["../../clients/web/public/favicon.svg", "../public/favicon.svg"])
-    assert.equal(readFileSync(new URL(f, import.meta.url), "utf8"), logo, `${f} differs from brand/logo.svg`);
+// brand/ holds the marks. Each build only sees its own folder, so the favicons
+// and the cockpit's light-theme mark are copies that must stay byte-equal.
+test("the favicons and the cockpit's marks are copies of brand/", () => {
+  const brand = (f) => readFileSync(new URL(`../../brand/${f}`, import.meta.url), "utf8");
+  const copies = {
+    "../../clients/web/public/favicon.svg": "logo-3d.svg",
+    "../public/favicon.svg": "logo-3d.svg",
+    "../../clients/web/public/logo-light.svg": "logo-3d-light.svg",
+  };
+  for (const [f, src] of Object.entries(copies))
+    assert.equal(readFileSync(new URL(f, import.meta.url), "utf8"), brand(src), `${f} differs from brand/${src}`);
 });
 
 // Env vars win over oms.toml. An install from before env-only setup keeps its

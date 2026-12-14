@@ -11,7 +11,7 @@ export default defineConfig({
     starlight({
       title: "openoms",
       description: "An open source multi-client order management system.",
-      logo: { src: "../brand/logo.svg" },
+      logo: { dark: "../brand/logo-3d.svg", light: "../brand/logo-3d-light.svg", alt: "openOMS" },
       favicon: "/favicon.svg",
       social: [{ icon: "github", label: "GitHub", href: "https://github.com/maxkuttner/openoms" }],
       editLink: { baseUrl: "https://github.com/maxkuttner/openoms/edit/main/docs-site/" },
