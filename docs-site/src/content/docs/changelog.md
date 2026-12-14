@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.45.0 (2026-12-14)
+
+### Feat
+
+- option greeks, IV smile and strategy what-if (ERO-45)
+
 ## v0.44.0 (2026-12-14)
 
 ### Feat
