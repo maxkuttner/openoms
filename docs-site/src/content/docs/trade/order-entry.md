@@ -92,6 +92,16 @@ bid–ask band and the spot marked, plus the 25-delta risk reversal (call IV −
 butterfly. Above the chain: the at-the-money IV and the expected move by expiry (one
 standard deviation: price × IV × √years).
 
+**Term, Surface.** These cover every expiry, not just the one on screen, so they need a
+**sweep**: on each listed expiry (up to 16) it prices the strikes nearest 80, 85, … 120 %
+of the underlying's price (the put below it, the call above it, both at the money),
+24 contracts at a time, and stores their IVs in the OMS's database. It only uses market
+data lines that nothing else needs (a feed with a line limit, such as IBKR, takes them
+back first), and one sweep runs at a time. **Term** draws the at-the-money IV by days to
+expiry. **Surface** shows the IV of each expiry at 80–120 % of the underlying's price,
+read off the swept strikes (— where the expiry lists no strike that far out). Stored IVs are kept
+30 days and never leave your OMS.
+
 These values come from the Black-Scholes model, solved from each contract's mid (else its
 last trade), the underlying's price, the risk-free rate (see
 [`[options]`](/configuration/reference/#options)), the underlying's dividend yield (set by

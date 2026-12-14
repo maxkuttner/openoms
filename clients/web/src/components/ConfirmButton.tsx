@@ -7,11 +7,13 @@ import {
 
 /** A button that asks before acting (replaces window.confirm). */
 export function ConfirmButton({
-  title, description, confirmLabel = "Confirm", onConfirm, children, ...button
+  title, description, confirmLabel = "Confirm", confirmVariant = "destructive", onConfirm, children, ...button
 }: Omit<ComponentProps<typeof Button>, "onClick" | "title"> & {
   title: ReactNode;
   description?: ReactNode;
   confirmLabel?: string;
+  /** The confirm button's look: destructive unless the action undoes nothing. */
+  confirmVariant?: "destructive" | "default";
   onConfirm: () => unknown;
 }) {
   const [open, setOpen] = useState(false);
@@ -26,7 +28,7 @@ export function ConfirmButton({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => void onConfirm()}>{confirmLabel}</AlertDialogAction>
+            <AlertDialogAction variant={confirmVariant} onClick={() => void onConfirm()}>{confirmLabel}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

@@ -100,6 +100,7 @@ mod venue_calendar;
 mod derivative_markets;
 mod contracts;
 mod derivatives_api;
+mod vol_sweep;
 mod valuation;
 mod closes;
 mod bar_store;
@@ -175,6 +176,8 @@ mod first_run_tests;
         derivatives_api::load_derivatives,
         derivatives_api::get_options,
         derivatives_api::get_option_model,
+        vol_sweep::get_surface,
+        vol_sweep::start_sweep,
         derivatives_api::get_futures,
         admin::create_trading_token,
         admin::list_trading_tokens,
@@ -327,7 +330,7 @@ mod first_run_tests;
         venue_sources_api::CheckedProduct, venue_sources_api::SkippedProduct, venue_sources_api::CheckPricing,
         data_plans_api::DataPlanView, data_plans_api::PlanRef, data_plans_api::PlanEvidence, data_plans_api::ResolvedEntitlement, data_plans_api::SetDataPlan, admin::TestedPlan,
         currencies_api::Currency, currencies_api::NewCurrency, currencies_api::CurrencyUpdate,
-        instruments_api::ChainLeg, instruments_api::ChainRow, derivatives_api::OptionModelInputs,
+        instruments_api::ChainLeg, instruments_api::ChainRow, derivatives_api::OptionModelInputs, vol_sweep::Surface, vol_sweep::IvPoint, vol_sweep::SweepStatus, vol_sweep::SweepState,
         derivatives_api::DerivativesEntry, derivatives_api::ListingStatus, derivatives_api::Relay,
         derivatives_api::LoadStarted, derivatives_api::FutureContractRow,
         admin::ExpirySweepResult,
@@ -1091,6 +1094,8 @@ fn build_app(
         .route("/instruments/:id/derivatives/:venue/:kind/load", post(derivatives_api::load_derivatives))
         .route("/instruments/:id/options", get(derivatives_api::get_options))
         .route("/instruments/:id/options/model", get(derivatives_api::get_option_model))
+        .route("/instruments/:id/options/surface", get(vol_sweep::get_surface))
+        .route("/instruments/:id/options/surface/sweep", post(vol_sweep::start_sweep))
         .route("/instruments/:id/futures", get(derivatives_api::get_futures))
         .route("/futures/roots", get(futures::api::list_roots))
         .route("/futures/roll-targets", get(futures::api::list_roll_targets))

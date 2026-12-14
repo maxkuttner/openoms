@@ -145,6 +145,34 @@ function bs(S, K, T, sigma, call) {
   return call ? S * cnd(d1) - K * Math.exp(-r * T) * cnd(d2) : K * Math.exp(-r * T) * cnd(-d2) - S * cnd(-d1);
 }
 
+/** The made-up volatility: lower strikes a bit richer, short expiries a bit cheaper. */
+function volOf(S, K, T) {
+  const skew = 1 + Math.max(0, (S - K) / S) * 0.8;
+  return 0.3 * skew * (1 - 0.12 * Math.exp(-T * 5));
+}
+
+/** What a sweep stores: per expiry, the strikes nearest 80, 85, … 120 % of the spot, out-of-the-money side. */
+function sweptPoints(ctx) {
+  const S = ctx.price(1001);
+  const at = new Date(ctx.now()).toISOString();
+  const all = Array.from({ length: N_STRIKES }, (_, s) => strikeOf(s));
+  const nearest = (k) => all.reduce((a, b) => (Math.abs(b - k) < Math.abs(a - k) ? b : a));
+  const strikes = [...new Set([0.8, 0.85, 0.9, 0.95, 1, 1.05, 1.1, 1.15, 1.2].map((m) => nearest(m * S)))];
+  const atm = nearest(S);
+  return ctx.expiries.flatMap((expiry, eIdx) => {
+    const expires_at = `${expiry}T21:00:00Z`;
+    const T = Math.max((Date.parse(expires_at) - ctx.now()) / (365.25 * 86400000), 0.0005);
+    return strikes.flatMap((K) => {
+      const sides = K === atm ? [false, true] : [K > S];
+      return sides.map((call) => ({
+        instrument_id: OPT_BASE + eIdx * 1000 + ((K - 100) / 5) * 2 + (call ? 0 : 1),
+        expiry, expires_at, strike: K, kind: call ? "CALL" : "PUT", iv: volOf(S, K, T), from: "mid",
+        spot: S, delayed: false, observed_at: at,
+      }));
+    });
+  });
+}
+
 function decodeOption(ctx, id) {
   const n = Number(id) - OPT_BASE;
   if (n < 0) return null;
@@ -170,8 +198,7 @@ function quoteOf(ctx, id) {
     const S = ctx.price(1001);
     const expiryMs = Date.parse(`${opt.expiry}T21:00:00Z`);
     const T = Math.max((expiryMs - ctx.now()) / (365.25 * 86400000), 0.0005);
-    const skew = 1 + Math.max(0, (S - opt.strike) / S) * 0.8; // puts/lower strikes a bit richer
-    const mid = Math.max(bs(S, opt.strike, T, 0.3 * skew, opt.call), 0.02);
+    const mid = Math.max(bs(S, opt.strike, T, volOf(S, opt.strike, T), opt.call), 0.02);
     const spread = Math.max(0.02, mid * 0.025);
     const bid = Math.max(0.01, r2(mid - spread / 2));
     const ask = r2(Math.max(bid + 0.01, mid + spread / 2));
@@ -384,6 +411,14 @@ const fixtures = {
   // The mock prices options at a 4 % rate, no dividend, expiring 21:00 UTC (16:00 New York).
   "GET /instruments/:id/options/model": (u) =>
     ({ risk_free_rate: 0.04, dividend_yield: 0, expires_at: `${u.searchParams.get("expiry")}T21:00:00Z` }),
+  // A sweep finishes at once in the demo.
+  "GET /instruments/:id/options/surface": (u, req, ctx, p) =>
+    Number(p.id) === 1001 && ctx.state.sweep ? { points: sweptPoints(ctx), sweep: ctx.state.sweep } : { points: [], sweep: null },
+  "POST /instruments/:id/options/surface/sweep": (u, req, ctx) => {
+    const now = new Date(ctx.now()).toISOString();
+    ctx.state.sweep = { state: "done", started_at: now, finished_at: now, expiries_done: ctx.expiries.length, expiries: ctx.expiries.length, points: 10 * ctx.expiries.length, unpriced: 0, error: null };
+    return ctx.state.sweep;
+  },
   "GET /instruments/:id/options": (u, req, ctx, p) => {
     const eIdx = ctx.expiries.indexOf(u.searchParams.get("expiry"));
     if (Number(p.id) !== 1001 || eIdx < 0) return [];

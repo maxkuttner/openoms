@@ -187,7 +187,7 @@ pub fn model_quote(terms: &Terms, mark: &crate::marks::Mark, spot: f64, rate: f6
 }
 
 /// The underlying's price for the model: its mid when two-sided, else its last.
-fn spot_of(mark: &crate::marks::Mark) -> Option<f64> {
+pub(crate) fn spot_of(mark: &crate::marks::Mark) -> Option<f64> {
     if mark.is_two_sided() { Some(mark.mid()) } else { mark.last }
 }
 
@@ -788,7 +788,7 @@ pub(crate) async fn contract_terms(pool: &sqlx::PgPool, ids: &[i64]) -> HashMap<
         .collect()
 }
 
-async fn instruments(pool: &sqlx::PgPool, ids: Vec<i64>) -> Vec<InstrumentRef> {
+pub(crate) async fn instruments(pool: &sqlx::PgPool, ids: Vec<i64>) -> Vec<InstrumentRef> {
     let rows = sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, Option<String>)>(
         "SELECT id, symbol, instrument_class, asset_class, venue FROM instrument WHERE id = ANY($1)",
     )

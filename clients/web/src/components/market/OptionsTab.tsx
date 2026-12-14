@@ -25,6 +25,7 @@ import {
   type Market, type ModelInputs, type PresetName,
 } from "../../strategyModel";
 import { SmileChart } from "./SmileChart";
+import { VolSurface } from "./VolSurface";
 import type { LiveStream } from "./useMarketStream";
 import { fmt, ListingNotice, MarketSwitch, PriceButton, useListingLoad, useMarks, type ContractPick } from "./DerivativesListing";
 
@@ -74,7 +75,7 @@ function OptionsMarket({
   const [mode, setMode] = useState<"single" | "strategy">("single");
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [legs, setLegs] = useState<StrategyLeg[]>([]);
-  const [view, setView] = useState<"prices" | "greeks" | "smile">("prices");
+  const [view, setView] = useState<"prices" | "greeks" | "smile" | "term" | "surface">("prices");
   const [width, setWidth] = useState(2);
 
   const ready = entry.status === "ready" && entry.expiries.length > 0;
@@ -302,6 +303,8 @@ function OptionsMarket({
               <ToggleGroupItem value="prices">Prices</ToggleGroupItem>
               <ToggleGroupItem value="greeks">Greeks</ToggleGroupItem>
               <ToggleGroupItem value="smile">Smile</ToggleGroupItem>
+              <ToggleGroupItem value="term">Term</ToggleGroupItem>
+              <ToggleGroupItem value="surface">Surface</ToggleGroupItem>
             </ToggleGroup>
             <ToggleGroup type="single" variant="outline" size="sm" value={mode}
               onValueChange={(v) => { if (v) { setMode(v as "single" | "strategy"); setLegs([]); } }} aria-label="Order mode">
@@ -320,7 +323,8 @@ function OptionsMarket({
           {view === "smile" && (
             <SmileChart points={smilePoints} spot={market?.spot ?? null} skew={skew} />
           )}
-          <div ref={scroller} className={cn("min-h-0 flex-1 overflow-auto", view === "smile" && "hidden")}>
+          {(view === "term" || view === "surface") && <VolSurface underlyingId={underlying.id} venue={entry.venue} view={view} />}
+          <div ref={scroller} className={cn("min-h-0 flex-1 overflow-auto", (view === "smile" || view === "term" || view === "surface") && "hidden")}>
             {chain.isLoading && <p className="p-3 text-xs text-muted-foreground">Loading the chain…</p>}
             {chain.isSuccess && rows.length === 0 && (
               <p className="p-3 text-xs text-muted-foreground">{root ? `No ${root} contracts on ${expiry}` : `No contracts on ${expiry}`}</p>

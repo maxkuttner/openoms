@@ -4828,6 +4828,111 @@
         ]
       }
     },
+    "/instruments/{id}/options/surface": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Get the implied volatility surface of an underlying's options",
+        "description": "The IVs that the last sweep stored, for the term structure and the volatility\nsurface, with the sweep's progress. Empty until a sweep has run.",
+        "operationId": "get_surface",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Underlying instrument id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "venue",
+            "in": "query",
+            "description": "The options market's venue, e.g. `OPRA`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Stored IVs and the sweep status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Surface"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/instruments/{id}/options/surface/sweep": {
+      "post": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Start an IV sweep of an underlying's options",
+        "description": "Prices the strikes nearest 80, 85, … 120 % of the underlying's price on every\nlisted expiry, a batch at a time,\nwith market data lines nobody else is using, and stores their IVs. One sweep\nruns at a time; a second one queues. Starting a sweep that is already queued\nor running returns its status.",
+        "operationId": "start_sweep",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Underlying instrument id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "venue",
+            "in": "query",
+            "description": "The options market's venue, e.g. `OPRA`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The sweep's status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SweepStatus"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown instrument"
+          }
+        },
+        "security": [
+          {
+            "basic_auth": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/market/bars": {
       "get": {
         "tags": [
@@ -8731,6 +8836,64 @@
           }
         }
       },
+      "IvPoint": {
+        "type": "object",
+        "description": "One contract's implied volatility from the last sweep.",
+        "required": [
+          "instrument_id",
+          "expiry",
+          "expires_at",
+          "strike",
+          "kind",
+          "iv",
+          "from",
+          "spot",
+          "delayed",
+          "observed_at"
+        ],
+        "properties": {
+          "delayed": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiry": {
+            "type": "string",
+            "format": "date"
+          },
+          "from": {
+            "type": "string",
+            "description": "The option price the IV was solved from: `mid`, else `last`."
+          },
+          "instrument_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "iv": {
+            "type": "number",
+            "format": "double"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`CALL` or `PUT`."
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "spot": {
+            "type": "number",
+            "format": "double",
+            "description": "The underlying's price used."
+          },
+          "strike": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
       "JobDetail": {
         "type": "object",
         "required": [
@@ -11867,6 +12030,87 @@
             "description": "Venue (MIC) qualifying `symbol`. Omit when `symbol` already carries `@VENUE`,\nor when the symbol is unique across venues.",
             "example": null,
             "nullable": true
+          }
+        }
+      },
+      "Surface": {
+        "type": "object",
+        "required": [
+          "points"
+        ],
+        "properties": {
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IvPoint"
+            },
+            "description": "The latest IV of each unexpired contract the last sweep priced (within 7 days)."
+          },
+          "sweep": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SweepStatus"
+              }
+            ],
+            "nullable": true
+          }
+        }
+      },
+      "SweepState": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "running",
+          "done",
+          "failed"
+        ]
+      },
+      "SweepStatus": {
+        "type": "object",
+        "description": "The last sweep of one underlying on one venue, since the OMS started.",
+        "required": [
+          "state",
+          "started_at",
+          "expiries_done",
+          "expiries",
+          "points",
+          "unpriced"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "nullable": true
+          },
+          "expiries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expiries_done": {
+            "type": "integer",
+            "description": "Expiries whose contracts have all been asked for, of `expiries`.",
+            "minimum": 0
+          },
+          "finished_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "points": {
+            "type": "integer",
+            "description": "IVs stored.",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SweepState"
+          },
+          "unpriced": {
+            "type": "integer",
+            "description": "Contracts asked for that got no usable price (no quote in time, no line, or no IV solves).",
+            "minimum": 0
           }
         }
       },

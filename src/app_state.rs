@@ -143,6 +143,8 @@ pub struct AppState {
     live_bars: crate::live_bars::LiveBars,
     /// Market data owners held by open market stream sockets (`view:`/`watch:`).
     market_owners: crate::market_stream::Owners,
+    /// Option IV sweeps: their status, one running at a time.
+    vol_sweeps: crate::vol_sweep::Sweeps,
     /// The strategy registry as last loaded; admin writes reload it.
     strategies: crate::strategies::RegistrySnapshot,
     /// Strategies' FIX sessions (the acceptor, when configured).
@@ -189,6 +191,7 @@ impl AppState {
             engine,
             live_bars,
             market_owners,
+            vol_sweeps: crate::vol_sweep::Sweeps::default(),
             market_data,
             strategies: crate::strategies::RegistrySnapshot::default(),
             fix_sessions: crate::strategies::session::FixSessions::default(),
@@ -275,6 +278,10 @@ impl AppState {
     /// Owners held by market stream sockets.
     pub fn market_owners(&self) -> &crate::market_stream::Owners {
         &self.market_owners
+    }
+
+    pub fn vol_sweeps(&self) -> &crate::vol_sweep::Sweeps {
+        &self.vol_sweeps
     }
 
     pub fn strategies(&self) -> &crate::strategies::RegistrySnapshot {

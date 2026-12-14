@@ -157,13 +157,15 @@ impl LiveSink {
 /// Why a listing is priced, most important first (lower = more important).
 /// A feed with a cap on lines gives them out in this order: a held position
 /// before an open order, before a listing someone is looking at, before a
-/// watchlist row.
+/// watchlist row, before a background sweep (the option IV sweep), which so
+/// only ever gets lines nobody else wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Priority {
     Held = 0,
     Orders = 1,
     Viewed = 2,
     Watchlist = 3,
+    Sweep = 4,
 }
 
 /// What changed mid-session for one feed.
