@@ -89,7 +89,7 @@ if (run("recon")) await open("recon", "/admin/breaks", async (page) => {
   // the per-connection reconciliation drawer, with a clean sweep
   await page.goto(BASE + "/admin/broker-connections");
   await page.waitForTimeout(1200);
-  await page.getByRole("row", { name: /ibkr-paper/ }).getByRole("button", { name: "Reconciliation" }).click();
+  await page.getByRole("row", { name: /binance-testnet/ }).getByRole("button", { name: "Reconciliation" }).click();
   await page.waitForTimeout(800);
   await page.getByRole("button", { name: "Sweep now" }).click();
   await page.waitForTimeout(1200);

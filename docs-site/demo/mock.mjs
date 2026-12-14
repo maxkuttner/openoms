@@ -56,11 +56,11 @@ export const INSTRUMENTS = [
   { id: 1002, symbol: "VEGA", name: "Vega Dynamics", venue: "NYSE", asset_class: "equity", instrument_class: "stock", status: "active", has_options: false, px: 96.4, prev: 97.05, vol: 0.34 },
   { id: 1003, symbol: "ORN", name: "Orion Labs", venue: "NASDAQ", asset_class: "equity", instrument_class: "stock", status: "active", has_options: false, px: 412.75, prev: 408.2, vol: 0.28 },
   { id: 1004, symbol: "LYRA", name: "Lyra Semiconductor", venue: "NASDAQ", asset_class: "equity", instrument_class: "stock", status: "active", has_options: false, px: 58.9, prev: 58.2, vol: 0.45 },
-  { id: 1005, symbol: "BTC-USD", name: "Bitcoin / US Dollar", venue: "COINBASE", asset_class: "crypto", instrument_class: "spot", status: "active", has_options: false, px: 61240, prev: 60180, vol: 0.55 },
+  { id: 1005, symbol: "BTCUSDT", name: "Bitcoin / Tether", venue: "BINANCE", asset_class: "crypto", instrument_class: "spot", status: "active", has_options: false, px: 61240, prev: 60180, vol: 0.55 },
   { id: 1006, symbol: "ETHUSDT", name: "Ether / Tether", venue: "BINANCE", asset_class: "crypto", instrument_class: "spot", status: "active", has_options: false, px: 3120.4, prev: 3151.9, vol: 0.6 },
 ];
 const byId = (id) => INSTRUMENTS.find((i) => i.id === Number(id));
-const sourceOf = (id) => ({ COINBASE: "COINBASE", BINANCE: "BINANCE" })[byId(id)?.venue] ?? "IBKR_TWS";
+const sourceOf = (id) => (byId(id)?.venue === "BINANCE" ? "BINANCE" : "ALPACA");
 
 // Strikes run 100..300 in steps of 5; option ids are 200000 + expiryIdx*1000 + strikeIdx*2 + (put ? 1 : 0).
 const OPT_BASE = 200000;
@@ -81,6 +81,7 @@ function rawPath(id, tSec) {
 
 export const PORTFOLIO_ID = "5b1c0a52-7d5e-4a39-9a58-0d1f3c1a9a01";
 const ACCOUNT_ID = "9f2d7c10-35be-4a0e-8d11-6d2f0c5e7a02";
+const BINANCE_ACCOUNT_ID = "3c8e1f44-0b6a-4d2e-9a7f-5e1d2c3b4a05";
 
 function makeCtx(startVirtual) {
   const offset = startVirtual ? startVirtual.getTime() - Date.now() : 0;
@@ -91,7 +92,7 @@ function makeCtx(startVirtual) {
     offset,
     /** Virtual "now" in ms. */
     now: () => Date.now() + offset,
-    state: { orders: [], positions: [], lastSubmitted: null },
+    state: { orders: [], positions: [], lastSubmitted: null, events: new Map() },
     log: false,
   };
   const t0 = ctx.now();
@@ -184,6 +185,26 @@ function quoteOf(ctx, id) {
   return { bid: r4(bid), ask: r4(ask), mid: r4(p), last: r4(p), tick, i };
 }
 
+// ---------------------------------------------------------------- risk limits and the order event log
+
+/** GLOBAL-MACRO's limits: the clip's second order goes over the gross exposure one. */
+const RISK = { max_daily_loss: 25000, max_gross_exposure: 750000, max_net_exposure: 600000, max_open_orders: 50 };
+
+const venueOf = (o) => (o.broker_connection_code === "binance-testnet" ? "BINANCE" : "ALPACA");
+const submittedSummary = (o) =>
+  `submitted ${o.side} ${o.original_qty} ${o.instrument_id} ${o.limit_price != null ? `${o.order_type} ${o.limit_price}` : o.order_type} (day)`;
+
+/** Append one event to an order's timeline, shaped like GET /orders/:id/events. */
+function logEvent(ctx, o, type, status, summary, atMs = ctx.now()) {
+  const list = ctx.state.events.get(o.order_id) ?? [];
+  ctx.state.events.set(o.order_id, list);
+  list.push({
+    version: list.length + 1, event_id: uuid(), event_type: type, actor: type === "order_submitted" ? "demo" : venueOf(o).toLowerCase(),
+    occurred_at: iso(atMs), recorded_at: iso(atMs + 40), booked_at: iso(atMs + 40), status_after: status,
+    correlation_id: o.order_id, causation_id: null, schema_version: 1, summary, payload: { status },
+  });
+}
+
 // ---------------------------------------------------------------- seed data
 
 const PAST = [
@@ -216,11 +237,16 @@ function seedState(ctx) {
       updated_at: iso(t + 2400),
     });
     S.orders.push(o);
+    logEvent(ctx, o, "order_submitted", "submitted", submittedSummary(o), t);
+    logEvent(ctx, o, "order_routed", "routed", `routed to ${venueOf(o)} as ${o.order_id.slice(0, 8)}`, t + 900);
+    logEvent(ctx, o, "order_filled", "filled", `filled ${qty} @ ${avg} on ${venueOf(o)} (${qty} cumulative, avg ${avg})`, t + 1800 + n * 90);
   });
   // one order still working at the venue
   const w = baseOrder(ctx, { order_id: uuid(), iid: 1004, side: "buy", qty: 500, type: "limit", limit: 57.9, tMs: now - 12 * 60000 });
   Object.assign(w, { status: "routed", updated_at: iso(now - 12 * 60000 + 900) });
   S.orders.push(w);
+  logEvent(ctx, w, "order_submitted", "submitted", submittedSummary(w), now - 12 * 60000);
+  logEvent(ctx, w, "order_routed", "routed", `routed to ${venueOf(w)} as ${w.order_id.slice(0, 8)}`, now - 12 * 60000 + 900);
 }
 
 function baseOrder(ctx, { order_id, iid, side, qty, type, limit, tMs, tif }) {
@@ -230,7 +256,7 @@ function baseOrder(ctx, { order_id, iid, side, qty, type, limit, tMs, tif }) {
   const name = i ? i.name : opt ? optionName(opt.expiry, opt.strike, opt.call) : null;
   return {
     order_id, client_order_id: order_id, principal_id: "u-1", principal_code: "demo",
-    portfolio_id: PORTFOLIO_ID, portfolio_code: "GLOBAL-MACRO", account_id: ACCOUNT_ID, broker_connection_code: "ibkr-paper",
+    portfolio_id: PORTFOLIO_ID, portfolio_code: "GLOBAL-MACRO", account_id: ACCOUNT_ID, broker_connection_code: i?.asset_class === "crypto" ? "binance-testnet" : "alpaca-paper",
     instrument_id: String(iid), instrument_symbol: symbol, instrument_name: name,
     side, order_type: type, status: "submitted", original_qty: qty, leaves_qty: qty, cum_qty: 0, avg_px: null,
     limit_price: type === "limit" ? limit : null, stop_price: null, synthetic: false, cancel_reason: null, fees: [],
@@ -294,20 +320,18 @@ function markRow(ctx, id) {
   };
 }
 
-const VENUE_IBKR = {
-  broker_code: "IBKR_TWS", environment: "PAPER", broker_connection_code: "ibkr-paper", account_id: ACCOUNT_ID, eligible: true, reason: null,
+const VENUE_ALPACA = {
+  broker_code: "ALPACA", environment: "PAPER", broker_connection_code: "alpaca-paper", account_id: ACCOUNT_ID, eligible: true, reason: null,
   native_order_types: ["market", "limit", "stop", "stop_limit", "trailing_stop"], native_contingencies: ["bracket", "oco"],
+};
+const VENUE_BINANCE = {
+  broker_code: "BINANCE", environment: "TESTNET", broker_connection_code: "binance-testnet", account_id: BINANCE_ACCOUNT_ID, eligible: true, reason: null,
+  native_order_types: ["market", "limit", "stop_limit"], native_contingencies: ["oco"],
 };
 const venueOptions = (ctx, iid) => {
   const i = byId(iid);
-  const crypto_ = i?.asset_class === "crypto";
-  const ibkr = crypto_ ? { ...VENUE_IBKR, eligible: false, account_id: null, reason: `does not list ${i.symbol}` } : VENUE_IBKR;
-  const other = i?.venue === "COINBASE"
-    ? { ...VENUE_IBKR, broker_code: "COINBASE", environment: "LIVE", broker_connection_code: "coinbase-live", account_id: "acc-cb", eligible: true }
-    : i?.venue === "BINANCE"
-      ? { ...VENUE_IBKR, broker_code: "BINANCE", environment: "TESTNET", broker_connection_code: "binance-testnet", account_id: "acc-bn", eligible: true }
-      : { ...VENUE_IBKR, broker_code: "BINANCE", environment: "TESTNET", broker_connection_code: "binance-testnet", account_id: null, eligible: false, reason: `does not list ${i?.symbol ?? "this instrument"}` };
-  return [ibkr, other];
+  const nope = (v) => ({ ...v, eligible: false, account_id: null, reason: `does not list ${i?.symbol ?? "this instrument"}` });
+  return i?.asset_class === "crypto" ? [nope(VENUE_ALPACA), VENUE_BINANCE] : [VENUE_ALPACA, nope(VENUE_BINANCE)];
 };
 
 /** Candle history ending at the current bucket (oldest first). `size` like "1m", "1h", "1D". */
@@ -331,7 +355,7 @@ function bars(ctx, instrumentId, size, limit, to) {
     out.push({
       t, o: f(open), h: f(Math.max(open, close) + Math.abs(wob)), l: f(Math.min(open, close) - Math.abs(wob2)), c: f(close),
       v: Math.round((open > 1000 ? 4 : 9000) * (0.5 + hash(t * 7 + instrumentId)) * Math.sqrt(mul / 60) * 1000) / 1000,
-      origin: "venue", product: "IBKR_TWS",
+      origin: "venue", product: "ALPACA",
     });
   }
   return out;
@@ -355,7 +379,7 @@ const fixtures = {
   }),
   "GET /instruments/:id/derivatives": (u, req, ctx, p) =>
     Number(p.id) === 1001
-      ? [{ kind: "options", venue: "OPRA", market_label: "OPRA", relay: { product: "IBKR_TWS", label: "IBKR" }, status: "ready", error: null, expiries: ctx.expiries, roots: ["ANT"], quotes_available: true }]
+      ? [{ kind: "options", venue: "OPRA", market_label: "OPRA", relay: { product: "ALPACA", label: "Alpaca" }, status: "ready", error: null, expiries: ctx.expiries, roots: ["ANT"], quotes_available: true }]
       : [],
   "GET /instruments/:id/options": (u, req, ctx, p) => {
     const eIdx = ctx.expiries.indexOf(u.searchParams.get("expiry"));
@@ -391,12 +415,25 @@ const fixtures = {
     return o ? { order_id: o.order_id, status: o.status } : { order_id: p.id, status: "filled" };
   },
   "GET /orders/:id/allocations": [],
+  "GET /orders/:id/events": (u, req, ctx, p) => ctx.state.events.get(p.id) ?? [],
+  "GET /orders/:id/tca": { status: "pending", reason: null },
   "POST /orders/submit": (u, req, ctx) => {
     const b = req.postDataJSON();
+    const iid = Number(b.instrument_id);
+    if (!decodeOption(ctx, iid)) {
+      const q = quoteOf(ctx, iid);
+      const px = b.limit_price ?? (b.side === "buy" ? q.ask : q.bid);
+      const before = totals(ctx).currencies[0].gross_exposure;
+      const now = r2(before + b.quantity * px);
+      if (now > RISK.max_gross_exposure) {
+        return { __status: 422, __text: `risk check failed [max_gross_exposure]: gross exposure ${now} > ${RISK.max_gross_exposure}` };
+      }
+    }
     const o = baseOrder(ctx, {
       order_id: b.order_id, iid: Number(b.instrument_id), side: b.side, qty: b.quantity, type: b.order_type, limit: b.limit_price, tMs: ctx.now(),
     });
     ctx.state.orders.push(o);
+    logEvent(ctx, o, "order_submitted", "submitted", submittedSummary(o));
     ctx.state.lastSubmitted = o.order_id;
     notify(ctx, { type: "orders" });
     return { __status: 204 };
@@ -414,12 +451,12 @@ const fixtures = {
     { id: PORTFOLIO_ID, code: "GLOBAL-MACRO", name: "Global Macro", status: "ACTIVE", base_currency: "USD", created_at: "2026-01-12T09:00:00Z", updated_at: "2026-01-12T09:00:00Z" },
   ],
   "GET /admin/accounts": [
-    { id: ACCOUNT_ID, code: "ibkr-paper-main", broker_connection_code: "ibkr-paper", external_account_ref: "DU0000001", status: "active", created_at: "2026-01-12T09:00:00Z", updated_at: "2026-01-12T09:00:00Z" },
+    { id: ACCOUNT_ID, code: "alpaca-paper-main", broker_connection_code: "alpaca-paper", external_account_ref: "PA0000001", status: "active", created_at: "2026-01-12T09:00:00Z", updated_at: "2026-01-12T09:00:00Z" },
+    { id: BINANCE_ACCOUNT_ID, code: "binance-testnet-spot", broker_connection_code: "binance-testnet", external_account_ref: "SPOT", status: "active", created_at: "2026-01-14T09:00:00Z", updated_at: "2026-01-14T09:00:00Z" },
   ],
   "GET /admin/broker-connections": [
-    { code: "ibkr-paper", broker_code: "IBKR_TWS", environment: "PAPER", status: "ACTIVE", created_at: "2026-01-12T09:00:00Z", updated_at: "2026-01-12T09:00:00Z" },
+    { code: "alpaca-paper", broker_code: "ALPACA", environment: "PAPER", status: "ACTIVE", created_at: "2026-01-12T09:00:00Z", updated_at: "2026-01-12T09:00:00Z" },
     { code: "binance-testnet", broker_code: "BINANCE", environment: "TESTNET", status: "ACTIVE", created_at: "2026-01-14T09:00:00Z", updated_at: "2026-01-14T09:00:00Z" },
-    { code: "coinbase-live", broker_code: "COINBASE", environment: "LIVE", status: "ACTIVE", created_at: "2026-02-02T09:00:00Z", updated_at: "2026-02-02T09:00:00Z" },
   ],
   "GET /admin/broker-connections/:code/recon": (u, req, ctx) => ({
     default_portfolio_id: PORTFOLIO_ID, external_policy: "adopt", eod_lookback: "1w", intraday_poll_secs: 30,
@@ -427,23 +464,31 @@ const fixtures = {
   "GET /admin/broker-connections/:code/attribution-rules": [],
   "GET /admin/broker-connections/:code/credentials": { state: "configured" },
   "GET /admin/broker-connections/:code/universe": (u, req, ctx, p) => ({
-    state: "loaded", count: p.code === "ibkr-paper" ? 6 : 2, reason: null,
-    last_job: { id: "job-" + p.code, kind: "universe_load", subject: p.code, status: "succeeded", progress_done: 6, progress_total: 6, error: null,
+    state: "loaded", count: p.code === "alpaca-paper" ? 14412 : 1486, reason: null,
+    last_job: { id: "job-" + p.code, kind: "universe_load", subject: p.code, status: "succeeded", progress_done: 1, progress_total: 1, error: null,
       created_at: iso(ctx.now() - 86400000 * 3), started_at: iso(ctx.now() - 86400000 * 3), finished_at: iso(ctx.now() - 86400000 * 3 + 40000) },
   }),
   "GET /admin/venues": [
-    { code: "IBKR_TWS", name: "Interactive Brokers", description: "Stocks, options and futures through TWS.", docs_url: "", universe: null, multi_account: false,
-      environments: [{ code: "PAPER", label: "Paper", keys_url: null }, { code: "LIVE", label: "Live", keys_url: null }], fields: [] },
+    { code: "ALPACA", name: "Alpaca", description: "US stocks, ETFs and options", docs_url: "", universe: "stocks and ETFs", multi_account: false,
+      environments: [{ code: "PAPER", label: "paper trading account", keys_url: null }, { code: "LIVE", label: "live account", keys_url: null }], fields: [] },
     { code: "BINANCE", name: "Binance", description: "Spot crypto.", docs_url: "", universe: "spot markets", multi_account: false,
       environments: [{ code: "TESTNET", label: "Testnet", keys_url: null }, { code: "LIVE", label: "Live", keys_url: null }], fields: [] },
-    { code: "COINBASE", name: "Coinbase", description: "Spot crypto.", docs_url: "", universe: "spot markets", multi_account: false,
-      environments: [{ code: "LIVE", label: "Live", keys_url: null }], fields: [] },
   ],
   "GET /admin/stream-health": (u, req, ctx) => [
-    { broker_code: "IBKR_TWS", environment: "PAPER", kind: "execution", transport: "websocket", state: "live", connected_since: iso(ctx.now() - 3 * 3600000), last_event_at: iso(ctx.now() - 12 * 60000), last_error: null, last_checked_at: iso(ctx.now() - 4000), next_retry_at: null, heartbeat_secs: 15 },
+    { broker_code: "ALPACA", environment: "PAPER", kind: "execution", transport: "websocket", state: "live", connected_since: iso(ctx.now() - 3 * 3600000), last_event_at: iso(ctx.now() - 40000), last_error: null, last_checked_at: iso(ctx.now() - 4000), next_retry_at: null, heartbeat_secs: 15 },
     { broker_code: "BINANCE", environment: "TESTNET", kind: "execution", transport: "fix", state: "live", connected_since: iso(ctx.now() - 5 * 3600000), last_event_at: iso(ctx.now() - 58 * 60000), last_error: null, last_checked_at: iso(ctx.now() - 6000), next_retry_at: null, heartbeat_secs: 30 },
-    { broker_code: "COINBASE", environment: "LIVE", kind: "execution", transport: "websocket", state: "live", connected_since: iso(ctx.now() - 5 * 3600000), last_event_at: iso(ctx.now() - 96 * 60000), last_error: null, last_checked_at: iso(ctx.now() - 2000), next_retry_at: null, heartbeat_secs: 15 },
   ],
+
+  // ---- risk: limits, kill switch status
+  "GET /risk/status": {
+    portfolios: [{ portfolio_id: PORTFOLIO_ID, code: "GLOBAL-MACRO", state: "ACTIVE", state_scope: null }],
+    halted_principals: [], events: [], kill_scopes: ["own", "managed", "all"],
+  },
+  "GET /admin/portfolio-limits": [{
+    portfolio_id: PORTFOLIO_ID, code: "GLOBAL-MACRO", max_daily_loss: RISK.max_daily_loss, max_gross_exposure: RISK.max_gross_exposure,
+    max_net_exposure: RISK.max_net_exposure, max_open_orders: RISK.max_open_orders, breach_action: "REDUCING", trading_state: "ACTIVE", state_scope: null,
+  }],
+  "GET /admin/risk-limits": [],
   "POST /admin/broker-connections/:code/sweep": (u, req, ctx) => ({
     requested_from: iso(ctx.now() - 7 * 86400000), obtained_from: iso(ctx.now() - 7 * 86400000), booked: 0, duplicates: 37, breaks: 0, failed: 0, errors: [],
   }),
@@ -510,6 +555,7 @@ export async function fillOrder(ctx, { orderId, routedMs = 1000, partialMs = 180
 
   await sleep(routedMs);
   touch({ status: "routed" });
+  logEvent(ctx, o, "order_routed", "routed", `routed to ${venueOf(o)} as ${o.order_id.slice(0, 8)}`);
   notify(ctx, { type: "orders" });
 
   await sleep(partialMs);
@@ -518,6 +564,8 @@ export async function fillOrder(ctx, { orderId, routedMs = 1000, partialMs = 180
   applyFill(ctx, o, q1, px1);
   const fee = (qty, px) => r2(Math.max(1, qty * px * 0.00008));
   touch({ status: "partially_filled", cum_qty: q1, leaves_qty: r4(o.original_qty - q1), avg_px: px1, trade_time: iso(ctx.now()), booked_at: iso(ctx.now()), fees: [{ currency: "USD", amount: fee(q1, px1) }] });
+  logEvent(ctx, o, "order_partially_filled", "partially_filled",
+    `partially filled ${q1} @ ${px1} on ${venueOf(o)} (${q1} cumulative, ${r4(o.original_qty - q1)} working, avg ${px1})`);
   pushTrade(ctx, iid, px1, q1, o.side);
   notify(ctx, { type: "orders" }); notify(ctx, { type: "positions" });
 
@@ -527,6 +575,7 @@ export async function fillOrder(ctx, { orderId, routedMs = 1000, partialMs = 180
   applyFill(ctx, o, q2, px2);
   const avg = r2((q1 * px1 + q2 * px2) / o.original_qty);
   touch({ status: "filled", cum_qty: o.original_qty, leaves_qty: 0, avg_px: avg, trade_time: iso(ctx.now()), booked_at: iso(ctx.now()), fees: [{ currency: "USD", amount: fee(o.original_qty, avg) }] });
+  logEvent(ctx, o, "order_filled", "filled", `filled ${q2} @ ${px2} on ${venueOf(o)} (${o.original_qty} cumulative, avg ${avg})`);
   pushTrade(ctx, iid, px2, q2, o.side);
   notify(ctx, { type: "orders" }); notify(ctx, { type: "positions" });
   return o;
@@ -555,7 +604,7 @@ function mockMarketStream(ctx, ws) {
   const i = byId(iid);
   send({
     type: "status", note: null,
-    products: [{ code: "IBKR_TWS", label: "IBKR", rank: 1, bars: ["1m", "5m", "15m", "1h", "4h", "1D"], trades: true, depth: 10, delayed: false }],
+    products: [i?.asset_class === "crypto" ? { code: "BINANCE", label: "Binance", rank: 1, bars: ["1m", "5m", "15m", "1h", "4h", "1D"], trades: true, depth: 10, delayed: false } : { code: "ALPACA", label: "Alpaca", rank: 1, bars: ["1m", "5m", "15m", "1h", "4h", "1D"], trades: true, depth: 10, delayed: false }],
     session: i?.asset_class === "crypto" ? null : { tz: "America/New_York", open: "09:30", close: "16:00" },
   });
   const tick = () => {
@@ -565,7 +614,7 @@ function mockMarketStream(ctx, ws) {
     const side = hash(Math.floor(ctx.now() / 700)) > 0.5 ? "buy" : "sell";
     send({ type: "trades", items: [{ p: side === "buy" ? q.ask : q.bid, s: i.asset_class === "crypto" ? r4(0.01 + hash(ctx.now()) * 0.3) : Math.round(10 + hash(ctx.now() / 3) * 400), side, t: ctx.now() }] });
     const bar = bars(ctx, iid, "1m", 1)[0];
-    send({ type: "bar", t: bar.t, o: bar.o, h: bar.h, l: bar.l, c: bar.c, v: bar.v, origin: "venue", product: "IBKR_TWS" });
+    send({ type: "bar", t: bar.t, o: bar.o, h: bar.h, l: bar.l, c: bar.c, v: bar.v, origin: "venue", product: i?.asset_class === "crypto" ? "BINANCE" : "ALPACA" });
   };
   const quotes = () => {
     if (!sess.watched.length) return;
@@ -630,6 +679,7 @@ export async function installMock(page, { at = lastMarketMorning(), log = false 
     if (body === undefined) { ctx.seen.add(`${req.method()} ${path}${u.search}`); body = req.method() === "GET" ? [] : {}; }
     if (log) console.log(req.method(), path + u.search);
     if (body && body.__status === 204) return route.fulfill({ status: 204 });
+    if (body && body.__status) return route.fulfill({ status: body.__status, contentType: "text/plain", body: body.__text ?? "" });
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
   });
   await page.routeWebSocket((u) => u.pathname.startsWith("/api/"), (ws) => {

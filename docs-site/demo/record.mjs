@@ -5,8 +5,9 @@
 //   cd clients/web && OMS_URL=http://127.0.0.1:9 npx vite --port 5199 --strictPort &
 //   cd docs-site/demo && npm install && npx playwright install chromium && npm run record
 //
-// Needs ffmpeg on PATH. The story: pick a stock, buy it, watch the fill,
-// build an options spread, check the portfolio, sweep the venue for breaks.
+// Needs ffmpeg on PATH. The story: pick a stock, buy it, watch the fill, open
+// the order's history, check the portfolio, set a risk limit and see an order
+// refused by it, and the live venue connections (Alpaca and Binance).
 import { chromium } from "playwright";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -74,27 +75,26 @@ await st.focus(page, blotter, { pad: 20, max: 1.6, ms: 700 });
 await filled;
 await hold(1000);
 
-// 4. Step back to the whole cockpit, then into its options chain.
+// 4. Step back to the whole cockpit.
 await st.wide(page, { ms: 800 });
-await page.getByRole("button", { name: "Search instrument" }).click();
-await page.getByPlaceholder("Symbol or name…").fill("ANT");
-await page.getByRole("option", { name: /ANT\s*Antlia Corp.*stock/ }).click();
-await hold(300);
-await st.click(page, page.getByRole("tab", { name: "Options" }), { steps: 16 });
-await hold(300);
-await st.reset(page, { ms: 700 });
+await hold(900);
 
-// 5. A bull call spread and its payoff.
-await st.click(page, page.getByRole("radio", { name: "Strategy" }), { steps: 16 });
-await st.click(page, page.getByRole("button", { name: /Buy ANT\d{6}C00185000 at the ask/ }), { steps: 16 });
-await st.click(page, page.getByRole("button", { name: /Sell ANT\d{6}C00195000 at the bid/ }), { steps: 12 });
-await hold(200);
-await st.click(page, page.getByRole("button", { name: "Open strategy ticket" }), { steps: 16 });
-await hold(200);
-const strategy = page.getByText(/^Strategy \(2 legs\)/).locator("..");
-await st.focus(page, strategy, { pad: 40, max: 2.0, ms: 800 });
-await page.mouse.move(st.VIEW.width * 0.18, st.VIEW.height * 0.45, { steps: 16 });
-await hold(1200);
+// 5. Order history: the filled orders, then one order's states as its timeline.
+await st.reset(page, { ms: 500 });
+await nav("/orders");
+const filledTab = page.getByRole("tab", { name: "Filled" });
+await filledTab.waitFor();
+await st.focus(page, filledTab, { pad: 220, max: 1.5, ms: 600 });
+await st.click(page, filledTab, { steps: 14 });
+await hold(500);
+const antRow = page.getByRole("row", { name: /ANT/ }).first();
+await st.click(page, antRow, { steps: 16 });
+const timeline = page.getByRole("dialog");
+await timeline.getByText("order_filled").first().waitFor();
+await st.focus(page, timeline, { pad: 10, max: 1.5, ms: 700 });
+await hold(1800);
+await page.keyboard.press("Escape");
+await hold(300);
 
 // 6. The portfolio: P&L and positions across venues.
 await st.reset(page, { ms: 500 });
@@ -103,20 +103,44 @@ const heading = page.getByText("Positions", { exact: true }).first();
 const lastRow = page.getByRole("row", { name: /ETHUSDT/ }).first();
 await lastRow.waitFor();
 await st.focus(page, [heading, lastRow], { pad: 24, max: 1.6, ms: 700 });
-await hold(1600);
+await hold(1800);
 
-// 7. Reconciliation: sweep the venue, nothing out of line.
+// 7. Risk: the portfolio's limits and the kill switch, then an order over the limit.
+await st.reset(page, { ms: 500 });
+await nav("/admin/risk-limits");
+const limitsRow = page.getByRole("row", { name: /GLOBAL-MACRO/ }).first();
+await limitsRow.waitFor();
+await st.focus(page, [page.getByText("Portfolio limits", { exact: true }), limitsRow], { pad: 30, max: 1.6, ms: 700 });
+await hold(1400);
+await page.mouse.move(st.VIEW.width - 160, 28, { steps: 18 }); // past the kill switch in the top bar
+await hold(500);
+await st.reset(page, { ms: 500 });
+await nav("/");
+await page.getByRole("button", { name: "Search instrument" }).click();
+await page.getByPlaceholder("Symbol or name…").fill("ANT");
+await page.getByRole("option", { name: /ANT\s*Antlia Corp.*stock/ }).click();
+await hold(300);
+await st.focus(page, ticket, { pad: 30, max: 1.7, ms: 700 });
+const qty2 = page.getByRole("spinbutton").first();
+await st.click(page, qty2, { steps: 14 });
+await qty2.pressSequentially("1000", { delay: 90 });
+await st.click(page, page.getByRole("button", { name: "Review order" }), { steps: 14 });
+await hold(300);
+await st.click(page, page.getByRole("button", { name: "Confirm buy" }), { steps: 12 });
+const refused = page.locator("[data-sonner-toast]").filter({ hasText: "max_gross_exposure" });
+await refused.waitFor();
+await st.focus(page, refused, { pad: 60, max: 1.8, ms: 700 });
+await hold(2000);
+await page.keyboard.press("Escape");
+await hold(200);
+
+// 8. Connectivity: the live execution streams and the venue connections.
 await st.reset(page, { ms: 500 });
 await nav("/admin/broker-connections");
-const row = page.getByRole("row", { name: /ibkr-paper/ });
-await row.waitFor();
-await st.click(page, row.getByRole("button", { name: "Reconciliation" }), { steps: 16 });
-await hold(400);
-const sweep = page.getByRole("button", { name: "Sweep now" });
-await st.focus(page, sweep, { pad: 200, max: 1.6, ms: 700 });
-await st.click(page, sweep, { steps: 14 });
-await page.getByText("Sweep report", { exact: false }).waitFor();
-await hold(1500);
+await page.getByRole("row", { name: /binance-testnet/ }).waitFor();
+const streams = page.getByText("Live execution streams", { exact: false }).first();
+await st.focus(page, [streams, page.getByRole("row", { name: /binance-testnet/ })], { pad: 30, max: 1.5, ms: 700 });
+await hold(2000);
 
 // Back out to where the loop starts.
 await st.reset(page, { ms: 500 });
