@@ -159,7 +159,7 @@ export function netGreeks(legs: ModelLeg[], ivs: number[], m: Market, now: Date)
 // Smile
 // ---------------------------------------------------------------------------
 
-export type Quote = { bid: number | null; ask: number | null };
+export type Quote = { bid: number | null; ask: number | null; last?: number | null };
 
 export type SmilePoint = {
   strike: number;
@@ -168,9 +168,11 @@ export type SmilePoint = {
   iv: number;
   bidIv: number | null;
   askIv: number | null;
+  /** The price the IV is solved from: the bid–ask mid, else (no two-sided quote, as when the market is closed) the last trade. */
+  from: "mid" | "last";
 };
 
-/** IV per strike from the out-of-the-money side's mid; strikes without a two-sided quote are left out. */
+/** IV per strike from the out-of-the-money side's mid, else its last trade; strikes with neither are left out. */
 export function smile(
   rows: { strike: number; call: Quote | null; put: Quote | null }[],
   m: Market,
@@ -181,11 +183,15 @@ export function smile(
   for (const r of rows) {
     const kind: OptionKind = r.strike < m.spot ? "put" : "call";
     const q = kind === "put" ? r.put : r.call;
-    if (!q || q.bid == null || q.ask == null || !(q.bid > 0) || !(q.ask >= q.bid)) continue;
+    if (!q) continue;
     const at = (p: number) => impliedVol({ kind, spot: m.spot, strike: r.strike, years, rate: m.rate, div: m.div }, p);
-    const iv = at((q.bid + q.ask) / 2);
-    if (iv === null) continue;
-    out.push({ strike: r.strike, kind, iv, bidIv: at(q.bid), askIv: at(q.ask) });
+    if (q.bid != null && q.ask != null && q.bid > 0 && q.ask >= q.bid) {
+      const iv = at((q.bid + q.ask) / 2);
+      if (iv !== null) out.push({ strike: r.strike, kind, iv, bidIv: at(q.bid), askIv: at(q.ask), from: "mid" });
+    } else if (q.last != null && q.last > 0) {
+      const iv = at(q.last);
+      if (iv !== null) out.push({ strike: r.strike, kind, iv, bidIv: null, askIv: null, from: "last" });
+    }
   }
   return out;
 }

@@ -15,7 +15,7 @@ import {
   type DerivativesEntry, type OptionChainRow,
 } from "../../derivatives";
 import { fromIso, quickExpiries, quickLabel, todayNy, toIso } from "../../optionExpiries";
-import { chainStatus, type ChainStatus } from "../../chainStatus";
+import { chainStatus, usOptionsOpen, type ChainStatus } from "../../chainStatus";
 import type { Side, StrategyLeg } from "../trading/types";
 import type { UnderlyingRef } from "../../underlyingPrice";
 import type { ChainQuote, ModelQuote } from "../../marketStream";
@@ -91,7 +91,8 @@ function OptionsMarket({
   // The quick buttons and the calendar's enabled days come from the listed expiries.
   const quick = useMemo(() => quickExpiries(entry.expiries, today), [entry.expiries, today]);
   const listed = useMemo(() => new Set(entry.expiries), [entry.expiries]);
-  const firstExpiry = quick[0]?.date ?? entry.expiries[0] ?? null;
+  // Opens on the first expiry after today: one that expires today has little time value left to read.
+  const firstExpiry = quick.find((q) => q.date > today)?.date ?? quick[0]?.date ?? entry.expiries[0] ?? null;
   const expiry = chosenExpiry && entry.expiries.includes(chosenExpiry) ? chosenExpiry : firstExpiry;
   const otherPicked = expiry !== null && !quick.some((q) => q.date === expiry);
   function pickExpiry(date: string) {
@@ -134,14 +135,18 @@ function OptionsMarket({
   const delayed = ids.some((id) => stream.quotes[id]?.delayed);
   const watched = ids.flatMap((id) => (stream.quotes[id] ? [stream.quotes[id]] : []));
 
-  // The smile from every strike with a two-sided price (live, else the last mark).
+  // The smile from every strike's mid (live, else the last mark), else its last trade.
   const now = new Date();
   const two = (id: number | undefined) => {
     const q = quote(id);
     return q && q.bid != null && q.ask != null ? { bid: q.bid, ask: q.ask } : null;
   };
+  const priced = (id: number | undefined) => {
+    const q = quote(id);
+    return q ? { bid: q.bid, ask: q.ask, last: q.last } : null;
+  };
   const smilePoints = market
-    ? smile(rows.map((r) => ({ strike: r.strike, call: two(r.call?.instrument_id), put: two(r.put?.instrument_id) })), market, now)
+    ? smile(rows.map((r) => ({ strike: r.strike, call: priced(r.call?.instrument_id), put: priced(r.put?.instrument_id) })), market, now)
     : [];
   const atmVol = market ? atmIv(smilePoints, market.spot) : null;
   const years = market ? yearsTo(market.expiresAt, now) : 0;
@@ -321,7 +326,7 @@ function OptionsMarket({
           )}
           <p className={cn("text-xs", delayed ? "text-warn" : "text-muted-foreground")}>{relayLine(entry, delayed)}</p>
           {view === "smile" && (
-            <SmileChart points={smilePoints} spot={market?.spot ?? null} skew={skew} />
+            <SmileChart points={smilePoints} spot={market?.spot ?? null} skew={skew} closed={!usOptionsOpen(now)} />
           )}
           {(view === "term" || view === "surface") && <VolSurface underlyingId={underlying.id} venue={entry.venue} view={view} />}
           <div ref={scroller} className={cn("min-h-0 flex-1 overflow-auto", (view === "smile" || view === "term" || view === "surface") && "hidden")}>

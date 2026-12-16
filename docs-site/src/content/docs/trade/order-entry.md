@@ -69,7 +69,7 @@ relays itself. A tab can also say:
 - "Could not load contracts from &lt;market&gt;", with **Retry**.
 
 **Options.** The expiry buttons are **Next**, **1W**, **1M**, **3M** and **6M**, with a
-date picker for other dates. A status line above the chain says if prices are live,
+date picker for other dates. The chain opens on the first expiry after today. A status line above the chain says if prices are live,
 delayed, refused or not there yet; see
 [Getting option prices from IBKR](/integrations/interactive-brokers/#getting-option-prices-from-ibkr).
 Pick an expiry (and, where a symbol has several, such as SPX and SPXW, the
@@ -88,7 +88,8 @@ side of the money get live quotes; the others show their last mark, greyed.
 **Prices, Greeks, Smile.** **Greeks** adds each contract's implied volatility, delta and
 theta per day to the chain. **Smile** draws the expiry's implied volatility by strike,
 from the out-of-the-money side (puts below the underlying, calls above), with the
-bid–ask band and the spot marked, plus the 25-delta risk reversal (call IV − put IV) and
+bid–ask band and the spot marked. A strike with no bid/ask, as when the market is closed,
+uses its last trade instead; its point is hollow, with no band. Also shown: the 25-delta risk reversal (call IV − put IV) and
 butterfly. Above the chain: the at-the-money IV and the expected move by expiry (one
 standard deviation: price × IV × √years).
 

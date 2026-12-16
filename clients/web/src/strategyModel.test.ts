@@ -105,6 +105,22 @@ test("a flat smile reads back flat, with no skew and the textbook expected move"
   near(skew.butterfly, 0, 1e-6);
 });
 
+test("a strike without a bid/ask falls back to its last trade, marked as such", () => {
+  const rows = [90, 95, 105, 110].map((k) => {
+    const kind = k < 100 ? "put" : "call";
+    const p = prem(kind, k, 0.3);
+    // a closed market: no bid/ask, only a last on 90 and 110; 95 has a two-sided mark
+    const q = k === 95 ? { bid: p - 0.01, ask: p + 0.01 } : k === 105 ? { bid: null, ask: null, last: null } : { bid: null, ask: null, last: p };
+    return { strike: k, call: kind === "call" ? q : null, put: kind === "put" ? q : null };
+  });
+  const pts = smile(rows, M, NOW);
+  assert.deepEqual(pts.map((p) => [p.strike, p.from]), [[90, "last"], [95, "mid"], [110, "last"]]);
+  pts.forEach((p) => near(p.iv, 0.3, 1e-6));
+  const last = pts.find((p) => p.from === "last")!;
+  assert.equal(last.bidIv, null);
+  assert.equal(last.askIv, null);
+});
+
 test("a put skew gives a negative risk reversal", () => {
   const vol = (k: number) => 0.25 + (100 - k) * 0.004;
   const rows = [70, 80, 90, 100, 110, 120, 130, 140].map((k) => ({
