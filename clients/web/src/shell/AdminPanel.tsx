@@ -1,4 +1,5 @@
 import { NavLink, Outlet, useLocation } from "react-router-dom";
+import { KeyRound } from "lucide-react";
 import { ADMIN_TABS, adminTabFor } from "../nav";
 import { cn } from "@/lib/utils";
 import { useSession } from "./session";
@@ -39,9 +40,10 @@ export function AdminPanel() {
               key={p.path}
               to={p.path}
               className={({ isActive }) =>
-                cn("rounded-md px-2 py-1 text-foreground-2 hover:bg-accent hover:text-foreground", isActive && "bg-accent text-foreground")
+                cn("flex items-center gap-1 rounded-md px-2 py-1 text-foreground-2 hover:bg-accent hover:text-foreground", isActive && "bg-accent text-foreground")
               }
             >
+              {p.id === "api" && <KeyRound className="size-3.5" />}
               {p.title}
               {p.id === "breaks" && <CountBadge n={openBreaks} />}
             </NavLink>

@@ -23,7 +23,7 @@ hours.
 - **Add user:** an admin creates the account directly with a password.
 - From the Users page an admin also changes groups, grants admin, disables users
   (sessions and API keys stop at once), and manages API keys.
-- Users manage their own API keys under **Trade → API**. A key acts as its user; the
+- Users manage their own API keys under **Trade → API Keys**. A key acts as its user; the
   secret is shown once.
 
 ```toml

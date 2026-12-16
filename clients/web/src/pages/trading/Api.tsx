@@ -19,6 +19,7 @@ export function ApiKeysPage() {
       <ApiKeysBox
         source={ownKeys}
         canCreate={hasGrant(me, "api_keys")}
+        userCode={me.code}
       />
     </div>
   );

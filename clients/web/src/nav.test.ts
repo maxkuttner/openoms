@@ -5,7 +5,7 @@ import {
 } from "./nav.ts";
 
 test("trade group is Trade entry, Strategies, API", () =>
-  assert.deepEqual(TRADE_GROUP.pages.map((p) => [p.title, p.path]), [["Trade entry", "/"], ["Strategies", "/strategies"], ["API", "/api"]]));
+  assert.deepEqual(TRADE_GROUP.pages.map((p) => [p.title, p.path]), [["Trade entry", "/"], ["Strategies", "/strategies"], ["API Keys", "/api"]]));
 const shape = (items: NavItem[]) => items.map((i) => ("pages" in i ? [i.id, ...i.pages.map((p) => p.path)] : i.path));
 const flat = (items: NavItem[]) => items.flatMap((i) => ("pages" in i ? i.pages : [i]));
 test("sidebar order for a non-admin", () =>
@@ -20,7 +20,7 @@ test("admin sidebar ends with the Admin group", () => {
 test("sidebar labels", () => {
   const g = sidebarFor(false, true).filter((i): i is NavGroup => "pages" in i);
   assert.deepEqual(g.flatMap((x) => x.pages).map((p) => p.label ?? p.title), [
-    "Trade entry", "Strategies", "API", "All portfolios", "Allocations", "History", "Approvals", "Statements", "Execution quality",
+    "Trade entry", "Strategies", "API Keys", "All portfolios", "Allocations", "History", "Approvals", "Statements", "Execution quality",
   ]);
 });
 test("every page path is in the sidebar exactly once", () => {
@@ -54,7 +54,7 @@ test("admin tabs group the fourteen admin pages", () => {
   assert.deepEqual(ADMIN_TABS.map((t) => t.title), ["Organisation", "Trading", "Connectivity", "Reconciliation", "Security"]);
   assert.equal(ADMIN_TABS.flatMap((t) => t.pages).length, 14);
   assert.deepEqual(ADMIN_TABS[0].pages.map((p) => p.title), ["Users", "Groups"]);
-  assert.deepEqual(ADMIN_TABS[1].pages.map((p) => p.title), ["Portfolios", "Strategies", "Risk limits", "Compliance", "Instruments", "Currencies", "API"]);
+  assert.deepEqual(ADMIN_TABS[1].pages.map((p) => p.title), ["Portfolios", "Strategies", "Risk limits", "Compliance", "Instruments", "Currencies", "API Keys"]);
   assert.deepEqual(ADMIN_TABS[3].pages.map((p) => p.path), ["/admin/breaks"]);
 });
 test("tab lookup", () => {

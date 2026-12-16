@@ -11,7 +11,7 @@ const label = (u: UserRef) => (u.display_name ? `${u.display_name} · ${u.email 
 
 /**
  * Any user's API keys, for admins: pick the user, then the same box as in
- * Settings. A key acts as that user, with the portfolios their groups give them.
+ * Trade → API Keys. A key acts as that user, with the portfolios their groups give them.
  */
 export function ApiPage() {
   const users = useList<UserRef>("/admin/users");
@@ -22,9 +22,6 @@ export function ApiPage() {
 
   return (
     <div className="flex max-w-3xl flex-col gap-4">
-      <div>
-        <h2 className="text-sm font-semibold">API keys</h2>
-      </div>
       <Select
         className="max-w-sm"
         label="User"
@@ -38,6 +35,7 @@ export function ApiPage() {
           key={principalId}
           source={source}
           idPrefix="admin-key"
+          userCode={who.code}
         />
       )}
     </div>

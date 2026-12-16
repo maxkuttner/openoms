@@ -16,7 +16,7 @@ export const TRADE_GROUP: NavGroup = {
   pages: [
     { id: "trade", title: "Trade entry", path: "/" },
     { id: "strategies", title: "Strategies", path: "/strategies" },
-    { id: "api", title: "API", path: "/api" },
+    { id: "api", title: "API Keys", path: "/api" },
   ],
 };
 
@@ -71,7 +71,7 @@ export const ADMIN_TABS: AdminTab[] = [
       admin("compliance", "Compliance"),
       admin("instruments", "Instruments"),
       admin("currencies", "Currencies"),
-      admin("api", "API"),
+      admin("api", "API Keys"),
     ],
   },
   { id: "connectivity", title: "Connectivity", pages: [admin("broker-connections", "Broker connections"), admin("data-feeds", "Data feeds"), admin("drop-copy", "Drop copy")] },
