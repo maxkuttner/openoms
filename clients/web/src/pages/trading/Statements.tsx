@@ -190,10 +190,6 @@ export function StatementsPage() {
         </label>
         <Button size="xs" disabled={!loadable} onClick={() => setLoaded({ portfolioId: portfolioId!, date })}>Load</Button>
       </div>
-      <p className="text-xs text-muted-foreground">
-        A statement covers one UTC day (00:00 to 24:00 UTC) and only a finished day. Amounts are in the instrument currency, never added across currencies.
-        A value with no stored close shows a dash and the reason.
-      </p>
       {portfolios.length === 0 && <Notice tone="info">You have no portfolio with view access.</Notice>}
       {!isFinished(date, now) && <Notice tone="warning">{date === "" ? "Pick a day." : `Pick a finished UTC day: ${last} or earlier.`}</Notice>}
       {q.isError && <Notice title="Could not load the statement.">{errText(q.error)}</Notice>}

@@ -74,7 +74,7 @@ export function AccountSettings() {
   return (
     <div className="flex max-w-3xl flex-col gap-4">
       {me.auth_method !== "local" ? (
-        <p className="text-muted-foreground">You signed in with SSO: your password and two-step sign-in are managed by your identity provider.</p>
+        <p className="text-muted-foreground">Managed by your identity provider.</p>
       ) : (
         <>
           <Section title="Password">

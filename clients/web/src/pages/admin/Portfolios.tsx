@@ -51,7 +51,6 @@ function GeneralTab({ portfolio, onSaved, onDirty }: { portfolio: Portfolio | nu
       {portfolio ? <p className="font-mono text-sm">{portfolio.code}</p> : <TextField label="Code" required value={code} onChange={setCode} />}
       <TextField label="Name" required value={name} onChange={setName} />
       <Select label="Status" data={STATUS} value={status} onChange={(v) => v && setStatus(v)} />
-      <p className="text-xs text-muted-foreground">Closing a portfolio keeps its orders and history; it stops taking new orders.</p>
       <div className="flex justify-end">
         <Button size="sm" disabled={save.isPending || !name.trim() || (!portfolio && !code.trim())} onClick={() => save.mutate(undefined)}>Save</Button>
       </div>

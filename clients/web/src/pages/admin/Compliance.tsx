@@ -108,8 +108,7 @@ function RestrictedList() {
                 <MultiSelect label="Groups that may open it" data={(groups.data ?? []).map((g) => ({ value: g.id, label: g.name }))}
                   value={row.group_ids} onChange={(v) => set({ group_ids: v })} />
               )}
-              <TextField label="Reason" value={row.reason ?? ""} onChange={(v) => set({ reason: v })}
-                description="Shown to the trader when an order is blocked. Empty clears it." />
+              <TextField label="Reason" value={row.reason ?? ""} onChange={(v) => set({ reason: v })} />
               {(problem || error) && <Notice>{error ?? problem}</Notice>}
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setEditing(null)}>Cancel</Button>
@@ -186,11 +185,9 @@ function PortfolioPanel({ id }: { id: string }) {
       </label>
       {form.approval_on && (
         <div className="grid grid-cols-2 gap-3">
-          <NumberInput label="Threshold" min={0} value={form.threshold_notional || ""}
-            description={`Notional above this is held, in ${q.data?.base_currency ?? "the base currency (not set)"}.`}
+          <NumberInput label={`Threshold (${q.data?.base_currency ?? "base currency not set"})`} min={0} value={form.threshold_notional || ""}
             onChange={(v) => setForm({ ...form, threshold_notional: v === "" ? 0 : Number(v) })} />
           <NumberInput label="Expires after (minutes)" min={1} max={10080} value={form.expires_after_minutes}
-            description="A held order is canceled after this."
             onChange={(v) => setForm({ ...form, expires_after_minutes: v === "" ? NaN : Number(v) })} />
         </div>
       )}

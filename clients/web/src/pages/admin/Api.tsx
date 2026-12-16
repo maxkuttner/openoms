@@ -24,10 +24,6 @@ export function ApiPage() {
     <div className="flex max-w-3xl flex-col gap-4">
       <div>
         <h2 className="text-sm font-semibold">API keys</h2>
-        <p className="mt-1 text-muted-foreground">
-          Manage any user's keys. A key acts as its user: it can trade and view what that user's{" "}
-          <Link to="/admin/groups" className="text-primary hover:underline">groups</Link> allow.
-        </p>
       </div>
       <Select
         className="max-w-sm"
@@ -42,7 +38,6 @@ export function ApiPage() {
           key={principalId}
           source={source}
           idPrefix="admin-key"
-          intro={<>Keys that act as <b>{label(who)}</b>. Use one as <code className="num">Authorization: Bearer key_id.secret</code>.</>}
         />
       )}
     </div>

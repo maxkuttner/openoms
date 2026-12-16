@@ -78,7 +78,6 @@ export function BrokerConnectionsPage() {
           label: "Code",
           required: true,
           inEdit: false,
-          description: () => "Your name for this connection; accounts and orders refer to it.",
         },
         { name: "status", label: "Status", type: "select", required: true, options: STATUS, default: "ACTIVE" },
       ]}

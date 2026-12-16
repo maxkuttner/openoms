@@ -142,9 +142,6 @@ function FuturesMarket({
               </Table>
             )}
           </div>
-          <p className="text-xs text-muted-foreground">
-            Click an ask to buy or a bid to sell (a live price sets the limit), or a contract to put it on the ticket. Basis is the price minus the front month's.
-          </p>
         </>
       )}
     </div>

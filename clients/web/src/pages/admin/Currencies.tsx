@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { api } from "../../api/client";
 import { Spinner } from "../../components/common";
 import { type Currency, type CurrencyDraft, draftBody, draftError, draftOf, emptyDraft } from "../../currencies";
@@ -49,10 +49,6 @@ export function CurrenciesPage() {
           <Button size="sm" onClick={() => setEditing({ draft: emptyDraft(), isNew: true })}>Add currency</Button>
         </div>
       </div>
-      <p className="text-muted-foreground">
-        The currencies instruments can be priced in. A pair whose quote currency is missing is skipped when a broker's
-        instrument universe is loaded: add the currency here, then load the universe again.
-      </p>
       <Input className="h-8 max-w-sm" placeholder="Search code or name…" value={search} onChange={(e) => setSearch(e.currentTarget.value)} />
       {error && <p className="text-sell">Failed to load currencies.</p>}
       {toggle.error && <p className="text-sell">{(toggle.error as Error).message}</p>}
@@ -126,12 +122,9 @@ function CurrencyDialog({ initial, isNew, active, onClose }: { initial: Currency
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent>
+      <DialogContent aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>{isNew ? "Add currency" : `Edit ${d.code}`}</DialogTitle>
-          <DialogDescription>
-            ISO 4217 currencies have a 3-digit numeric code; crypto assets have none and usually 8 decimals.
-          </DialogDescription>
         </DialogHeader>
         <form
           className="grid gap-3"

@@ -105,9 +105,10 @@ The notional of an order is the average price x the filled quantity x the contra
 - The OMS makes one row for each **currency**. It never mixes currencies.
 - Each number comes with two counts: the orders in the group and the orders that have the number.
   So you can see how many orders are not measured.
+- Orders are counted by the UTC day of their window.
 - A portfolio with no strategy is in the group "No strategy" (`null` in JSON, an empty cell in the CSV).
 
-The Execution quality page in the web app shows the same data.
+The Execution quality page in the web app shows the same data. The small count under a number is the measured orders out of all orders.
 The order detail shows the arrival price, the VWAP, the number of bars and both slippages.
 
 ## The statement
@@ -116,6 +117,7 @@ A statement shows one portfolio for one **UTC calendar day**, from 00:00 to 24:0
 A portfolio has no time zone, and the OMS trades all day.
 
 - Only a **finished** day is allowed. Today and later days answer `422`.
+- Amounts are in the instrument currency and are never added across currencies. A value with no stored close shows a dash and the reason.
 - Open **Statements** in the web app, or call `GET /portfolios/{id}/statement?date=YYYY-MM-DD`.
 
 ### What it shows

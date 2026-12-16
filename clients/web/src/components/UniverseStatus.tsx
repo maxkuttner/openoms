@@ -119,10 +119,7 @@ export function UniverseStatus({ code, broker, environment }: { code: string; br
           onClose={() => setImporting(false)}
           intro={
             <p>
-              IBKR has no way to list every instrument, so the OMS adds the ones you trade. Upload a CSV
-              with the columns symbol, exchange and currency, or conid (exchange as an IBKR code or a
-              MIC, up to 1000 rows). Each row is looked up at IBKR and pinned by its conId; if a row
-              matches several contracts you pick one. You can also search for single instruments.{" "}
+              Upload a CSV with the columns symbol, exchange and currency, or conid. Or search for single instruments.{" "}
               <a href="https://openoms.dev/integrations/interactive-brokers/#instruments" target="_blank" rel="noreferrer"
                 className="text-primary hover:underline">
                 Read the docs

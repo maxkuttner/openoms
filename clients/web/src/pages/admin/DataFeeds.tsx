@@ -376,11 +376,6 @@ export function DataFeedsPage() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="flex max-w-3xl flex-col gap-1">
           <h2 className="text-sm font-semibold">Data sources</h2>
-          <p className="text-muted-foreground">
-            Each venue's prices come from that venue: its own feed, or a source that relays exactly that venue's data.
-            Another exchange's price is never used. Where several sources relay the same venue, the first wins and the
-            next takes over when it is down.
-          </p>
         </div>
       </div>
 
@@ -474,7 +469,6 @@ export function DataFeedsPage() {
 
       <div ref={connectionsRef} className="flex scroll-mt-4 flex-col gap-2">
         <h2 className="text-sm font-semibold">Feed connections</h2>
-        <p className="text-muted-foreground">Configure, test, and clear the API key each feed connection uses.</p>
         {connections.isLoading ? (
           <Spinner />
         ) : (

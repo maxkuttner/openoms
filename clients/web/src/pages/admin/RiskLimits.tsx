@@ -44,7 +44,7 @@ function PortfolioLimits({ canSet }: { canSet: boolean }) {
         { key: "trading_state", label: "State" },
       ]}
       fields={[
-        { name: "max_daily_loss", label: "Max daily loss", type: "number", description: () => "In the portfolio currency. Empty clears the limit." },
+        { name: "max_daily_loss", label: "Max daily loss (portfolio currency)", type: "number" },
         { name: "max_gross_exposure", label: "Max gross exposure", type: "number" },
         { name: "max_net_exposure", label: "Max net exposure", type: "number" },
         { name: "max_open_orders", label: "Max open orders", type: "number" },
@@ -54,7 +54,6 @@ function PortfolioLimits({ canSet }: { canSet: boolean }) {
           label: "Trading state",
           type: "select",
           options: TRADING_STATE,
-          description: () => "To lift a halt, set ACTIVE. Going from HALTED to REDUCING is refused: resume first.",
         },
       ]}
     />

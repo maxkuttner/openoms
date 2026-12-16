@@ -85,11 +85,6 @@ function GrantsTab({ id, onDirty }: { id: string; onDirty: Dirty }) {
   const categories = [...new Set(catalog.data.map((c) => c.category))];
   return (
     <div className="flex flex-col gap-4">
-      <p className="text-muted-foreground">
-        {isDefault
-          ? "Turn on what every user may use. A group can add grants, never remove these."
-          : "Members get these on top of the default grants. Locked items are already granted by default."}
-      </p>
       {categories.map((cat) => (
         <div key={cat} className="flex flex-col gap-1">
           <h3 className="text-xs font-semibold text-muted-foreground uppercase">{cat}</h3>
@@ -113,9 +108,6 @@ function PreviewTab({ id }: { id: string }) {
   if (preview.error) return <p className="text-destructive">Could not load preview: {errText(preview.error)}</p>;
   return (
     <div className="flex flex-col gap-2">
-      <p className="text-muted-foreground">
-        What members end up with: default grants plus every group they are in (any "on" wins). Admins skip grant checks.
-      </p>
       {(preview.data?.grants ?? []).map((g) => (
         <div key={g.key} className="flex min-h-8 items-center justify-between rounded-md px-2 hover:bg-muted/50">
           <span>{g.label}</span>
@@ -151,14 +143,16 @@ function GeneralTab({ group, onSaved, onDeleted, onDirty }: { group: GroupRow | 
       <TextField label="Description" value={description} onChange={setDescription} />
       {group?.strategy_code && (
         <p className="text-xs text-muted-foreground">
-          Belongs to reported strategy {group.strategy_code}: its owner stays a member, and the group can be deleted only once the strategy is archived.
+          Belongs to reported strategy {group.strategy_code}.
         </p>
       )}
       <div className="flex items-center justify-between">
         {group ? (
+          <span title={group.strategy_code && !group.strategy_archived ? "Archive the strategy first." : undefined}>
           <ConfirmButton size="sm" variant="destructive" disabled={!!group.strategy_code && !group.strategy_archived}
             title={`Delete ${group.name}?`} description="Its members lose the access it gives."
             confirmLabel="Delete" onConfirm={() => remove.mutate(undefined)}>Delete group</ConfirmButton>
+          </span>
         ) : <span />}
         <Button size="sm" onClick={() => save.mutate(undefined)} disabled={save.isPending || !name.trim()}>Save</Button>
       </div>
@@ -179,7 +173,6 @@ function UsersTab({ group, onDirty }: { group: GroupRow; onDirty: Dirty }) {
       <MultiSelect label="Members" value={members} onChange={setMembers} placeholder="Add a person…"
         data={(users.data ?? []).filter((u) => u.status !== "DISABLED" || members.includes(u.principal_id))
           .map((u) => ({ value: u.principal_id, label: userLabel(u) }))} />
-      {group.strategy_code && <p className="text-xs text-muted-foreground">The strategy owner stays a member.</p>}
       <SaveBar onSave={() => save.mutate(undefined)} pending={save.isPending} />
     </div>
   );
@@ -196,7 +189,6 @@ function PortfoliosTab({ group, onDirty }: { group: GroupRow; onDirty: Dirty }) 
   });
   return (
     <div className="flex flex-col gap-1.5">
-      <p className="text-muted-foreground">Portfolios this group can reach. Set it here or on the portfolio's Access tab: same list.</p>
       {(portfolios.data ?? []).map((p) => (
         <div key={p.id} className="flex h-8 items-center gap-3">
           <label className="flex w-48 items-center gap-2">
@@ -216,7 +208,6 @@ function PortfoliosTab({ group, onDirty }: { group: GroupRow; onDirty: Dirty }) 
         </div>
       ))}
       {portfolios.data?.length === 0 && <p className="text-muted-foreground">No portfolios yet.</p>}
-      {group.strategy_code && <p className="text-xs text-muted-foreground">The strategy's portfolio stays on this group.</p>}
       <SaveBar onSave={() => save.mutate(undefined)} pending={save.isPending} />
     </div>
   );
@@ -348,7 +339,7 @@ export function GroupsPage() {
             <Editor key={effective} selected={effective} group={current}
               onSelect={(id) => setSelected(id)} onDirtyChange={setDirty} />
           ) : !list.error && !list.isLoading && (
-            <p className="text-muted-foreground">No groups yet. Create the first one with New group.</p>
+            <p className="text-muted-foreground">No groups yet.</p>
           )}
         </>
       )}

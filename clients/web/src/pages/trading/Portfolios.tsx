@@ -48,7 +48,7 @@ function Exposure({ portfolioId }: { portfolioId: string }) {
           ))}
         </ul>
       )}
-      {unpriced && <p className="mt-3 text-xs text-muted-foreground">{unpriced}; not in these shares.</p>}
+      {unpriced && <p className="mt-3 text-xs text-muted-foreground">{unpriced}; left out.</p>}
     </Section>
   );
 }

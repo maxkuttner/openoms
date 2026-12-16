@@ -14,7 +14,10 @@ Open **Trade → Order entry**.
    **quantity**, **Market** or **Limit** (with a limit price) and the time in force
    (Day, GTC, IOC, FOK). Open **Advanced** for stop, stop-limit and trailing orders,
    and for bracket and OCO. See [Stop orders and contingencies](/trade/stop-orders/).
-   To work a large order over a window, use the **Algo** section: see [Execution algorithms](/trade/algos/).
+   **Advanced** also holds the **Algo** section, to work a large order over a window
+   ([Execution algorithms](/trade/algos/)), and the **Allocate** switch, to share a fill among
+   portfolios ([Block orders](/trade/allocations/)). The two cannot be combined: while one is
+   on, the other is greyed out. A closed **Advanced** shows what is on, for example "Advanced · TWAP".
    On a venue that takes them (Hyperliquid), the ticket offers **Reduce-only** and
    **Post-only** for a single order. Post-only needs a limit order, GTC or Day.
 3. Submit. The order passes the portfolio's pre-trade checks (size, notional, price

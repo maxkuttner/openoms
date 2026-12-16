@@ -136,10 +136,6 @@ export function TcaPage() {
           <Download className="size-3.5" /> Download CSV
         </Button>
       </div>
-      <p className="text-xs text-muted-foreground">
-        Slippage in bps against the arrival price and the VWAP of the order window. Positive is a cost. Orders are counted by the UTC day of their window.
-        Currencies are never added together. The small count is measured orders / all orders.
-      </p>
       {problem && <Notice tone="warning">{problem}</Notice>}
       {q.isError && <Notice title="Could not load the report.">{errText(q.error)}</Notice>}
       {q.isLoading && <Spinner />}

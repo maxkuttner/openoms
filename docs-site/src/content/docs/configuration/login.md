@@ -100,7 +100,7 @@ Open one under **Trading → Portfolios**. Its tabs:
 - **Access:** who may use it. Add groups or single people, each at View, Trade or
   Manage. The highest level wins.
 - **Venues:** where it may trade.
-- **General:** name and details.
+- **General:** name and status. Closing a portfolio keeps its orders and history; it stops taking new orders.
 
 ### Venues
 

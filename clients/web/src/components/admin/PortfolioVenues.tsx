@@ -46,7 +46,6 @@ export function PortfolioVenues({ portfolioId, onDirty }: { portfolioId: string;
   const bad = missingRefs(data.connections, draft.picked, draft.refs).length > 0;
   return (
     <div className="flex flex-col gap-2">
-      <p className="text-muted-foreground">Where this portfolio may trade. No venue = no trading.</p>
       {data.connections.length === 0 && <p className="text-muted-foreground">No broker connections yet.</p>}
       {data.connections.map((c) => {
         const on = draft.picked.has(c.code);

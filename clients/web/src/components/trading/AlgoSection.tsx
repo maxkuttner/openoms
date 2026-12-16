@@ -5,7 +5,7 @@ import { Label } from "@/components/ui/label";
 import { FormRow, Notice } from "../common";
 import { NumberInput, Select } from "../form";
 import {
-  ALGO_KINDS, DEFAULT_SLICE_SECS, MAX_PERCENT, QUICK_ENDS, durationLabel, endNote, quickEnd,
+  ALGO_KINDS, DEFAULT_SLICE_SECS, MAX_PERCENT, QUICK_ENDS, durationLabel, quickEnd,
   sliceCount, windowSecs, type AlgoForm, type AlgoKind,
 } from "../../algos";
 
@@ -17,11 +17,13 @@ const NONE = "none";
  * `errors` come from algoErrors; they show once the user has chosen an algo.
  */
 export function AlgoSection({
-  value, onChange, errors,
+  value, onChange, errors, disabledReason,
 }: {
   value: AlgoForm;
   onChange: (value: AlgoForm) => void;
   errors: string[];
+  /** Set when another choice rules the algo out: the Algo field is disabled and shows this on hover. */
+  disabledReason?: string;
 }) {
   const set = (patch: Partial<AlgoForm>) => onChange({ ...value, ...patch });
   const on = value.kind !== NONE;
@@ -31,13 +33,16 @@ export function AlgoSection({
 
   return (
     <div className="flex flex-col gap-2 rounded-md border bg-background p-2">
+      <div title={disabledReason}>
       <Select
         label="Algo"
+        disabled={disabledReason !== undefined}
         data={[{ value: NONE, label: "None" }, ...ALGO_KINDS]}
         value={value.kind}
         // POV's percent is dropped when another kind is chosen.
         onChange={(k) => k && set({ kind: k as AlgoKind | "none", percent: k === "pov" ? value.percent : "" })}
       />
+      </div>
       {on && (
         <>
           <FormRow label="Start (empty is now)">
@@ -80,7 +85,6 @@ export function AlgoSection({
               About {slices} slices over {durationLabel(window)}.
             </p>
           )}
-          <p className="text-xs text-muted-foreground">{endNote(value.completeAtEnd)}</p>
           {errors.length > 0 && <Notice tone="warning">{errors.join(" ")}</Notice>}
         </>
       )}

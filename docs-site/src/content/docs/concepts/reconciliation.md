@@ -29,6 +29,7 @@ later.
 - **Stream.** Real-time updates from the venue.
 - **Intraday pull.** Fetches fills since a saved position. A new account starts
   at "now", so history is not back-filled unexpectedly.
+- **Sweep now.** The **Sweep** button on the connection reads the venue history at once, over the same lookback.
 - **End-of-day sweep.** Runs daily over a lookback you choose: 1 day, 1 week,
   1 month, 1 year, 5 years or 10 years. The window is clamped to what the venue
   keeps, and the report shows the window actually obtained.

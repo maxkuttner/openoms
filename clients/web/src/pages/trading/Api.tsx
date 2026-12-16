@@ -19,7 +19,6 @@ export function ApiKeysPage() {
       <ApiKeysBox
         source={ownKeys}
         canCreate={hasGrant(me, "api_keys")}
-        intro={<>A key acts as you, with your portfolio access. Use it as <code className="num">Authorization: Bearer key_id.secret</code>.</>}
       />
     </div>
   );

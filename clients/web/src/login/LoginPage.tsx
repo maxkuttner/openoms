@@ -142,7 +142,7 @@ export function LoginPage({ home }: { home: string }) {
           <LinkButton onClick={() => setStep("signup")}>No account? Sign up</LinkButton>
         )}
         {shown.length === 0 && (
-          <p className="text-muted-foreground">No sign-in method is turned on. An operator has to configure one on the server.</p>
+          <p className="text-muted-foreground">No sign-in method is configured.</p>
         )}
       </div>
     </Frame>

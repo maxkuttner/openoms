@@ -18,9 +18,11 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { NO_FLAGS, flagsConfirmText, flagsOffered, flagsSent, type OrderFlags } from "../../margin";
 import { allocateOffered, allocationBody, childChoices, planProblem, refusalText, type AllocationPlanValue } from "../../allocations";
-import { EMPTY_ALGO, algoBody, algoErrors, algoOffered, algoRefusalText, durationLabel, windowSecs, type AlgoForm } from "../../algos";
+import { EMPTY_ALGO, algoBody, algoErrors, algoOffered, algoRefusalText, durationLabel, endNote, windowSecs, type AlgoForm } from "../../algos";
 import { advancedProblem, contingencyFor, effectiveTif as pickTif, orderFields, placementFor, ORDER_TYPE_LABEL } from "./advanced";
 import { EMPTY_ADVANCED, type AdvancedState, type VenueOption, type Side, type OrderType, type TimeInForce } from "./types";
+
+const ALGO_VS_ALLOCATE = "An algo order cannot also be allocated. Turn one off to use the other.";
 
 // Only what this ticket actually renders from a selected instrument: the
 // confirmation label ("SYMBOL@VENUE") and, if the pick came from outside
@@ -221,6 +223,7 @@ export function OrderTicket({
   const ocoStopSynthetic = adv.oco && adv.ocoType === "stop" && venue !== null && placementFor(venue, "stop") === "synthetic";
   // An algo parent is held by the OMS and stored good till canceled.
   const algoAllowed = algoOffered(orderType, adv, plan !== null && allocateOffered(tradeable.find((p) => p.portfolio_id === portfolioId), orderType, adv));
+  const algoShown = algoOffered(orderType, adv, false);
   const algoActive = algoAllowed && algo.kind !== "none";
   const algoProblems = algoActive ? algoErrors(algo, Date.now()) : [];
   const forcedGtc = placement === "synthetic" || ocoStopSynthetic || algoActive;
@@ -417,8 +420,7 @@ export function OrderTicket({
       <section className="flex flex-col gap-2 rounded-md border bg-card p-3">
         <h2 className="text-sm font-semibold">Order ticket</h2>
         <p className="text-muted-foreground">
-          None of your portfolios can be traded: you either have view-only access, or the
-          portfolios you may trade are closed. The blotter and positions still work.
+          None of your portfolios can be traded.
         </p>
       </section>
     );
@@ -445,7 +447,7 @@ export function OrderTicket({
             <span className="text-muted-foreground"> · {selectedInstrument.venue}{selectedInstrument.name ? ` · ${selectedInstrument.name}` : ""}</span>
           </div>
         ) : (
-          <div className="text-sm text-muted-foreground">Pick an instrument in the search above (press /).</div>
+          <div className="text-sm text-muted-foreground">—</div>
         )}
       </FormRow>
 
@@ -523,13 +525,19 @@ export function OrderTicket({
         </div>
       )}
 
-      {!algoActive && <AdvancedOrder venue={venue} orderType={orderType} value={adv} onChange={setAdv} onOrderType={setOrderType} />}
+      <AdvancedOrder
+        venue={venue} orderType={orderType} value={adv} onChange={setAdv} onOrderType={setOrderType}
+        showOrderFields={!algoActive}
+        summary={algoActive ? algo.kind.toUpperCase() : activePlan ? "Allocate" : null}
+      >
+        {algoShown && (
+          <AlgoSection value={algo} onChange={setAlgo} errors={algoProblems} disabledReason={activePlan ? ALGO_VS_ALLOCATE : undefined} />
+        )}
+        {canAllocate && (
+          <AllocationPlan portfolios={children} quantity={quantity} value={plan} onChange={setPlan} disabledReason={algoActive ? ALGO_VS_ALLOCATE : undefined} />
+        )}
+      </AdvancedOrder>
       {problem && <p className="text-xs text-muted-foreground">{problem}</p>}
-      {algoAllowed && canAllocate && <p className="text-xs text-muted-foreground">Algo and Allocate can't be combined.</p>}
-      {algoAllowed && <AlgoSection value={algo} onChange={setAlgo} errors={algoProblems} />}
-      {canAllocate && !algoActive && (
-        <AllocationPlan portfolios={children} quantity={quantity} value={plan} onChange={setPlan} />
-      )}
 
       {portfolioId && instrumentId && venue?.account_id && (
         <MarginPanel
@@ -572,7 +580,7 @@ export function OrderTicket({
                 : ` · ${ORDER_TYPE_LABEL[orderType].toLowerCase()}${adv.stopPrice ? ` ${adv.stopPrice}` : ""}${orderType === "stop_limit" ? ` limit ${limitPrice}` : ""}${orderType === "trailing_stop" ? ` ${adv.trailValue}${adv.trailMode === "percent" ? "%" : ""}` : ""}${placement ? ` (${placement})` : ""}`}
             {adv.takeProfit && ` · take profit ${adv.takeProfit}, stop loss ${adv.stopLoss}`}
             {adv.oco && ` · OCO ${adv.ocoType} ${adv.ocoPrice}`}
-            {algoActive && ` · ${algo.kind.toUpperCase()}${algo.kind === "pov" ? ` ${algo.percent} %` : ""} over ${durationLabel(windowSecs(algo, Date.now()))}${algo.completeAtEnd ? ", complete at end" : ""}`}
+            {algoActive && ` · ${algo.kind.toUpperCase()}${algo.kind === "pov" ? ` ${algo.percent} %` : ""} over ${durationLabel(windowSecs(algo, Date.now()))}, ${endNote(algo.completeAtEnd)}`}
             {activePlan && ` · block (${activePlan.mode}: ${activePlan.legs.map((l) => `${childCode(l.portfolio_id)} ${l.weight}`).join(", ")})`} · {effectiveTif} · portfolio {portfolioLabel}
             {selectedAccountId &&
               (() => {

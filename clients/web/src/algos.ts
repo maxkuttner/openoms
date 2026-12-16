@@ -133,11 +133,11 @@ export function durationLabel(secs: number): string {
   return mins % 60 ? `${h} h ${mins % 60} min` : `${h} h`;
 }
 
-/** What happens at the end of the window. */
+/** What happens to the unfilled rest at the end of the window, for the confirm text. */
 export function endNote(completeAtEnd: boolean): string {
   return completeAtEnd
-    ? "At the end, the rest is sent as one market order."
-    : "At the end, the rest is left unfilled and the order is canceled.";
+    ? "the rest is sent as one market order at the end"
+    : "the rest is canceled at the end";
 }
 
 /** The server's refusals, with a hint what to do. Other text passes through. */

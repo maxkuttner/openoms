@@ -44,7 +44,7 @@ type GroupRef = { id: string; name: string };
 function GroupPicker({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
   const groups = useList<GroupRef>("/admin/groups");
   return (
-    <MultiSelect label="Groups" description="Portfolio access comes from groups (Groups page)."
+    <MultiSelect label="Groups"
       data={(groups.data ?? []).map((g) => ({ value: g.id, label: g.name }))} value={value} onChange={onChange} />
   );
 }
@@ -170,7 +170,6 @@ function UserEditor({ user, run }: { user: UserRow; run: (u: UserRow, fn: (u: Us
         </TabsList>
         {active && <TabsContent value="groups" className="pt-2"><GroupsTab user={user} /></TabsContent>}
         <TabsContent value="access" className="pt-2">
-          <p className="mb-2 text-xs text-muted-foreground">What this user can reach. Change it on the group or the portfolio.</p>
           {user.portfolios.length === 0 ? (
             <p className="text-sm text-muted-foreground">No portfolio access.</p>
           ) : (
@@ -189,20 +188,19 @@ function UserEditor({ user, run }: { user: UserRow; run: (u: UserRow, fn: (u: Us
         </TabsContent>
         {active && (
           <TabsContent value="keys" className="pt-2">
-            <ApiKeysBox source={userKeys(user.principal_id)} idPrefix="user-key"
-              intro={<>Keys that act as {who(user)}, with the portfolios their groups give them.</>} />
+            <ApiKeysBox source={userKeys(user.principal_id)} idPrefix="user-key" />
           </TabsContent>
         )}
         <TabsContent value="account" className="flex flex-col pt-2">
           <div className="flex items-center justify-between gap-3 border-t py-3">
-            <div>Admin<div className="text-xs text-muted-foreground">Admins manage everything here; trading still needs portfolio access.</div></div>
+            <div>Admin</div>
             <Switch aria-label="Admin" checked={user.admin} disabled={!active}
               onCheckedChange={(admin) => run(user, (x) => api.put(`${PATH}/${x.principal_id}/admin`, { admin }))} />
           </div>
           <div className="flex items-center justify-between gap-3 border-t py-3">
             {active ? (
               <>
-                <div>Disable account<div className="text-xs text-muted-foreground">Their sessions and API keys stop working.</div></div>
+                <div>Disable account</div>
                 <ConfirmButton size="sm" variant="destructive" title={`Disable ${who(user)}?`}
                   description="Their sessions and API keys stop working." confirmLabel="Disable"
                   onConfirm={() => run(user, (x) => api.post(`${PATH}/${x.principal_id}/disable`, {}))}>
@@ -211,7 +209,7 @@ function UserEditor({ user, run }: { user: UserRow; run: (u: UserRow, fn: (u: Us
               </>
             ) : (
               <>
-                <div>Enable account<div className="text-xs text-muted-foreground">They can sign in again.</div></div>
+                <div>Enable account</div>
                 <Button size="sm" variant="secondary" onClick={() => run(user, (x) => api.post(`${PATH}/${x.principal_id}/enable`, {}))}>Enable</Button>
               </>
             )}
@@ -260,7 +258,7 @@ function AddUserModal({ opened, onClose }: { opened: boolean; onClose: () => voi
       <form onSubmit={(e) => { e.preventDefault(); create.mutate(undefined); }} className="flex flex-col gap-3">
         <TextField label="Name" required value={name} onChange={setName} />
         <TextField label="Email" required value={email} onChange={setEmail} />
-        <TextField label="Password" type="password" description="At least 15 characters. Give it to them yourself; they can change it under Settings."
+        <TextField label="Password" type="password" description="At least 15 characters."
           required value={password} onChange={setPassword} autoComplete="new-password" />
         <Select label="Role" data={ACCOUNT_ROLE_OPTIONS} value={role} onChange={(v) => v && setRole(v)} />
         <div className="flex justify-end gap-2">

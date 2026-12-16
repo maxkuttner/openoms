@@ -21,7 +21,7 @@ export type ApiKeysSource = {
  * user's group access. Used by Trade → API (your own keys) and the Admin Panel's
  * API page (any user's keys).
  */
-export function ApiKeysBox({ source, intro, idPrefix = "key", canCreate = true }: { source: ApiKeysSource; intro: ReactNode; idPrefix?: string; canCreate?: boolean }) {
+export function ApiKeysBox({ source, idPrefix = "key", canCreate = true }: { source: ApiKeysSource; idPrefix?: string; canCreate?: boolean }) {
   const [keys, setKeys] = useState<ApiKey[] | null>(null);
   const [name, setName] = useState("");
   const [created, setCreated] = useState<ApiKey | null>(null);
@@ -41,7 +41,6 @@ export function ApiKeysBox({ source, intro, idPrefix = "key", canCreate = true }
 
   return (
     <Section title="API keys">
-      <p className="text-muted-foreground">{intro}</p>
       {error && <Notice>{error}</Notice>}
       {created?.secret && (
         <Notice tone="success" title="Copy the secret now: it is shown once">

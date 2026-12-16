@@ -109,11 +109,10 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
               <Stat label={`Gross exposure · ${t.currency}`} value={t.gross_exposure.toFixed(2)} />
             </div>
           ))}
-          {unpriced && <p className="text-xs text-muted-foreground">{unpriced}; they are left out of these totals.</p>}
+          {unpriced && <p className="text-xs text-muted-foreground">{unpriced}; left out of the totals.</p>}
           {dayMissing > 0 && (
             <p className="text-xs text-muted-foreground">
-              {dayMissing} of {open} open position{open === 1 ? "" : "s"} without Day P&L (no price or no
-              previous close) {dayMissing === 1 ? "is" : "are"} left out of it.
+              {dayMissing} of {open} open position{open === 1 ? "" : "s"} left out of Day P&L.
             </p>
           )}
           <p className="text-xs text-muted-foreground">{DAY_PNL_NOTE}.</p>

@@ -44,7 +44,7 @@ export function BreaksPage() {
   return (
     <div className="flex flex-col gap-3">
       <p className="text-sm text-muted-foreground">
-        Venue orders the OMS did not place, and strategy-reported fills it could not book, held for review ({openBreakCount(breaks)} open). Adopt one into a book to book its fills, or dismiss it.
+        {openBreakCount(breaks)} open
       </p>
       <div className="w-56">
         <Select data={SOURCES} value={source} onChange={(v) => setSource(v ?? "ALL")} />

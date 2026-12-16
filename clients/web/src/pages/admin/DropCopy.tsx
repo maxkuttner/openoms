@@ -41,19 +41,16 @@ function FormDialog({ editing, initial, portfolios, onClose, onCreated }: {
   const problem = formProblem(f, editing.creating);
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent>
+      <DialogContent aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>{editing.creating ? "Add a drop copy session" : `Edit ${editing.code}`}</DialogTitle>
-          <DialogDescription>A read-only FIX session that receives execution reports. It cannot send orders.</DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-3">
           <TextField label="Code" required value={f.code} disabled={!editing.creating} onChange={(v) => set({ code: v })} />
-          <TextField label="Sender CompID" required value={f.senderCompId} disabled={!editing.creating} onChange={(v) => set({ senderCompId: v })}
-            description="The CompID the client logs on with." />
-          <TextField label="Target CompID" required value={f.targetCompId} disabled={!editing.creating} onChange={(v) => set({ targetCompId: v })}
-            description="The CompID of the OMS in this session." />
+          <TextField label="Sender CompID" required value={f.senderCompId} disabled={!editing.creating} onChange={(v) => set({ senderCompId: v })} />
+          <TextField label="Target CompID" required value={f.targetCompId} disabled={!editing.creating} onChange={(v) => set({ targetCompId: v })} />
           <MultiSelect label="Portfolios" data={portfolios.map((p) => ({ value: p.id, label: p.code }))} value={f.portfolioIds}
-            onChange={(v) => set({ portfolioIds: v })} placeholder="All portfolios" description="Empty sends the events of every portfolio." />
+            onChange={(v) => set({ portfolioIds: v })} placeholder="All portfolios" />
           {!editing.creating && (
             <label className="flex items-center gap-2 text-sm">
               <Checkbox checked={f.enabled} onCheckedChange={(on) => set({ enabled: on === true })} /> Enabled
@@ -105,7 +102,6 @@ export function DropCopyPage() {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center justify-between">
-        <p className="text-sm text-muted-foreground">Read-only FIX sessions that get a copy of execution reports. Any order sent on one is rejected.</p>
         <Button size="xs" onClick={() => setEditing({ editing: { creating: true }, initial: EMPTY_FORM })}>Add session</Button>
       </div>
       {sessions.isError && <Notice title="Could not load the sessions.">{String(sessions.error)}</Notice>}

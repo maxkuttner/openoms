@@ -96,7 +96,6 @@ function AlgoDetail({ row }: { row: BlotterRow }) {
       </dl>
       {a.reason && <Notice tone="info">{a.reason}</Notice>}
       {a.kind === "vwap" && a.curve_source && <p className="text-xs text-muted-foreground">{curveNote(a.curve_source)}</p>}
-      <p className="text-xs text-muted-foreground">Cancel on this order cancels its child orders too. Slippage is against the arrival price; positive is a cost.</p>
     </div>
   );
 }
@@ -113,7 +112,7 @@ function ExecutionQuality({ orderId }: { orderId: string }) {
   const body = () => {
     if (q.isError) return <p className="text-sm text-muted-foreground">Could not load the execution quality.</p>;
     if (!view) return <Spinner />;
-    if (view.kind === "pending") return <p className="text-sm text-muted-foreground">Not measured yet. It is measured some minutes after the order ends.</p>;
+    if (view.kind === "pending") return <p className="text-sm text-muted-foreground">Not measured yet.</p>;
     if (view.kind === "not_measured") return <p className="text-sm text-muted-foreground">Not measured: {view.reason}.</p>;
     const t = view.tca;
     const items: [string, React.ReactNode][] = [
@@ -129,7 +128,7 @@ function ExecutionQuality({ orderId }: { orderId: string }) {
             <div key={k} className="contents"><dt className="text-muted-foreground">{k}</dt><dd className="num">{v}</dd></div>
           ))}
         </dl>
-        <p className="text-xs text-muted-foreground">Positive is a cost. Window {fmtLocal(t.vwap_from)} to {fmtLocal(t.vwap_to)}.</p>
+        <p className="text-xs text-muted-foreground">Window {fmtLocal(t.vwap_from)} to {fmtLocal(t.vwap_to)}.</p>
       </>
     );
   };

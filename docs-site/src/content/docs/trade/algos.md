@@ -24,8 +24,8 @@ into small child orders. This limits the market impact of a big order.
 
 ## Place an algo order
 
-In the order ticket, choose an **Algo** in the Algo section. Set the end of the window.
-Start is optional: empty means now. Only market and limit orders can use an algo.
+In the order ticket, open **Advanced** and choose an **Algo**. Set the end of the window.
+Start is optional: empty means now. Only market and limit orders can use an algo. An algo order cannot also be a block order.
 The time in force is GTC.
 
 You can also send the `algo` field in `POST /orders/submit`:
@@ -68,7 +68,7 @@ You can also send the `algo` field in `POST /orders/submit`:
 - POV participation must be above 0 and at most **50 percent**.
 - The end of the window must be in the future.
 
-The OMS refuses a request that breaks a limit with `422` and a reason. It writes nothing.
+The ticket shows "About N slices over <time>" for the window you set. The OMS refuses a request that breaks a limit with `422` and a reason. It writes nothing.
 
 ## The slice rule
 

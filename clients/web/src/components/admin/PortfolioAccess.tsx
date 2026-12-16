@@ -36,9 +36,6 @@ export function PortfolioAccess({ portfolioId, onDirty }: { portfolioId: string;
   const add = (who: Pick<AccessEntry, "kind" | "id" | "name">) => { setOpen(false); setEdited(addEntry(list, who)); };
   return (
     <div className="flex flex-col gap-2">
-      <p className="text-muted-foreground">
-        Who can reach this portfolio. Groups or single people; the highest level wins. What they may <em>do</em> also depends on their grants.
-      </p>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <Button variant="outline" size="sm" role="combobox" aria-expanded={open} className="w-full justify-start text-muted-foreground">

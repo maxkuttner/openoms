@@ -32,8 +32,8 @@ export function SmileChart({ points, spot, skew, closed }: {
         {spot === null
           ? "No smile yet: the underlying has no price."
           : closed
-            ? "No smile: the US options market is closed, so there is no bid/ask until 09:30 New York, and these strikes have no last trade."
-            : "No smile yet: it needs a bid/ask or a last trade on at least two strikes."}
+            ? "No smile: the options market is closed."
+            : "No smile yet: fewer than two strikes have a price."}
       </p>
     );
   }

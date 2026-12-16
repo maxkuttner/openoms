@@ -76,7 +76,6 @@ function SettingsSection({ code }: { code: string }) {
     <Section title="Settings">
       <Select
         label="Default book"
-        description="Where adopted external orders book when no rule matches."
         data={portfolios.map((p) => ({ value: p.id, label: p.code }))}
         value={shown.portfolio}
         onChange={setPortfolio}
@@ -84,21 +83,18 @@ function SettingsSection({ code }: { code: string }) {
       />
       <Select
         label="External orders"
-        description="What to do with venue orders that did not come from the OMS."
         data={policyOptions()}
         value={shown.policy}
         onChange={setPolicy}
       />
       <Select
         label="EOD lookback"
-        description="How far back the nightly sweep reads. The venue may cap its history; a sweep reports what it obtained."
         data={lookbackOptions()}
         value={shown.lookback}
         onChange={setLookback}
       />
       <NumberInput
         label="Intraday poll (seconds)"
-        description="Blank means the adapter's own interval. Once set it cannot be cleared."
         min={1}
         step={1}
         value={shown.secs}
@@ -126,7 +122,6 @@ function SweepSection({ code }: { code: string }) {
   });
   return (
     <Section title="Sweep">
-      <p className="text-xs text-muted-foreground">Reads the venue's history for this connection now, as the nightly job does, over the EOD lookback.</p>
       <div>
         <Button
           size="sm"
@@ -187,9 +182,6 @@ function RulesSection({ connection, multiAccount }: { connection: BrokerConnecti
 
   return (
     <Section title="Attribution rules">
-      <p className="text-xs text-muted-foreground">
-        Pick the portfolio an adopted order books into. Lowest priority number wins; no match falls back to the default book.
-      </p>
       {rules.length > 0 && (
         <Table>
           <TableHeader>
@@ -239,7 +231,7 @@ function RulesSection({ connection, multiAccount }: { connection: BrokerConnecti
               placeholder="Any account"
             />
           )}
-          <TextField label="Client id prefix" description="A rule needs an account or a prefix." value={prefix} onChange={setPrefix} />
+          <TextField label="Client id prefix" value={prefix} onChange={setPrefix} />
           <Select label="Portfolio" required data={portfolios.map((p) => ({ value: p.id, label: p.code }))} value={portfolio} onChange={setPortfolio} />
           <NumberInput label="Priority" min={0} step={1} value={priority} onChange={setPriority} />
           {error && <Notice title="Not saved">{error}</Notice>}

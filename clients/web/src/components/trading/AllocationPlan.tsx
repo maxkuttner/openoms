@@ -21,20 +21,22 @@ const WEIGHT_HEAD: Record<AllocationMode, string> = { fixed: "Quantity", percent
  * what was filled, in whole lots.
  */
 export function AllocationPlan({
-  portfolios, quantity, value, onChange,
+  portfolios, quantity, value, onChange, disabledReason,
 }: {
   portfolios: { portfolio_id: string; code: string }[];
   quantity: number | string;
   value: AllocationPlanValue | null;
   onChange: (value: AllocationPlanValue | null) => void;
+  /** Set when another choice rules Allocate out: the switch is disabled and shows this on hover. */
+  disabledReason?: string;
 }) {
   const qty = Number(quantity);
   const nameOf = (id: string) => portfolios.find((p) => p.portfolio_id === id)?.code ?? id;
 
   const switchRow = (
-    <label className="flex items-center justify-between gap-2 text-sm font-medium">
+    <label title={disabledReason} className="flex items-center justify-between gap-2 text-sm font-medium">
       Allocate
-      <Switch checked={value !== null} onCheckedChange={(on) => onChange(on ? NEW_PLAN : null)} />
+      <Switch checked={value !== null} disabled={disabledReason !== undefined} onCheckedChange={(on) => onChange(on ? NEW_PLAN : null)} />
     </label>
   );
   if (!value) return switchRow;
@@ -110,9 +112,6 @@ export function AllocationPlan({
         )}
       </div>
       {problem && <Notice tone="warning">{problem}</Notice>}
-      <p className="text-xs text-muted-foreground">
-        The shares are estimates. The block is split when it is done, on the filled quantity in whole lots. The rest leg takes what the rounding leaves.
-      </p>
     </div>
   );
 }

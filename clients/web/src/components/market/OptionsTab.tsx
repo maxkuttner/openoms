@@ -373,9 +373,7 @@ function OptionsMarket({
                 <SelectTrigger size="sm" className="w-36" aria-label="Preset width"><SelectValue /></SelectTrigger>
                 <SelectContent>{[1, 2, 3, 4, 5].map((w) => <SelectItem key={w} value={String(w)}>{w} {w === 1 ? "strike" : "strikes"} wide</SelectItem>)}</SelectContent>
               </Select>
-              {legs.length === 0 ? (
-                <span className="text-muted-foreground">or click asks to buy and bids to sell.</span>
-              ) : (
+              {legs.length === 0 ? null : (
                 <>
                   <span>{legs.length} {legs.length === 1 ? "leg" : "legs"}</span>
                   <span className="num text-muted-foreground">

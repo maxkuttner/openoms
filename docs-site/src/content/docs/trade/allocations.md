@@ -18,7 +18,8 @@ The staging portfolio keeps no P&L from the split. The move is made at cost.
 
 ## Place a block order
 
-In the order ticket, turn on **Allocate** and add the child portfolios.
+In the order ticket, open **Advanced**, turn on **Allocate** and add the child portfolios.
+The shares in the ticket are estimates from the ordered quantity: the OMS splits what was filled. The **Rest** leg takes what the rounding leaves. A block order cannot also use an algo.
 You can also send the `allocation` field in `POST /orders/submit`:
 
 ```json

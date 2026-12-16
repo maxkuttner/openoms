@@ -221,3 +221,10 @@ instrument** shows which product prices a listing right now, and why.
 Credentials for a product are entered in its own panel; see the
 [Databento](/integrations/databento/) and [Interactive Brokers](/integrations/interactive-brokers/)
 pages.
+
+## Currencies
+
+**Admin Panel → Currencies** lists the currencies that instruments can be priced in. ISO 4217
+currencies have a 3-digit numeric code. Crypto assets have none and usually 8 decimals.
+When a broker's instrument universe is loaded, a pair whose quote currency is missing is
+skipped. Add the currency, then load the universe again.

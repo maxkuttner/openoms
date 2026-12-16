@@ -22,8 +22,14 @@ export function AdvancedOrder(props: {
   value: AdvancedState;
   onChange: (v: AdvancedState) => void;
   onOrderType: (t: OrderType) => void;
+  /** False while an algo is chosen: the order-type fields then stay hidden. */
+  showOrderFields?: boolean;
+  /** Shown on the trigger while closed, e.g. "TWAP" or "Allocate". */
+  summary?: string | null;
+  /** The algo and allocation sections. */
+  children?: React.ReactNode;
 }) {
-  const { venue, orderType, value, onChange, onOrderType } = props;
+  const { venue, orderType, value, onChange, onOrderType, showOrderFields = true, summary = null, children } = props;
   const [open, setOpen] = useState(ADVANCED_OPEN_BY_DEFAULT);
   const set = (patch: Partial<AdvancedState>) => onChange({ ...value, ...patch });
   const placement = venue ? placementFor(venue, orderType) : null;
@@ -41,11 +47,12 @@ export function AdvancedOrder(props: {
     <Collapsible open={open} onOpenChange={toggle} className="flex flex-col gap-2">
       <CollapsibleTrigger asChild>
         <Button type="button" variant="ghost" size="sm" className="justify-between px-1">
-          Advanced
+          {summary && !open ? `Advanced · ${summary}` : "Advanced"}
           <ChevronDown className={open ? "size-3.5 rotate-180" : "size-3.5"} />
         </Button>
       </CollapsibleTrigger>
       <CollapsibleContent className="flex flex-col gap-2">
+        {showOrderFields && <>
         <div className="flex items-end gap-2">
           <div className="flex-1">
             <Select
@@ -106,6 +113,8 @@ export function AdvancedOrder(props: {
               value={value.ocoPrice} onChange={(v) => set({ ocoPrice: String(v) })} />
           </div>
         )}
+        </>}
+        {children}
       </CollapsibleContent>
     </Collapsible>
   );
