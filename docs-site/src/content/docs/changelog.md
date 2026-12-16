@@ -5,6 +5,16 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.48.0 (2026-12-16)
+
+### Feat
+
+- sort, filter and page the instruments table (ERO-47)
+
+### Fix
+
+- drop grey help paragraphs from the web UI (ERO-48)
+
 ## v0.47.1 (2026-12-16)
 
 ### Fix
