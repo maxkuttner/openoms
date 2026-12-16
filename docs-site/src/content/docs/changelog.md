@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.47.1 (2026-12-16)
+
+### Fix
+
+- option smile works with the market closed (ERO-45)
+
 ## v0.47.0 (2026-12-14)
 
 ### Feat
