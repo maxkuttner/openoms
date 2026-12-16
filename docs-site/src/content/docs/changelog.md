@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.49.0 (2026-12-16)
+
+### Feat
+
+- API Keys page laid out as a keys table (ERO-49)
+
 ## v0.48.0 (2026-12-16)
 
 ### Feat
