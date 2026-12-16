@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -11,68 +11,83 @@ import type { InstrumentSummary } from "../../api/types";
 import { Spinner } from "../../components/common";
 import { Pill } from "../../components/status";
 import { notify } from "../../components/notify";
+import { ColumnHeader, ColumnsMenu, Pager, type ColumnDef } from "../../components/DataTable";
+import { clearFilters, initialTable, toParams, type TableState } from "../../dataTable";
 
-// Read-only browser over the seeded master catalog. Instruments are seeded
-// broker-first (a universe load per broker connection); pricing coverage is derived per feed at
-// startup, not seeded — there is no in-UI seeding flow. Server-side search
-// (debounced) against /admin/instruments.
+type CatalogPage = { rows: InstrumentSummary[]; total: number; facets: { venue: string[]; asset_class: string[]; status: string[] } };
+
+// The whole catalog, every status: sorted, filtered and paged on the server
+// (GET /admin/instruments/browse).
 export function InstrumentsPage() {
   const [search, setSearch] = useState("");
   const debounced = useDebounced(search, 250);
-  const { data, isLoading, error } = useQuery<InstrumentSummary[]>({
-    queryKey: ["/admin/instruments", debounced],
-    queryFn: () =>
-      api.get<InstrumentSummary[]>(
-        `/admin/instruments?limit=200${debounced ? `&search=${encodeURIComponent(debounced)}` : ""}`,
-      ),
+  const [table, setTable] = useState<TableState>(() => initialTable("symbol"));
+  const [hidden, setHidden] = useState<Set<string>>(new Set());
+  const params = toParams(table, { search: debounced }, { dividend_yield: 0.01 }).toString();
+  const { data, isLoading, isFetching, error } = useQuery<CatalogPage>({
+    queryKey: ["/admin/instruments", "browse", params],
+    queryFn: () => api.get<CatalogPage>(`/admin/instruments/browse?${params}`),
+    placeholderData: keepPreviousData,
   });
+  const columns: ColumnDef[] = [
+    { id: "symbol", label: "Symbol", filter: { kind: "text" } },
+    { id: "name", label: "Name", filter: { kind: "text" } },
+    { id: "venue", label: "Venue", filter: { kind: "list", options: data?.facets.venue ?? [] } },
+    { id: "asset_class", label: "Asset class", filter: { kind: "list", options: data?.facets.asset_class ?? [] } },
+    { id: "status", label: "Status", filter: { kind: "list", options: data?.facets.status ?? [] } },
+    { id: "dividend_yield", label: "Dividend yield", filter: { kind: "range", unit: "%" }, align: "right" },
+  ];
+  const visible = columns.filter((c) => !hidden.has(c.id));
+  const rows = data?.rows ?? [];
+  const filtered = Object.keys(table.filters).length > 0 || debounced.trim() !== "";
+  const cell = (c: ColumnDef, i: InstrumentSummary) => {
+    switch (c.id) {
+      case "symbol": return <TableCell key={c.id} className="font-semibold">{i.symbol}</TableCell>;
+      case "name": return <TableCell key={c.id}>{i.name}</TableCell>;
+      case "venue": return <TableCell key={c.id}>{i.venue}</TableCell>;
+      case "asset_class": return <TableCell key={c.id}>{i.asset_class}</TableCell>;
+      case "status": return <TableCell key={c.id}><Pill tone={i.status === "ACTIVE" ? "buy" : "muted"}>{i.status}</Pill></TableCell>;
+      default: return <TableCell key={c.id} className="text-right"><DividendYield instrument={i} /></TableCell>;
+    }
+  };
 
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center justify-between">
         <h2 className="text-sm font-semibold">Instruments</h2>
-        {isLoading && <Spinner />}
+        {(isLoading || isFetching) && <Spinner />}
       </div>
-      <p className="text-muted-foreground">
-        Loaded from each broker's catalog — see the instrument universe on Broker connections. Which
-        of these a data feed can price is derived from the feed's own symbology at startup.
-      </p>
-      <Input className="h-8 max-w-sm" placeholder="Search symbol or name…" value={search} onChange={(e) => setSearch(e.currentTarget.value)} />
+      <div className="flex flex-wrap items-center gap-2">
+        <Input className="h-8 max-w-sm" placeholder="Search symbol or name…" value={search} onChange={(e) => { setSearch(e.currentTarget.value); setTable((t) => ({ ...t, page: 0 })); }} />
+        {Object.keys(table.filters).length > 0 && (
+          <Button variant="ghost" size="sm" onClick={() => setTable(clearFilters)}>Clear filters</Button>
+        )}
+        <div className="ml-auto"><ColumnsMenu columns={columns} hidden={hidden} onChange={setHidden} /></div>
+      </div>
       {error && <p className="text-sell">Failed to load instruments.</p>}
       <div className="rounded-md border">
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Symbol</TableHead>
-              <TableHead>Name</TableHead>
-              <TableHead>Venue</TableHead>
-              <TableHead>Asset class</TableHead>
-              <TableHead>Status</TableHead>
-              <TableHead className="text-right">Dividend yield</TableHead>
+              {visible.map((c) => <ColumnHeader key={c.id} column={c} state={table} onChange={setTable} />)}
             </TableRow>
           </TableHeader>
           <TableBody>
-            {(data ?? []).map((i) => (
-              <TableRow key={i.id}>
-                <TableCell className="font-semibold">{i.symbol}</TableCell>
-                <TableCell>{i.name}</TableCell>
-                <TableCell>{i.venue}</TableCell>
-                <TableCell>{i.asset_class}</TableCell>
-                <TableCell><Pill tone={i.status === "ACTIVE" ? "buy" : "muted"}>{i.status}</Pill></TableCell>
-                <TableCell className="text-right"><DividendYield instrument={i} /></TableCell>
-              </TableRow>
-            ))}
-            {!isLoading && (data ?? []).length === 0 && (
+            {rows.map((i) => <TableRow key={i.id}>{visible.map((c) => cell(c, i))}</TableRow>)}
+            {!isLoading && rows.length === 0 && (
               <TableRow>
-                <TableCell colSpan={6} className="py-4 text-center text-muted-foreground">
-                  No instruments yet — load a broker's universe from{" "}
-                  <Link to="/admin/broker-connections" className="text-primary hover:underline">Broker connections</Link>.
+                <TableCell colSpan={visible.length} className="py-4 text-center text-muted-foreground">
+                  {filtered ? "No instrument matches." : (
+                    <>No instruments yet. Load a broker's universe from{" "}
+                      <Link to="/admin/broker-connections" className="text-primary hover:underline">Broker connections</Link>.</>
+                  )}
                 </TableCell>
               </TableRow>
             )}
           </TableBody>
         </Table>
       </div>
+      {data && <Pager state={table} shown={rows.length} total={data.total} onChange={setTable} />}
     </div>
   );
 }

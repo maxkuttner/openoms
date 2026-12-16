@@ -222,6 +222,18 @@ Credentials for a product are entered in its own panel; see the
 [Databento](/integrations/databento/) and [Interactive Brokers](/integrations/interactive-brokers/)
 pages.
 
+## Instruments
+
+**Admin Panel → Trading → Instruments** lists the whole catalog, in every status. Instruments
+come from each broker's catalog, loaded per connection on **Broker connections**. Which of
+them a data feed can price is worked out from that feed's own symbols when the OMS starts.
+
+Click a column name to sort by it, and again to reverse. The funnel next to it filters the
+column: text for Symbol and Name, a list of values for Venue, Asset class and Status, and a
+range in percent for Dividend yield. Filters and the search box combine. **Columns** shows or
+hides columns. The table shows 50 rows a page; sorting and filtering cover the whole
+catalog, not only the page on screen. Click a dividend yield to change it.
+
 ## Currencies
 
 **Admin Panel → Currencies** lists the currencies that instruments can be priced in. ISO 4217

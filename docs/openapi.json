@@ -1776,6 +1776,161 @@
         ]
       }
     },
+    "/admin/instruments/browse": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Browse the instrument catalog: one page, every status, filtered and sorted per column",
+        "operationId": "browse_instruments",
+        "parameters": [
+          {
+            "name": "search",
+            "in": "path",
+            "description": "Symbol or name contains this (case-insensitive).",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "symbol",
+            "in": "path",
+            "description": "Symbol contains this.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Name contains this.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "venue",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "asset_class",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "status",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "min_dividend_yield",
+            "in": "path",
+            "description": "Dividend yield at least this (0.013 = 1.3 %).",
+            "required": true,
+            "schema": {
+              "type": "number",
+              "format": "double",
+              "nullable": true
+            }
+          },
+          {
+            "name": "max_dividend_yield",
+            "in": "path",
+            "description": "Dividend yield at most this.",
+            "required": true,
+            "schema": {
+              "type": "number",
+              "format": "double",
+              "nullable": true
+            }
+          },
+          {
+            "name": "sort",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/CatalogSort"
+                }
+              ],
+              "nullable": true
+            }
+          },
+          {
+            "name": "dir",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/SortDir"
+                }
+              ],
+              "nullable": true
+            }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "description": "Rows per page, 1–200, default 50.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "nullable": true
+            }
+          },
+          {
+            "name": "offset",
+            "in": "path",
+            "description": "Rows to skip, default 0.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "nullable": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogPage"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/admin/instruments/expiry-sweep": {
       "post": {
         "tags": [
@@ -7342,6 +7497,71 @@
           }
         }
       },
+      "CatalogFacets": {
+        "type": "object",
+        "description": "Distinct values of the list columns over the whole catalog, for the\ncolumn filters' checklists.",
+        "required": [
+          "venue",
+          "asset_class",
+          "status"
+        ],
+        "properties": {
+          "asset_class": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "status": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "venue": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CatalogPage": {
+        "type": "object",
+        "required": [
+          "rows",
+          "total",
+          "facets"
+        ],
+        "properties": {
+          "facets": {
+            "$ref": "#/components/schemas/CatalogFacets"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InstrumentSummary"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows matching the filters, across all pages."
+          }
+        }
+      },
+      "CatalogSort": {
+        "type": "string",
+        "description": "Columns the table can sort by, each mapped to a fixed SQL expression.",
+        "enum": [
+          "symbol",
+          "name",
+          "venue",
+          "asset_class",
+          "status",
+          "dividend_yield"
+        ]
+      },
       "ChainLeg": {
         "type": "object",
         "description": "One instrument on one side of one strike, for a chain row\n(`GET /instruments/{id}/options`, see `derivatives_api`).",
@@ -11666,6 +11886,13 @@
             "type": "string"
           }
         }
+      },
+      "SortDir": {
+        "type": "string",
+        "enum": [
+          "asc",
+          "desc"
+        ]
       },
       "SourceCheck": {
         "type": "object",

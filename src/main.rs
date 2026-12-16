@@ -6,6 +6,7 @@ mod app_state;
 mod auth;
 mod admin;
 mod instruments_api;
+mod instrument_catalog;
 mod instruments_import;
 mod risk_engine;
 mod portfolio_risk;
@@ -219,6 +220,7 @@ mod first_run_tests;
         admin::update_risk_limit,
         admin::delete_risk_limit,
         admin::list_instruments,
+        instrument_catalog::browse_instruments,
         admin::set_dividend_yield,
         instruments_import::resolve_csv,
         instruments_import::save,
@@ -324,7 +326,7 @@ mod first_run_tests;
         compliance_api::RuleKind, compliance_api::RuleBody, compliance_api::ApprovalBody,
         compliance_api::PortfolioCompliance, compliance_api::PutPortfolioCompliance, compliance_api::RejectBody,
         approvals::ApprovalOutcome, approvals::PendingOrder,
-        admin::InstrumentSummary, admin::DividendYieldUpdate, admin::FeedConnectionSummary,
+        admin::InstrumentSummary, admin::DividendYieldUpdate, instrument_catalog::CatalogPage, instrument_catalog::CatalogFacets, instrument_catalog::CatalogSort, instrument_catalog::SortDir, admin::FeedConnectionSummary,
         venue_sources_api::VenueSources, venue_sources_api::VenueProduct, venue_sources_api::ContractMarket, venue_sources_api::PlanInfo, venue_sources_api::SourceStatus, venue_sources_api::SourceKind,
         venue_sources_api::SaveVenueSources, venue_sources_api::SourceCheck, venue_sources_api::CheckedListing,
         venue_sources_api::CheckedProduct, venue_sources_api::SkippedProduct, venue_sources_api::CheckPricing,
@@ -1245,6 +1247,7 @@ fn build_app(
         .route("/admin/strategies/:code/handover", post(strategies::admin::handover))
         .route("/admin/strategies/:code/flatten", post(strategies::admin::flatten_strategy))
         .route("/admin/instruments", get(admin::list_instruments))
+        .route("/admin/instruments/browse", get(instrument_catalog::browse_instruments))
         .route("/admin/instruments/:id/dividend-yield", axum::routing::put(admin::set_dividend_yield))
         .merge(compliance_api::admin_routes())
         .merge(dropcopy::api::admin_routes())
