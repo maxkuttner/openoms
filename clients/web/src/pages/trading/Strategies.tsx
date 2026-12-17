@@ -181,7 +181,7 @@ function StrategyCard({ row, onToken }: { row: ReportedStrategy; onToken: (code:
     <Card className="gap-3 py-4">
       <CardHeader className="flex flex-row flex-wrap items-center gap-2 px-4">
         <Tooltip>
-          <TooltipTrigger asChild><span className="mr-auto"><CardTitle className="font-mono">{row.code}</CardTitle></span></TooltipTrigger>
+          <TooltipTrigger asChild><span className="mr-auto"><CardTitle>{row.code}</CardTitle></span></TooltipTrigger>
           <TooltipContent>{row.name}</TooltipContent>
         </Tooltip>
         {archived ? <Pill tone="muted">archived</Pill> : <Pill tone={label === "ok" ? "buy" : "warn"}>{label}</Pill>}

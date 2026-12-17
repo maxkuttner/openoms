@@ -354,7 +354,7 @@ function OptionsMarket({
                       className={cn("border-0 hover:bg-transparent", i === atm && "border-l-2 border-primary bg-muted font-medium")}>
                       {sideCells(row, "call")}
                       <TableCell className={cn("num py-0.5 text-center font-medium", i === atm && "text-primary")}>
-                        {row.strike}{i === atm && <span className="ml-1 text-[10px] font-normal">ATM</span>}
+                        {row.strike}{i === atm && <span className="ml-1 text-xs font-normal">ATM</span>}
                       </TableCell>
                       {sideCells(row, "put")}
                     </TableRow>

@@ -43,7 +43,7 @@ export function CurrenciesPage() {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold">Currencies</h2>
+        <h2 className="text-base font-semibold">Currencies</h2>
         <div className="flex items-center gap-2">
           {isLoading && <Spinner />}
           <Button size="sm" onClick={() => setEditing({ draft: emptyDraft(), isNew: true })}>Add currency</Button>

@@ -27,7 +27,7 @@ function JobLog({ id }: { id: string }) {
   if (isLoading) return <Spinner />;
   if (!data?.log.length) return <p className="text-xs text-muted-foreground">No log lines.</p>;
   return (
-    <pre className="num max-h-56 overflow-auto rounded-md border bg-background p-2 text-[11px]">
+    <pre className="font-mono max-h-56 overflow-auto rounded-md border bg-background p-2 text-xs">
       {data.log.map((l) => `${new Date(l.at).toLocaleTimeString()} ${l.level.toUpperCase().padEnd(5)} ${l.message}`).join("\n")}
     </pre>
   );

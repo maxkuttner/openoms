@@ -82,7 +82,7 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-end justify-between gap-3">
-        <h2 className="text-sm font-semibold">Positions</h2>
+        <h2 className="text-base font-semibold">Positions</h2>
         {controlled === undefined && viewable.length > 1 && (
           <Select
             className="w-52"
@@ -173,7 +173,7 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
                               className="inline-flex cursor-help flex-col items-end rounded-sm leading-tight outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                             >
                               <span className={cn(p.mark === null && "text-sell")}>{l.text}</span>
-                              <span className={cn("text-[11px]", l.tone === "warn" ? "text-warn" : "text-muted-foreground")}>{l.sub}</span>
+                              <span className={cn("text-xs", l.tone === "warn" ? "text-warn" : "text-muted-foreground")}>{l.sub}</span>
                             </button>
                           </TooltipTrigger>
                           <TooltipContent>

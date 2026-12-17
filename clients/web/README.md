@@ -6,8 +6,15 @@ strategies, the order blotter) for admins, behind the user menu.
 
 ## Stack
 Vite + React + TypeScript · [shadcn/ui](https://ui.shadcn.com) (Radix) + Tailwind CSS ·
-TanStack Query (data) · React Router. Dark only; every colour is a CSS variable in
+TanStack Query (data) · React Router. Dark and light themes; every colour is a CSS variable in
 `src/styles/tokens.css` (`check-palette.sh` fails the build on a hex colour anywhere else).
+
+Type: IBM Plex Sans for everything, self-hosted via `@fontsource`. Numbers use the
+`num` utility (tabular, lining figures, weight 500) so columns line up and live updates
+don't shift. IBM Plex Mono (`font-mono`) is only for technical text: FIX messages,
+payloads, IDs, code. The size scale lives in `src/styles/globals.css` (`text-xs` 12px
+labels and table headers, `text-sm` 13px table text and inputs, `text-base` 14px panel
+titles, `text-lg` 16px page titles, `text-xl` 20px the main price); nothing goes below 12px.
 
 ## Run (dev)
 1. Start the OMS (from the repo root) so the API is on `http://localhost:3001`.

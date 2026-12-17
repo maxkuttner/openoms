@@ -183,7 +183,7 @@ export function StatementsPage() {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-end gap-3">
-        <h2 className="mr-2 text-sm font-semibold">Statements</h2>
+        <h2 className="mr-2 text-base font-semibold">Statements</h2>
         <div className="w-48"><Select data={portfolios.map((p) => ({ value: p.portfolio_id, label: p.code }))} value={portfolioId} onChange={(v) => { setPortfolioId(v); setLoaded(null); }} placeholder="Portfolio" /></div>
         <label className="flex flex-col gap-1 text-xs text-muted-foreground">UTC day
           <Input type="date" className="h-8 w-40" value={date} max={last} onChange={(e) => { setDate(e.currentTarget.value); setLoaded(null); }} />

@@ -178,7 +178,7 @@ function UserEditor({ user, run }: { user: UserRow; run: (u: UserRow, fn: (u: Us
               <TableBody>
                 {user.portfolios.map((p) => (
                   <TableRow key={p.portfolio_id}>
-                    <TableCell className="font-mono">{p.code}</TableCell>
+                    <TableCell>{p.code}</TableCell>
                     <TableCell><Badge variant="outline">{accessLabel(p.access)}</Badge></TableCell>
                   </TableRow>
                 ))}

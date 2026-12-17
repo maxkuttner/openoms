@@ -209,7 +209,7 @@ export function InstrumentHeader({
       {instrument && (
         <>
           <div className="flex flex-col gap-0.5">
-            <span className="num text-xl font-medium">{q.last === null ? "—" : fmt(q.last)}</span>
+            <span className="num text-xl font-semibold">{q.last === null ? "—" : fmt(q.last)}</span>
             {q.changePct !== null && (
               <span className={`num text-xs ${q.changePct >= 0 ? "text-buy" : "text-sell"}`}>
                 {q.changePct >= 0 ? "+" : ""}{q.changePct.toFixed(2)}% vs prev close

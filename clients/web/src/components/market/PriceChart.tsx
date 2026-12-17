@@ -271,7 +271,7 @@ export function PriceChart({ instrumentId, stream, portfolioIds }: { instrumentI
         </div>
       </div>
       {shown && (
-        <p className="px-3 pt-1.5 font-mono text-xs text-muted-foreground">
+        <p className="num px-3 pt-1.5 text-xs text-muted-foreground">
           O {shown.open} H {shown.high} L {shown.low} C {shown.close} V {shown.volume}
           {shown.origin && <> · {shown.origin}</>}{shown.product && <> · {shown.product}</>}
         </p>

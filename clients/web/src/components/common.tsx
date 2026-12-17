@@ -58,7 +58,7 @@ export function FormRow({ label, error, children, htmlFor }: { label: ReactNode;
 export function Section({ title, children, className }: { title?: ReactNode; children: ReactNode; className?: string }) {
   return (
     <section className={cn("rounded-md border bg-card p-4", className)}>
-      {title && <h2 className="mb-3 text-sm font-semibold">{title}</h2>}
+      {title && <h2 className="mb-3 text-base font-semibold">{title}</h2>}
       <div className="flex flex-col gap-3">{children}</div>
     </section>
   );

@@ -48,7 +48,7 @@ function GeneralTab({ portfolio, onSaved, onDirty }: { portfolio: Portfolio | nu
   );
   return (
     <div className="flex flex-col gap-3">
-      {portfolio ? <p className="font-mono text-sm">{portfolio.code}</p> : <TextField label="Code" required value={code} onChange={setCode} />}
+      {portfolio ? <p className="text-sm">{portfolio.code}</p> : <TextField label="Code" required value={code} onChange={setCode} />}
       <TextField label="Name" required value={name} onChange={setName} />
       <Select label="Status" data={STATUS} value={status} onChange={(v) => v && setStatus(v)} />
       <div className="flex justify-end">
@@ -77,7 +77,7 @@ function InfoTab({ portfolio }: { portfolio: Portfolio }) {
   return (
     <div className="flex flex-col gap-3">
       <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1 text-sm">
-        {facts.map(([k, v]) => (<div key={k} className="contents"><dt className="text-muted-foreground">{k}</dt><dd className="font-mono">{v}</dd></div>))}
+        {facts.map(([k, v]) => (<div key={k} className="contents"><dt className="text-muted-foreground">{k}</dt><dd className="num">{v}</dd></div>))}
       </dl>
       <CopyText label="Id" value={portfolio.id} />
     </div>
@@ -96,7 +96,7 @@ function HistoryTab({ portfolioId }: { portfolioId: string }) {
         {q.data.map((e, i) => (
           <TableRow key={i}>
             <TableCell className="whitespace-nowrap text-muted-foreground">{fmtLocal(e.at)}</TableCell>
-            <TableCell className="font-mono">{e.actor}</TableCell>
+            <TableCell>{e.actor}</TableCell>
             <TableCell>{historyLabel(e)}</TableCell>
           </TableRow>
         ))}
@@ -121,7 +121,7 @@ function Editor({ selected, portfolio, onSelect, onDirtyChange }: {
   return (
     <section aria-label="Portfolio editor" className="min-w-0 flex-1 rounded-md border p-4">
       <div className="mb-3 flex items-baseline gap-3">
-        <h2 className="font-mono text-base font-semibold">{isNew ? "New portfolio" : portfolio?.code}</h2>
+        <h2 className="text-base font-semibold">{isNew ? "New portfolio" : portfolio?.code}</h2>
         <span className="text-xs text-muted-foreground">{portfolio?.name}</span>
       </div>
       <Tabs value={tab} onValueChange={setTab}>
@@ -164,7 +164,7 @@ export function PortfoliosPage() {
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
         <section aria-label="Portfolios" className="min-w-0 flex-1 rounded-md border p-3">
           <div className="mb-2 flex items-center justify-between">
-            <h2 className="text-sm font-semibold">Portfolios</h2>
+            <h2 className="text-base font-semibold">Portfolios</h2>
             <Button size="sm" onClick={() => go("new")}>New portfolio</Button>
           </div>
           {list.error && <p className="text-destructive">Could not load portfolios: {errText(list.error)}</p>}
@@ -175,7 +175,7 @@ export function PortfoliosPage() {
             <TableBody>
               {rows.map((p, i) => (
                 <TableRow key={p.id} onClick={() => go(p.id)} aria-selected={effective === p.id} className={cn("cursor-pointer", effective === p.id && "bg-muted")}>
-                  <TableCell className="font-mono">{p.code}</TableCell>
+                  <TableCell>{p.code}</TableCell>
                   <TableCell className="text-muted-foreground">{access[i]?.data ? accessSummary(access[i].data!) : access[i]?.error ? "?" : "…"}</TableCell>
                   <TableCell className="text-muted-foreground">{venues[i]?.data ? venueSummary(savedVenues(venues[i].data)) : venues[i]?.error ? "?" : "…"}</TableCell>
                   <TableCell><Pill tone={p.status === "ACTIVE" ? "buy" : "muted"}>{p.status}</Pill></TableCell>

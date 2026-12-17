@@ -384,7 +384,7 @@ export function TradeBlotter({
     <div className="flex flex-col gap-3">
       {!controlled && (
         <div className="flex flex-wrap items-center gap-3">
-          <h2 className="text-sm font-semibold">Blotter</h2>
+          <h2 className="text-base font-semibold">Blotter</h2>
           {viewable.length > 1 && (
             <PortfolioPicker portfolios={viewable} value={portfolioId} onChange={setPortfolioId} allLabel="All portfolios" />
           )}

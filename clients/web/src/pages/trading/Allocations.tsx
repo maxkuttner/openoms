@@ -97,7 +97,7 @@ export function AllocationsPage() {
 
   return (
     <div className="flex flex-col gap-3">
-      <h2 className="text-sm font-semibold">Allocations</h2>
+      <h2 className="text-base font-semibold">Allocations</h2>
       {blocks.isError && <Notice title="Could not load the blocks.">{errText(blocks.error)}</Notice>}
       {blocks.isLoading ? <Spinner /> : (
         <div className="rounded-md border">

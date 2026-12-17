@@ -30,7 +30,7 @@ function Entry({ event, last }: { event: OrderEvent; last: boolean }) {
         {open ? "hide" : "raw payload"}
       </button>
       {open && (
-        <pre className="num mt-1 overflow-x-auto rounded-md border bg-background p-2 text-[11px]">{JSON.stringify(event.payload, null, 2)}</pre>
+        <pre className="font-mono mt-1 overflow-x-auto rounded-md border bg-background p-2 text-xs">{JSON.stringify(event.payload, null, 2)}</pre>
       )}
     </li>
   );

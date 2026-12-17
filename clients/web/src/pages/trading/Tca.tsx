@@ -121,7 +121,7 @@ export function TcaPage() {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-end gap-3">
-        <h2 className="mr-2 text-sm font-semibold">Execution quality</h2>
+        <h2 className="mr-2 text-base font-semibold">Execution quality</h2>
         <label className="flex flex-col gap-1 text-xs text-muted-foreground">From (UTC)
           <Input type="date" className="h-8 w-40" value={from} onChange={(e) => setFrom(e.currentTarget.value)} />
         </label>

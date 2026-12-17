@@ -39,7 +39,7 @@ export function SignInPage() {
 
   return (
     <div className="flex max-w-3xl flex-col gap-3">
-      <h2 className="text-sm font-semibold">Sign-in</h2>
+      <h2 className="text-base font-semibold">Sign-in</h2>
       {m && <Facts rows={[["Email and password", onOff(m.local)], ["Single sign-on (SSO)", onOff(m.sso)]]} />}
       <div className="flex items-center gap-2">
         <h3 className="font-semibold">SSO</h3>

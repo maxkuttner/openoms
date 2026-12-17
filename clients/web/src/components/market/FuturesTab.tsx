@@ -125,7 +125,7 @@ function FuturesMarket({
                           <Button variant="ghost" size="sm" onClick={() => pick(c)} aria-label={`Put ${c.symbol} on the ticket`}
                             className="h-6 w-full justify-start rounded-none px-2 text-xs font-medium">
                             {c.symbol}
-                            {isFront && <span className="text-[10px] font-normal text-muted-foreground">front</span>}
+                            {isFront && <span className="text-xs font-normal text-muted-foreground">front</span>}
                           </Button>
                         </TableCell>
                         <TableCell className="num py-0.5 text-muted-foreground">{c.perpetual ? "perpetual" : c.expiry}</TableCell>

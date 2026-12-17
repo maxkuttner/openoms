@@ -16,7 +16,7 @@ export function NoAccess() {
 function CountBadge({ n }: { n: number }) {
   if (n === 0) return null;
   return (
-    <span className="ml-1.5 rounded-full bg-sell px-1.5 py-px text-[10px] font-medium text-white" aria-label={`${n} open breaks`}>
+    <span className="ml-1.5 rounded-full bg-sell px-1.5 py-px text-xs font-medium text-white" aria-label={`${n} open breaks`}>
       {n}
     </span>
   );

@@ -1,17 +1,32 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "./shadcn.css";
-@import "@fontsource/inter/400.css";
-@import "@fontsource/inter/500.css";
-@import "@fontsource/inter/600.css";
+@import "@fontsource/ibm-plex-sans/400.css";
+@import "@fontsource/ibm-plex-sans/500.css";
+@import "@fontsource/ibm-plex-sans/600.css";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
 @import "./tokens.css";
 
 
 
 @theme inline {
     --font-heading: var(--font-sans);
-    --font-sans: Inter, ui-sans-serif, system-ui, sans-serif;
-    --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+    --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    /* The type scale, in px because the root is 14px (it sets the spacing).
+       xs = table headers, form labels, secondary lines; sm = table text,
+       inputs, nav; base = panel titles; lg = page titles; xl = the main price. */
+    --text-xs: 12px;
+    --text-xs--line-height: 16px;
+    --text-sm: 13px;
+    --text-sm--line-height: 18px;
+    --text-base: 14px;
+    --text-base--line-height: 20px;
+    --text-lg: 16px;
+    --text-lg--line-height: 22px;
+    --text-xl: 20px;
+    --text-xl--line-height: 26px;
     --color-foreground-2: var(--foreground-2);
     --color-border-subtle: var(--border-subtle);
     --color-buy: var(--buy);
@@ -82,7 +97,10 @@
     font-size: 14px;
     }
 }
+/* Prices, quantities, times: the app font with fixed-width digits, so
+   columns line up and live updates don't shift. Monospace (font-mono) is
+   only for technical text: FIX, payloads, IDs, code. */
 @utility num {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums lining-nums;
+  font-weight: var(--font-weight-medium);
 }

@@ -111,7 +111,7 @@ function Chip({ row, p, rank, active, selected, onPick, onRemove }: {
       </button>
       <span
         className={cn(
-          "inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold",
+          "inline-flex size-5 shrink-0 items-center justify-center rounded-full text-xs font-bold",
           active ? "bg-primary text-primary-foreground" : "bg-accent text-muted-foreground",
         )}
         title={active ? "Prices this venue" : undefined}
@@ -164,7 +164,7 @@ function AddSource({ row, edit, onAdd, onPick }: {
         <span className="font-medium">{p.label}</span>
         <span className="text-xs text-muted-foreground">{hint}</span>
       </span>
-      {enabled && isNew(p) && <span className="rounded-full bg-primary/15 px-1.5 text-[10px] text-primary">new</span>}
+      {enabled && isNew(p) && <span className="rounded-full bg-primary/15 px-1.5 text-xs text-primary">new</span>}
     </CommandItem>
   );
   return (
@@ -208,7 +208,7 @@ function Details({ row, order, used, p, onConnection, onToggle }: {
     <section aria-label="Source details" className="flex flex-col gap-4 rounded-md border bg-card p-4">
       <div className="flex items-center gap-2">
         <span className={cn("size-2.5 rounded-full", DOT[p.status])} aria-hidden="true" />
-        <h2 className="text-sm font-semibold">{p.label}</h2>
+        <h2 className="text-base font-semibold">{p.label}</h2>
         <span className="text-xs text-muted-foreground">in {row.label}</span>
       </div>
       <dl className="grid grid-cols-2 gap-3 text-sm">
@@ -270,7 +270,7 @@ function CheckInstrument({ rows }: { rows: VenueSources[] }) {
     const d = check.data;
     const row = rows.find((r) => r.venue === d.listing.venue);
     trace = [
-      { text: `${d.listing.symbol}@${row?.label ?? d.listing.venue}`, className: "font-mono font-semibold" },
+      { text: `${d.listing.symbol}@${row?.label ?? d.listing.venue}`, className: "font-semibold" },
       { text: "→", className: muted },
       d.winner
         ? { text: `${d.winner.label} (${STATUS_TEXT[d.winner.status]})`, className: "rounded bg-buy/15 px-2 py-0.5" }
@@ -375,7 +375,7 @@ export function DataFeedsPage() {
     <div className="flex flex-col gap-5">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="flex max-w-3xl flex-col gap-1">
-          <h2 className="text-sm font-semibold">Data sources</h2>
+          <h2 className="text-base font-semibold">Data sources</h2>
         </div>
       </div>
 
@@ -468,7 +468,7 @@ export function DataFeedsPage() {
       )}
 
       <div ref={connectionsRef} className="flex scroll-mt-4 flex-col gap-2">
-        <h2 className="text-sm font-semibold">Feed connections</h2>
+        <h2 className="text-base font-semibold">Feed connections</h2>
         {connections.isLoading ? (
           <Spinner />
         ) : (

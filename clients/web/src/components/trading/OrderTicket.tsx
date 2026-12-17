@@ -418,7 +418,7 @@ export function OrderTicket({
   if (tradeable.length === 0) {
     return (
       <section className="flex flex-col gap-2 rounded-md border bg-card p-3">
-        <h2 className="text-sm font-semibold">Order ticket</h2>
+        <h2 className="text-base font-semibold">Order ticket</h2>
         <p className="text-muted-foreground">
           None of your portfolios can be traded.
         </p>
@@ -428,7 +428,7 @@ export function OrderTicket({
 
   return (
     <section className="flex flex-col gap-3 rounded-md border bg-card p-3">
-      <h2 className="text-sm font-semibold">Order ticket</h2>
+      <h2 className="text-base font-semibold">Order ticket</h2>
 
       <Select
         label="Portfolio"

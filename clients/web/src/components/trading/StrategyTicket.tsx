@@ -176,7 +176,7 @@ export function StrategyTicket({
   return (
     <section className="flex flex-col gap-2.5 rounded-md border bg-card p-3">
       <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold">Strategy ({legs.length} legs)</h2>
+        <h2 className="text-base font-semibold">Strategy ({legs.length} legs)</h2>
         <Button variant="ghost" size="xs" onClick={onCancel} disabled={submitting}>
           {phase === "done" ? "Close" : "Cancel"}
         </Button>

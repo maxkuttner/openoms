@@ -65,7 +65,7 @@ export function PortfolioAccess({ portfolioId, onDirty }: { portfolioId: string;
       {list.length === 0 && <p className="text-muted-foreground">Nobody has access yet.</p>}
       {list.map((e) => (
         <div key={`${e.kind}:${e.id}`} className="flex min-h-11 items-center gap-2.5 border-t">
-          <span className="rounded border px-1.5 text-[10px] uppercase text-muted-foreground">{e.kind}</span>
+          <span className="rounded border px-1.5 text-xs uppercase text-muted-foreground">{e.kind}</span>
           <span className="flex-1 truncate">{e.name}</span>
           <ToggleGroup type="single" variant="outline" size="sm" value={e.access} aria-label={`Access for ${e.name}`}
             onValueChange={(v) => v && setEdited(setLevel(list, e.kind, e.id, v as Access))}>

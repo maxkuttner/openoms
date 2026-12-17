@@ -14,7 +14,7 @@ const TONE: Record<Tone, string> = {
 /** A small status pill. */
 export function Pill({ tone = "muted", children, className }: { tone?: Tone; children: ReactNode; className?: string }) {
   return (
-    <span className={cn("inline-flex items-center rounded px-1.5 py-px text-[11px] font-medium whitespace-nowrap", TONE[tone], className)}>
+    <span className={cn("inline-flex items-center rounded px-1.5 py-px text-xs font-medium whitespace-nowrap", TONE[tone], className)}>
       {children}
     </span>
   );

@@ -54,7 +54,7 @@ export function ApprovalsPage({ me }: { me: Me }) {
 
   return (
     <div className="flex flex-col gap-3">
-      <h2 className="text-sm font-semibold">Approvals</h2>
+      <h2 className="text-base font-semibold">Approvals</h2>
       {list.isError && <Notice title="Could not load the approvals queue.">{errText(list.error)}</Notice>}
       {list.isLoading ? <Spinner /> : (
         <div className="rounded-md border">

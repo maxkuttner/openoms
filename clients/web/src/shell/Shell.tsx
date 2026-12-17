@@ -80,7 +80,7 @@ export function Shell() {
           <button
             type="button"
             onClick={() => setCmdOpen(true)}
-            className="rounded border px-1 text-[10px] text-muted-foreground hover:text-foreground"
+            className="rounded border px-1 text-xs text-muted-foreground hover:text-foreground"
             aria-label="Open command menu"
           >
             ⌘K
@@ -111,7 +111,7 @@ export function Shell() {
         <header className="flex h-[38px] shrink-0 items-center gap-2 border-b px-2">
           <SidebarTrigger aria-label="Toggle sidebar" />
           <Separator orientation="vertical" className="h-4" />
-          <span className="font-semibold">{title}</span>
+          <span className="text-lg font-semibold">{title}</span>
           <div className="ml-auto flex items-center gap-3 pr-1.5">
             <RiskStatusButton />
             <KillButton />

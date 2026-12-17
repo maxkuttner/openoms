@@ -59,7 +59,7 @@ function RestrictedList() {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold">Restricted instruments</h2>
+        <h2 className="text-base font-semibold">Restricted instruments</h2>
         <Button size="sm" onClick={() => open({ instrument_id: 0, mode: "BLOCK", group_ids: [], reason: null }, true)}>New</Button>
       </div>
       {list.isLoading ? <Spinner /> : (
@@ -127,7 +127,7 @@ function PortfolioRules() {
   const [id, setId] = useState<string | null>(null);
   return (
     <div className="flex flex-col gap-3">
-      <h2 className="text-sm font-semibold">Portfolio rules</h2>
+      <h2 className="text-base font-semibold">Portfolio rules</h2>
       <Select className="max-w-xs" label="Portfolio" value={id} onChange={setId}
         data={(portfolios.data ?? []).map((p) => ({ value: p.id, label: p.code }))} />
       {id && <PortfolioPanel key={id} id={id} />}
