@@ -107,7 +107,9 @@ mod tests {
         let req = plain(&w);
         let id = req.order_id.clone();
         submit(&w.state, &w.me, req, Origin::Api).await.unwrap();
-        assert_eq!(arrival(&w, &id).await, (Some(42.5), Some(mark.ts)));
+        // Postgres keeps microseconds; Linux clocks give nanoseconds
+        let stored = DateTime::from_timestamp_micros(mark.ts.timestamp_micros()).unwrap();
+        assert_eq!(arrival(&w, &id).await, (Some(42.5), Some(stored)));
     }
 
     #[tokio::test]
