@@ -5,6 +5,16 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.50.0 (2026-12-17)
+
+### Feat
+
+- IBM Plex type and a readable size scale (ERO-52)
+
+### Fix
+
+- drop the status line under each broker stream (ERO-50)
+
 ## v0.49.2 (2026-12-17)
 
 ### Fix
