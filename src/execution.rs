@@ -421,6 +421,8 @@ pub(crate) mod tests {
             ("DELETE FROM position WHERE portfolio_id = CAST($1 AS uuid)", portfolio_id.to_string()),
             ("DELETE FROM account WHERE id = CAST($1 AS uuid)", row.get::<Uuid, _>("account_id").to_string()),
             ("DELETE FROM broker_connection WHERE code = $1", row.get("broker_connection_code")),
+            // a sweep (this test's or a parallel one) may have raised an alert on it
+            ("DELETE FROM alert WHERE portfolio_id = CAST($1 AS uuid)", portfolio_id.to_string()),
             ("DELETE FROM portfolio WHERE id = CAST($1 AS uuid)", portfolio_id.to_string()),
             ("DELETE FROM principal WHERE id = CAST($1 AS uuid)", row.get::<Uuid, _>("principal_id").to_string()),
             ("DELETE FROM instrument WHERE id = CAST($1 AS bigint)", instrument_id),
