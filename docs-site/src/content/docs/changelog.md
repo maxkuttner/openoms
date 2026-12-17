@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.49.2 (2026-12-17)
+
+### Fix
+
+- drop the key icon and User ID badge from API Keys (ERO-48)
+
 ## v0.49.1 (2026-12-17)
 
 ### Fix
