@@ -17,13 +17,6 @@ const STATE_TONE: Record<StreamHealth["state"], Tone> = {
   stopped: "sell",
 };
 
-const STATE_TEXT: Record<StreamHealth["state"], string> = {
-  live: "text-muted-foreground",
-  connecting: "text-warn",
-  down: "text-sell",
-  stopped: "text-sell font-medium",
-};
-
 /** The current time, re-read every `ms`: relative times tick between fetches. */
 function useNow(ms = 1000): number {
   const [now, setNow] = useState(() => Date.now());
@@ -73,19 +66,16 @@ export function StreamHealthStrip({
               <TooltipTrigger asChild>
                 <div
                   className={cn(
-                    "flex max-w-full flex-col gap-1 rounded-md border bg-card px-2.5 py-1.5",
+                    "flex max-w-full items-center gap-2 rounded-md border bg-card px-2.5 py-1.5",
                     s.state === "stopped" && "border-sell/60 ring-1 ring-sell/40",
                   )}
                 >
-                  <div className="flex items-center gap-2">
-                    <Pill tone={STATE_TONE[s.state]} className={cn(s.state === "stopped" && "font-semibold uppercase")}>
-                      {s.state}
-                    </Pill>
-                    <span className="font-medium">{s.broker_code}</span>
-                    {s.transport === "fix" && <Pill tone="info">FIX</Pill>}
-                    <span className="text-muted-foreground">{s.environment}</span>
-                  </div>
-                  <span className={cn("num max-w-[42rem] truncate text-xs", STATE_TEXT[s.state])}>{describeStream(s, now)}</span>
+                  <Pill tone={STATE_TONE[s.state]} className={cn(s.state === "stopped" && "font-semibold uppercase")}>
+                    {s.state}
+                  </Pill>
+                  <span className="font-medium">{s.broker_code}</span>
+                  {s.transport === "fix" && <Pill tone="info">FIX</Pill>}
+                  <span className="text-muted-foreground">{s.environment}</span>
                 </div>
               </TooltipTrigger>
               <TooltipContent className="max-w-md">
