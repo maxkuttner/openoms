@@ -35,7 +35,6 @@ export function ApiPage() {
           key={principalId}
           source={source}
           idPrefix="admin-key"
-          userCode={who.code}
         />
       )}
     </div>

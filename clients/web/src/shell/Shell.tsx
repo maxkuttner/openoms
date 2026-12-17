@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
-import { Activity, BriefcaseBusiness, CandlestickChart, ChevronRight, Clock, FileCheck, KeyRound, ListOrdered, Shield } from "lucide-react";
+import { Activity, BriefcaseBusiness, CandlestickChart, ChevronRight, Clock, FileCheck, ListOrdered, Shield } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton,
@@ -19,7 +19,7 @@ import { KillButton } from "../components/risk/KillButton";
 import { RiskStatusButton } from "../components/risk/RiskStatus";
 import { useSession } from "./session";
 
-const PAGE_ICONS: Record<string, typeof Shield> = { jobs: Clock, events: Activity, api: KeyRound };
+const PAGE_ICONS: Record<string, typeof Shield> = { jobs: Clock, events: Activity };
 const GROUP_ICONS: Record<NavGroup["id"], typeof Shield> = {
   trade: CandlestickChart, portfolios: BriefcaseBusiness, orders: ListOrdered, "post-trade": FileCheck, admin: Shield,
 };
@@ -46,16 +46,13 @@ function Group({ group, pathname }: { group: NavGroup; pathname: string }) {
         </CollapsibleTrigger>
         <CollapsibleContent>
           <SidebarMenuSub>
-            {group.pages.map((p) => {
-              const PageIcon = group.id === "admin" ? undefined : PAGE_ICONS[p.id];
-              return (
+            {group.pages.map((p) => (
               <SidebarMenuSubItem key={p.path}>
                 <SidebarMenuSubButton asChild isActive={isActive(p, pathname, group.id)}>
-                  <NavLink to={p.path} end={p.path === "/"}>{PageIcon && <PageIcon />}<span>{p.label ?? p.title}</span></NavLink>
+                  <NavLink to={p.path} end={p.path === "/"}><span>{p.label ?? p.title}</span></NavLink>
                 </SidebarMenuSubButton>
               </SidebarMenuSubItem>
-              );
-            })}
+            ))}
           </SidebarMenuSub>
         </CollapsibleContent>
       </SidebarMenuItem>

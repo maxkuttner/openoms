@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Copy, Trash2 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -42,10 +41,8 @@ function CopyIcon({ value, label }: { value: string; label: string }) {
  * user's group access. Used by Trade → API keys (your own keys), the Admin
  * Panel's API keys page and a user's page (any user's keys).
  */
-export function ApiKeysBox({ source, idPrefix = "key", canCreate = true, userCode }: {
+export function ApiKeysBox({ source, idPrefix = "key", canCreate = true }: {
   source: ApiKeysSource; idPrefix?: string; canCreate?: boolean;
-  /** Shown as the "User ID" badge next to the title. */
-  userCode?: string;
 }) {
   const [keys, setKeys] = useState<ApiKey[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -67,12 +64,6 @@ export function ApiKeysBox({ source, idPrefix = "key", canCreate = true, userCod
     <div className="flex flex-col gap-4">
       <div className="flex items-center gap-3">
         <h2 className="text-lg font-semibold">API keys</h2>
-        {userCode && (
-          <Badge variant="secondary" className="gap-1 font-normal">
-            User ID: <span className="num">{userCode}</span>
-            <CopyIcon value={userCode} label="Copy user ID" />
-          </Badge>
-        )}
         {canCreate && <Button className="ml-auto" onClick={() => setCreating(true)}>Create new key</Button>}
       </div>
       {error && <Notice>{error}</Notice>}

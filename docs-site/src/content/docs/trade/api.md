@@ -6,7 +6,6 @@ description: Trade programmatically with a personal API key.
 Open **Trade → API Keys** and click **Create new key**. Name it, then copy the full key
 (`key_id.secret`): it is shown **once**. The table lists each key's id, never its secret.
 A key acts as you, with your portfolio access; revoke it there (trash icon) at any time.
-The **User ID** badge next to the title is your user code.
 
 Send it as `Authorization: Bearer <key>`:
 
