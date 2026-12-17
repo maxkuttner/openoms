@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.49.1 (2026-12-17)
+
+### Fix
+
+- API Keys page fills the full width (ERO-48)
+
 ## v0.49.0 (2026-12-16)
 
 ### Feat
