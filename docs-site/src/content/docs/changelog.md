@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.50.1 (2026-12-18)
+
+### Fix
+
+- regular-weight numbers and cells in tables (ERO-52)
+
 ## v0.50.0 (2026-12-17)
 
 ### Feat
