@@ -67,7 +67,7 @@ export function CurrenciesPage() {
           <TableBody>
             {rows.map((c) => (
               <TableRow key={c.code} className={c.is_active ? "" : "text-muted-foreground"}>
-                <TableCell className="font-semibold">{c.code}</TableCell>
+                <TableCell>{c.code}</TableCell>
                 <TableCell>{c.name}</TableCell>
                 <TableCell className="num">{c.numeric_code ?? "—"}</TableCell>
                 <TableCell className="num text-right">{c.minor_units ?? "—"}</TableCell>

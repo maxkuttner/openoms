@@ -42,7 +42,7 @@ export function InstrumentsPage() {
   const filtered = Object.keys(table.filters).length > 0 || debounced.trim() !== "";
   const cell = (c: ColumnDef, i: InstrumentSummary) => {
     switch (c.id) {
-      case "symbol": return <TableCell key={c.id} className="font-semibold">{i.symbol}</TableCell>;
+      case "symbol": return <TableCell key={c.id}>{i.symbol}</TableCell>;
       case "name": return <TableCell key={c.id}>{i.name}</TableCell>;
       case "venue": return <TableCell key={c.id}>{i.venue}</TableCell>;
       case "asset_class": return <TableCell key={c.id}>{i.asset_class}</TableCell>;

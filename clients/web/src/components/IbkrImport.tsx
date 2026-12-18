@@ -96,7 +96,7 @@ export function IbkrImport({ envs, onClose, intro }: { envs: string[]; onClose: 
                     {rows.map((r) => (
                       <TableRow key={r.line}>
                         <TableCell className="num">{r.line}</TableCell>
-                        <TableCell className="font-semibold">{r.candidates[0]?.symbol ?? ""}</TableCell>
+                        <TableCell>{r.candidates[0]?.symbol ?? ""}</TableCell>
                         <TableCell><Pill tone={STATUS_TONE[r.status]}>{r.status}</Pill></TableCell>
                         <TableCell className="whitespace-normal">
                           {r.status === "found" && r.candidates[0] && describe(r.candidates[0])}
@@ -147,7 +147,7 @@ export function IbkrImport({ envs, onClose, intro }: { envs: string[]; onClose: 
                   <TableBody>
                     {hits.map((c) => (
                       <TableRow key={c.con_id}>
-                        <TableCell className="font-semibold">{c.symbol}</TableCell>
+                        <TableCell>{c.symbol}</TableCell>
                         <TableCell className="whitespace-normal">{describe(c)}</TableCell>
                         <TableCell className="text-right">
                           {added.has(c.con_id) ? (

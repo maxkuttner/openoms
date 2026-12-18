@@ -10,7 +10,7 @@ TanStack Query (data) · React Router. Dark and light themes; every colour is a 
 `src/styles/tokens.css` (`check-palette.sh` fails the build on a hex colour anywhere else).
 
 Type: IBM Plex Sans for everything, self-hosted via `@fontsource`. Numbers use the
-`num` utility (tabular, lining figures, weight 500) so columns line up and live updates
+`num` utility (tabular, lining figures, regular weight) so columns line up and live updates
 don't shift. IBM Plex Mono (`font-mono`) is only for technical text: FIX messages,
 payloads, IDs, code. The size scale lives in `src/styles/globals.css` (`text-xs` 12px
 labels and table headers, `text-sm` 13px table text and inputs, `text-base` 14px panel

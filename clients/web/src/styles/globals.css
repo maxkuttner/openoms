@@ -102,5 +102,5 @@
    only for technical text: FIX, payloads, IDs, code. */
 @utility num {
   font-variant-numeric: tabular-nums lining-nums;
-  font-weight: var(--font-weight-medium);
+  font-weight: var(--font-weight-normal);
 }
