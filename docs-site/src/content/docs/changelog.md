@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.51.0 (2026-12-22)
+
+### Feat
+
+- one list pattern across the cockpit (ERO-53, ERO-51)
+
 ## v0.50.1 (2026-12-18)
 
 ### Fix
