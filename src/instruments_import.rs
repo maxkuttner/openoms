@@ -794,7 +794,7 @@ mod tests {
         use gateway::connectors::ibkr_tws::client::SecType;
         use gateway::connectors::ibkr_tws::resolve::RootSpec;
         let pool = isolated_pool().await;
-        let at = chrono::DateTime::parse_from_rfc3339("2026-12-18T14:30:00Z").unwrap().with_timezone(&chrono::Utc);
+        let at = chrono::DateTime::parse_from_rfc3339("2099-12-18T14:30:00Z").unwrap().with_timezone(&chrono::Utc);
         let (code, con) = test_root();
         let symbol = format!("{code}Z6");
         let mut c = future(&code, con, &symbol, Some(at));
@@ -857,7 +857,9 @@ mod tests {
             .unwrap();
     }
 
-    /// A CME future of `root` (an E-mini-like contract).
+    /// A CME future of `root` (an E-mini-like contract). It expires far in the
+    /// future: an expired contract is skipped on import, so a real date would
+    /// break these tests the day it passes.
     fn future(root: &str, con_id: i64, local: &str, last_trade_at: Option<chrono::DateTime<chrono::Utc>>) -> TwsContract {
         TwsContract {
             con_id,
@@ -872,7 +874,7 @@ mod tests {
             sec_type: gateway::connectors::ibkr_tws::client::SecType::Fut,
             local_symbol: local.into(),
             multiplier: 50.0,
-            last_trade: chrono::NaiveDate::from_ymd_opt(2026, 12, 18),
+            last_trade: chrono::NaiveDate::from_ymd_opt(2099, 12, 18),
             last_trade_at,
             strike: None,
             right: None,
@@ -912,7 +914,7 @@ mod tests {
     async fn recompute_fills_a_null_future_expiry_and_keeps_a_broker_one() {
         use gateway::connectors::ibkr_tws::resolve::RootSpec;
         let pool = isolated_pool().await;
-        let at = chrono::DateTime::parse_from_rfc3339("2026-12-18T14:30:00Z").unwrap().with_timezone(&chrono::Utc);
+        let at = chrono::DateTime::parse_from_rfc3339("2099-12-18T14:30:00Z").unwrap().with_timezone(&chrono::Utc);
         let (code, con) = test_root();
         let root = RootSpec { code: code.clone(), asset_class: "INDEX".into() };
         let set = to_broker_instrument(&future(&code, con + 1, &format!("{code}H7"), Some(at)), Some(&root)).unwrap();
@@ -933,8 +935,8 @@ mod tests {
             }
         };
         assert_eq!(read(format!("{code}H7")).await, Some(at), "broker instant untouched");
-        // 2026-12-18 16:00 America/Chicago (CST, UTC-6)
-        let cal = chrono::DateTime::parse_from_rfc3339("2026-12-18T22:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        // 2099-12-18 16:00 America/Chicago (CST, UTC-6)
+        let cal = chrono::DateTime::parse_from_rfc3339("2099-12-18T22:00:00Z").unwrap().with_timezone(&chrono::Utc);
         assert_eq!(read(format!("{code}M7")).await, Some(cal), "NULL filled from the calendar");
         drop_root(&pool, &code).await;
     }

@@ -1117,6 +1117,10 @@ mod tests {
         state
     }
 
+    /// The tests share one database. A refresh reloads every recent listing,
+    /// so it takes this for writing and every other test for reading.
+    static LISTINGS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
     fn opra_key(id: i64) -> LoadKey {
         LoadKey { subject: Subject::Underlying(id), venue: "OPRA".to_string(), kind: ContractKindTag::Options }
     }
@@ -1150,6 +1154,7 @@ mod tests {
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn empty_answer_is_cached_as_not_listed() {
         let pool = test_pool().await;
+        let _listings = LISTINGS.read().await;
         let u = equity(&pool).await;
         let source = Fake::new("FAKE_EMPTY", Answer::Contracts(vec![]));
         let state = state(&pool, &["FAKE_EMPTY"], vec![source.clone()]);
@@ -1180,6 +1185,7 @@ mod tests {
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn failing_source_falls_through_and_reports() {
         let pool = test_pool().await;
+        let _listings = LISTINGS.read().await;
         let u = equity(&pool).await;
         let down = Fake::new("FAKE_DOWN", Answer::Fail("not connected"));
         let up = Fake::new("FAKE_UP", Answer::Contracts(vec![option(&u.symbol, OptionKind::Call, 100.0)]));
@@ -1221,6 +1227,7 @@ mod tests {
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn refresh_failure_keeps_a_ready_listing() {
         let pool = test_pool().await;
+        let _listings = LISTINGS.read().await;
         let u = equity(&pool).await;
         let market = opra_market(&pool).await;
         let up = Fake::new("FAKE_UP", Answer::Contracts(vec![option(&u.symbol, OptionKind::Call, 100.0)]));
@@ -1253,6 +1260,7 @@ mod tests {
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn spx_and_spxw_chains_are_separate() {
         let pool = test_pool().await;
+        let _listings = LISTINGS.read().await;
         let u = equity(&pool).await;
         let weekly_root = format!("{}W", u.symbol);
         let mut weekly = option(&u.symbol, OptionKind::Call, 100.0);
@@ -1316,6 +1324,7 @@ mod tests {
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn picking_two_months_of_one_root_shares_one_load() {
         let pool = test_pool().await;
+        let _listings = LISTINGS.read().await;
         let (code, h7, m7) = futures_root(&pool).await;
         let source = Arc::new(Fake {
             product: "FAKE_FUT",
@@ -1356,6 +1365,7 @@ mod tests {
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn no_capable_product_is_no_source() {
         let pool = test_pool().await;
+        let _listings = LISTINGS.read().await;
         let u = equity(&pool).await;
         // A product in the order without a registered source, and a registered
         // source whose product is not in the order: neither can list.
@@ -1376,6 +1386,7 @@ mod tests {
     async fn options_on_futures_with_only_ibkr_is_no_source() {
         use gateway::connectors::ibkr_tws::contracts::IbkrContracts;
         let pool = test_pool().await;
+        let _listings = LISTINGS.read().await;
         // A root of its own on XCME (so its venue derives the XCME options market) and one contract.
         let code = format!("T{}", &Uuid::new_v4().simple().to_string()[..7]).to_uppercase();
         sqlx::query(
@@ -1408,6 +1419,7 @@ mod tests {
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn concurrent_loads_share_one_job() {
         let pool = test_pool().await;
+        let _listings = LISTINGS.read().await;
         let u = equity(&pool).await;
         let slow = Arc::new(Fake {
             product: "FAKE_SLOW",
@@ -1434,6 +1446,7 @@ mod tests {
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn chain_groups_calls_and_puts_by_strike() {
         let pool = test_pool().await;
+        let _listings = LISTINGS.read().await;
         let u = equity(&pool).await;
         let contracts = vec![
             option(&u.symbol, OptionKind::Call, 100.0),
@@ -1464,6 +1477,7 @@ mod tests {
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn the_model_reads_the_dividend_yield_and_the_new_york_close() {
         let pool = test_pool().await;
+        let _listings = LISTINGS.read().await;
         let u = equity(&pool).await;
         let contracts = vec![option(&u.symbol, OptionKind::Call, 100.0), option(&u.symbol, OptionKind::Put, 95.0)];
         let state = state(&pool, &["FAKE_MODEL"], vec![Fake::new("FAKE_MODEL", Answer::Contracts(contracts))]);
@@ -1505,6 +1519,7 @@ mod tests {
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn refresh_covers_listings_viewed_in_the_last_week() {
         let pool = test_pool().await;
+        let _listings = LISTINGS.read().await;
         let recent = equity(&pool).await;
         let stale = equity(&pool).await;
         for (u, viewed_days_ago) in [(&recent, 1), (&stale, 8)] {
@@ -1544,6 +1559,8 @@ mod tests {
     #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
     async fn refresh_once_counts_listings() {
         let pool = test_pool().await;
+        // It reloads every recent listing, other tests' too: run it alone.
+        let _listings = LISTINGS.write().await;
         let u = equity(&pool).await;
         sqlx::query("INSERT INTO derivative_listing (underlying_id, venue, kind, status, viewed_at) VALUES ($1, 'OPRA', 'options', 'ready', now())")
             .bind(u.id)
