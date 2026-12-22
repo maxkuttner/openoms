@@ -1,40 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ScheduledJob } from "./api/jobs.ts";
-import { durationLabel, idleLabel, jobTone, statusTone, nextRunLabel, sortJobs, staleCount } from "./scheduledJobs.ts";
+import {agoLabel, dueLabel, durationLabel, idleLabel, jobStatus, statusRank, statusTone} from "./scheduledJobs.ts";
 
 const job = (o: Partial<ScheduledJob>): ScheduledJob => ({
-  name: "a", description: "", schedule: "every 30 s", status: "ok", stale: false, passes_since_last_run: 0,
+  name: "a", title: "A", description: "", schedule: "every 30 s", status: "ok", stale: false, passes_since_last_run: 0,
   last_pass_at: null, last_run: null, next_expected_at: "2026-12-09T10:00:30Z", period_seconds: 30, ...o,
 });
 const fmt = (iso: string) => `@${iso}`;
 
-test("sorts_stale_first", () => {
-  const sorted = sortJobs([job({ name: "c" }), job({ name: "b", status: "failed" }), job({ name: "z", stale: true }), job({ name: "a", stale: true })]);
-  assert.deepEqual(sorted.map((j) => j.name), ["a", "z", "b", "c"]);
-});
-test("tone_follows_status_and_stale", () => {
-  assert.equal(jobTone(job({ stale: true })), "sell");
-  assert.equal(jobTone(job({ status: "failed" })), "sell");
-  assert.equal(jobTone(job({ status: "running" })), "warn");
-  assert.equal(jobTone(job({})), "buy");
-  assert.equal(jobTone(job({ status: "unknown" })), "muted");
-});
-test("next_run_says_overdue_when_late_past_the_grace", () => {
-  const now = new Date("2026-12-09T10:00:00Z");
-  assert.equal(nextRunLabel(job({ next_expected_at: null }), now, fmt), "on event");
-  assert.equal(nextRunLabel(job({}), now, fmt), "@2026-12-09T10:00:30Z");
-  // Stale alone does not change the label: the colour shows it.
-  assert.equal(nextRunLabel(job({ stale: true }), now, fmt), "@2026-12-09T10:00:30Z");
-  // Late by 15 s: past the 10 s grace of an interval job.
-  assert.equal(nextRunLabel(job({ next_expected_at: "2026-12-09T09:59:45Z" }), now, fmt), "overdue since @2026-12-09T09:59:45Z");
-  // Late by 5 s: inside the grace.
-  assert.equal(nextRunLabel(job({ next_expected_at: "2026-12-09T09:59:55Z" }), now, fmt), "@2026-12-09T09:59:55Z");
-  // A daily job has one minute.
-  const daily = { schedule: "daily 02:00 UTC", period_seconds: 86400 };
-  assert.equal(nextRunLabel(job({ ...daily, next_expected_at: "2026-12-09T09:59:30Z" }), now, fmt), "@2026-12-09T09:59:30Z");
-  assert.equal(nextRunLabel(job({ ...daily, next_expected_at: "2026-12-09T09:58:30Z" }), now, fmt), "overdue since @2026-12-09T09:58:30Z");
-});
 test("duration_labels", () => {
   assert.equal(durationLabel(null), "—");
   assert.equal(durationLabel(120), "120 ms");
@@ -46,9 +20,26 @@ test("idle_label_singular_and_plural", () => {
   assert.equal(idleLabel(1), "1 idle pass before");
   assert.equal(idleLabel(412), "412 idle passes before");
 });
-test("stale_count", () => assert.equal(staleCount([job({ stale: true }), job({}), job({ stale: true })]), 2));
 test("status_tone_mutes_unknown", () => {
   assert.equal(statusTone("ok"), "buy");
   assert.equal(statusTone("failed"), "sell");
   assert.equal(statusTone("weird"), "muted");
+});
+
+test("job_status_merges_stale", () => {
+  assert.equal(jobStatus({ stale: true, status: "ok" }), "stale");
+  assert.equal(jobStatus({ stale: false, status: "unknown" }), "never run");
+  assert.equal(jobStatus({ stale: false, status: "failed" }), "failed");
+  assert.ok(statusRank("stale") < statusRank("failed") && statusRank("failed") < statusRank("ok"));
+});
+
+test("relative_labels", () => {
+  const now = new Date("2026-12-22T10:00:00Z");
+  assert.equal(agoLabel("2026-12-22T09:57:00Z", now), "3 min ago");
+  assert.equal(agoLabel("2026-12-22T09:59:58Z", now), "just now");
+  assert.equal(agoLabel(null, now), "never");
+  assert.equal(dueLabel({ next_expected_at: "2026-12-22T10:00:25Z", schedule: "every 30 s" }, now), "in 25 s");
+  assert.equal(dueLabel({ next_expected_at: "2026-12-22T09:58:00Z", schedule: "every 30 s" }, now), "overdue 2 min");
+  assert.equal(dueLabel({ next_expected_at: "2026-12-22T09:59:55Z", schedule: "every 30 s" }, now), "now");
+  assert.equal(dueLabel({ next_expected_at: null, schedule: "on event" }, now), "on event");
 });

@@ -63,17 +63,6 @@ export const groupLabel = (g: string | null | undefined): string => g ?? "No str
 
 export type CurrencyGroup = { currency: string; rows: TcaRow[] };
 
-/** Rows per currency (never mixed), currencies and groups sorted, "No strategy" last. */
-export function groupRows(rows: TcaRow[]): CurrencyGroup[] {
-  const by = new Map<string, TcaRow[]>();
-  for (const r of rows) by.set(r.currency, [...(by.get(r.currency) ?? []), r]);
-  const rank = (r: TcaRow) => (r.group == null ? 1 : 0);
-  return [...by.keys()].sort().map((currency) => ({
-    currency,
-    rows: by.get(currency)!.slice().sort((a, b) => rank(a) - rank(b) || groupLabel(a.group).localeCompare(groupLabel(b.group))),
-  }));
-}
-
 /** What the order panel shows: the stored row, or why there is none. */
 export type OrderTcaView =
   | { kind: "measured"; tca: OrderTca }

@@ -1,8 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  benchmarkNote, tcaRangeProblem, bpsClass, bpsLabel, csvPath, groupLabel, groupRows, measuredCell, orderTcaView, reasonText, tcaPath,
-} from "./tca.ts";
+import {benchmarkNote, tcaRangeProblem, bpsClass, bpsLabel, csvPath, groupLabel, measuredCell, orderTcaView, reasonText, tcaPath} from "./tca.ts";
 import type { OrderTca, TcaRow } from "./api/types.ts";
 
 test("bpsLabel has a sign, one decimal and no sign on zero", () => {
@@ -46,13 +44,6 @@ test("a null strategy key reads No strategy", () => {
   assert.equal(groupLabel(null), "No strategy");
   assert.equal(groupLabel(undefined), "No strategy");
   assert.equal(groupLabel("alpha"), "alpha");
-});
-test("groupRows keeps currencies apart and puts No strategy last", () => {
-  const g = groupRows([
-    row({ group: null, currency: "USD" }), row({ group: "b", currency: "USD" }), row({ group: "a", currency: "EUR" }), row({ group: "a", currency: "USD" }),
-  ]);
-  assert.deepEqual(g.map((x) => x.currency), ["EUR", "USD"]);
-  assert.deepEqual(g[1].rows.map((r) => r.group ?? null), ["a", "b", null]);
 });
 test("orderTcaView tells measured, pending and not measured", () => {
   const t = { order_id: "o" } as OrderTca;

@@ -51,6 +51,7 @@ pub fn supervise(state: AppState) {
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "tca_sweep",
+    title: "Execution quality",
     description: "Measures the execution cost of finished orders.",
     schedule: Schedule::Every(TICK),
 };

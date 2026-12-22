@@ -1,9 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  EMPTY_ALGO, algoBody, curveNote, algoErrors, algoOffered, algoRefusalText, groupChildren, localInput,
-  parentStatusLabel, progressLabel, quickEnd, sliceCount, slippageLabel, windowSecs, type AlgoForm,
-} from "./algos.ts";
+import {EMPTY_ALGO, algoBody, curveNote, algoErrors, algoOffered, algoRefusalText, localInput, parentStatusLabel, progressLabel, quickEnd, sliceCount, slippageLabel, windowSecs, type AlgoForm} from "./algos.ts";
 
 const NOW = new Date(2026, 11, 8, 10, 0, 0).getTime();
 const at = (mins: number) => localInput(NOW + mins * 60000);
@@ -78,21 +75,6 @@ test("quick_end_picks", () => {
   assert.equal(quickEnd("1h", form({ end: "", start: at(10) }), NOW), at(70));
   const eod = quickEnd("eod", form({ end: "" }), NOW);
   assert.equal(eod, localInput(new Date(2026, 11, 8, 23, 59).getTime()));
-});
-
-test("groupChildren_nests_children_under_their_parent_and_keeps_orphans", () => {
-  const row = (order_id: string, parent_order_id?: string, algo?: object) => ({ order_id, parent_order_id, algo });
-  const rows = [
-    row("c1", "p"), row("p", undefined, {}), row("x"), row("c2", "p"),
-    row("leg", "roll"), // parent is not an algo
-    row("orphan", "gone"), // parent not listed
-  ];
-  const g = groupChildren(rows);
-  assert.deepEqual(g.map((x) => x.row.order_id), ["p", "x", "leg", "orphan"]);
-  assert.deepEqual(g[0].children.map((c) => c.order_id), ["c1", "c2"]);
-  assert.equal(g[1].children.length, 0);
-  // children are not top-level rows: nothing is counted twice
-  assert.equal(g.length + g[0].children.length, rows.length);
 });
 
 test("progressLabel_and_slippageLabel", () => {

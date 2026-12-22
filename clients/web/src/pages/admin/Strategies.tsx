@@ -139,36 +139,23 @@ export function StrategiesPage() {
         idKey="code"
         editable
         deletable
-        rowAction={(row: Strategy) => (
-          <div className="flex flex-nowrap gap-1">
-            {killLabel(row.state) === "Kill" ? (
-              <Button
-                size="xs"
-                variant="destructive"
-                onClick={() =>
-                  setConfirm({ title: "Kill", body: `Halt ${row.code}, cancel its open orders and log it out.`, run: () => control(row.code, "kill") })
-                }
-              >
-                Kill
-              </Button>
-            ) : (
-              <Button size="xs" variant="secondary" onClick={() => enable(row.code)}>Enable</Button>
-            )}
-            <Button
-              size="xs"
-              variant="secondary"
-              className="text-warn"
-              onClick={() =>
-                setConfirm({ title: "Flatten", body: `Kill ${row.code} and close every position it holds.`, run: () => control(row.code, "flatten") })
-              }
-            >
-              Flatten
-            </Button>
-            <Button size="xs" variant="outline" onClick={() => resetPassword(row.code)}>Reset password</Button>
-            <Button size="xs" variant="outline" onClick={() => setEditing(row)}>Connections</Button>
-            <Button size="xs" variant="outline" onClick={() => setHandover(row)}>Hand over</Button>
-          </div>
-        )}
+        noun={{ one: "strategy", many: "strategies" }}
+        actions={[
+          { label: "Enable", hidden: (row: Strategy) => killLabel(row.state) === "Kill", onSelect: (row: Strategy) => enable(row.code) },
+          { label: "Reset password", onSelect: (row: Strategy) => resetPassword(row.code) },
+          { label: "Connections", onSelect: (row: Strategy) => setEditing(row) },
+          { label: "Hand over", onSelect: (row: Strategy) => setHandover(row) },
+          {
+            label: "Kill", destructive: true, hidden: (row: Strategy) => killLabel(row.state) !== "Kill",
+            onSelect: (row: Strategy) =>
+              setConfirm({ title: "Kill", body: `Halt ${row.code}, cancel its open orders and log it out.`, run: () => control(row.code, "kill") }),
+          },
+          {
+            label: "Flatten", destructive: true,
+            onSelect: (row: Strategy) =>
+              setConfirm({ title: "Flatten", body: `Kill ${row.code} and close every position it holds.`, run: () => control(row.code, "flatten") }),
+          },
+        ]}
         columns={[
           { key: "code", label: "Code" },
           { key: "name", label: "Name" },
@@ -183,15 +170,17 @@ export function StrategiesPage() {
               </span>
             ),
           },
-          { key: "rest_enabled", label: "REST", render: (r: Strategy) => (r.rest_enabled ? "on" : "off") },
+          { key: "rest_enabled", label: "REST", value: (r: Strategy) => (r.rest_enabled ? "on" : "off"), filter: "list" },
           {
             key: "session_live",
             label: "FIX session",
+            value: (r: Strategy) => (r.session_live ? "logged on" : "down"),
+            filter: "list",
             render: (r: Strategy) => <Pill tone={r.session_live ? "buy" : "muted"}>{r.session_live ? "logged on" : "down"}</Pill>,
           },
-          { key: "max_order_notional", label: "Max order notional" },
-          { key: "price_band_pct", label: "Price band %" },
-          { key: "last_logon_error", label: "Last logon error" },
+          { key: "max_order_notional", label: "Max order notional", align: "right", filter: "range" },
+          { key: "price_band_pct", label: "Price band %", align: "right", filter: "range" },
+          { key: "last_logon_error", label: "Last logon error", defaultHidden: true },
         ]}
         fields={[
           { name: "code", label: "Code", required: true, inEdit: false },

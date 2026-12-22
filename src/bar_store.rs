@@ -126,6 +126,7 @@ pub async fn prune(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Error
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "bar_prune",
+    title: "Bar cleanup",
     description: "Deletes old minute and hour bars.",
     schedule: Schedule::Every(std::time::Duration::from_secs(PRUNE_EVERY_SECS)),
 };

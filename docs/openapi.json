@@ -11704,6 +11704,7 @@
         "description": "A scheduled job: its live state from this process and its last stored run.",
         "required": [
           "name",
+          "title",
           "description",
           "schedule",
           "status",
@@ -11730,7 +11731,7 @@
           },
           "name": {
             "type": "string",
-            "description": "Unique job name."
+            "description": "Unique job name, the key of its stored runs."
           },
           "next_expected_at": {
             "type": "string",
@@ -11761,6 +11762,10 @@
           },
           "status": {
             "$ref": "#/components/schemas/PassStatus"
+          },
+          "title": {
+            "type": "string",
+            "description": "The name the cockpit shows, for example \"Order reconciliation\"."
           }
         }
       },

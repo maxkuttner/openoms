@@ -6,12 +6,13 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Plus } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { cn } from "@/lib/utils";
 import { api } from "../../api/client";
 import { useApiMutation, useList } from "../../api/hooks";
 import type { Portfolio } from "../../api/types";
 import { Select, TextField } from "../../components/form";
+import { ListView, type ListColumn } from "../../components/ListView";
 import { Pill } from "../../components/status";
 import { CopyText } from "../../components/common";
 import { historyLabel, type HistoryEvent } from "../../portfolioHistory";
@@ -159,32 +160,38 @@ export function PortfoliosPage() {
   const effective = selected === "new" ? "new" : portfolio ? portfolio.id : first;
   // Switching away from unsaved edits asks first.
   const go = (id: string) => { if (id === effective) return; if (dirty) setPending(id); else setSelected(id); };
+  const index = new Map(rows.map((p, i) => [p.id, i]));
+  const accessText = (id: string) => { const q = access[index.get(id)!]; return q?.data ? accessSummary(q.data) : q?.error ? "?" : "…"; };
+  const venuesText = (id: string) => { const q = venues[index.get(id)!]; return q?.data ? venueSummary(savedVenues(q.data)) : q?.error ? "?" : "…"; };
+  const columns: ListColumn<Portfolio>[] = [
+    { id: "code", label: "Portfolio", value: (p) => p.code, filter: "text" },
+    { id: "name", label: "Name", value: (p) => p.name, filter: "text", className: "text-muted-foreground", defaultHidden: true },
+    { id: "access", label: "Access", filter: "list", className: "text-muted-foreground",
+      value: (p) => accessText(p.id) },
+    { id: "venues", label: "Venues", filter: "list", className: "text-muted-foreground",
+      value: (p) => venuesText(p.id) },
+    { id: "status", label: "Status", value: (p) => p.status, filter: "list", cell: (p) => <Pill tone={p.status === "ACTIVE" ? "buy" : "muted"}>{p.status}</Pill> },
+  ];
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-        <section aria-label="Portfolios" className="min-w-0 flex-1 rounded-md border p-3">
-          <div className="mb-2 flex items-center justify-between">
-            <h2 className="text-base font-semibold">Portfolios</h2>
-            <Button size="sm" onClick={() => go("new")}>New portfolio</Button>
-          </div>
-          {list.error && <p className="text-destructive">Could not load portfolios: {errText(list.error)}</p>}
-          <Table>
-            <TableHeader>
-              <TableRow><TableHead>Portfolio</TableHead><TableHead>Access</TableHead><TableHead>Venues</TableHead><TableHead>Status</TableHead></TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((p, i) => (
-                <TableRow key={p.id} onClick={() => go(p.id)} aria-selected={effective === p.id} className={cn("cursor-pointer", effective === p.id && "bg-muted")}>
-                  <TableCell>{p.code}</TableCell>
-                  <TableCell className="text-muted-foreground">{access[i]?.data ? accessSummary(access[i].data!) : access[i]?.error ? "?" : "…"}</TableCell>
-                  <TableCell className="text-muted-foreground">{venues[i]?.data ? venueSummary(savedVenues(venues[i].data)) : venues[i]?.error ? "?" : "…"}</TableCell>
-                  <TableCell><Pill tone={p.status === "ACTIVE" ? "buy" : "muted"}>{p.status}</Pill></TableCell>
-                </TableRow>
-              ))}
-              {list.data && rows.length === 0 && <TableRow><TableCell colSpan={4} className="text-center text-muted-foreground">No portfolios yet.</TableCell></TableRow>}
-            </TableBody>
-          </Table>
-        </section>
+        <div className="min-w-0 lg:flex-[1_1_0]">
+          <ListView
+            id="admin-portfolios"
+            rows={list.data}
+            columns={columns}
+            rowKey={(p) => p.id}
+            noun={{ one: "portfolio", many: "portfolios" }}
+            search={(p) => `${p.code} ${p.name}`}
+            searchPlaceholder="Search code or name…"
+            actions={[{ label: "Edit", onSelect: (p) => go(p.id) }]}
+            onRowClick={(p) => go(p.id)}
+            selected={(p) => effective === p.id}
+            primary={<Button size="sm" onClick={() => go("new")}><Plus />New portfolio</Button>}
+            loading={list.isLoading}
+            error={list.error}
+          />
+        </div>
         {effective && <Editor key={effective} selected={effective} portfolio={portfolio ?? rows.find((p) => p.id === effective) ?? null} onSelect={setSelected} onDirtyChange={setDirty} />}
       </div>
       <AlertDialog open={pending !== null} onOpenChange={(o) => !o && setPending(null)}>

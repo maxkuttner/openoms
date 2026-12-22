@@ -1,162 +1,160 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { api, ApiError } from "../../api/client";
 import { Notice, Spinner } from "../../components/common";
 import { downloadCsv } from "../../components/download";
 import { Select } from "../../components/form";
 import { SideBadge } from "../../components/status";
-import { numeric } from "../../components/trading/table";
+import { ListView, type ListColumn } from "../../components/ListView";
 import { useSession } from "../../shell/session";
 import { fmtLocal } from "../../tradeTimes";
-import type { Statement, StatementLine } from "../../api/types";
+import type { Statement, StatementFee, StatementLine, StatementSummary, StatementTrade } from "../../api/types";
 import {
   SECTIONS, closeText, csvPath, feesText, fmtMoney, fmtOpt, canLoad, isFinished, lastFinishedDay, lineNote, pnlClass, rangeCsvPath, rangeProblem, statementPath,
   type RangeKind, type Section,
 } from "../../statements";
 
 const errText = (e: unknown) => (e instanceof ApiError ? `${e.status}: ${e.message}` : String(e));
-const Empty = ({ cols, text }: { cols: number; text: string }) => (
-  <TableRow><TableCell colSpan={cols} className="py-4 text-center text-muted-foreground">{text}</TableCell></TableRow>
-);
-
 /** A money cell: the amount, or a dash and the reason. Never 0 for a missing value. */
 function Money({ n, currency, note }: { n?: number | null; currency: string; note: string }) {
   if (n == null) return <span className="text-muted-foreground" title={note}>—</span>;
   return <span className={pnlClass(n)}>{fmtMoney(n, currency)}</span>;
 }
 
-function SummaryTab({ s }: { s: Statement }) {
-  return (
-    <div className="rounded-md border">
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Currency</TableHead><TableHead className="text-right">Realized P&L</TableHead>
-            <TableHead className="text-right">Total P&L</TableHead><TableHead className="text-right">Lines without a close</TableHead>
-            <TableHead>Fees</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {s.summary.map((c) => (
-            <TableRow key={c.currency}>
-              <TableCell>{c.currency}</TableCell>
-              <TableCell className={numeric}><Money n={c.realized_pnl_day} currency={c.currency} note="" /></TableCell>
-              <TableCell className={numeric}>
-                <Money n={c.total_pnl} currency={c.currency} note="" />
-                {c.total_pnl == null && <div className="text-xs text-muted-foreground">no total while a line has no close</div>}
-              </TableCell>
-              <TableCell className={numeric}>{c.unpriced_lines}</TableCell>
-              <TableCell className="num">{feesText(c.fees)}</TableCell>
-            </TableRow>
-          ))}
-          {s.summary.length === 0 && <Empty cols={5} text="No activity or positions on this day." />}
-        </TableBody>
-      </Table>
-    </div>
-  );
-}
+const moneyCol = <T,>(id: string, label: string, value: (r: T) => number | null | undefined, currency: (r: T) => string, note: (r: T) => string = () => ""): ListColumn<T> => ({
+  id, label, value, filter: "range", align: "right",
+  cell: (r) => <Money n={value(r)} currency={currency(r)} note={note(r)} />,
+});
 
-function PositionRow({ l }: { l: StatementLine }) {
-  const note = lineNote(l);
+function SummaryTab({ s }: { s: Statement }) {
+  const columns: ListColumn<StatementSummary>[] = [
+    { id: "currency", label: "Currency", value: (c) => c.currency, filter: "list" },
+    moneyCol<StatementSummary>("realized", "Realized P&L", (c) => c.realized_pnl_day, (c) => c.currency),
+    {
+      id: "total", label: "Total P&L", value: (c) => c.total_pnl, filter: "range", align: "right",
+      cell: (c) => (
+        <>
+          <Money n={c.total_pnl} currency={c.currency} note="" />
+          {c.total_pnl == null && <span className="ml-2 text-xs text-muted-foreground">no total while a line has no close</span>}
+        </>
+      ),
+    },
+    { id: "unpriced", label: "Lines without a close", value: (c) => c.unpriced_lines, filter: "range", align: "right" },
+    { id: "fees", label: "Fees", value: (c) => feesText(c.fees), filter: "text", cell: (c) => <span className="num">{feesText(c.fees)}</span> },
+  ];
   return (
-    <TableRow>
-      <TableCell>
-        {l.symbol}
-        {note && <div className="max-w-64 text-xs whitespace-normal text-muted-foreground">{note}</div>}
-      </TableCell>
-      <TableCell className={numeric}>{fmtOpt(l.open_qty)}</TableCell>
-      <TableCell className={numeric}>{fmtOpt(l.open_avg_cost)}</TableCell>
-      <TableCell className={numeric}>{fmtOpt(l.close_qty)}</TableCell>
-      <TableCell className={numeric}>{fmtOpt(l.close_avg_cost)}</TableCell>
-      <TableCell className={numeric}>
-        {fmtOpt(l.close_px)}
-        {l.close_px != null && <div className="text-xs text-muted-foreground">{closeText(l.close_kind, l.close_date)}</div>}
-      </TableCell>
-      <TableCell className={numeric}><Money n={l.realized_pnl_day} currency={l.currency} note="" /></TableCell>
-      <TableCell className={numeric}><Money n={l.unrealized_close} currency={l.currency} note={note} /></TableCell>
-      <TableCell className={numeric}><Money n={l.total_pnl} currency={l.currency} note={note} /></TableCell>
-    </TableRow>
+    <ListView
+      id="statement-summary"
+      rows={s.summary}
+      columns={columns}
+      rowKey={(c) => c.currency}
+      noun={{ one: "currency", many: "currencies" }}
+      initialSort={{ id: "currency" }}
+      empty="No activity or positions on this day."
+    />
   );
 }
 
 function PositionsTab({ s }: { s: Statement }) {
+  const columns: ListColumn<StatementLine>[] = [
+    {
+      id: "instrument", label: "Instrument", value: (l) => l.symbol, filter: "text",
+      cell: (l) => {
+        const note = lineNote(l);
+        return <>{l.symbol}{note && <span className="ml-2 text-xs text-muted-foreground">{note}</span>}</>;
+      },
+    },
+    { id: "currency", label: "Currency", value: (l) => l.currency, filter: "list", defaultHidden: true },
+    { id: "open_qty", label: "Open qty", value: (l) => l.open_qty, filter: "range", align: "right", cell: (l) => fmtOpt(l.open_qty) },
+    { id: "open_cost", label: "Open cost", value: (l) => l.open_avg_cost, filter: "range", align: "right", cell: (l) => fmtOpt(l.open_avg_cost) },
+    { id: "close_qty", label: "Close qty", value: (l) => l.close_qty, filter: "range", align: "right", cell: (l) => fmtOpt(l.close_qty) },
+    { id: "close_cost", label: "Close cost", value: (l) => l.close_avg_cost, filter: "range", align: "right", cell: (l) => fmtOpt(l.close_avg_cost) },
+    {
+      id: "close_px", label: "Close px", value: (l) => l.close_px, filter: "range", align: "right",
+      cell: (l) => (
+        <>
+          {fmtOpt(l.close_px)}
+          {l.close_px != null && <span className="ml-2 text-xs text-muted-foreground">{closeText(l.close_kind, l.close_date)}</span>}
+        </>
+      ),
+    },
+    moneyCol<StatementLine>("realized", "Realized", (l) => l.realized_pnl_day, (l) => l.currency),
+    moneyCol<StatementLine>("unrealized", "Unrealized", (l) => l.unrealized_close, (l) => l.currency, lineNote),
+    moneyCol<StatementLine>("total", "Total", (l) => l.total_pnl, (l) => l.currency, lineNote),
+  ];
   return (
-    <div className="rounded-md border">
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Instrument</TableHead>
-            <TableHead className="text-right">Open qty</TableHead><TableHead className="text-right">Open cost</TableHead>
-            <TableHead className="text-right">Close qty</TableHead><TableHead className="text-right">Close cost</TableHead>
-            <TableHead className="text-right">Close px</TableHead>
-            <TableHead className="text-right">Realized</TableHead><TableHead className="text-right">Unrealized</TableHead>
-            <TableHead className="text-right">Total</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {s.positions.map((l) => <PositionRow key={l.instrument_id} l={l} />)}
-          {s.positions.length === 0 && <Empty cols={9} text="No positions on this day." />}
-        </TableBody>
-      </Table>
-    </div>
+    <ListView
+      id="statement-positions"
+      rows={s.positions}
+      columns={columns}
+      rowKey={(l) => l.instrument_id}
+      noun={{ one: "position", many: "positions" }}
+      search={(l) => l.symbol}
+      searchPlaceholder="Search instrument…"
+      initialSort={{ id: "instrument" }}
+      empty="No positions on this day."
+    />
   );
 }
 
+type Indexed<T> = T & { i: number };
+const indexed = <T,>(rows: T[]): Indexed<T>[] => rows.map((r, i) => ({ ...r, i }));
+
 function TradesTab({ s }: { s: Statement }) {
+  const rows = useMemo(() => indexed(s.trades), [s.trades]);
+  const columns: ListColumn<Indexed<StatementTrade>>[] = [
+    { id: "time", label: "Time", value: (t) => t.at, cell: (t) => fmtLocal(t.at) },
+    { id: "instrument", label: "Instrument", value: (t) => t.symbol, filter: "text" },
+    { id: "side", label: "Side", value: (t) => t.side, filter: "list", cell: (t) => <SideBadge side={t.side} /> },
+    { id: "qty", label: "Qty", value: (t) => t.qty, filter: "range", align: "right", cell: (t) => fmtOpt(t.qty) },
+    { id: "price", label: "Price", value: (t) => t.price, filter: "range", align: "right", cell: (t) => `${fmtOpt(t.price)} ${t.currency}` },
+    { id: "source", label: "Source", value: (t) => t.source, filter: "list" },
+    { id: "venue", label: "Venue", value: (t) => t.venue ?? "—", filter: "list" },
+  ];
   return (
-    <div className="rounded-md border">
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Time</TableHead><TableHead>Instrument</TableHead><TableHead>Side</TableHead>
-            <TableHead className="text-right">Qty</TableHead><TableHead className="text-right">Price</TableHead>
-            <TableHead>Source</TableHead><TableHead>Venue</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {s.trades.map((t, i) => (
-            <TableRow key={i}>
-              <TableCell>{fmtLocal(t.at)}</TableCell><TableCell>{t.symbol}</TableCell><TableCell><SideBadge side={t.side} /></TableCell>
-              <TableCell className={numeric}>{fmtOpt(t.qty)}</TableCell><TableCell className={numeric}>{fmtOpt(t.price)} {t.currency}</TableCell>
-              <TableCell>{t.source}</TableCell><TableCell>{t.venue ?? "—"}</TableCell>
-            </TableRow>
-          ))}
-          {s.trades.length === 0 && <Empty cols={7} text="No trades on this day." />}
-        </TableBody>
-      </Table>
-    </div>
+    <ListView
+      id="statement-trades"
+      rows={rows}
+      columns={columns}
+      rowKey={(t) => String(t.i)}
+      noun={{ one: "trade", many: "trades" }}
+      search={(t) => `${t.symbol} ${t.source} ${t.venue ?? ""}`}
+      searchPlaceholder="Search instrument, source or venue…"
+      initialSort={{ id: "time" }}
+      empty="No trades on this day."
+    />
   );
 }
 
 function FeesTab({ s }: { s: Statement }) {
+  const rows = useMemo(() => indexed(s.fees), [s.fees]);
+  const columns: ListColumn<Indexed<StatementFee>>[] = [
+    { id: "time", label: "Time", value: (f) => f.at, cell: (f) => fmtLocal(f.at) },
+    { id: "instrument", label: "Instrument", value: (f) => f.symbol, filter: "text" },
+    { id: "amount", label: "Amount", value: (f) => f.amount, filter: "range", align: "right", cell: (f) => fmtMoney(f.amount, f.currency) },
+    {
+      id: "effect", label: "Effect", value: (f) => f.effect, filter: "list",
+      cell: (f) => <span className={cn(!f.moves_pnl && "text-muted-foreground")}>{f.moves_pnl ? f.effect : `${f.effect} (not in P&L)`}</span>,
+    },
+    { id: "source", label: "Source", value: (f) => f.source, filter: "list" },
+  ];
   return (
-    <div className="rounded-md border">
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Time</TableHead><TableHead>Instrument</TableHead><TableHead className="text-right">Amount</TableHead>
-            <TableHead>Effect</TableHead><TableHead>Source</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {s.fees.map((f, i) => (
-            <TableRow key={i}>
-              <TableCell>{fmtLocal(f.at)}</TableCell><TableCell>{f.symbol}</TableCell>
-              <TableCell className={numeric}>{fmtMoney(f.amount, f.currency)}</TableCell>
-              <TableCell className={cn(!f.moves_pnl && "text-muted-foreground")}>{f.moves_pnl ? f.effect : `${f.effect} (not in P&L)`}</TableCell>
-              <TableCell>{f.source}</TableCell>
-            </TableRow>
-          ))}
-          {s.fees.length === 0 && <Empty cols={5} text="No fees on this day." />}
-        </TableBody>
-      </Table>
-    </div>
+    <ListView
+      id="statement-fees"
+      rows={rows}
+      columns={columns}
+      rowKey={(f) => String(f.i)}
+      noun={{ one: "fee", many: "fees" }}
+      search={(f) => `${f.symbol} ${f.effect} ${f.source}`}
+      searchPlaceholder="Search instrument, effect or source…"
+      initialSort={{ id: "time" }}
+      empty="No fees on this day."
+    />
   );
 }
 

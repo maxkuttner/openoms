@@ -92,6 +92,7 @@ const RUN_AT: (u32, u32) = (3, 30);
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "job_run_prune",
+    title: "Job run cleanup",
     description: "Deletes job runs past the newest 200 of each job.",
     schedule: Schedule::Daily { hour: RUN_AT.0, minute: RUN_AT.1 },
 };

@@ -60,6 +60,7 @@ const SINCE_MARGIN: chrono::Duration = chrono::Duration::seconds(60);
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "order_recon",
+    title: "Order reconciliation",
     description: "Compares the open orders of a venue with the OMS after a reconnect and on a timer.",
     schedule: Schedule::Event,
 };

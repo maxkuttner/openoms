@@ -4,11 +4,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Plus } from "lucide-react";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { api } from "../../api/client";
-import { Spinner } from "../../components/common";
+import { ListView, type ListColumn, type RowAction } from "../../components/ListView";
+import { Pill } from "../../components/status";
 import { type Currency, type CurrencyDraft, draftBody, draftError, draftOf, emptyDraft } from "../../currencies";
 
 const KEY = ["/admin/currencies"];
@@ -19,7 +19,6 @@ const KEY = ["/admin/currencies"];
 export function CurrenciesPage() {
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
-  const [search, setSearch] = useState("");
   const [editing, setEditing] = useState<{ draft: CurrencyDraft; isNew: boolean } | null>(null);
   const { data, isLoading, error } = useQuery<Currency[]>({ queryKey: KEY, queryFn: () => api.get<Currency[]>("/admin/currencies") });
 
@@ -37,61 +36,42 @@ export function CurrenciesPage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: KEY }),
   });
 
-  const q = search.trim().toLowerCase();
-  const rows = (data ?? []).filter((c) => !q || c.code.toLowerCase().includes(q) || c.name.toLowerCase().includes(q));
+  const edit = (c: Currency) => setEditing({ draft: draftOf(c), isNew: false });
+  const columns: ListColumn<Currency>[] = [
+    { id: "code", label: "Code", value: (c) => c.code, filter: "text" },
+    { id: "name", label: "Name", value: (c) => c.name, filter: "text" },
+    { id: "numeric", label: "Numeric", value: (c) => c.numeric_code, filter: "text", cell: (c) => c.numeric_code ?? "—" },
+    { id: "decimals", label: "Decimals", value: (c) => c.minor_units, filter: "range", align: "right", cell: (c) => c.minor_units ?? "—" },
+    {
+      id: "status", label: "Status", value: (c) => (c.is_active ? "Active" : "Inactive"), filter: "list",
+      cell: (c) => <Pill tone={c.is_active ? "buy" : "muted"}>{c.is_active ? "Active" : "Inactive"}</Pill>,
+    },
+  ];
+  const actions: RowAction<Currency>[] = [
+    { label: "Edit", onSelect: edit },
+    { label: (c) => (c.is_active ? "Deactivate" : "Activate"), disabled: () => toggle.isPending, onSelect: (c) => toggle.mutate(c) },
+  ];
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-between">
-        <h2 className="text-base font-semibold">Currencies</h2>
-        <div className="flex items-center gap-2">
-          {isLoading && <Spinner />}
-          <Button size="sm" onClick={() => setEditing({ draft: emptyDraft(), isNew: true })}>Add currency</Button>
-        </div>
-      </div>
-      <Input className="h-8 max-w-sm" placeholder="Search code or name…" value={search} onChange={(e) => setSearch(e.currentTarget.value)} />
-      {error && <p className="text-sell">Failed to load currencies.</p>}
+      <h2 className="text-base font-semibold">Currencies</h2>
       {toggle.error && <p className="text-sell">{(toggle.error as Error).message}</p>}
-      <div className="rounded-md border">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Code</TableHead>
-              <TableHead>Name</TableHead>
-              <TableHead>Numeric</TableHead>
-              <TableHead className="text-right">Decimals</TableHead>
-              <TableHead>Active</TableHead>
-              <TableHead />
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {rows.map((c) => (
-              <TableRow key={c.code} className={c.is_active ? "" : "text-muted-foreground"}>
-                <TableCell>{c.code}</TableCell>
-                <TableCell>{c.name}</TableCell>
-                <TableCell className="num">{c.numeric_code ?? "—"}</TableCell>
-                <TableCell className="num text-right">{c.minor_units ?? "—"}</TableCell>
-                <TableCell>
-                  <Switch
-                    checked={c.is_active}
-                    disabled={toggle.isPending}
-                    onCheckedChange={() => toggle.mutate(c)}
-                    aria-label={`${c.code} active`}
-                  />
-                </TableCell>
-                <TableCell className="text-right">
-                  <Button size="sm" variant="ghost" onClick={() => setEditing({ draft: draftOf(c), isNew: false })}>Edit</Button>
-                </TableCell>
-              </TableRow>
-            ))}
-            {!isLoading && rows.length === 0 && (
-              <TableRow>
-                <TableCell colSpan={6} className="py-4 text-center text-muted-foreground">No currencies match.</TableCell>
-              </TableRow>
-            )}
-          </TableBody>
-        </Table>
-      </div>
+      <ListView
+        rowClassName={(c) => (c.is_active ? undefined : "text-muted-foreground")}
+        id="admin-currencies"
+        rows={data}
+        columns={columns}
+        rowKey={(c) => c.code}
+        noun={{ one: "currency", many: "currencies" }}
+        search={(c) => `${c.code} ${c.name}`}
+        searchPlaceholder="Search code or name…"
+        initialSort={{ id: "code" }}
+        actions={actions}
+        onRowClick={edit}
+        primary={<Button size="sm" onClick={() => setEditing({ draft: emptyDraft(), isNew: true })}><Plus />Add currency</Button>}
+        loading={isLoading}
+        error={error}
+      />
       {editing && (
         <CurrencyDialog
           initial={editing.draft}

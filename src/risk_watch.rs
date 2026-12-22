@@ -24,6 +24,7 @@ const DEBOUNCE: Duration = Duration::from_secs(1);
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "risk_watch",
+    title: "Daily loss watch",
     description: "Checks the daily loss limit of each portfolio.",
     schedule: Schedule::OnEvent { fallback: TICK },
 };

@@ -1,20 +1,17 @@
 import { useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "../../api/client";
 import { hasGrant } from "../../accessGrants";
 import { useSession } from "../../shell/session";
 import { notifyError, notifyOk } from "../../api/hooks";
-import { CopyText, Notice, Section } from "../../components/common";
-import { ConfirmButton } from "../../components/ConfirmButton";
+import { CopyText, Notice } from "../../components/common";
+import { ListView, type ListColumn, type RowAction } from "../../components/ListView";
 import { TextField } from "../../components/form";
-import { Modal } from "../../components/overlay";
+import { Drawer, Modal } from "../../components/overlay";
 import { Pill } from "../../components/status";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -31,8 +28,8 @@ import {
   rotateToken,
   staleLabel,
   tokenActions,
-  visibleStrategies,
   type ReportedFill,
+  type ReportedStatus,
   type ReportedStrategy,
 } from "../../reported";
 
@@ -46,26 +43,41 @@ function TokenModal({ code, token, onClose }: { code: string; token: string; onC
   );
 }
 
-function CreateForm({ onCreated }: { onCreated: (code: string, token: string) => void }) {
+/** "New strategy": a dialog from the list's toolbar. */
+function NewStrategy({ onCreated }: { onCreated: (code: string, token: string) => void }) {
   const qc = useQueryClient();
+  const [open, setOpen] = useState(false);
   const [code, setCode] = useState("");
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
+  const ready = !!code.trim() && !!name.trim();
   const submit = () => {
     setBusy(true);
     createReported(api.post, { code: code.trim(), name: name.trim() })
-      .then((r) => { setCode(""); setName(""); onCreated(r.code, r.token); })
+      .then((r) => { setCode(""); setName(""); setOpen(false); onCreated(r.code, r.token); })
       .catch(notifyError)
       .finally(() => { setBusy(false); qc.invalidateQueries({ queryKey: [BASE] }); });
   };
   return (
-    <form className="flex items-end gap-2" onSubmit={(e) => e.preventDefault()}>
-      <TextField label="Code" required value={code} onChange={setCode} />
-      <TextField label="Name" required value={name} onChange={setName} />
-      <ConfirmButton disabled={busy || !code.trim() || !name.trim()} title={`Create ${code.trim()}?`}
+    <>
+      <Button size="sm" onClick={() => setOpen(true)}><Plus />New strategy</Button>
+      <Modal
+        open={open}
+        onClose={() => setOpen(false)}
+        title="New strategy"
         description="Creates the strategy, a private portfolio and a reporting token. The token is shown once."
-        confirmLabel="Create" onConfirm={submit}>Create</ConfirmButton>
-    </form>
+        footer={<>
+          <Button variant="outline" onClick={() => setOpen(false)}>Cancel</Button>
+          <Button disabled={busy || !ready} onClick={submit}>{busy ? "Creating…" : "Create"}</Button>
+        </>}
+      >
+        <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); if (ready && !busy) submit(); }}>
+          <TextField label="Code" required value={code} onChange={setCode} />
+          <TextField label="Name" required value={name} onChange={setName} />
+          <button type="submit" hidden />
+        </form>
+      </Modal>
+    </>
   );
 }
 
@@ -152,118 +164,108 @@ function BatchesTable({ code }: { code: string }) {
   );
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <div className="flex flex-col gap-0.5">
-      <span className="text-xs text-muted-foreground">{label}</span>
-      <span className="text-sm">{children}</span>
-    </div>
-  );
-}
+type Row = { row: ReportedStrategy; status: ReportedStatus | undefined };
 
-/** One strategy: health, token state and actions; fills, batches and settings open in a sheet. */
-function StrategyCard({ row, onToken }: { row: ReportedStrategy; onToken: (code: string, token: string) => void }) {
-  const qc = useQueryClient();
-  const { me } = useSession();
-  const canTokens = hasGrant(me, "strategy_tokens");
-  const status = useQuery({ queryKey: [BASE, row.code, "status"], queryFn: () => getStatus(api.get, row.code), refetchInterval: 30_000 });
-  const s = status.data;
-  const label = s ? staleLabel(s) : "…";
-  const actions = tokenActions(s);
-  const refresh = () => qc.invalidateQueries({ queryKey: [BASE, row.code, "status"] });
-  const rotate = () => rotateToken(api.post, row.code).then((r) => { refresh(); onToken(row.code, r.token); }).catch(notifyError);
-  const revoke = () => revokeToken(api.del, row.code).then(() => { refresh(); notifyOk(`${row.code}: token revoked`); }).catch(notifyError);
-  const archive = () => archiveReported(api.post, row.code)
-    .then(() => { qc.invalidateQueries({ queryKey: [BASE] }); notifyOk(`${row.code}: archived`); })
-    .catch(notifyError);
-  const archived = !!row.archived_at;
+/** Reporting health in one word: archived, ok, stale …, never reported. */
+const health = (r: Row): string => (r.row.archived_at ? "archived" : r.status ? staleLabel(r.status) : "");
+const healthTone = (h: string) => (h === "ok" ? "buy" : h === "archived" || h === "" ? "muted" : "warn");
+
+/** One strategy's fills, batches and settings, in a panel from the right. */
+function StrategyDetail({ row, status, onClose }: { row: ReportedStrategy; status: ReportedStatus | undefined; onClose: () => void }) {
   return (
-    <Card className="gap-3 py-4">
-      <CardHeader className="flex flex-row flex-wrap items-center gap-2 px-4">
-        <Tooltip>
-          <TooltipTrigger asChild><span className="mr-auto"><CardTitle>{row.code}</CardTitle></span></TooltipTrigger>
-          <TooltipContent>{row.name}</TooltipContent>
-        </Tooltip>
-        {archived ? <Pill tone="muted">archived</Pill> : <Pill tone={label === "ok" ? "buy" : "warn"}>{label}</Pill>}
-      </CardHeader>
-      <CardContent className="flex flex-col gap-3 px-4">
-        <div className="grid grid-cols-2 gap-x-4 gap-y-2">
-          <Field label="Last report">{s?.last_report_at ? new Date(s.last_report_at).toLocaleString() : "never"}</Field>
-          <Field label="Last sequence"><span className="num">{s?.last_sequence ?? "—"}</span></Field>
-          <Field label="Open breaks"><span className={cn("num", s && s.open_breaks > 0 && "text-sell")}>{s?.open_breaks ?? "—"}</span></Field>
-          <Field label="Stale after"><span className="num">{row.stale_after_secs}s</span></Field>
-        </div>
-        {s && s.gaps.length > 0 && <Notice tone="error" title="Sequence gaps">{gapSummary(s.gaps)}</Notice>}
-        <div className="flex flex-wrap items-center gap-1.5 border-t pt-3">
-          {s && !archived && <Pill tone={s.token_active ? "buy" : "sell"}>{s.token_active ? "token active" : "no token"}</Pill>}
-          <Tooltip>
-            <TooltipTrigger asChild><span><Pill tone="warn">Self-managed / unverified</Pill></span></TooltipTrigger>
-            <TooltipContent>The OMS books the fills this strategy reports. It does not see the venue.</TooltipContent>
-          </Tooltip>
-          {archived ? (
-            <span className="ml-auto text-xs text-muted-foreground">Archived {new Date(row.archived_at!).toLocaleDateString()}</span>
-          ) : (
-          canTokens && <div className="ml-auto flex gap-1.5">
-            <ConfirmButton size="xs" variant="secondary" title={`${actions.rotateLabel} for ${row.code}?`} description="Any current token stops working."
-              confirmLabel={actions.rotateLabel} onConfirm={rotate}>{actions.rotateLabel}</ConfirmButton>
-            {actions.canRevoke && (
-              <ConfirmButton size="xs" variant="destructive" title={`Revoke ${row.code}'s token?`} description="Reports are refused until you issue a new token."
-                confirmLabel="Revoke" onConfirm={revoke}>Revoke token</ConfirmButton>
-            )}
-            <ConfirmButton size="xs" variant="destructive" title={`Archive ${row.code}?`}
-              description="Revokes its tokens and hides it from this list. Fills, batches and its portfolio are kept. This cannot be undone here."
-              confirmLabel="Archive" onConfirm={archive}>Archive</ConfirmButton>
-          </div>
-          )}
-        </div>
-        <Sheet>
-          <SheetTrigger asChild>
-            <Button size="xs" variant="link" className="self-start px-0">Fills, batches and settings →</Button>
-          </SheetTrigger>
-          <SheetContent className="w-full overflow-y-auto sm:max-w-3xl">
-            <SheetHeader><SheetTitle>{row.code} — {row.name}</SheetTitle></SheetHeader>
-            <div className="flex flex-col gap-4 px-4 pb-4">
-              {s && s.stale && <Notice tone="error">{s.last_report_at ? `No report for longer than ${row.stale_after_secs}s.` : "This strategy has never reported."}</Notice>}
-              <StaleAfter row={row} />
-              <h3 className="text-sm font-semibold">Fills</h3>
-              <FillsTable code={row.code} />
-              <h3 className="text-sm font-semibold">Batches</h3>
-              <BatchesTable code={row.code} />
-            </div>
-          </SheetContent>
-        </Sheet>
-      </CardContent>
-    </Card>
+    <Drawer open onClose={onClose} title={`${row.code} — ${row.name}`} className="w-full sm:max-w-3xl">
+      <div className="flex flex-col gap-4 px-4 pb-4">
+        {status && status.stale && <Notice tone="error">{status.last_report_at ? `No report for longer than ${row.stale_after_secs}s.` : "This strategy has never reported."}</Notice>}
+        {status && status.gaps.length > 0 && <Notice tone="error" title="Sequence gaps">{gapSummary(status.gaps)}</Notice>}
+        {!row.archived_at && <StaleAfter row={row} />}
+        <h3 className="text-sm font-semibold">Fills</h3>
+        <FillsTable code={row.code} />
+        <h3 className="text-sm font-semibold">Batches</h3>
+        <BatchesTable code={row.code} />
+      </div>
+    </Drawer>
   );
 }
 
 /** Strategies that trade outside the OMS and report their fills to it. */
 export function StrategiesPage() {
+  const qc = useQueryClient();
   const list = useQuery({ queryKey: [BASE], queryFn: () => listReported(api.get) });
-  const [token, setToken] = useState<{ code: string; token: string } | null>(null);
-  const show = (code: string, t: string) => setToken({ code, token: t });
-  const [showArchived, setShowArchived] = useState(false);
-  const { me } = useSession();
   const all = list.data ?? [];
-  const rows = visibleStrategies(all, showArchived);
-  const archivedCount = all.length - visibleStrategies(all, false).length;
+  const statuses = useQueries({
+    queries: all.map((r) => ({ queryKey: [BASE, r.code, "status"], queryFn: () => getStatus(api.get, r.code), refetchInterval: 30_000, enabled: !r.archived_at })),
+  });
+  const rows: Row[] | undefined = list.data && all.map((row, i) => ({ row, status: statuses[i]?.data }));
+  const [token, setToken] = useState<{ code: string; token: string } | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const show = (code: string, t: string) => setToken({ code, token: t });
+  const { me } = useSession();
+  const canTokens = hasGrant(me, "strategy_tokens");
+  const refresh = (code: string) => qc.invalidateQueries({ queryKey: [BASE, code, "status"] });
+  const columns: ListColumn<Row>[] = [
+    { id: "code", label: "Code", value: (r) => r.row.code, filter: "text" },
+    { id: "name", label: "Name", value: (r) => r.row.name, filter: "text", className: "text-muted-foreground" },
+    { id: "status", label: "Status", value: (r) => (r.row.archived_at ? "Archived" : "Active"), filter: "list" },
+    { id: "health", label: "Reporting", value: health, filter: "list", cell: (r) => { const h = health(r); return h ? <Pill tone={healthTone(h)}>{h}</Pill> : null; } },
+    { id: "last_report", label: "Last report", value: (r) => r.status?.last_report_at ?? null, cell: (r) => (r.status?.last_report_at ? new Date(r.status.last_report_at).toLocaleString() : r.status ? "never" : "") },
+    { id: "last_sequence", label: "Last sequence", value: (r) => r.status?.last_sequence ?? null, align: "right", filter: "range" },
+    { id: "open_breaks", label: "Open breaks", value: (r) => r.status?.open_breaks ?? null, align: "right", filter: "range",
+      cell: (r) => <span className={cn(r.status && r.status.open_breaks > 0 && "text-sell")}>{r.status?.open_breaks ?? ""}</span> },
+    { id: "token", label: "Token", value: (r) => (r.row.archived_at || !r.status ? "" : r.status.token_active ? "active" : "none"), filter: "list",
+      cell: (r) => (r.row.archived_at || !r.status ? null : <Pill tone={r.status.token_active ? "buy" : "sell"}>{r.status.token_active ? "active" : "none"}</Pill>) },
+    { id: "stale_after", label: "Stale after", value: (r) => r.row.stale_after_secs, align: "right", cell: (r) => `${r.row.stale_after_secs}s`, defaultHidden: true },
+    { id: "managed", label: "Management", value: () => "Self-managed", cell: () => (
+      <Tooltip>
+        <TooltipTrigger asChild><span><Pill tone="warn">Self-managed / unverified</Pill></span></TooltipTrigger>
+        <TooltipContent>The OMS books the fills this strategy reports. It does not see the venue.</TooltipContent>
+      </Tooltip>
+    ) },
+  ];
+  const active = (r: Row) => !r.row.archived_at && canTokens;
+  const actions: RowAction<Row>[] = [
+    { label: "Fills, batches and settings", onSelect: (r) => setOpen(r.row.code) },
+    {
+      label: (r) => tokenActions(r.status).rotateLabel, hidden: (r) => !active(r),
+      confirm: { title: (r) => `${tokenActions(r.status).rotateLabel} for ${r.row.code}?`, description: () => "Any current token stops working." },
+      onSelect: (r) => rotateToken(api.post, r.row.code).then((t) => { refresh(r.row.code); show(r.row.code, t.token); }).catch(notifyError),
+    },
+    {
+      label: "Revoke token", destructive: true, hidden: (r) => !active(r) || !tokenActions(r.status).canRevoke,
+      confirm: { title: (r) => `Revoke ${r.row.code}'s token?`, description: () => "Reports are refused until you issue a new token.", confirmLabel: "Revoke" },
+      onSelect: (r) => revokeToken(api.del, r.row.code).then(() => { refresh(r.row.code); notifyOk(`${r.row.code}: token revoked`); }).catch(notifyError),
+    },
+    {
+      label: "Archive", destructive: true, hidden: (r) => !active(r),
+      confirm: {
+        title: (r) => `Archive ${r.row.code}?`,
+        description: () => "Revokes its tokens and hides it from the active list. Fills, batches and its portfolio are kept. This cannot be undone here.",
+      },
+      onSelect: (r) => archiveReported(api.post, r.row.code)
+        .then(() => { qc.invalidateQueries({ queryKey: [BASE] }); notifyOk(`${r.row.code}: archived`); })
+        .catch(notifyError),
+    },
+  ];
+  const opened = rows?.find((r) => r.row.code === open);
   return (
     <div className="flex flex-col gap-4">
-      {hasGrant(me, "strategies") && (
-        <Section title="New strategy">
-          <CreateForm onCreated={show} />
-        </Section>
-      )}
-      {archivedCount > 0 && (
-        <div className="flex items-center gap-2">
-          <Switch id="show-archived" checked={showArchived} onCheckedChange={setShowArchived} />
-          <Label htmlFor="show-archived" className="text-sm">Show archived ({archivedCount})</Label>
-        </div>
-      )}
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 2xl:grid-cols-3">
-        {rows.map((r) => <StrategyCard key={r.code} row={r} onToken={show} />)}
-      </div>
-      {list.data && rows.length === 0 && <Notice tone="info">No reported strategies yet.</Notice>}
+      <ListView
+        id="trade-strategies"
+        rows={rows}
+        columns={columns}
+        rowKey={(r) => r.row.code}
+        noun={{ one: "strategy", many: "strategies" }}
+        search={(r) => `${r.row.code} ${r.row.name}`}
+        searchPlaceholder="Search code or name…"
+        initialFilters={{ status: { kind: "list", values: ["Active"] } }}
+        actions={actions}
+        onRowClick={(r) => setOpen(r.row.code)}
+        selected={(r) => r.row.code === open}
+        primary={hasGrant(me, "strategies") && <NewStrategy onCreated={show} />}
+        loading={list.isLoading}
+        error={list.error}
+        empty="No reported strategies yet."
+      />
+      {opened && <StrategyDetail row={opened.row} status={opened.status} onClose={() => setOpen(null)} />}
       {token && <TokenModal code={token.code} token={token.token} onClose={() => setToken(null)} />}
     </div>
   );

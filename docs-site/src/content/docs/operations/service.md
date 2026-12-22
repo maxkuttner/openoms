@@ -102,35 +102,36 @@ is down, so a script or health check can use it.
 ## Background jobs
 
 The OMS runs recurring loops in the background. The **Jobs** page in the web app
-lists them. The Scheduled section has one line for each loop: its schedule, its
-last run and its state. Click a line to see its recent runs. The One-off section
-below it lists the jobs you start yourself, such as an import.
+lists them in two tabs. **Scheduled** has one line for each loop: its last run,
+its next run and its status (running, ok, failed or stale). Stale and failed jobs
+come first. Click a line to open its description, schedule and recent runs in a
+side panel. **One-off** lists the jobs you start yourself, such as an import.
 
 The page is read only. There is no "Run now". Only an admin can open it.
 
-These 19 loops are listed, each once its loop has started. `ibkr_instrument_refresh` starts only with an IBKR_TWS connection. `order_recon` starts when the first reconciler starts. Times are UTC.
+These 19 loops are listed, each once its loop has started. The key is the job's name in the API and the run history. `ibkr_instrument_refresh` starts only with an IBKR_TWS connection. `order_recon` starts when the first reconciler starts. Times are UTC.
 
-| Job | Schedule | What it does |
-|---|---|---|
-| `stop_watch` | on event, at least every 30 s | Fires armed synthetic stops when the mark crosses them. |
-| `risk_watch` | on event, at least every 30 s | Checks the daily loss limit of each portfolio. |
-| `allocation_finalize` | on event, at least every 5 s | Splits filled block orders over their allocation plans. |
-| `algo_scheduler` | on event, at least every 5 s | Sends the next child orders of running algos. |
-| `contingency_sweep` | every 30 s | Cancels orphaned OCO and bracket legs and sends released legs. |
-| `approval_expiry` | every 60 s | Times out held orders that nobody approved in time. |
-| `tca_sweep` | every 60 s | Measures the execution cost of finished orders. |
-| `closes` | every 60 s | Fetches the official close of held instruments. |
-| `data_plan_flush` | every 5 s | Writes the data entitlements the feeds reported. |
-| `order_recon` | on event | Compares the open orders of a venue with the OMS after a reconnect and on a timer. |
-| `session_sweep` | every 1 h | Deletes browser sessions past their absolute cap. |
-| `bar_prune` | every 1 h | Deletes old minute and hour bars. |
-| `expiry` | every 1 h | Recomputes instrument expiry and marks expired contracts. |
-| `data_plan_detect` | every 24 h | Detects the market data plan of each connection set to auto. |
-| `futures_sync` | every 24 h | Pulls the listed contracts of each future root. |
-| `contract_refresh` | daily 02:00 | Reloads the contract lists of viewed or held underlyings. |
-| `job_run_prune` | daily 03:30 | Deletes job runs past the newest 200 of each job. |
-| `ibkr_instrument_refresh` | daily 06:00 | Re-resolves imported IBKR instruments while a TWS session is live. |
-| `eod_sweep` | daily 00:15 | Pulls missed executions of each connection and books them. |
+| Job | Key | Schedule | What it does |
+|---|---|---|---|
+| Stop watch | `stop_watch` | on event, at least every 30 s | Fires armed synthetic stops when the mark crosses them. |
+| Daily loss watch | `risk_watch` | on event, at least every 30 s | Checks the daily loss limit of each portfolio. |
+| Allocation | `allocation_finalize` | on event, at least every 5 s | Splits filled block orders over their allocation plans. |
+| Algo scheduler | `algo_scheduler` | on event, at least every 5 s | Sends the next child orders of running algos. |
+| OCO and bracket sweep | `contingency_sweep` | every 30 s | Cancels orphaned OCO and bracket legs and sends released legs. |
+| Approval expiry | `approval_expiry` | every 60 s | Times out held orders that nobody approved in time. |
+| Execution quality | `tca_sweep` | every 60 s | Measures the execution cost of finished orders. |
+| Official closes | `closes` | every 60 s | Fetches the official close of held instruments. |
+| Data entitlements | `data_plan_flush` | every 5 s | Writes the data entitlements the feeds reported. |
+| Order reconciliation | `order_recon` | on event | Compares the open orders of a venue with the OMS after a reconnect and on a timer. |
+| Session cleanup | `session_sweep` | every 1 h | Deletes browser sessions past their absolute cap. |
+| Bar cleanup | `bar_prune` | every 1 h | Deletes old minute and hour bars. |
+| Instrument expiry | `expiry` | every 1 h | Recomputes instrument expiry and marks expired contracts. |
+| Data plan detection | `data_plan_detect` | every 24 h | Detects the market data plan of each connection set to auto. |
+| Futures contracts | `futures_sync` | every 24 h | Pulls the listed contracts of each future root. |
+| Contract refresh | `contract_refresh` | daily 02:00 | Reloads the contract lists of viewed or held underlyings. |
+| Job run cleanup | `job_run_prune` | daily 03:30 | Deletes job runs past the newest 200 of each job. |
+| IBKR instrument refresh | `ibkr_instrument_refresh` | daily 06:00 | Re-resolves imported IBKR instruments while a TWS session is live. |
+| End-of-day executions | `eod_sweep` | daily 00:15 | Pulls missed executions of each connection and books them. |
 
 Streams are not jobs. The order engine, market data, FIX sessions and the Kafka
 outbox run all the time and have no passes. Use `oms status` and the connection

@@ -186,6 +186,7 @@ pub async fn flush(pool: &PgPool, reg: &Observations, batch: Vec<Observation>) -
 
 pub(crate) const FLUSH_JOB: JobSpec = JobSpec {
     name: "data_plan_flush",
+    title: "Data entitlements",
     description: "Writes the data entitlements the feeds reported.",
     schedule: Schedule::Every(FLUSH_EVERY),
 };
@@ -364,6 +365,7 @@ pub async fn detect_all(state: &AppState, master: Option<crate::secrets::MasterK
 
 pub(crate) const DETECT_JOB: JobSpec = JobSpec {
     name: "data_plan_detect",
+    title: "Data plan detection",
     description: "Detects the market data plan of each connection set to auto.",
     schedule: Schedule::Every(DETECT_EVERY),
 };

@@ -24,11 +24,6 @@ export function isActive(status: string): boolean {
   return status === "ACTIVE";
 }
 
-// Inactive rows are hidden unless the "Show inactive" switch is on.
-export function visibleRows<T extends { status: string }>(rows: T[], showInactive: boolean): T[] {
-  return showInactive ? rows : rows.filter((r) => isActive(r.status));
-}
-
 export function statusOptions(resource: Resource): { value: string; label: string }[] {
   return STATUSES[resource].map((s) => ({ value: s, label: s }));
 }

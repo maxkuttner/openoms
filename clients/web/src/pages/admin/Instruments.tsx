@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Search } from "lucide-react";
 import { Link } from "react-router-dom";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -57,12 +58,16 @@ export function InstrumentsPage() {
         <h2 className="text-base font-semibold">Instruments</h2>
         {(isLoading || isFetching) && <Spinner />}
       </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <Input className="h-8 max-w-sm" placeholder="Search symbol or name…" value={search} onChange={(e) => { setSearch(e.currentTarget.value); setTable((t) => ({ ...t, page: 0 })); }} />
-        {Object.keys(table.filters).length > 0 && (
-          <Button variant="ghost" size="sm" onClick={() => setTable(clearFilters)}>Clear filters</Button>
+      <div role="toolbar" aria-label="instruments tools" className="flex flex-wrap items-center gap-2">
+        <div className="relative w-64 max-w-full">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input className="h-8 pl-8" aria-label="Search instruments" placeholder="Search symbol or name…" value={search} onChange={(e) => { setSearch(e.currentTarget.value); setTable((t) => ({ ...t, page: 0 })); }} />
+        </div>
+        {filtered && (
+          <Button variant="ghost" size="sm" onClick={() => { setSearch(""); setTable(clearFilters); }}>Clear</Button>
         )}
-        <div className="ml-auto"><ColumnsMenu columns={columns} hidden={hidden} onChange={setHidden} /></div>
+        <span className="ml-auto text-xs text-muted-foreground num">{data ? `${data.total.toLocaleString("en-US")} instruments` : "Loading…"}</span>
+        <ColumnsMenu columns={columns} hidden={hidden} onChange={setHidden} />
       </div>
       {error && <p className="text-sell">Failed to load instruments.</p>}
       <div className="rounded-md border">

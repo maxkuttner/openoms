@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronsUpDown, Plus, Search } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -7,8 +7,6 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -17,8 +15,9 @@ import { api } from "../../api/client";
 import { useApiMutation, useList } from "../../api/hooks";
 import type { Portfolio } from "../../api/types";
 import { resolveGrants, toggleGrant } from "../../accessGrants";
-import { ACCESS_OPTIONS, accessTableBody, filterGroups, groupSummary, type Access } from "../../groups";
+import { ACCESS_OPTIONS, accessTableBody, groupSummary, type Access } from "../../groups";
 import { ConfirmButton } from "../../components/ConfirmButton";
+import { ListView, type ListColumn, type RowAction } from "../../components/ListView";
 import { MultiSelect, Select, TextField } from "../../components/form";
 
 const PATH = "/admin/groups";
@@ -228,7 +227,7 @@ function Editor({ selected, group, onSelect, onDirtyChange }: { selected: string
   const sub = isDefault ? "Applies to every user; groups can only add to it." : group ? groupSummary(group) : "";
   return (
     <section aria-label={isDefault ? "Default grants editor" : "Group editor"}
-      className={cn("w-full min-w-0 max-w-4xl rounded-md border p-4", isDefault && "border-warn bg-warn/5")}>
+      className={cn("w-full min-w-0 rounded-md border p-4", isDefault && "border-warn bg-warn/5")}>
       <div className="mb-3 flex items-baseline gap-3">
         <h2 className="text-base font-semibold">{title}</h2>
         <span className="text-xs text-muted-foreground">{sub}</span>
@@ -255,46 +254,6 @@ function Editor({ selected, group, onSelect, onDirtyChange }: { selected: string
   );
 }
 
-function GroupPicker({ groups, value, onChange }: { groups: GroupRow[]; value: GroupRow | null; onChange: (id: string) => void }) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const shown = filterGroups(groups, query);
-  return (
-    <Popover open={open} onOpenChange={(o) => { setOpen(o); if (!o) setQuery(""); }}>
-      <PopoverTrigger asChild>
-        <Button variant="outline" role="combobox" aria-expanded={open} aria-label="Group" className="h-auto min-h-9 w-full max-w-md justify-start gap-2 py-1.5">
-          <Search className="text-muted-foreground" />
-          <span className="flex min-w-0 flex-1 flex-col items-start text-left">
-            <span className="max-w-full truncate">{value ? value.name : "New group"}</span>
-            {value && <span className="text-xs font-normal text-muted-foreground">{groupSummary(value)}</span>}
-          </span>
-          <ChevronsUpDown className="text-muted-foreground" />
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent align="start" className="w-(--radix-popover-trigger-width) min-w-72 p-0">
-        <Command shouldFilter={false}>
-          <CommandInput placeholder="Group name…" value={query} onValueChange={setQuery} />
-          <CommandList>
-            <CommandEmpty>No group matches.</CommandEmpty>
-            <CommandGroup>
-              {shown.map((g) => (
-                <CommandItem key={g.id} value={g.id} onSelect={() => { setOpen(false); onChange(g.id); }}>
-                  <Check className={cn(value?.id === g.id ? "opacity-100" : "opacity-0")} />
-                  <span className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate">{g.name}</span>
-                    <span className="text-xs text-muted-foreground">{groupSummary(g)}</span>
-                  </span>
-                  {g.strategy_code && <Badge variant="secondary">strategy{g.strategy_archived ? " · archived" : ""}</Badge>}
-                </CommandItem>
-              ))}
-            </CommandGroup>
-          </CommandList>
-        </Command>
-      </PopoverContent>
-    </Popover>
-  );
-}
-
 type View = "groups" | "default";
 type Target = { view: View; group: string | null };
 
@@ -310,6 +269,25 @@ export function GroupsPage() {
   // The chosen group, or the first one; "new" stays until saved or abandoned.
   const effective = selected === "new" ? "new" : group ? group.id : (groups[0]?.id ?? null);
   const current = groups.find((g) => g.id === effective) ?? null;
+  const remove = useApiMutation((g: GroupRow) => api.del(`${PATH}/${g.id}`), {
+    invalidate: [PATH, "/admin/users"], success: "Group deleted", onDone: () => setSelected(null),
+  });
+  const columns: ListColumn<GroupRow>[] = [
+    { id: "name", label: "Name", value: (g) => g.name, filter: "text" },
+    { id: "description", label: "Description", value: (g) => g.description ?? "", filter: "text", className: "max-w-64 truncate text-muted-foreground" },
+    { id: "members", label: "Members", value: (g) => g.members.length, align: "right", filter: "range" },
+    { id: "portfolios", label: "Portfolios", value: (g) => g.portfolios.length, align: "right", filter: "range" },
+    { id: "kind", label: "Kind", value: (g) => (g.strategy_code ? (g.strategy_archived ? "Strategy (archived)" : "Strategy") : "Group"), filter: "list",
+      cell: (g) => (g.strategy_code ? <Badge variant="secondary">strategy{g.strategy_archived ? " · archived" : ""}</Badge> : null) },
+  ];
+  const actions: RowAction<GroupRow>[] = [
+    { label: "Edit", onSelect: (g) => go({ view: "groups", group: g.id }) },
+    {
+      label: "Delete group", destructive: true, disabled: (g) => !!g.strategy_code && !g.strategy_archived,
+      confirm: { title: (g) => `Delete ${g.name}?`, description: () => "Its members lose the access it gives.", confirmLabel: "Delete" },
+      onSelect: (g) => remove.mutate(g),
+    },
+  ];
   const apply = (t: Target) => { setView(t.view); setSelected(t.group); };
   // Switching away from unsaved edits asks first.
   const go = (t: Target) => {
@@ -324,24 +302,34 @@ export function GroupsPage() {
           <TabsTrigger value="default">Default grants</TabsTrigger>
         </TabsList>
       </Tabs>
-      {list.error && <p className="text-destructive">Could not load groups: {errText(list.error)}</p>}
       {view === "default" ? (
         <Editor key="default" selected={DEFAULT_ID} group={null} onSelect={() => {}} onDirtyChange={setDirty} />
       ) : (
-        <>
-          <div className="flex flex-wrap items-center gap-2">
-            {(groups.length > 0 || effective === "new") && (
-              <GroupPicker groups={groups} value={current} onChange={(id) => go({ view: "groups", group: id })} />
-            )}
-            <Button size="sm" onClick={() => go({ view: "groups", group: "new" })}><Plus /> New group</Button>
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+          <div className="min-w-0 lg:flex-[1_1_0]">
+            <ListView
+              id="admin-groups"
+              rows={list.data}
+              columns={columns}
+              rowKey={(g) => g.id}
+              noun={{ one: "group", many: "groups" }}
+              search={(g) => `${g.name} ${g.description ?? ""}`}
+              searchPlaceholder="Search group name…"
+              actions={actions}
+              onRowClick={(g) => go({ view: "groups", group: g.id })}
+              selected={(g) => g.id === effective}
+              primary={<Button size="sm" onClick={() => go({ view: "groups", group: "new" })}><Plus />New group</Button>}
+              loading={list.isLoading}
+              error={list.error}
+            />
           </div>
           {effective ? (
-            <Editor key={effective} selected={effective} group={current}
-              onSelect={(id) => setSelected(id)} onDirtyChange={setDirty} />
-          ) : !list.error && !list.isLoading && (
-            <p className="text-muted-foreground">No groups yet.</p>
-          )}
-        </>
+            <div className="min-w-0 lg:flex-[1_1_0]">
+              <Editor key={effective} selected={effective} group={current}
+                onSelect={(id) => setSelected(id)} onDirtyChange={setDirty} />
+            </div>
+          ) : null}
+        </div>
       )}
       <AlertDialog open={pending !== null} onOpenChange={(o) => !o && setPending(null)}>
         <AlertDialogContent>

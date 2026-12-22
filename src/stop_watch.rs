@@ -26,6 +26,7 @@ const ACTOR: &str = "stop_watch";
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "stop_watch",
+    title: "Stop watch",
     description: "Fires armed synthetic stops when the mark crosses them.",
     schedule: Schedule::OnEvent { fallback: TICK },
 };

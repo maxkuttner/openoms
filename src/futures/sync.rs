@@ -114,6 +114,7 @@ pub async fn run(state: AppState) {
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "futures_sync",
+    title: "Futures contracts",
     description: "Pulls the listed contracts of each future root.",
     schedule: Schedule::Every(INTERVAL),
 };

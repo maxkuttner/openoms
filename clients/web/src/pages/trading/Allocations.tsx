@@ -7,13 +7,15 @@ import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { api, ApiError } from "../../api/client";
 import { Notice, Spinner } from "../../components/common";
-import { SideBadge } from "../../components/status";
+import { ListView, type ListColumn } from "../../components/ListView";
+import { Pill, SideBadge, type Tone } from "../../components/status";
 import { numeric } from "../../components/trading/table";
 import { formatFees } from "../../fees";
 import {
   BLOCKS_PATH, csvPath, fmtNum, reportPath, reportRows, statusText, type BlockSummary, type Report,
 } from "../../allocations";
 
+const BLOCK_TONE: Record<string, Tone> = { done: "buy", failed: "sell", pending: "warn" };
 const errText = (e: unknown) => (e instanceof ApiError ? `${e.status}: ${e.message}` : String(e));
 
 /** Fetch the CSV and save it. A refusal shows as a message, nothing is saved. */
@@ -93,41 +95,32 @@ export function AllocationsPage() {
     enabled: orderId !== null,
     refetchInterval: 5000,
   });
-  const rows = blocks.data ?? [];
+  const columns: ListColumn<BlockSummary>[] = [
+    { id: "symbol", label: "Instrument", value: (b) => b.symbol, filter: "text" },
+    { id: "side", label: "Side", value: (b) => b.side, filter: "list", cell: (b) => <SideBadge side={b.side} /> },
+    { id: "status", label: "Status", value: (b) => b.status, filter: "list", cell: (b) => <Pill tone={BLOCK_TONE[b.status] ?? "muted"}>{b.status}</Pill> },
+    { id: "filled", label: "Filled", value: (b) => b.filled_qty, align: "right", filter: "range", cell: (b) => fmtNum(b.filled_qty) },
+    { id: "avg_px", label: "Avg px", value: (b) => b.avg_px ?? null, align: "right", filter: "range", cell: (b) => (b.avg_px != null ? fmtNum(b.avg_px) : "—") },
+    { id: "children", label: "Portfolios", value: (b) => b.children, align: "right", filter: "range" },
+  ];
 
   return (
     <div className="flex flex-col gap-3">
       <h2 className="text-base font-semibold">Allocations</h2>
       {blocks.isError && <Notice title="Could not load the blocks.">{errText(blocks.error)}</Notice>}
-      {blocks.isLoading ? <Spinner /> : (
-        <div className="rounded-md border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Instrument</TableHead><TableHead>Side</TableHead><TableHead>Status</TableHead>
-                <TableHead className="text-right">Filled</TableHead><TableHead className="text-right">Avg px</TableHead>
-                <TableHead className="text-right">Portfolios</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((b) => (
-                <TableRow key={b.order_id} data-state={b.order_id === orderId ? "selected" : undefined} className="cursor-pointer"
-                  onClick={() => setParams({ order: b.order_id })}>
-                  <TableCell>{b.symbol}</TableCell>
-                  <TableCell><SideBadge side={b.side} /></TableCell>
-                  <TableCell>{b.status}</TableCell>
-                  <TableCell className={numeric}>{fmtNum(b.filled_qty)}</TableCell>
-                  <TableCell className={numeric}>{b.avg_px != null ? fmtNum(b.avg_px) : "—"}</TableCell>
-                  <TableCell className={numeric}>{b.children}</TableCell>
-                </TableRow>
-              ))}
-              {rows.length === 0 && (
-                <TableRow><TableCell colSpan={6} className="py-4 text-center text-muted-foreground">No block orders yet.</TableCell></TableRow>
-              )}
-            </TableBody>
-          </Table>
-        </div>
-      )}
+      <ListView
+        id="trade-allocations"
+        rows={blocks.data}
+        columns={columns}
+        rowKey={(b) => b.order_id}
+        noun={{ one: "block order", many: "block orders" }}
+        search={(b) => b.symbol}
+        searchPlaceholder="Search instrument…"
+        onRowClick={(b) => setParams({ order: b.order_id })}
+        selected={(b) => b.order_id === orderId}
+        loading={blocks.isLoading}
+        empty="No block orders yet."
+      />
       {orderId && (
         <section className="flex flex-col gap-2 rounded-md border bg-card p-3">
           <div className="flex items-center justify-between">

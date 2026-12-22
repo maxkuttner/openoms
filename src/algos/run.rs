@@ -66,6 +66,7 @@ where
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "algo_scheduler",
+    title: "Algo scheduler",
     description: "Sends the next child orders of running algos.",
     schedule: Schedule::OnEvent { fallback: TICK },
 };

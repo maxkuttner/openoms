@@ -3,13 +3,12 @@ import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { Me } from "../../access";
 import { api, ApiError } from "../../api/client";
 import { useApiMutation } from "../../api/hooks";
-import { Notice, Spinner } from "../../components/common";
+import { Notice } from "../../components/common";
+import { ListView, type ListColumn, type RowAction } from "../../components/ListView";
 import { SideBadge } from "../../components/status";
 import { approvePath, canApprove, expiresIn, outcomeText, rejectBody, rejectPath, type PendingOrder } from "../../approvals";
 
@@ -50,65 +49,44 @@ export function ApprovalsPage({ me }: { me: Me }) {
   );
   const body = rejectBody(reason);
   const portfolio = (id: string) => me.portfolios.find((p) => p.portfolio_id === id)?.code ?? id;
-  const rows = list.data ?? [];
+  const columns: ListColumn<PendingOrder>[] = [
+    { id: "portfolio", label: "Portfolio", value: (o) => portfolio(o.portfolio_id), filter: "list" },
+    { id: "instrument", label: "Instrument", value: (o) => o.instrument_symbol, filter: "text" },
+    { id: "side", label: "Side", value: (o) => o.side, filter: "list", cell: (o) => <SideBadge side={o.side} /> },
+    { id: "qty", label: "Qty", value: (o) => o.quantity, align: "right", filter: "range" },
+    { id: "notional", label: "Notional", value: (o) => o.notional ?? null, align: "right", filter: "range", cell: (o) => (o.notional != null ? o.notional.toLocaleString() : "—") },
+    { id: "reason", label: "Reason", value: (o) => o.reason, filter: "text", cell: (o) => <span title={o.reason} className="block max-w-64 truncate">{o.reason}</span> },
+    { id: "submitted_by", label: "Submitted by", value: (o) => o.submitted_by, filter: "list" },
+    { id: "expires", label: "Expires in", value: (o) => o.expires_at ?? null, cell: (o) => <span className="num">{expiresIn(o, now)}</span> },
+  ];
+  const actions: RowAction<PendingOrder>[] = [
+    {
+      label: (o) => (canApprove(o, me) ? "Approve" : "Approve (you submitted this order)"),
+      disabled: (o) => !canApprove(o, me) || approve.isPending,
+      onSelect: (o) => approve.mutate(o),
+    },
+    {
+      label: "Reject", destructive: true, disabled: (o) => !canApprove(o, me),
+      onSelect: (o) => { setError(null); setReason(""); setRejecting(o); },
+    },
+  ];
 
   return (
     <div className="flex flex-col gap-3">
       <h2 className="text-base font-semibold">Approvals</h2>
       {list.isError && <Notice title="Could not load the approvals queue.">{errText(list.error)}</Notice>}
-      {list.isLoading ? <Spinner /> : (
-        <div className="rounded-md border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Portfolio</TableHead><TableHead>Instrument</TableHead><TableHead>Side</TableHead>
-                <TableHead className="text-right">Qty</TableHead><TableHead className="text-right">Notional</TableHead>
-                <TableHead>Reason</TableHead><TableHead>Submitted by</TableHead><TableHead>Expires in</TableHead><TableHead />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((o) => {
-                const own = !canApprove(o, me);
-                return (
-                  <TableRow key={o.order_id}>
-                    <TableCell>{portfolio(o.portfolio_id)}</TableCell>
-                    <TableCell className="num">{o.instrument_symbol}</TableCell>
-                    <TableCell><SideBadge side={o.side} /></TableCell>
-                    <TableCell className="num text-right">{o.quantity}</TableCell>
-                    <TableCell className="num text-right">{o.notional != null ? o.notional.toLocaleString() : "—"}</TableCell>
-                    <TableCell className="max-w-64 whitespace-normal">{o.reason}</TableCell>
-                    <TableCell>{o.submitted_by}</TableCell>
-                    <TableCell className="num">{expiresIn(o, now)}</TableCell>
-                    <TableCell>
-                      <div className="flex justify-end gap-1.5">
-                        {own ? (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span><Button size="xs" disabled>Approve</Button></span>
-                            </TooltipTrigger>
-                            <TooltipContent>You submitted this order. Another approver must decide.</TooltipContent>
-                          </Tooltip>
-                        ) : (
-                          <Button size="xs" disabled={approve.isPending} onClick={() => approve.mutate(o)}>Approve</Button>
-                        )}
-                        <Button size="xs" variant="destructive" disabled={own}
-                          onClick={() => { setError(null); setReason(""); setRejecting(o); }}>Reject</Button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-              {rows.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={9} className="py-4 text-center text-muted-foreground">
-                    No orders wait for approval. Held orders show here only on portfolios where you may approve.
-                  </TableCell>
-                </TableRow>
-              )}
-            </TableBody>
-          </Table>
-        </div>
-      )}
+      <ListView
+        id="trade-approvals"
+        rows={list.data}
+        columns={columns}
+        rowKey={(o) => o.order_id}
+        noun={{ one: "held order", many: "held orders" }}
+        search={(o) => `${portfolio(o.portfolio_id)} ${o.instrument_symbol} ${o.submitted_by} ${o.reason}`}
+        searchPlaceholder="Search portfolio, instrument, reason…"
+        actions={actions}
+        loading={list.isLoading}
+        empty="No orders wait for approval. Held orders show here only on portfolios where you may approve."
+      />
       <Dialog open={!!rejecting} onOpenChange={(o) => { if (!o) setRejecting(null); }}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader><DialogTitle>Reject order</DialogTitle></DialogHeader>

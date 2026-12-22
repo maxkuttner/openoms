@@ -158,6 +158,7 @@ pub(crate) struct SweepSummary {
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "eod_sweep",
+    title: "End-of-day executions",
     description: "Pulls missed executions of each connection and books them.",
     schedule: Schedule::Daily { hour: RUN_AT.0, minute: RUN_AT.1 },
 };

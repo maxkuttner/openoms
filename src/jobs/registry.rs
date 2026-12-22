@@ -72,6 +72,8 @@ fn span_text(d: Duration) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct JobSpec {
     pub name: &'static str,
+    /// What the cockpit calls it ("Order reconciliation"); `name` stays the key.
+    pub title: &'static str,
     pub description: &'static str,
     pub schedule: Schedule,
 }
@@ -137,6 +139,7 @@ pub enum PassStatus {
 #[derive(Debug, Clone)]
 pub struct JobState {
     pub name: &'static str,
+    pub title: &'static str,
     pub description: &'static str,
     pub schedule_text: String,
     pub period_seconds: Option<u64>,
@@ -384,6 +387,7 @@ fn state_of(e: &Entry, now: DateTime<Utc>) -> JobState {
     };
     JobState {
         name: e.spec.name,
+        title: e.spec.title,
         description: e.spec.description,
         schedule_text: e.spec.schedule.text(),
         period_seconds: e.spec.schedule.period().map(|p| p.as_secs()),
@@ -541,15 +545,15 @@ mod tests {
     const T0: &str = "2026-12-03T10:00:00Z";
 
     fn every(name: &'static str, s: u64) -> JobSpec {
-        JobSpec { name, description: "d", schedule: Schedule::Every(Duration::from_secs(s)) }
+        JobSpec { name, title: name, description: "d", schedule: Schedule::Every(Duration::from_secs(s)) }
     }
 
     fn daily(name: &'static str) -> JobSpec {
-        JobSpec { name, description: "d", schedule: Schedule::Daily { hour: 2, minute: 0 } }
+        JobSpec { name, title: name, description: "d", schedule: Schedule::Daily { hour: 2, minute: 0 } }
     }
 
     fn event(name: &'static str) -> JobSpec {
-        JobSpec { name, description: "d", schedule: Schedule::Event }
+        JobSpec { name, title: name, description: "d", schedule: Schedule::Event }
     }
 
     fn with_writer(cap: usize) -> (Registry, mpsc::Receiver<(String, Run)>) {
@@ -938,8 +942,8 @@ mod tests {
     #[test]
     fn register_twice_keeps_the_first() {
         let r = Registry::new(None);
-        r.register(&JobSpec { name: "j", description: "first", schedule: Schedule::Event });
-        r.register(&JobSpec { name: "j", description: "second", schedule: Schedule::Event });
+        r.register(&JobSpec { name: "j", title: "J", description: "first", schedule: Schedule::Event });
+        r.register(&JobSpec { name: "j", title: "J", description: "second", schedule: Schedule::Event });
         let s = r.snapshot(Utc::now());
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].description, "first");

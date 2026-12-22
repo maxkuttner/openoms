@@ -297,8 +297,10 @@ impl From<StoredRun> for RunView {
 /// A scheduled job: its live state from this process and its last stored run.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ScheduledJob {
-    /// Unique job name.
+    /// Unique job name, the key of its stored runs.
     pub name: String,
+    /// The name the cockpit shows, for example "Order reconciliation".
+    pub title: String,
     pub description: String,
     /// The schedule in words, for example "every 30 s" or "daily 07:00 UTC".
     pub schedule: String,
@@ -341,6 +343,7 @@ pub fn merge(states: Vec<JobState>, mut last: HashMap<String, StoredRun>) -> Vec
             };
             ScheduledJob {
                 name: s.name.to_string(),
+                title: s.title.to_string(),
                 description: s.description.to_string(),
                 schedule: s.schedule_text,
                 period_seconds: s.period_seconds,
@@ -536,6 +539,7 @@ mod tests {
     fn state_of(name: &'static str, status: PassStatus, stale: bool) -> JobState {
         JobState {
             name,
+            title: name,
             description: "d",
             schedule_text: "every 5 s".into(),
             period_seconds: Some(5),
@@ -627,6 +631,7 @@ mod tests {
     fn t3_spec(name: &'static str) -> super::super::registry::JobSpec {
         super::super::registry::JobSpec {
             name,
+            title: "API test job",
             description: "api test job",
             schedule: super::super::registry::Schedule::Every(std::time::Duration::from_secs(3600)),
         }

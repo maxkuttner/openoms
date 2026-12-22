@@ -173,19 +173,3 @@ export function slippageLabel(bps: number | null | undefined): string {
 export function parentStatusLabel(status: string, algo: unknown): string {
   return algo && status === "armed" ? "working" : status;
 }
-
-export type Grouped<T> = { row: T; children: T[] };
-
-/** Children of an algo parent go under it. Other rows, and children whose parent is not listed, stay top level. */
-export function groupChildren<T extends { order_id: string; parent_order_id?: string | null; algo?: unknown }>(rows: T[]): Grouped<T>[] {
-  const parents = new Set(rows.filter((r) => r.algo).map((r) => r.order_id));
-  const kids = new Map<string, T[]>();
-  for (const r of rows) {
-    if (r.parent_order_id && parents.has(r.parent_order_id)) {
-      kids.set(r.parent_order_id, [...(kids.get(r.parent_order_id) ?? []), r]);
-    }
-  }
-  return rows
-    .filter((r) => !(r.parent_order_id && parents.has(r.parent_order_id)))
-    .map((r) => ({ row: r, children: kids.get(r.order_id) ?? [] }));
-}

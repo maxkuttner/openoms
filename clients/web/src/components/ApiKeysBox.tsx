@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy, Trash2 } from "lucide-react";
+import { Check, Copy, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { ConfirmButton } from "./ConfirmButton";
-import { CopyText, FormRow, Notice, Spinner } from "./common";
+import { ListView, type ListColumn, type RowAction } from "./ListView";
+import { CopyText, FormRow, Notice } from "./common";
 
 /** One API key as the box shows it; `secret` only right after creation. */
 export type ApiKey = { key_id: string; name: string | null; created_at: string; secret?: string | null };
@@ -60,50 +59,50 @@ export function ApiKeysBox({ source, idPrefix = "key", canCreate = true }: {
     try { await fn(); await load(); } catch (e) { setError(src.current.errorText(e)); }
   };
 
+  const columns: ListColumn<ApiKey>[] = [
+    { id: "name", label: "Name", value: (k) => k.name, filter: "text", cell: (k) => k.name ?? "—" },
+    {
+      id: "key", label: "API key", value: (k) => k.key_id, filter: "text",
+      cell: (k) => (
+        <div className="flex items-center gap-1">
+          <code className="num">{k.key_id}</code>
+          <CopyIcon value={k.key_id} label={`Copy ${k.key_id}`} />
+        </div>
+      ),
+    },
+    { id: "created", label: "Created", value: (k) => k.created_at, className: "num", cell: (k) => stamp(k.created_at) },
+  ];
+  const actions: RowAction<ApiKey>[] = [
+    {
+      label: "Revoke",
+      destructive: true,
+      confirm: {
+        title: (k) => `Revoke ${k.name ?? k.key_id}?`,
+        description: () => "Programs using this key stop working at once.",
+        confirmLabel: "Revoke",
+      },
+      onSelect: (k) => act(() => src.current.revoke(k.key_id)),
+    },
+  ];
+
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex items-center gap-3">
-        <h2 className="text-lg font-semibold">API keys</h2>
-        {canCreate && <Button className="ml-auto" onClick={() => setCreating(true)}>Create new key</Button>}
-      </div>
+      <h2 className="text-lg font-semibold">API keys</h2>
       {error && <Notice>{error}</Notice>}
-      <div className="rounded-md border bg-card">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Name</TableHead>
-              <TableHead>API key</TableHead>
-              <TableHead>Created</TableHead>
-              <TableHead className="text-right">Action</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {keys === null ? (
-              <TableRow><TableCell colSpan={4}><Spinner /></TableCell></TableRow>
-            ) : keys.length === 0 ? (
-              <TableRow><TableCell colSpan={4} className="py-4 text-center text-muted-foreground">No keys.</TableCell></TableRow>
-            ) : keys.map((k) => (
-              <TableRow key={k.key_id}>
-                <TableCell>{k.name ?? "—"}</TableCell>
-                <TableCell>
-                  <div className="flex items-center gap-1">
-                    <code className="num">{k.key_id}</code>
-                    <CopyIcon value={k.key_id} label={`Copy ${k.key_id}`} />
-                  </div>
-                </TableCell>
-                <TableCell className="num">{stamp(k.created_at)}</TableCell>
-                <TableCell className="text-right">
-                  <ConfirmButton variant="ghost" size="icon-xs" aria-label={`Revoke ${k.key_id}`}
-                    title={`Revoke ${k.name ?? k.key_id}?`} description="Programs using this key stop working at once."
-                    confirmLabel="Revoke" onConfirm={() => act(() => src.current.revoke(k.key_id))}>
-                    <Trash2 className="text-muted-foreground" />
-                  </ConfirmButton>
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      </div>
+      <ListView
+        id={`${idPrefix}-api-keys`}
+        rows={keys ?? undefined}
+        columns={columns}
+        rowKey={(k) => k.key_id}
+        noun={{ one: "key", many: "keys" }}
+        search={(k) => `${k.name ?? ""} ${k.key_id}`}
+        searchPlaceholder="Search name or key…"
+        initialSort={{ id: "created", dir: "desc" }}
+        actions={actions}
+        primary={canCreate ? <Button size="sm" onClick={() => setCreating(true)}><Plus />Create new key</Button> : undefined}
+        loading={keys === null}
+        empty="No keys."
+      />
       {creating && (
         <CreateKeyDialog idPrefix={idPrefix} onClose={() => setCreating(false)}
           create={async (name) => { const k = await src.current.create(name); await load(); return k; }}

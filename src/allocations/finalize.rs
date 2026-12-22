@@ -271,6 +271,7 @@ pub async fn supervise(state: AppState, poke: Poke) {
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "allocation_finalize",
+    title: "Allocation",
     description: "Splits filled block orders over their allocation plans.",
     schedule: Schedule::OnEvent { fallback: TICK },
 };

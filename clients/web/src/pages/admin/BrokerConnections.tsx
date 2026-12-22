@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { Button } from "@/components/ui/button";
 import { Drawer } from "../../components/overlay";
 import { CrudResource } from "../../components/CrudResource";
 import { statusOptions } from "../../lifecycle";
@@ -36,24 +35,20 @@ export function BrokerConnectionsPage() {
       derive={(previous, next) => ({ code: autoCode(previous as any, next as any) })}
       // Credentials are the next step for a new connection, so open them.
       onCreated={(row: BrokerConnection) => setSelected(row)}
-      rowAction={(row: BrokerConnection) => (
-        <>
-          <Button size="xs" variant="secondary" onClick={() => setSelected(row)}>
-            Credentials
-          </Button>
-          <Button size="xs" variant="secondary" onClick={() => setRecon(row)}>
-            Reconciliation
-          </Button>
-        </>
-      )}
+      noun={{ one: "broker connection", many: "broker connections" }}
+      actions={[
+        { label: "Credentials", onSelect: (row: BrokerConnection) => setSelected(row) },
+        { label: "Reconciliation", onSelect: (row: BrokerConnection) => setRecon(row) },
+      ]}
       columns={[
         { key: "code", label: "Code" },
-        { key: "broker_code", label: "Broker" },
-        { key: "environment", label: "Environment" },
+        { key: "broker_code", label: "Broker", filter: "list" },
+        { key: "environment", label: "Environment", filter: "list" },
         { key: "status", label: "Status" },
         {
           key: "universe",
           label: "Instrument universe",
+          noSort: true,
           render: (row: BrokerConnection) => <UniverseStatus code={row.code} broker={row.broker_code} environment={row.environment} />,
         },
       ]}

@@ -1,14 +1,14 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Plus } from "lucide-react";
 import { api } from "../api/client";
 import { useApiMutation, useList } from "../api/hooks";
 import { DEFAULT_RULE_PRIORITY, lookbackOptions, policyOptions, reconPatch, rulePriority, showAccounts, sweepSummary, errorText, type SweepReport } from "../recon";
 import type { Venue } from "../venues";
 import type { Account, BrokerConnection, Portfolio } from "../api/types";
 import { Notice, Section, Spinner } from "./common";
-import { ConfirmButton } from "./ConfirmButton";
+import { ListView, type ListColumn, type RowAction } from "./ListView";
 import { NumberInput, Select, TextField } from "./form";
 
 type Rule = {
@@ -180,46 +180,37 @@ function RulesSection({ connection, multiAccount }: { connection: BrokerConnecti
   });
   const remove = useApiMutation((id: string) => api.del(`${base}/${id}`), { invalidate: [base], success: "Rule deleted" });
 
+  const columns: ListColumn<Rule>[] = [
+    ...(multiAccount ? [{ id: "account", label: "Account", value: (r: Rule) => accountCode(r.account_id), filter: "list" as const }] : []),
+    { id: "prefix", label: "Client id prefix", value: (r) => r.client_id_prefix ?? "—", filter: "text" },
+    { id: "portfolio", label: "Portfolio", value: (r) => portfolioCode(r.portfolio_id), filter: "list" },
+    { id: "priority", label: "Priority", value: (r) => r.priority, align: "right", filter: "range" },
+  ];
+  const actions: RowAction<Rule>[] = [
+    { label: "Edit", onSelect: open },
+    {
+      label: "Delete", destructive: true,
+      confirm: { title: () => "Delete this rule?", confirmLabel: "Delete" },
+      onSelect: (r) => remove.mutate(r.id),
+    },
+  ];
+
   return (
     <Section title="Attribution rules">
-      {rules.length > 0 && (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              {multiAccount && <TableHead>Account</TableHead>}
-              <TableHead>Client id prefix</TableHead>
-              <TableHead>Portfolio</TableHead>
-              <TableHead>Priority</TableHead>
-              <TableHead />
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {[...rules].sort((a, b) => a.priority - b.priority).map((r) => (
-              <TableRow key={r.id}>
-                {multiAccount && <TableCell>{accountCode(r.account_id)}</TableCell>}
-                <TableCell>{r.client_id_prefix ?? "—"}</TableCell>
-                <TableCell>{portfolioCode(r.portfolio_id)}</TableCell>
-                <TableCell className="num">{r.priority}</TableCell>
-                <TableCell className="flex justify-end gap-1">
-                  <Button size="xs" variant="secondary" onClick={() => open(r)}>
-                    Edit
-                  </Button>
-                  <ConfirmButton size="xs" variant="secondary" title="Delete this rule?" confirmLabel="Delete" onConfirm={() => remove.mutate(r.id)}>
-                    Delete
-                  </ConfirmButton>
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      )}
-      {editing === null ? (
-        <div>
-          <Button size="sm" variant="secondary" onClick={() => open(null)}>
-            Add rule
-          </Button>
-        </div>
-      ) : (
+      <ListView
+        id="admin-attribution-rules"
+        rows={rules}
+        columns={columns}
+        rowKey={(r) => r.id}
+        noun={{ one: "rule", many: "rules" }}
+        initialSort={{ id: "priority" }}
+        actions={actions}
+        onRowClick={open}
+        selected={(r) => r.id === editing}
+        primary={<Button size="sm" onClick={() => open(null)}><Plus />Add rule</Button>}
+        empty="No attribution rules yet."
+      />
+      {editing !== null && (
         <div className="flex flex-col gap-3 rounded-md border p-3">
           {multiAccount && (
             <Select

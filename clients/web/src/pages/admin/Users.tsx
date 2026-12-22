@@ -2,21 +2,20 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Plus } from "lucide-react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { ConfirmButton } from "../../components/ConfirmButton";
 import { ApiKeysBox } from "../../components/ApiKeysBox";
 import { userKeys } from "../../components/userKeys";
-import { Spinner } from "../../components/common";
+import { ListView, type ListColumn, type RowAction } from "../../components/ListView";
 import { MultiSelect, Select, TextField } from "../../components/form";
 import { Modal } from "../../components/overlay";
 import { Pill } from "../../components/status";
 import { api } from "../../api/client";
 import { useList, useApiMutation } from "../../api/hooks";
-import type { Portfolio } from "../../api/types";
-import { ACCOUNT_ROLE_OPTIONS, accountRoleLabel, filterUsers, groupBadges, pendingUsers, portfolioCount } from "../../users";
+import { ACCOUNT_ROLE_OPTIONS, accountRoleLabel, groupBadges, pendingUsers, portfolioCount } from "../../users";
 import { accessLabel } from "../../groups";
 
 const PATH = "/admin/users";
@@ -53,7 +52,6 @@ export function UsersPage() {
   const list = useList<UserRow>(PATH);
   const [adding, setAdding] = useState(false);
   const [approving, setApproving] = useState<UserRow | null>(null);
-  const [query, setQuery] = useState("");
   const [selId, setSelId] = useState<string | null>(null);
 
   const act = useApiMutation(
@@ -63,9 +61,41 @@ export function UsersPage() {
   const run = (u: UserRow, fn: (u: UserRow) => Promise<unknown>) => act.mutate({ u, fn });
   const all = list.data ?? [];
   const pending = pendingUsers(all);
-  const rows = filterUsers(all.filter((u) => u.account_role !== "pending"), query);
+  const rows = all.filter((u) => u.account_role !== "pending");
   const selected = all.find((u) => u.principal_id === selId) ?? rows[0] ?? null;
   const dash = <span className="text-muted-foreground">—</span>;
+  const columns: ListColumn<UserRow>[] = [
+    { id: "user", label: "User", value: who, filter: "text", className: "max-w-64 truncate",
+      cell: (u) => (
+        <>
+          <span>{who(u)}</span>
+          {u.email && u.display_name && <span className="ml-2 text-xs text-muted-foreground">{u.email}</span>}
+        </>
+      ) },
+    { id: "role", label: "Role", filter: "list", value: (u) => (u.status === "DISABLED" ? "Disabled" : accountRoleLabel(u.account_role)),
+      cell: (u) => <span className={cn(u.status === "DISABLED" && "text-muted-foreground")}>{u.status === "DISABLED" ? "Disabled" : accountRoleLabel(u.account_role)}</span> },
+    { id: "groups", label: "Groups", value: (u) => u.groups.map((g) => g.name).join(", "), filter: "text",
+      cell: (u) => {
+        const badges = groupBadges(u.groups.map((g) => g.name));
+        return (
+          <div className="flex gap-1 overflow-hidden">
+            {badges.shown.length === 0 && dash}
+            {badges.shown.map((n) => <Badge key={n} variant="outline" className="max-w-32 truncate">{n}</Badge>)}
+            {badges.more && <Badge variant="outline" className="border-dashed text-muted-foreground">{badges.more}</Badge>}
+          </div>
+        );
+      } },
+    { id: "access", label: "Access", value: (u) => u.portfolios.length, align: "right", filter: "range",
+      cell: (u) => <span className="text-muted-foreground" title={u.portfolios.map((p) => `${p.code} (${accessLabel(p.access)})`).join(", ")}>{portfolioCount(u.portfolios.length)}</span> },
+  ];
+  const actions: RowAction<UserRow>[] = [
+    {
+      label: "Disable", destructive: true, hidden: (u) => u.status !== "ACTIVE",
+      confirm: { title: (u) => `Disable ${who(u)}?`, description: () => "Their sessions and API keys stop working.", confirmLabel: "Disable" },
+      onSelect: (u) => run(u, (x) => api.post(`${PATH}/${x.principal_id}/disable`, {})),
+    },
+    { label: "Enable", hidden: (u) => u.status === "ACTIVE", onSelect: (u) => run(u, (x) => api.post(`${PATH}/${x.principal_id}/enable`, {})) },
+  ];
 
   return (
     <div className="flex flex-col gap-3">
@@ -88,55 +118,23 @@ export function UsersPage() {
       )}
 
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-        <section aria-label="Users" className="flex min-w-0 flex-col gap-2 rounded-md border bg-card p-3 lg:flex-[1_1_0]">
-          <div className="flex items-center gap-2">
-            <Input aria-label="Search users" placeholder="Search name or email…" value={query}
-              onChange={(e) => setQuery(e.currentTarget.value)} className="h-8 flex-1" />
-            <Button size="sm" onClick={() => setAdding(true)}>Add user</Button>
-          </div>
-          {list.isLoading ? <Spinner /> : (
-            <Table className="table-fixed">
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-[38%]">User</TableHead>
-                  <TableHead className="w-[14%]">Role</TableHead>
-                  <TableHead>Groups</TableHead>
-                  <TableHead className="w-[18%]">Access</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((u) => {
-                  const badges = groupBadges(u.groups.map((g) => g.name));
-                  return (
-                    <TableRow key={u.principal_id} onClick={() => setSelId(u.principal_id)}
-                      data-state={selected?.principal_id === u.principal_id ? "selected" : undefined}
-                      className={cn("cursor-pointer", u.status === "DISABLED" && "text-muted-foreground")}>
-                      <TableCell className="overflow-hidden">
-                        <div className="truncate">{who(u)}</div>
-                        {u.email && u.display_name && <div className="truncate text-xs text-muted-foreground">{u.email}</div>}
-                      </TableCell>
-                      <TableCell>{u.status === "DISABLED" ? "Disabled" : accountRoleLabel(u.account_role)}</TableCell>
-                      <TableCell className="overflow-hidden">
-                        <div className="flex gap-1 overflow-hidden">
-                          {badges.shown.length === 0 && dash}
-                          {badges.shown.map((n) => <Badge key={n} variant="outline" className="max-w-32 truncate">{n}</Badge>)}
-                          {badges.more && <Badge variant="outline" className="border-dashed text-muted-foreground">{badges.more}</Badge>}
-                        </div>
-                      </TableCell>
-                      <TableCell className="whitespace-nowrap text-muted-foreground"
-                        title={u.portfolios.map((p) => `${p.code} (${accessLabel(p.access)})`).join(", ")}>
-                        {portfolioCount(u.portfolios.length)}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-                {rows.length === 0 && (
-                  <TableRow><TableCell colSpan={4} className="text-center text-muted-foreground">{query ? "No match." : "No users yet."}</TableCell></TableRow>
-                )}
-              </TableBody>
-            </Table>
-          )}
-        </section>
+        <div className="min-w-0 lg:flex-[1_1_0]">
+          <ListView
+            id="admin-users"
+            rows={list.data ? rows : undefined}
+            columns={columns}
+            rowKey={(u) => u.principal_id}
+            noun={{ one: "user", many: "users" }}
+            search={(u) => `${who(u)} ${u.email ?? ""} ${u.code}`}
+            searchPlaceholder="Search name or email…"
+            actions={actions}
+            onRowClick={(u) => setSelId(u.principal_id)}
+            selected={(u) => u.principal_id === selected?.principal_id}
+            primary={<Button size="sm" onClick={() => setAdding(true)}><Plus />Add user</Button>}
+            loading={list.isLoading}
+            error={list.error}
+          />
+        </div>
         {selected && <UserEditor key={selected.principal_id} user={selected} run={run} />}
       </div>
 

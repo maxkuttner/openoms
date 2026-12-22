@@ -376,6 +376,7 @@ async fn refresh(pool: &PgPool, client: &dyn TwsClient) -> Result<RefreshReport,
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "ibkr_instrument_refresh",
+    title: "IBKR instrument refresh",
     description: "Re-resolves imported IBKR instruments while a TWS session is live.",
     schedule: Schedule::Daily { hour: 6, minute: 0 },
 };

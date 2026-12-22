@@ -144,6 +144,7 @@ pub async fn record_scheduled_sweep(pool: &PgPool, recomputed: u64, expired: u64
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "expiry",
+    title: "Instrument expiry",
     description: "Recomputes instrument expiry and marks expired contracts.",
     schedule: Schedule::Every(SWEEP_INTERVAL),
 };

@@ -18,9 +18,9 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { Spinner } from "../../components/common";
+import { ListView, type ListColumn } from "../../components/ListView";
 import { Drawer } from "../../components/overlay";
 import { Pill } from "../../components/status";
 import { api, ApiError } from "../../api/client";
@@ -307,6 +307,13 @@ function CheckInstrument({ rows }: { rows: VenueSources[] }) {
 // that venue's data; the first usable source in the venue's order wins and the
 // next takes over when it is down. Feed connection credentials are managed in
 // the table below.
+const connectionColumns: ListColumn<FeedConnectionSummary>[] = [
+  { id: "code", label: "Code", value: (r) => r.code, filter: "text" },
+  { id: "provider", label: "Provider", value: (r) => r.provider, filter: "list" },
+  { id: "dataset", label: "Dataset", value: (r) => r.dataset ?? "", filter: "text", cell: (r) => r.dataset ?? <span className="text-muted-foreground">—</span> },
+  { id: "status", label: "Status", value: (r) => r.status, filter: "list", cell: (r) => <Pill tone={r.status === "ACTIVE" ? "buy" : "muted"}>{r.status}</Pill> },
+];
+
 export function DataFeedsPage() {
   const sources = useVenueSources();
   const rows = sources.data ?? [];
@@ -469,41 +476,21 @@ export function DataFeedsPage() {
 
       <div ref={connectionsRef} className="flex scroll-mt-4 flex-col gap-2">
         <h2 className="text-base font-semibold">Feed connections</h2>
-        {connections.isLoading ? (
-          <Spinner />
-        ) : (
-          <div className="rounded-md border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Code</TableHead>
-                  <TableHead>Provider</TableHead>
-                  <TableHead>Dataset</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {(connections.data ?? []).map((row) => (
-                  <TableRow key={row.code}>
-                    <TableCell>{row.code}</TableCell>
-                    <TableCell>{row.provider}</TableCell>
-                    <TableCell>{row.dataset ?? <span className="text-muted-foreground">—</span>}</TableCell>
-                    <TableCell><Pill tone={row.status === "ACTIVE" ? "buy" : "muted"}>{row.status}</Pill></TableCell>
-                    <TableCell className="text-right">
-                      <Button size="xs" variant="secondary" onClick={() => setSelected(row)}>Credentials</Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-                {(connections.data ?? []).length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={5} className="py-4 text-center text-muted-foreground">No feed connections yet.</TableCell>
-                  </TableRow>
-                )}
-              </TableBody>
-            </Table>
-          </div>
-        )}
+        <ListView
+          id="admin-feed-connections"
+          rows={connections.data}
+          columns={connectionColumns}
+          rowKey={(r) => r.code}
+          noun={{ one: "feed connection", many: "feed connections" }}
+          search={(r) => `${r.code} ${r.provider} ${r.dataset ?? ""}`}
+          searchPlaceholder="Search code or provider…"
+          actions={[{ label: "Credentials", onSelect: (r) => setSelected(r) }]}
+          onRowClick={(r) => setSelected(r)}
+          selected={(r) => r.code === selected?.code}
+          loading={connections.isLoading}
+          error={connections.error}
+          empty="No feed connections yet."
+        />
       </div>
 
       <Drawer open={!!selected} onClose={() => setSelected(null)} title={selected ? `Credentials — ${selected.code}` : ""} className="sm:max-w-md">

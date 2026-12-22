@@ -3,11 +3,11 @@ import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Plus } from "lucide-react";
 import { api } from "../../api/client";
 import { notifyWarn, useApiMutation, useList } from "../../api/hooks";
 import { CopyText, Notice, Spinner } from "../../components/common";
-import { ConfirmButton } from "../../components/ConfirmButton";
+import { ListView, type ListColumn, type RowAction } from "../../components/ListView";
 import { MultiSelect, TextField } from "../../components/form";
 import { Pill } from "../../components/status";
 import { fmtLocal } from "../../tradeTimes";
@@ -97,48 +97,48 @@ export function DropCopyPage() {
   const [editing, setEditing] = useState<{ editing: Editing; initial: DropCopyForm } | null>(null);
   const [created, setCreated] = useState<DropCopyCreated | null>(null);
   const remove = useApiMutation((code: string) => api.del(dropCopyPath(code)), { invalidate: [DROP_COPY_PATH], success: "Session deleted" });
-  const rows = sessions.data ?? [];
+  const edit = (r: DropCopyRow) => setEditing({ editing: { creating: false, code: r.code }, initial: formFrom(r) });
+  const columns: ListColumn<DropCopyRow>[] = [
+    { id: "code", label: "Code", value: (r) => r.code, filter: "text" },
+    { id: "comp_ids", label: "CompIDs", value: (r) => `${r.sender_comp_id} to ${r.target_comp_id}`, filter: "text", cell: (r) => <span className="num text-xs">{r.sender_comp_id} to {r.target_comp_id}</span> },
+    { id: "portfolios", label: "Portfolios", value: (r) => portfoliosText(r, nameOf), filter: "text" },
+    { id: "status", label: "Status", value: connectedText, filter: "list", cell: (r) => <Pill tone={r.connected ? "buy" : "muted"}>{connectedText(r)}</Pill> },
+    { id: "queued", label: "Queued", value: (r) => r.queued, filter: "range", align: "right", cell: queueText },
+    { id: "oldest", label: "Oldest queued", value: (r) => r.oldest_queued_at, cell: (r) => (r.oldest_queued_at ? fmtLocal(r.oldest_queued_at) : "—") },
+  ];
+  const actions: RowAction<DropCopyRow>[] = [
+    { label: "Edit", onSelect: edit },
+    {
+      label: "Delete",
+      destructive: true,
+      disabled: () => remove.isPending,
+      confirm: {
+        title: (r) => `Delete ${r.code}?`,
+        description: () => "The session and its queue are deleted. Unsent reports are lost.",
+        confirmLabel: "Delete",
+      },
+      onSelect: (r) => remove.mutate(r.code),
+    },
+  ];
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-between">
-        <Button size="xs" onClick={() => setEditing({ editing: { creating: true }, initial: EMPTY_FORM })}>Add session</Button>
-      </div>
       {sessions.isError && <Notice title="Could not load the sessions.">{String(sessions.error)}</Notice>}
-      {sessions.isLoading ? <Spinner /> : (
-        <div className="rounded-md border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Code</TableHead><TableHead>CompIDs</TableHead><TableHead>Portfolios</TableHead><TableHead>Status</TableHead>
-                <TableHead className="text-right">Queued</TableHead><TableHead>Oldest queued</TableHead><TableHead />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((r) => (
-                <TableRow key={r.code}>
-                  <TableCell>{r.code}</TableCell>
-                  <TableCell className="num text-xs">{r.sender_comp_id} to {r.target_comp_id}</TableCell>
-                  <TableCell className="max-w-56 whitespace-normal">{portfoliosText(r, nameOf)}</TableCell>
-                  <TableCell><Pill tone={r.connected ? "buy" : "muted"}>{connectedText(r)}</Pill></TableCell>
-                  <TableCell className="num text-right">{queueText(r)}</TableCell>
-                  <TableCell>{r.oldest_queued_at ? fmtLocal(r.oldest_queued_at) : "—"}</TableCell>
-                  <TableCell>
-                    <div className="flex justify-end gap-2">
-                      <Button size="xs" variant="secondary" onClick={() => setEditing({ editing: { creating: false, code: r.code }, initial: formFrom(r) })}>Edit</Button>
-                      <ConfirmButton size="xs" variant="secondary" title={`Delete ${r.code}?`} description="The session and its queue are deleted. Unsent reports are lost."
-                        confirmLabel="Delete" disabled={remove.isPending} onConfirm={() => remove.mutate(r.code)}>
-                        Delete
-                      </ConfirmButton>
-                    </div>
-                  </TableCell>
-                </TableRow>
-              ))}
-              {rows.length === 0 && <TableRow><TableCell colSpan={7} className="py-4 text-center text-muted-foreground">No drop copy sessions.</TableCell></TableRow>}
-            </TableBody>
-          </Table>
-        </div>
-      )}
+      <ListView
+        id="admin-drop-copy"
+        rows={sessions.data}
+        columns={columns}
+        rowKey={(r) => r.code}
+        noun={{ one: "session", many: "sessions" }}
+        search={(r) => `${r.code} ${r.sender_comp_id} ${r.target_comp_id}`}
+        searchPlaceholder="Search code or CompID…"
+        initialSort={{ id: "code" }}
+        actions={actions}
+        onRowClick={edit}
+        primary={<Button size="sm" onClick={() => setEditing({ editing: { creating: true }, initial: EMPTY_FORM })}><Plus />Add session</Button>}
+        loading={sessions.isLoading}
+        empty="No drop copy sessions."
+      />
       {editing && (
         <FormDialog key={editing.editing.creating ? "new" : editing.editing.code} editing={editing.editing} initial={editing.initial}
           portfolios={portfolios} onClose={() => setEditing(null)} onCreated={setCreated} />

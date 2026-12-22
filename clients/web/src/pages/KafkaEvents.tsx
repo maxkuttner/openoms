@@ -3,15 +3,34 @@ import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useDebounced } from "@/lib/useDebounced";
 import { ApiError } from "../api/client";
-import { useKafkaEndpoint, useKafkaEvents, type KafkaHeader } from "../api/kafkaEvents";
+import { useKafkaEndpoint, useKafkaEvents, type KafkaHeader, type KafkaMessage, type KafkaPending } from "../api/kafkaEvents";
 import { Section } from "../components/common";
+import { ListView, type ListColumn } from "../components/ListView";
 import { Select } from "../components/form";
 import { Pill } from "../components/status";
 import { SINCE_PRESETS, endpointLines, pendingKey, prettyPayload, previewText, rowKey, statusLabel, topicErrorText, topicLine } from "../kafkaEvents";
 import { fmtLocal } from "../tradeTimes";
+
+const timeOf = (iso?: string | null) => (iso ? fmtLocal(iso) : "—");
+const payloadCell = (payload: unknown) => <span className="block max-w-md truncate font-mono text-xs text-muted-foreground">{previewText(payload)}</span>;
+
+const pendingColumns: ListColumn<KafkaPending>[] = [
+  { id: "queued", label: "Queued", value: (p) => p.queued_since ?? null, cell: (p) => <span className="num text-muted-foreground">{timeOf(p.queued_since)}</span> },
+  { id: "topic", label: "Topic", value: (p) => p.topic, filter: "list", cell: (p) => <Pill tone="warn" className="font-mono">{p.topic}</Pill> },
+  { id: "key", label: "Key", value: (p) => p.key, filter: "text", className: "font-mono text-xs" },
+  { id: "payload", label: "Payload", value: (p) => previewText(p.payload), noSort: true, cell: (p) => payloadCell(p.payload) },
+];
+
+const messageColumns: ListColumn<KafkaMessage>[] = [
+  { id: "time", label: "Time", value: (m) => m.timestamp ?? null, cell: (m) => <span className="num text-muted-foreground">{timeOf(m.timestamp)}</span> },
+  { id: "topic", label: "Topic", value: (m) => m.topic, filter: "list", cell: (m) => <Pill tone="warn" className="font-mono">{m.topic}</Pill> },
+  { id: "key", label: "Key", value: (m) => m.key ?? "", filter: "text", cell: (m) => m.key ?? "—", className: "font-mono text-xs" },
+  { id: "partition", label: "Partition", value: (m) => m.partition, align: "right", filter: "list", defaultHidden: true },
+  { id: "offset", label: "Offset", value: (m) => m.offset, align: "right", filter: "range" },
+  { id: "payload", label: "Payload", value: (m) => previewText(m.payload), noSort: true, cell: (m) => payloadCell(m.payload) },
+];
 
 const muted = (text: string) => <p className="text-sm text-muted-foreground">{text}</p>;
 const errorMessage = (e: unknown, fallback: string) => (e instanceof ApiError && e.message ? e.message : fallback);
@@ -87,27 +106,30 @@ export function KafkaEvents({ tabs }: { tabs: ReactNode }) {
       {configured && data?.window_capped && muted("Only the newest messages of each partition were read.")}
 
       {data && (data.pending.length > 0 || data.pending_total > 0) && (
-        <Section title={<>Pending (not sent yet) <Pill tone="warn">{data.pending_total}</Pill></>} className="p-0 [&>div]:gap-0 [&>h2]:m-4">
-          <Table>
-            <TableHeader><TableRow><TableHead>Queued</TableHead><TableHead>Topic</TableHead><TableHead>Key</TableHead><TableHead>Payload</TableHead></TableRow></TableHeader>
-            <TableBody>
-              {data.pending.map((p, i) => (
-                <TableRow key={pendingKey(p, i)} className="cursor-pointer" onClick={() => setSelected({ title: `Pending · ${p.topic}`, headers: [], payload: p.payload, truncated: p.truncated })}>
-                  <TableCell className="num whitespace-nowrap text-muted-foreground">{p.queued_since ? fmtLocal(p.queued_since) : "—"}</TableCell>
-                  <TableCell><Pill tone="warn" className="font-mono">{p.topic}</Pill></TableCell>
-                  <TableCell className="font-mono text-xs">{p.key}</TableCell>
-                  <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">{previewText(p.payload)}</TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+        <Section title={<>Pending (not sent yet) <Pill tone="warn">{data.pending_total}</Pill></>}>
+          <ListView
+            id="events-kafka-pending"
+            rows={data.pending}
+            columns={pendingColumns}
+            rowKey={(p) => pendingKey(p, data.pending.indexOf(p))}
+            noun={{ one: "pending message", many: "pending messages" }}
+            onRowClick={(p) => setSelected({ title: `Pending · ${p.topic}`, headers: [], payload: p.payload, truncated: p.truncated })}
+          />
           {data.pending_total > data.pending.length && <p className="p-4 text-xs text-muted-foreground">Showing {data.pending.length} of {data.pending_total}.</p>}
         </Section>
       )}
 
       {configured && (
-        <>
-          <div className="flex flex-wrap items-center gap-2">
+        <ListView
+          id="events-kafka"
+          rows={data?.messages}
+          columns={messageColumns}
+          rowKey={rowKey}
+          noun={{ one: "message", many: "messages" }}
+          initialSort={{ id: "time", dir: "desc" }}
+          onRowClick={(m) => setSelected({ title: `${m.topic} · ${m.partition}/${m.offset}`, headers: m.headers, payload: m.payload, truncated: m.truncated })}
+          tools={<>
+            <Input aria-label="Search payload" placeholder="Search text…" value={q} onChange={(e) => setQ(e.currentTarget.value)} className="h-8 w-56" />
             <div className="w-56">
               <Select
                 data={[{ value: "all", label: "All topics" }, ...topics.map((t) => ({ value: t.topic, label: t.topic }))]}
@@ -116,7 +138,6 @@ export function KafkaEvents({ tabs }: { tabs: ReactNode }) {
               />
             </div>
             <Input aria-label="Filter by key" placeholder="Key" value={key} onChange={(e) => setKey(e.currentTarget.value)} className="h-8 w-44" />
-            <Input aria-label="Search payload" placeholder="Search text…" value={q} onChange={(e) => setQ(e.currentTarget.value)} className="h-8 w-56" />
             <div className="w-44">
               <Select
                 data={SINCE_PRESETS.map((s) => ({ value: s.value, label: s.label }))}
@@ -124,27 +145,10 @@ export function KafkaEvents({ tabs }: { tabs: ReactNode }) {
                 onChange={(v) => setPreset(v ?? "any")}
               />
             </div>
-          </div>
-
-          <Section className="p-0">
-            <Table>
-              <TableHeader><TableRow><TableHead>Time</TableHead><TableHead>Topic</TableHead><TableHead>Key</TableHead><TableHead>Partition / offset</TableHead><TableHead>Payload</TableHead></TableRow></TableHeader>
-              <TableBody>
-                {(data?.messages ?? []).map((m) => (
-                  <TableRow key={rowKey(m)} className="cursor-pointer" onClick={() => setSelected({ title: `${m.topic} · ${m.partition}/${m.offset}`, headers: m.headers, payload: m.payload, truncated: m.truncated })}>
-                    <TableCell className="num whitespace-nowrap text-muted-foreground">{m.timestamp ? fmtLocal(m.timestamp) : "—"}</TableCell>
-                    <TableCell><Pill tone="warn" className="font-mono">{m.topic}</Pill></TableCell>
-                    <TableCell className="font-mono text-xs">{m.key ?? "—"}</TableCell>
-                    <TableCell className="num text-muted-foreground">{m.partition} / {m.offset}</TableCell>
-                    <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">{previewText(m.payload)}</TableCell>
-                  </TableRow>
-                ))}
-                {data && data.messages.length === 0 && <TableRow><TableCell colSpan={5} className="text-center text-muted-foreground">No messages.</TableCell></TableRow>}
-                {!data && !list.isError && <TableRow><TableCell colSpan={5} className="text-center text-muted-foreground">Loading…</TableCell></TableRow>}
-              </TableBody>
-            </Table>
-          </Section>
-        </>
+          </>}
+          loading={!data && !list.isError}
+          empty="No messages."
+        />
       )}
 
       <Sheet open={selected !== null} onOpenChange={(o) => { if (!o) setSelected(null); }}>

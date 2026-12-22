@@ -1,17 +1,14 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Select, Stat } from "../../components/form";
-import { Spinner } from "../../components/common";
+import { ListView, type ListColumn, type RowAction } from "../../components/ListView";
 import { api } from "../../api/client";
 import { useLive } from "../../api/liveUpdates";
-import { numeric } from "../../components/trading/table";
 import { formatFees } from "../../fees";
 import type { Me } from "../../access";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { positionLabel } from "../../tradeTimes";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { usePortfolioTotals, useRollTargets } from "../../api/hooks";
 import { positionsRefetchMs } from "../../api/liveUpdatesCore";
 import { daysUntil, rollOffer, venueToday } from "../../futures";
@@ -64,10 +61,6 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
   const now = useNow(1000); // price ages ("12 s") tick
 
   const tone = (v: number) => (v < 0 ? "neg" : v > 0 ? "pos" : undefined);
-  const COLS: [string, boolean][] = [
-    ["Instrument", false], ["Net qty", true], ["Avg cost", true], ["Price", true], ["Market value", true],
-    ["Unrealized P&L", true], ["Day P&L", true], ["Realized P&L", true], ["Other fees", true], ["", false],
-  ];
   const dayPnlLabel = (text: string) => (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -78,6 +71,78 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
       <TooltipContent>{DAY_PNL_NOTE}</TooltipContent>
     </Tooltip>
   );
+
+  const columns: ListColumn<PositionRow>[] = [
+    {
+      id: "instrument", label: "Instrument", value: (p) => positionLabel(p).text, filter: "text",
+      cell: (p) => {
+        const l = positionLabel(p);
+        const o = offerFor(p);
+        const d = o?.due ? daysUntil(today, o.rollDate) : 0;
+        return (
+          <>
+            {l.tooltip ? (
+              <Tooltip>
+                <TooltipTrigger asChild><span>{l.text}</span></TooltipTrigger>
+                <TooltipContent>{l.tooltip}</TooltipContent>
+              </Tooltip>
+            ) : (
+              <span>{l.text}</span>
+            )}
+            {o?.due && (
+              <Badge variant="outline" className="ml-2 border-warn/50 text-warn">
+                {d > 0 ? `Roll in ${d}d` : d === 0 ? "Roll today" : "Roll overdue"}
+              </Badge>
+            )}
+          </>
+        );
+      },
+    },
+    { id: "net_qty", label: "Net qty", value: (p) => p.net_qty, align: "right", filter: "range" },
+    { id: "avg_cost", label: "Avg cost", value: (p) => p.avg_cost, align: "right", filter: "range" },
+    {
+      id: "price", label: "Price", value: (p) => p.mark, align: "right", filter: "range",
+      cell: (p) => {
+        const l = priceLabel(p, now);
+        return (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label={p.mark === null ? `No price: ${l.sub}` : `Price ${l.text}, ${l.sub}`}
+                className="inline-flex cursor-help items-baseline gap-1.5 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              >
+                <span className={cn(p.mark === null && "text-sell")}>{l.text}</span>
+                <span className={cn("text-xs", l.tone === "warn" ? "text-warn" : "text-muted-foreground")}>{l.sub}</span>
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {priceDetails(p).map((line) => <div key={line}>{line}</div>)}
+            </TooltipContent>
+          </Tooltip>
+        );
+      },
+    },
+    { id: "market_value", label: "Market value", value: (p) => p.market_value, align: "right", filter: "range", cell: (p) => num(p.market_value) },
+    { id: "unrealized_pnl", label: "Unrealized P&L", value: (p) => p.unrealized_pnl, align: "right", filter: "range", cell: (p) => num(p.unrealized_pnl) },
+    { id: "day_pnl", label: "Day P&L", value: (p) => p.day_pnl, align: "right", filter: "range", cell: (p) => num(p.day_pnl) },
+    { id: "realized_pnl", label: "Realized P&L", value: (p) => p.realized_pnl, align: "right", filter: "range" },
+    { id: "other_fees", label: "Other fees", value: (p) => formatFees(p.other_fees), align: "right", noSort: true },
+  ];
+  const actions: RowAction<PositionRow>[] = [
+    {
+      label: "Roll", hidden: (p) => !offerFor(p),
+      onSelect: (p) => {
+        const o = offerFor(p);
+        if (!o) return;
+        setRollTarget({
+          portfolioId: p.portfolio_id, portfolioCode, root: o.root, netQty: p.net_qty,
+          nearInstrumentId: o.nearInstrumentId, nearSymbol: o.nearSymbol,
+          farInstrumentId: o.farInstrumentId, farSymbol: o.farSymbol,
+        });
+      },
+    },
+  ];
 
   return (
     <div className="flex flex-col gap-3">
@@ -121,96 +186,19 @@ export function PositionsPage({ me, portfolioId: controlled }: { me: Me; portfol
 
       {portfolioId === null ? (
         <p className="text-muted-foreground">No portfolio to view.</p>
-      ) : positions.isLoading ? (
-        <Spinner />
       ) : (
-        <div className="rounded-md border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                {COLS.map(([h, n]) => (
-                  <TableHead key={h} className={n ? "text-right" : undefined}>{h === "Day P&L" ? dayPnlLabel(h) : h}</TableHead>
-                ))}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((p) => (
-                <TableRow key={p.instrument_id}>
-                  <TableCell>
-                    {(() => {
-                      const l = positionLabel(p);
-                      return l.tooltip ? (
-                        <Tooltip>
-                          <TooltipTrigger asChild><span>{l.text}</span></TooltipTrigger>
-                          <TooltipContent>{l.tooltip}</TooltipContent>
-                        </Tooltip>
-                      ) : (
-                        <span>{l.text}</span>
-                      );
-                    })()}
-                    {(() => {
-                      const o = offerFor(p);
-                      if (!o?.due) return null;
-                      const d = daysUntil(today, o.rollDate);
-                      return (
-                        <Badge variant="outline" className="ml-2 border-warn/50 text-warn">
-                          {d > 0 ? `Roll in ${d}d` : d === 0 ? "Roll today" : "Roll overdue"}
-                        </Badge>
-                      );
-                    })()}
-                  </TableCell>
-                  <TableCell className={numeric}>{p.net_qty}</TableCell>
-                  <TableCell className={numeric}>{p.avg_cost}</TableCell>
-                  <TableCell className={numeric}>
-                    {(() => {
-                      const l = priceLabel(p, now);
-                      return (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button
-                              type="button"
-                              aria-label={p.mark === null ? `No price: ${l.sub}` : `Price ${l.text}, ${l.sub}`}
-                              className="inline-flex cursor-help flex-col items-end rounded-sm leading-tight outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                            >
-                              <span className={cn(p.mark === null && "text-sell")}>{l.text}</span>
-                              <span className={cn("text-xs", l.tone === "warn" ? "text-warn" : "text-muted-foreground")}>{l.sub}</span>
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent>
-                            {priceDetails(p).map((line) => <div key={line}>{line}</div>)}
-                          </TooltipContent>
-                        </Tooltip>
-                      );
-                    })()}
-                  </TableCell>
-                  <TableCell className={numeric}>{num(p.market_value)}</TableCell>
-                  <TableCell className={numeric}>{num(p.unrealized_pnl)}</TableCell>
-                  <TableCell className={numeric}>{num(p.day_pnl)}</TableCell>
-                  <TableCell className={numeric}>{p.realized_pnl}</TableCell>
-                  <TableCell className={numeric}>{formatFees(p.other_fees)}</TableCell>
-                  <TableCell className="text-right">
-                    {(() => {
-                      const o = offerFor(p);
-                      if (!o) return null;
-                      return (
-                        <Button size="xs" variant={o.due ? "default" : "secondary"} onClick={() => setRollTarget({
-                          portfolioId: p.portfolio_id, portfolioCode, root: o.root, netQty: p.net_qty,
-                          nearInstrumentId: o.nearInstrumentId, nearSymbol: o.nearSymbol,
-                          farInstrumentId: o.farInstrumentId, farSymbol: o.farSymbol,
-                        })}>Roll</Button>
-                      );
-                    })()}
-                  </TableCell>
-                </TableRow>
-              ))}
-              {rows.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={10} className="py-4 text-center text-muted-foreground">No positions.</TableCell>
-                </TableRow>
-              )}
-            </TableBody>
-          </Table>
-        </div>
+        <ListView
+          id="trade-positions"
+          rows={positions.data}
+          columns={columns}
+          rowKey={(p) => p.instrument_id}
+          noun={{ one: "position", many: "positions" }}
+          search={(p) => `${p.instrument_symbol ?? ""} ${p.instrument_name ?? ""}`}
+          searchPlaceholder="Search instrument…"
+          actions={actions}
+          loading={positions.isLoading}
+          empty="No positions."
+        />
       )}
       <RollDialog target={rollTarget} onClose={() => setRollTarget(null)} />
     </div>

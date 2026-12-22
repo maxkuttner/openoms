@@ -3,12 +3,12 @@ import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Plus } from "lucide-react";
 import { api, ApiError } from "../../api/client";
 import { useApiMutation, useList } from "../../api/hooks";
 import type { Portfolio } from "../../api/types";
 import { FormRow, Notice, Spinner } from "../../components/common";
-import { ConfirmButton } from "../../components/ConfirmButton";
+import { ListView, type ListColumn, type RowAction } from "../../components/ListView";
 import { MultiSelect, NumberInput, Select, TextField } from "../../components/form";
 import { InstrumentSelect } from "../../components/InstrumentSelect";
 import {
@@ -56,42 +56,40 @@ function RestrictedList() {
   const row = editing?.row;
   const problem = row && (row.instrument_id ? validateRestriction(row) : "Pick an instrument.");
 
+  const columns: ListColumn<RestrictedInstrument>[] = [
+    { id: "instrument", label: "Instrument", value: instrumentLabel, filter: "text" },
+    { id: "who", label: "Who may open it", value: (r) => restrictionSummary(r, groups.data ?? []), filter: "list" },
+    { id: "reason", label: "Reason", value: (r) => r.reason ?? "", filter: "text", cell: (r) => r.reason ?? <span className="text-muted-foreground">—</span> },
+  ];
+  const actions: RowAction<RestrictedInstrument>[] = [
+    { label: "Edit", onSelect: (r) => open(r, false) },
+    {
+      label: "Remove",
+      destructive: true,
+      confirm: { title: () => "Remove this restriction?", confirmLabel: "Remove" },
+      onSelect: (r) => remove.mutate(r),
+    },
+  ];
+
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-between">
-        <h2 className="text-base font-semibold">Restricted instruments</h2>
-        <Button size="sm" onClick={() => open({ instrument_id: 0, mode: "BLOCK", group_ids: [], reason: null }, true)}>New</Button>
-      </div>
-      {list.isLoading ? <Spinner /> : (
-        <div className="rounded-md border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Instrument</TableHead><TableHead>Who may open it</TableHead><TableHead>Reason</TableHead><TableHead />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {(list.data ?? []).map((r) => (
-                <TableRow key={r.instrument_id}>
-                  <TableCell>{instrumentLabel(r)}</TableCell>
-                  <TableCell>{restrictionSummary(r, groups.data ?? [])}</TableCell>
-                  <TableCell>{r.reason ?? <span className="text-muted-foreground">—</span>}</TableCell>
-                  <TableCell>
-                    <div className="flex justify-end gap-1.5">
-                      <Button size="xs" variant="secondary" onClick={() => open(r, false)}>Edit</Button>
-                      <ConfirmButton size="xs" variant="ghost" className="text-sell" title="Remove this restriction?"
-                        confirmLabel="Remove" onConfirm={() => remove.mutate(r)}>Remove</ConfirmButton>
-                    </div>
-                  </TableCell>
-                </TableRow>
-              ))}
-              {(list.data ?? []).length === 0 && (
-                <TableRow><TableCell colSpan={4} className="py-4 text-center text-muted-foreground">No restricted instruments.</TableCell></TableRow>
-              )}
-            </TableBody>
-          </Table>
-        </div>
-      )}
+      <h2 className="text-base font-semibold">Restricted instruments</h2>
+      <ListView
+        id="admin-restricted-instruments"
+        rows={list.data}
+        columns={columns}
+        rowKey={(r) => String(r.instrument_id)}
+        noun={{ one: "restriction", many: "restrictions" }}
+        search={(r) => `${instrumentLabel(r)} ${r.reason ?? ""}`}
+        searchPlaceholder="Search instrument or reason…"
+        initialSort={{ id: "instrument" }}
+        actions={actions}
+        onRowClick={(r) => open(r, false)}
+        primary={<Button size="sm" onClick={() => open({ instrument_id: 0, mode: "BLOCK", group_ids: [], reason: null }, true)}><Plus />New restriction</Button>}
+        loading={list.isLoading}
+        error={list.error}
+        empty="No restricted instruments."
+      />
       <Dialog open={!!editing} onOpenChange={(o) => { if (!o) setEditing(null); }}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader><DialogTitle>{editing?.isNew ? "New restriction" : "Edit restriction"}</DialogTitle></DialogHeader>

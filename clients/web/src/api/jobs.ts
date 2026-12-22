@@ -128,6 +128,8 @@ export type JobRunView = {
 
 export type ScheduledJob = {
   name: string;
+  /** What the cockpit calls it; `name` is the key. */
+  title: string;
   description: string;
   schedule: string;
   status: PassStatus;

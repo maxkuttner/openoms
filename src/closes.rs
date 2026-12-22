@@ -241,6 +241,7 @@ pub async fn tick(
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "closes",
+    title: "Official closes",
     description: "Fetches the official close of held instruments.",
     schedule: Schedule::Every(std::time::Duration::from_secs(TICK_SECS)),
 };

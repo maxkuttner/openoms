@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test; Node strips the types itself).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { INACTIVE, isActive, visibleRows, statusOptions } from "./lifecycle.ts";
+import {INACTIVE, isActive, statusOptions} from "./lifecycle.ts";
 
 const rows = [
   { code: "a", status: "ACTIVE" },
@@ -22,11 +22,6 @@ test("anything but ACTIVE counts as inactive", () => {
   assert.ok(!isActive("DISABLED"));
   assert.ok(!isActive("SUSPENDED"));
   assert.ok(!isActive("CLOSED"));
-});
-
-test("inactive rows are hidden until asked for", () => {
-  assert.deepEqual(visibleRows(rows, false).map((r) => r.code), ["a"]);
-  assert.deepEqual(visibleRows(rows, true).map((r) => r.code), ["a", "b", "c"]);
 });
 
 test("the status picker offers only what the table accepts", () => {

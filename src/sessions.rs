@@ -434,6 +434,7 @@ pub async fn sweep_expired(pool: &PgPool) -> Result<u64, sqlx::Error> {
 
 pub(crate) const SWEEP_JOB: JobSpec = JobSpec {
     name: "session_sweep",
+    title: "Session cleanup",
     description: "Deletes browser sessions past their absolute cap.",
     schedule: Schedule::Every(SWEEP_EVERY),
 };

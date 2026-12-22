@@ -444,6 +444,7 @@ pub async fn supervise(state: AppState) {
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "approval_expiry",
+    title: "Approval expiry",
     description: "Times out held orders that nobody approved in time.",
     schedule: Schedule::Every(TICK),
 };

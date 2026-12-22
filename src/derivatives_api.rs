@@ -962,6 +962,7 @@ async fn refresh_once(state: &AppState) -> Result<(usize, usize), String> {
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "contract_refresh",
+    title: "Contract refresh",
     description: "Reloads the contract lists of viewed or held underlyings.",
     schedule: Schedule::Daily { hour: REFRESH_AT.0, minute: REFRESH_AT.1 },
 };

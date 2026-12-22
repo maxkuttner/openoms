@@ -2,11 +2,11 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from "@/components/ui/chart";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { Me } from "../../access";
 import { api } from "../../api/client";
 import type { BlotterRow } from "../../api/types";
 import { Notice, Section } from "../../components/common";
+import { ListView, type ListColumn } from "../../components/ListView";
 import { SampleBadge } from "../../components/market/SampleBadge";
 import { OrderStatus, SideBadge } from "../../components/status";
 import type { PositionRow } from "../../positions";
@@ -75,27 +75,26 @@ function RecentOrders({ portfolioId }: { portfolioId: string }) {
     queryKey: ["/orders", { portfolioId, limit: RECENT }],
     queryFn: () => api.get<BlotterRow[]>(`/orders?limit=${RECENT}&portfolio_id=${encodeURIComponent(portfolioId)}`),
   });
-  const rows = orders.data ?? [];
+  const columns: ListColumn<BlotterRow>[] = [
+    { id: "placed", label: "Placed", value: (o) => o.created_at, cell: (o) => fmtLocal(o.created_at) },
+    { id: "instrument", label: "Instrument", value: (o) => o.instrument_symbol ?? o.instrument_id, filter: "text" },
+    { id: "side", label: "Side", value: (o) => o.side, filter: "list", cell: (o) => <SideBadge side={o.side} /> },
+    { id: "qty", label: "Qty", value: (o) => o.original_qty, align: "right", filter: "range" },
+    { id: "avg_px", label: "Avg px", value: (o) => o.avg_px, align: "right", filter: "range", cell: (o) => o.avg_px ?? "—" },
+    { id: "status", label: "Status", value: (o) => o.status, filter: "list", cell: (o) => <OrderStatus status={o.status} /> },
+  ];
   return (
     <Section title="Recent orders">
-      <Table>
-        <TableHeader>
-          <TableRow><TableHead>Placed</TableHead><TableHead>Instrument</TableHead><TableHead>Side</TableHead><TableHead className="text-right">Qty</TableHead><TableHead className="text-right">Avg px</TableHead><TableHead>Status</TableHead></TableRow>
-        </TableHeader>
-        <TableBody>
-          {rows.map((o) => (
-            <TableRow key={o.order_id}>
-              <TableCell className="num">{fmtLocal(o.created_at)}</TableCell>
-              <TableCell>{o.instrument_symbol ?? o.instrument_id}</TableCell>
-              <TableCell><SideBadge side={o.side} /></TableCell>
-              <TableCell className="num text-right">{o.original_qty}</TableCell>
-              <TableCell className="num text-right">{o.avg_px ?? "—"}</TableCell>
-              <TableCell><OrderStatus status={o.status} /></TableCell>
-            </TableRow>
-          ))}
-          {rows.length === 0 && <TableRow><TableCell colSpan={6} className="text-center text-muted-foreground">No orders.</TableCell></TableRow>}
-        </TableBody>
-      </Table>
+      <ListView
+        id="portfolio-recent-orders"
+        rows={orders.data}
+        columns={columns}
+        rowKey={(o) => o.order_id}
+        noun={{ one: "order", many: "orders" }}
+        initialSort={{ id: "placed", dir: "desc" }}
+        loading={orders.isLoading}
+        empty="No orders."
+      />
     </Section>
   );
 }

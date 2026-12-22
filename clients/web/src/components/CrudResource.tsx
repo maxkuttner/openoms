@@ -1,19 +1,17 @@
 import { useState, type ReactNode } from "react";
-import { X } from "lucide-react";
+import { Plus } from "lucide-react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { cn } from "@/lib/utils";
 import { NumberInput, Select, TextField } from "./form";
-import { Spinner } from "./common";
-import { ConfirmButton } from "./ConfirmButton";
+import { ListView, type ListColumn, type RowAction } from "./ListView";
 import { Pill } from "./status";
 import { api } from "../api/client";
-import { useList, useApiMutation } from "../api/hooks";
+import { notifyError, notifyOk, useList, useApiMutation } from "../api/hooks";
 import { InstrumentSelect } from "./InstrumentSelect";
-import { useLifecycle } from "./Lifecycle";
-import type { Resource } from "../lifecycle";
+import { INACTIVE, isActive, type Resource } from "../lifecycle";
+import type { Cell } from "../listView";
 import { changedOnly, initialFormValues } from "../crud";
 
 export type Field = {
@@ -37,7 +35,17 @@ export type Field = {
 
 type Option = { value: string; label: string };
 
-export type Column = { key: string; label: string; render?: (row: any) => ReactNode };
+export type Column = {
+  key: string;
+  label: string;
+  render?: (row: any) => ReactNode;
+  /** What it sorts and filters by; default row[key]. */
+  value?: (row: any) => Cell;
+  filter?: "text" | "list" | "range";
+  align?: "right";
+  defaultHidden?: boolean;
+  noSort?: boolean;
+};
 
 type Props = {
   title: string;
@@ -47,12 +55,17 @@ type Props = {
   fields: Field[];
   editable?: boolean;
   deletable?: boolean;
-  // Extra per-row action rendered in the action cell, before Edit. Additive —
-  // omit it and nothing changes.
-  rowAction?: (row: any) => ReactNode;
-  // Rows are deactivated instead of deleted: checkboxes, a Deactivate bar,
-  // inactive rows hidden behind a "Show inactive" switch, and Reactivate.
+  // More entries for the row's ⋯ menu, before Edit.
+  actions?: RowAction<any>[];
+  // Rows are deactivated instead of deleted: Deactivate and Reactivate in the
+  // row menu, and the list opens filtered to active rows.
   lifecycle?: { resource: Resource; afterChange?: () => Promise<unknown> };
+  // Where the list remembers its columns and sort; default the path.
+  listId?: string;
+  // What one row is called ("strategy"); default the title.
+  noun?: { one: string; many: string };
+  // The text the search box looks in; default every column's value.
+  search?: (row: any) => string;
   // Create form only: given the values before and after a change, the fields
   // to set as a consequence (e.g. a code derived from two selects).
   derive?: (previous: Record<string, any>, next: Record<string, any>) => Record<string, any>;
@@ -111,17 +124,12 @@ function FieldInput({ field, form }: { field: Field; form: Form }) {
 }
 
 export function CrudResource({
-  title, path, idKey = "id", columns, fields, editable, deletable, rowAction, lifecycle, derive, onCreated, rowFilter, creatable = true, partialPut,
+  title, path, idKey = "id", columns, fields, editable, deletable, actions = [], lifecycle, derive, onCreated, rowFilter, creatable = true, partialPut,
+  listId, noun, search,
 }: Props) {
+  const qc = useQueryClient();
   const list = useList<any>(path);
-  const life = useLifecycle(list.data, {
-    resource: lifecycle?.resource ?? "principal",
-    path,
-    idKey,
-    label: (r) => String(r.code ?? r[idKey]),
-    afterChange: lifecycle?.afterChange,
-  });
-  const rows = (lifecycle ? life.visible : (list.data ?? [])).filter(rowFilter ?? (() => true));
+  const rows = list.data?.filter(rowFilter ?? (() => true));
   const [editing, setEditing] = useState<any | null>(null); // row being edited, or {} for create
   const isCreate = editing && !editing[idKey];
 
@@ -166,71 +174,74 @@ export function CrudResource({
     success: "Deleted",
   });
 
-  const hasActions = editable || deletable || rowAction;
+  const setStatus = useMutation({
+    mutationFn: async ({ row, status }: { row: any; status: string }) => {
+      await api.patch(`${path}/${encodeURIComponent(String(row[idKey]))}`, { status });
+      await lifecycle?.afterChange?.();
+      return status;
+    },
+    onSuccess: (status) => notifyOk(isActive(status) ? "Reactivated" : "Deactivated"),
+    onError: notifyError,
+    onSettled: () => qc.invalidateQueries({ queryKey: [path] }),
+  });
+
+  const label = (r: any) => String(r.code ?? r[idKey]);
+  const live = (r: any) => !lifecycle || isActive(r.status);
+  const menu: RowAction<any>[] = [
+    ...actions,
+    ...(editable ? [{ label: "Edit", onSelect: open, hidden: (r: any) => !live(r) }] : []),
+    ...(lifecycle ? [
+      { label: "Reactivate", hidden: live, onSelect: (r: any) => setStatus.mutate({ row: r, status: "ACTIVE" }) },
+      {
+        label: "Deactivate", destructive: true, hidden: (r: any) => !live(r),
+        confirm: {
+          title: (r: any) => `Deactivate ${label(r)}?`,
+          description: () => `Sets it to ${INACTIVE[lifecycle.resource]}. Its history stays; Reactivate brings it back.`,
+        },
+        onSelect: (r: any) => setStatus.mutate({ row: r, status: INACTIVE[lifecycle.resource] }),
+      },
+    ] : []),
+    ...(deletable ? [{
+      label: "Delete", destructive: true,
+      confirm: { title: (r: any) => `Delete ${label(r)}?`, confirmLabel: "Delete" },
+      onSelect: (r: any) => remove.mutate(r),
+    }] : []),
+  ];
+
+  const value = (c: Column) => c.value ?? ((r: any) => cellValue(r[c.key]));
+  const listColumns: ListColumn<any>[] = columns.map((c) => ({
+    id: c.key,
+    label: c.label,
+    value: value(c),
+    filter: c.filter ?? (c.key === "status" || c.key === "state" ? "list" : undefined),
+    align: c.align,
+    defaultHidden: c.defaultHidden,
+    noSort: c.noSort,
+    cell: c.render ?? ((r: any) => formatCell(r[c.key])),
+  }));
+  const one = noun ?? { one: title.toLowerCase().replace(/s$/, ""), many: title.toLowerCase() };
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-between">
-        <h2 className="text-base font-semibold">{title}</h2>
-        <div className="flex items-center gap-3">
-          {lifecycle && life.switchControl}
-          {creatable && <Button size="sm" onClick={() => open(null)}>New</Button>}
-        </div>
-      </div>
-      {lifecycle && life.selectionBar}
-
-      {list.isLoading ? (
-        <Spinner />
-      ) : (
-        <div className="rounded-md border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                {lifecycle && <TableHead className="w-10">{life.headerCheckbox}</TableHead>}
-                {columns.map((c) => <TableHead key={c.key}>{c.label}</TableHead>)}
-                {hasActions && <TableHead />}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((row) => (
-                <TableRow key={row[idKey]} className={cn(lifecycle && !life.isActive(row) && "text-muted-foreground")}>
-                  {lifecycle && <TableCell>{life.rowCheckbox(row)}</TableCell>}
-                  {columns.map((c) => (
-                    <TableCell key={c.key}>{c.render ? c.render(row) : formatCell(row[c.key])}</TableCell>
-                  ))}
-                  {hasActions && (
-                    <TableCell>
-                      <div className="flex justify-end gap-1.5">
-                        {rowAction?.(row)}
-                        {lifecycle && !life.isActive(row)
-                          ? life.reactivateButton(row)
-                          : editable && <Button size="xs" variant="secondary" onClick={() => open(row)}>Edit</Button>}
-                        {deletable && (
-                          <ConfirmButton size="icon-xs" variant="ghost" className="text-sell" aria-label="Delete"
-                            title="Delete this row?" confirmLabel="Delete" onConfirm={() => remove.mutate(row)}>
-                            <X />
-                          </ConfirmButton>
-                        )}
-                      </div>
-                    </TableCell>
-                  )}
-                </TableRow>
-              ))}
-              {rows.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={columns.length + 2} className="py-4 text-center text-muted-foreground">No rows yet.</TableCell>
-                </TableRow>
-              )}
-            </TableBody>
-          </Table>
-        </div>
-      )}
-
-      {lifecycle && life.confirmModal}
+      <h2 className="text-base font-semibold">{title}</h2>
+      <ListView
+        id={listId ?? path}
+        rows={rows}
+        columns={listColumns}
+        rowKey={(r) => String(r[idKey])}
+        noun={one}
+        search={search ?? ((r) => columns.map((c) => String(value(c)(r) ?? "")).join(" "))}
+        initialFilters={lifecycle ? { status: { kind: "list", values: ["ACTIVE"] } } : undefined}
+        actions={menu}
+        onRowClick={editable ? (r) => { if (live(r)) open(r); } : undefined}
+        primary={creatable && <Button size="sm" onClick={() => open(null)}><Plus />New {one.one}</Button>}
+        loading={list.isLoading}
+        error={list.error}
+      />
 
       <Dialog open={!!editing} onOpenChange={(o) => { if (!o) setEditing(null); }}>
         <DialogContent className="sm:max-w-md">
-          <DialogHeader><DialogTitle>{isCreate ? `New ${title}` : `Edit ${title}`}</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>{isCreate ? `New ${one.one}` : `Edit ${label(editing ?? {})}`}</DialogTitle></DialogHeader>
           <form onSubmit={(e) => { e.preventDefault(); save.mutate(values); }} className="flex flex-col gap-3">
             {fields
               .filter((f) => (isCreate ? f.inCreate !== false : f.inEdit !== false))
@@ -244,6 +255,12 @@ export function CrudResource({
       </Dialog>
     </div>
   );
+}
+
+/** A plain cell as the list sorts and filters it: booleans read yes/no. */
+function cellValue(v: unknown): Cell {
+  if (typeof v === "boolean") return v ? "yes" : "no";
+  return v as Cell;
 }
 
 function formatCell(v: unknown): ReactNode {

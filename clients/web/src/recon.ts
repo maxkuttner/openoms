@@ -90,10 +90,6 @@ export function sweepSummary(r: SweepReport): string {
   return `${parts.join(", ")}; ${served}`;
 }
 
-export function openBreakCount(breaks: { status: string }[] | undefined): number {
-  return breaks?.filter((b) => b.status === "open").length ?? 0;
-}
-
 export function eventCount(events: unknown): number {
   return Array.isArray(events) ? events.length : 0;
 }

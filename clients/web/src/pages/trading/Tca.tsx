@@ -3,20 +3,19 @@ import { useQuery } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { api, ApiError } from "../../api/client";
 import { Notice, Spinner } from "../../components/common";
 import { downloadCsv } from "../../components/download";
 import { Segmented, Select } from "../../components/form";
 import { SideBadge } from "../../components/status";
-import { numeric } from "../../components/trading/table";
+import { ListView, type ListColumn } from "../../components/ListView";
 import { useSession } from "../../shell/session";
 import { fmtNum } from "../../allocations";
 import { fmtLocal } from "../../tradeTimes";
 import type { OrderTca, TcaRow } from "../../api/types";
 import {
-  GROUPS, benchmarkNote, bpsClass, bpsLabel, csvPath, groupLabel, groupRows, measuredCell, reasonText, tcaPath, tcaRangeProblem, type TcaGroup, type TcaParams,
+  GROUPS, benchmarkNote, bpsClass, bpsLabel, csvPath, groupLabel, measuredCell, reasonText, tcaPath, tcaRangeProblem, type TcaGroup, type TcaParams,
 } from "../../tca";
 
 const errText = (e: unknown) => (e instanceof ApiError ? `${e.status}: ${e.message}` : String(e));
@@ -34,74 +33,82 @@ function Bps({ bps, reason, count }: { bps?: number | null; reason?: string; cou
 
 function SummaryTable({ rows, group }: { rows: TcaRow[]; group: TcaGroup }) {
   const label = group === "strategy" ? "Strategy" : "Portfolio";
+  const columns: ListColumn<TcaRow>[] = [
+    { id: "currency", label: "Currency", value: (r) => r.currency, filter: "list" },
+    {
+      id: "group", label, value: (r) => groupLabel(r.group), filter: "text",
+      cell: (r) => {
+        const note = reasonText(r);
+        return (
+          <span className={cn(r.group == null && "text-muted-foreground")}>
+            {groupLabel(r.group)}
+            {note && <span className="ml-2 text-xs text-muted-foreground">{note}</span>}
+          </span>
+        );
+      },
+    },
+    { id: "orders", label: "Orders", value: (r) => r.orders, filter: "range", align: "right" },
+    {
+      id: "arrival", label: "Arrival slippage", value: (r) => r.arrival_bps, filter: "range", align: "right",
+      cell: (r) => <Bps bps={r.arrival_bps} count={measuredCell(r.arrival_bps, r.measured_arrival, r.orders).count} />,
+    },
+    {
+      id: "vwap", label: "VWAP slippage", value: (r) => r.vwap_bps, filter: "range", align: "right",
+      cell: (r) => <Bps bps={r.vwap_bps} count={measuredCell(r.vwap_bps, r.measured_vwap, r.orders).count} />,
+    },
+  ];
   return (
-    <div className="flex flex-col gap-3">
-      {groupRows(rows).map(({ currency, rows }) => (
-        <div key={currency} className="rounded-md border">
-          <div className="border-b px-3 py-1.5 text-xs font-semibold text-muted-foreground">{currency}</div>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{label}</TableHead>
-                <TableHead className="text-right">Orders</TableHead>
-                <TableHead className="text-right">Arrival slippage</TableHead>
-                <TableHead className="text-right">VWAP slippage</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((r) => {
-                const a = measuredCell(r.arrival_bps, r.measured_arrival, r.orders);
-                const v = measuredCell(r.vwap_bps, r.measured_vwap, r.orders);
-                const note = reasonText(r);
-                return (
-                  <TableRow key={r.group ?? "none"}>
-                    <TableCell className={cn(r.group == null && "text-muted-foreground")}>
-                      {groupLabel(r.group)}
-                      {note && <div className="text-xs text-muted-foreground">{note}</div>}
-                    </TableCell>
-                    <TableCell className={numeric}>{r.orders}</TableCell>
-                    <TableCell className={numeric}><Bps bps={r.arrival_bps} count={a.count} /></TableCell>
-                    <TableCell className={numeric}><Bps bps={r.vwap_bps} count={v.count} /></TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </div>
-      ))}
-    </div>
+    <ListView
+      id={`tca-${group}`}
+      rows={rows}
+      columns={columns}
+      rowKey={(r) => `${r.currency}/${r.group ?? ""}`}
+      noun={{ one: group, many: group === "strategy" ? "strategies" : "portfolios" }}
+      search={(r) => `${r.currency} ${groupLabel(r.group)}`}
+      searchPlaceholder={`Search ${label.toLowerCase()}…`}
+      initialSort={{ id: "currency" }}
+      empty="No measured orders in this range."
+    />
   );
 }
 
 function OrdersTable({ rows }: { rows: OrderTca[] }) {
+  const columns: ListColumn<OrderTca>[] = [
+    {
+      id: "order", label: "Order", value: (o) => o.symbol, filter: "text",
+      cell: (o) => (
+        <>
+          {o.symbol}{o.strategy_code && <span className="ml-1 text-xs text-muted-foreground">{o.strategy_code}</span>}
+          <span className="ml-2 text-xs text-muted-foreground">{fmtLocal(o.vwap_to)}</span>
+        </>
+      ),
+    },
+    { id: "portfolio", label: "Portfolio", value: (o) => o.portfolio_code, filter: "list" },
+    { id: "side", label: "Side", value: (o) => o.side, filter: "list", cell: (o) => <SideBadge side={o.side} /> },
+    { id: "filled", label: "Filled", value: (o) => o.filled_qty, filter: "range", align: "right", cell: (o) => fmtNum(o.filled_qty) },
+    { id: "avg_px", label: "Avg px", value: (o) => o.avg_px, filter: "range", align: "right", cell: (o) => fmtNum(o.avg_px) },
+    { id: "notional", label: "Notional", value: (o) => o.notional, filter: "range", align: "right", cell: (o) => `${fmtNum(o.notional)} ${o.currency}` },
+    {
+      id: "arrival", label: "Arrival slippage", value: (o) => o.slippage_arrival_bps, filter: "range", align: "right",
+      cell: (o) => <Bps bps={o.slippage_arrival_bps} reason={benchmarkNote(o.arrival_reason)} />,
+    },
+    {
+      id: "vwap", label: "VWAP slippage", value: (o) => o.slippage_vwap_bps, filter: "range", align: "right",
+      cell: (o) => <Bps bps={o.slippage_vwap_bps} reason={benchmarkNote(o.vwap_reason)} />,
+    },
+  ];
   return (
-    <div className="rounded-md border">
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Order</TableHead><TableHead>Portfolio</TableHead><TableHead>Side</TableHead>
-            <TableHead className="text-right">Filled</TableHead><TableHead className="text-right">Avg px</TableHead>
-            <TableHead className="text-right">Notional</TableHead>
-            <TableHead className="text-right">Arrival slippage</TableHead><TableHead className="text-right">VWAP slippage</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {rows.map((o) => (
-            <TableRow key={o.order_id}>
-              <TableCell>{o.symbol}{o.strategy_code && <span className="ml-1 text-xs text-muted-foreground">{o.strategy_code}</span>}<div className="text-xs text-muted-foreground">{fmtLocal(o.vwap_to)}</div></TableCell>
-              <TableCell>{o.portfolio_code}</TableCell>
-              <TableCell><SideBadge side={o.side} /></TableCell>
-              <TableCell className={numeric}>{fmtNum(o.filled_qty)}</TableCell>
-              <TableCell className={numeric}>{fmtNum(o.avg_px)}</TableCell>
-              <TableCell className={numeric}>{fmtNum(o.notional)} {o.currency}</TableCell>
-              <TableCell className={numeric}><Bps bps={o.slippage_arrival_bps} reason={benchmarkNote(o.arrival_reason)} /></TableCell>
-              <TableCell className={numeric}><Bps bps={o.slippage_vwap_bps} reason={benchmarkNote(o.vwap_reason)} /></TableCell>
-            </TableRow>
-          ))}
-          {rows.length === 0 && <TableRow><TableCell colSpan={8} className="py-4 text-center text-muted-foreground">No measured orders in this range.</TableCell></TableRow>}
-        </TableBody>
-      </Table>
-    </div>
+    <ListView
+      id="tca-orders"
+      rows={rows}
+      columns={columns}
+      rowKey={(o) => o.order_id}
+      noun={{ one: "order", many: "orders" }}
+      search={(o) => `${o.symbol} ${o.strategy_code ?? ""} ${o.portfolio_code}`}
+      searchPlaceholder="Search symbol, strategy or portfolio…"
+      initialSort={{ id: "order" }}
+      empty="No measured orders in this range."
+    />
   );
 }
 
@@ -140,9 +147,7 @@ export function TcaPage() {
       {q.isError && <Notice title="Could not load the report.">{errText(q.error)}</Notice>}
       {q.isLoading && <Spinner />}
       {problem === null && q.data && (group === "order" ? <OrdersTable rows={q.data as OrderTca[]} /> : (
-        (q.data as TcaRow[]).length === 0
-          ? <Notice tone="info">No measured orders in this range.</Notice>
-          : <SummaryTable rows={q.data as TcaRow[]} group={group} />
+        <SummaryTable rows={q.data as TcaRow[]} group={group} />
       ))}
     </div>
   );

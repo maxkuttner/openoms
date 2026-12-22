@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test; Node strips the types itself).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { adoptBreak, dismissBreak, errorText, lookbackOptions, openBreakCount, reconPatch, rulePriority, DEFAULT_RULE_PRIORITY, showAccounts, sweepSummary } from "./recon.ts";
+import {adoptBreak, dismissBreak, errorText, lookbackOptions, reconPatch, rulePriority, DEFAULT_RULE_PRIORITY, showAccounts, sweepSummary} from "./recon.ts";
 
 test("blank_rule_priority_cannot_save", () => {
   assert.equal(rulePriority(""), null, "blank is not 0 (highest precedence)");
@@ -49,11 +49,6 @@ test("the settings patch carries only what was set", () => {
     eod_lookback: "1m",
     intraday_poll_secs: 30,
   });
-});
-
-test("open breaks are counted", () => {
-  assert.equal(openBreakCount([{ status: "open" }, { status: "open" }]), 2);
-  assert.equal(openBreakCount(undefined), 0);
 });
 
 test("the sweep summary says what the venue served", () => {

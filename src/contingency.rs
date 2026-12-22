@@ -415,6 +415,7 @@ pub async fn supervise(state: AppState) {
 
 pub(crate) const JOB: JobSpec = JobSpec {
     name: "contingency_sweep",
+    title: "OCO and bracket sweep",
     description: "Cancels orphaned OCO and bracket legs and sends released legs.",
     schedule: Schedule::Every(SWEEP_EVERY),
 };
