@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { Me } from "../../access";
@@ -10,10 +11,13 @@ const FILTERS: [StatusFilter, string][] = [["all", "All"], ["open", "Open"], ["f
 
 /** Every order the user may see: status buckets and search over the blotter (portfolio picker, cancel, timeline). */
 export function OrdersPage({ me }: { me: Me }) {
-  const [filter, setFilter] = useState<StatusFilter>("all");
-  const [query, setQuery] = useState("");
-  const [portfolioId, setPortfolioId] = useState<string | null>(null);
   const viewable = me.portfolios.filter((p) => p.can_view);
+  // A link can open it on one book and a search (Positions › Orders: ?book=CODE&q=SYMBOL).
+  const [params] = useSearchParams();
+  const linked = viewable.find((p) => p.code === params.get("book"))?.portfolio_id ?? null;
+  const [filter, setFilter] = useState<StatusFilter>("all");
+  const [query, setQuery] = useState(params.get("q") ?? "");
+  const [portfolioId, setPortfolioId] = useState<string | null>(linked);
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">

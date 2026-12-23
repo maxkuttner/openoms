@@ -10,7 +10,7 @@ const shape = (items: NavItem[]) => items.map((i) => ("pages" in i ? [i.id, ...i
 const flat = (items: NavItem[]) => items.flatMap((i) => ("pages" in i ? i.pages : [i]));
 test("sidebar order for a non-admin", () =>
   assert.deepEqual(shape(sidebarFor(false)), [
-    ["trade", "/", "/strategies", "/api"], ["portfolios", "/portfolios", "/allocations"], ["orders", "/orders"],
+    ["trade", "/", "/strategies", "/api"], ["portfolios", "/positions", "/allocations"], ["orders", "/orders"],
     ["post-trade", "/statements", "/tca"], "/jobs", "/events",
   ]));
 test("admin sidebar ends with the Admin group", () => {
@@ -20,12 +20,12 @@ test("admin sidebar ends with the Admin group", () => {
 test("sidebar labels", () => {
   const g = sidebarFor(false, true).filter((i): i is NavGroup => "pages" in i);
   assert.deepEqual(g.flatMap((x) => x.pages).map((p) => p.label ?? p.title), [
-    "Trade entry", "Strategies", "API Keys", "All portfolios", "Allocations", "History", "Approvals", "Statements", "Execution quality",
+    "Trade entry", "Strategies", "API Keys", "Positions", "Allocations", "History", "Approvals", "Statements", "Execution quality",
   ]);
 });
 test("every page path is in the sidebar exactly once", () => {
   const paths = flat(sidebarFor(false, true)).map((p) => p.path).sort();
-  assert.deepEqual(paths, ["/", "/allocations", "/api", "/approvals", "/events", "/jobs", "/orders", "/portfolios", "/statements", "/strategies", "/tca"]);
+  assert.deepEqual(paths, ["/", "/allocations", "/api", "/approvals", "/events", "/jobs", "/orders", "/positions", "/statements", "/strategies", "/tca"]);
   assert.equal(new Set(paths).size, paths.length);
 });
 test("admin group deep-links each admin tab's first page", () =>
@@ -38,7 +38,7 @@ test("non-admin sidebar has no Admin group", () => {
   assert.ok(commandItems(false).every((p) => !p.path.startsWith("/admin")));
 });
 test("legacy paths map to new pages", () => {
-  assert.equal(legacyRedirect("/positions"), "/portfolios");
+  assert.equal(legacyRedirect("/portfolios"), "/positions");
   assert.equal(legacyRedirect("/reported"), "/strategies");
   assert.equal(legacyRedirect("/orders"), null);
 });

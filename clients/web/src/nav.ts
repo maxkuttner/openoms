@@ -24,7 +24,7 @@ export const PORTFOLIOS_GROUP: NavGroup = {
   id: "portfolios",
   title: "Portfolios",
   pages: [
-    { id: "portfolios", title: "Portfolios", label: "All portfolios", path: "/portfolios" },
+    { id: "positions", title: "Positions", path: "/positions" },
     { id: "allocations", title: "Allocations", path: "/allocations" },
   ],
 };
@@ -99,7 +99,7 @@ export function sidebarFor(isAdmin: boolean, canApprove = false): NavItem[] {
   return isAdmin ? [...items, ADMIN_GROUP] : items;
 }
 
-const LEGACY: Record<string, string> = { "/positions": "/portfolios", "/reported": "/strategies", "/admin/blotter": "/orders" };
+const LEGACY: Record<string, string> = { "/portfolios": "/positions", "/reported": "/strategies", "/admin/blotter": "/orders" };
 
 /** Where a pre-redesign path now lives, or null. */
 export function legacyRedirect(path: string): string | null {

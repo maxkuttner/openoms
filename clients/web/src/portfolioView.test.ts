@@ -1,25 +1,51 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { exposureShares, samplePnl } from "./portfolioView.ts";
+import { exposureShares, fmtAmount, fmtPrice, fmtQty, pickBook } from "./portfolioView.ts";
 
-const p = (instrument_symbol: string | null, market_value: number | null, instrument_id = instrument_symbol ?? "x") =>
-  ({ instrument_symbol, instrument_id, market_value });
+const books = [
+  { portfolio_id: "p1", code: "MAIN", can_view: true },
+  { portfolio_id: "p2", code: "MM7", can_view: true },
+  { portfolio_id: "p3", code: "HIDDEN", can_view: false },
+];
 
-test("exposureShares keeps the top N by absolute value and folds the rest into Other", () => {
-  const r = exposureShares([p("A", 50), p("B", -30), p("C", 10), p("D", 6), p("E", 4)], 3);
-  assert.deepEqual(r.map((x) => x.label), ["A", "B", "C", "Other"]);
-  assert.equal(r.reduce((s, x) => s + x.pct, 0), 100);
-  assert.equal(r[1].pct, 30);
+test("pickBook prefers the URL, then the remembered book, then the first viewable", () => {
+  assert.equal(pickBook(books, "MM7", "p1"), "p2");
+  assert.equal(pickBook(books, null, "p2"), "p2");
+  assert.equal(pickBook(books, null, null), "p1");
+  assert.equal(pickBook(books, "p2", null), "p2", "an id in the URL works too");
 });
-test("exposureShares skips unpriced positions and handles none", () => {
-  assert.deepEqual(exposureShares([p("A", null), p("B", 0)], 3), []);
-  assert.deepEqual(exposureShares([], 3), []);
-  assert.deepEqual(exposureShares([p(null, 5, "42")], 3), [{ label: "42", pct: 100 }]);
+test("pickBook ignores a book the user may not view or that does not exist", () => {
+  assert.equal(pickBook(books, "HIDDEN", null), "p1");
+  assert.equal(pickBook(books, "GONE", "p3"), "p1");
+  assert.equal(pickBook([], "MAIN", null), null);
 });
-test("samplePnl is deterministic per seed", () => {
-  const a = samplePnl("p1", 30);
-  assert.equal(a.length, 30);
-  assert.deepEqual(a, samplePnl("p1", 30));
-  assert.notDeepEqual(a, samplePnl("p2", 30));
-  assert.ok(a.every((d) => Number.isFinite(d.pnl) && /^\d{4}-\d{2}-\d{2}$/.test(d.date)));
+
+const p = (instrument_id: string, currency: string, market_value: number | null) => ({ instrument_id, currency, market_value });
+
+test("exposureShares is per currency, by absolute market value, one decimal", () => {
+  const s = exposureShares([p("A", "USD", 300), p("B", "USD", -100), p("C", "EUR", 50)]);
+  assert.equal(s.get("A"), 75);
+  assert.equal(s.get("B"), 25);
+  assert.equal(s.get("C"), 100, "currencies are never mixed");
+});
+test("exposureShares leaves unpriced positions unknown, not zero", () => {
+  const s = exposureShares([p("A", "USD", null), p("B", "USD", 0), p("C", "USD", 3)]);
+  assert.equal(s.get("A"), null);
+  assert.equal(s.get("B"), 0);
+  assert.equal(s.get("C"), 100);
+  assert.equal(exposureShares([p("Z", "USD", 0)]).get("Z"), null, "no exposure at all: no share");
+});
+
+test("numbers are rounded for reading", () => {
+  assert.equal(fmtQty(3.8299999999999272), "3.83");
+  assert.equal(fmtQty(-1500), "-1,500");
+  assert.equal(fmtPrice(61004.5), "61,004.50");
+  assert.equal(fmtPrice(0.000012345), "0.00001235");
+  assert.equal(fmtAmount(25621.894), "25,621.89");
+  assert.equal(fmtAmount(-0.001), "0.00", "no negative zero");
+  for (const f of [fmtQty, fmtPrice, fmtAmount]) {
+    assert.equal(f(null), "—");
+    assert.equal(f(undefined), "—");
+    assert.equal(f(Number.NaN), "—");
+  }
 });

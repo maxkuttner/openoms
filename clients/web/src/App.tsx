@@ -8,7 +8,7 @@ import { Shell } from "./shell/Shell";
 import { AdminPanel } from "./shell/AdminPanel";
 import { useSession } from "./shell/session";
 import { TradePage } from "./pages/trading/Trade";
-import { PortfoliosPage as TradingPortfoliosPage } from "./pages/trading/Portfolios";
+import { PositionsPage } from "./pages/trading/Positions";
 import { StrategiesPage as ReportedStrategiesPage } from "./pages/trading/Strategies";
 import { ApiKeysPage } from "./pages/trading/Api";
 import { OrdersPage } from "./pages/trading/Orders";
@@ -49,9 +49,9 @@ function Approvals() {
   return <ApprovalsPage me={me} />;
 }
 
-function Portfolios() {
+function Positions() {
   const { me } = useSession();
-  return <TradingPortfoliosPage me={me} />;
+  return <PositionsPage me={me} />;
 }
 
 /** The whole app. Sign-in and the access page render without a session. */
@@ -64,7 +64,7 @@ export function App() {
         <Route index element={<Trade />} />
         <Route path="strategies" element={<ReportedStrategiesPage />} />
         <Route path="api" element={<ApiKeysPage />} />
-        <Route path="portfolios" element={<Portfolios />} />
+        <Route path="positions" element={<Positions />} />
         <Route path="orders" element={<Orders />} />
         <Route path="allocations" element={<AllocationsPage />} />
         <Route path="tca" element={<TcaPage />} />
@@ -72,7 +72,7 @@ export function App() {
         <Route path="approvals" element={<Approvals />} />
         <Route path="jobs" element={<JobsPage />} />
         <Route path="events" element={<EventsPage />} />
-        <Route path="positions" element={<Navigate to={legacyRedirect("/positions")!} replace />} />
+        <Route path="portfolios" element={<Navigate to={legacyRedirect("/portfolios")!} replace />} />
         <Route path="reported" element={<Navigate to={legacyRedirect("/reported")!} replace />} />
         <Route path="settings" element={<AccountSettings />} />
         <Route path="admin" element={<AdminPanel />}>

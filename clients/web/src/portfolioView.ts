@@ -1,44 +1,51 @@
-// Pure logic for the Portfolios and Orders pages.
+// Pure logic for the Positions page: which book it opens on, each position's
+// share of its currency's exposure, and how its numbers are rounded.
+
+type Book = { portfolio_id: string; code: string; can_view?: boolean };
 
 /** The portfolio a page opens on: the first one the user may view, or null. */
 export function pickDefaultPortfolio(portfolios: { portfolio_id: string; can_view?: boolean }[]): string | null {
   return portfolios.find((p) => p.can_view !== false)?.portfolio_id ?? null;
 }
 
-type Exposed = { instrument_id: string; instrument_symbol: string | null; market_value: number | null };
+/**
+ * The book the Positions page shows: the one named in the URL (?book=CODE), else the
+ * one last picked, else the first viewable. A code or id the user may not view is ignored.
+ */
+export function pickBook(books: Book[], fromUrl: string | null, remembered: string | null): string | null {
+  const viewable = books.filter((b) => b.can_view !== false);
+  const find = (key: string | null) =>
+    key ? viewable.find((b) => b.code === key || b.portfolio_id === key)?.portfolio_id ?? null : null;
+  return find(fromUrl) ?? find(remembered) ?? viewable[0]?.portfolio_id ?? null;
+}
+
+type Exposed = { instrument_id: string; currency: string; market_value: number | null };
 
 /**
- * Each position's share of gross exposure (|market value|), largest first, the top `top`
- * kept and the rest folded into "Other". Unpriced or flat positions are left out.
- * Percentages are whole numbers that sum to 100 (largest remainder).
+ * Each priced position's share of gross exposure (|market value|) in its own currency,
+ * in percent with one decimal. Currencies are never mixed (no FX). Unpriced
+ * positions get null: their share is unknown, not zero.
  */
-export function exposureShares(rows: Exposed[], top: number): { label: string; pct: number }[] {
-  const sized = rows
-    .filter((r) => r.market_value !== null && r.market_value !== 0)
-    .map((r) => ({ label: r.instrument_symbol ?? r.instrument_id, v: Math.abs(r.market_value!) }))
-    .sort((a, b) => b.v - a.v);
-  const gross = sized.reduce((s, r) => s + r.v, 0);
-  if (gross === 0) return [];
-  const kept = sized.slice(0, top);
-  const rest = sized.slice(top).reduce((s, r) => s + r.v, 0);
-  const parts = rest > 0 ? [...kept, { label: "Other", v: rest }] : kept;
-  const raw = parts.map((p) => (p.v / gross) * 100);
-  const pct = raw.map(Math.floor);
-  let left = 100 - pct.reduce((s, x) => s + x, 0);
-  [...raw.keys()].sort((a, b) => (raw[b] - pct[b]) - (raw[a] - pct[a])).forEach((i) => { if (left-- > 0) pct[i]++; });
-  return parts.map((p, i) => ({ label: p.label, pct: pct[i] }));
+export function exposureShares(rows: Exposed[]): Map<string, number | null> {
+  const gross = new Map<string, number>();
+  for (const r of rows) if (r.market_value !== null) gross.set(r.currency, (gross.get(r.currency) ?? 0) + Math.abs(r.market_value));
+  const out = new Map<string, number | null>();
+  for (const r of rows) {
+    const g = gross.get(r.currency) ?? 0;
+    out.set(r.instrument_id, r.market_value === null || g === 0 ? null : Math.round((Math.abs(r.market_value) / g) * 1000) / 10);
+  }
+  return out;
 }
 
-/** Made-up daily cumulative P&L for the chart until a P&L history exists (shown with a Sample badge). */
-export function samplePnl(seed: string, days: number): { date: string; pnl: number }[] {
-  let h = 2166136261;
-  for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619);
-  let x = h >>> 0;
-  const rnd = () => ((x = (Math.imul(x, 1664525) + 1013904223) >>> 0) / 4294967296);
-  const end = Date.UTC(2026, 10, 23);
-  let pnl = 0;
-  return Array.from({ length: days }, (_, i) => {
-    pnl += (rnd() - 0.45) * 400;
-    return { date: new Date(end - (days - 1 - i) * 86400000).toISOString().slice(0, 10), pnl: Math.round(pnl * 100) / 100 };
-  });
-}
+const fmt = (n: number, min: number, max: number) => {
+  const v = n.toLocaleString("en-US", { minimumFractionDigits: min, maximumFractionDigits: max });
+  return /^-0(\.0*)?$/.test(v) ? v.slice(1) : v;
+};
+const ok = (n: number | null | undefined): n is number => n !== null && n !== undefined && Number.isFinite(n);
+
+/** A quantity: up to 8 decimals, trailing zeros dropped (3.8299999999999272 → "3.83"). */
+export const fmtQty = (n: number | null | undefined): string => (ok(n) ? fmt(n, 0, 8) : "—");
+/** A price: at least 2 decimals, up to 8. */
+export const fmtPrice = (n: number | null | undefined): string => (ok(n) ? fmt(n, 2, 8) : "—");
+/** A money amount: 2 decimals with thousands separators; "—" for unknown, never 0. */
+export const fmtAmount = (n: number | null | undefined): string => (ok(n) ? fmt(n, 2, 2) : "—");

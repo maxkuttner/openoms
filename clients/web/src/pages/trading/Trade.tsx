@@ -2,6 +2,9 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useDefaultLayout } from "react-resizable-panels";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
+import { api } from "../../api/client";
+import type { Instrument } from "../../components/InstrumentSelect";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import type { Me } from "../../access";
@@ -21,7 +24,7 @@ import { Notice } from "../../components/common";
 import { TradesTape } from "../../components/market/TradesTape";
 import { useMarketStream } from "../../components/market/useMarketStream";
 import { StatusNote, useBookView } from "../../components/market/OrderBook";
-import { PositionsPage } from "./Positions";
+import { PositionsPanel } from "./Positions";
 import type { Side, StrategyLeg } from "../../components/trading/types";
 import type { Market } from "../../strategyModel";
 
@@ -87,6 +90,25 @@ export function TradePage({ me }: { me: Me }) {
     setTicketPick(null);
     setSelectedInstrument(i);
   }
+
+  // A link can open it on one instrument (Positions › Trade: ?instrument=ID&q=SYMBOL).
+  // The instrument search finds it by symbol; the id picks the right row.
+  const [params, setParams] = useSearchParams();
+  const linkedId = params.get("instrument");
+  const linkedQ = params.get("q") ?? "";
+  useEffect(() => {
+    if (!linkedId) return;
+    let gone = false;
+    api.get<Instrument[]>(`/instruments?limit=50&search=${encodeURIComponent(linkedQ)}`)
+      .then((rows) => {
+        const i = rows.find((r) => String(r.id) === linkedId);
+        if (!gone && i) pickUnderlying({ id: String(i.id), symbol: i.symbol, venue: i.venue, name: i.name });
+      })
+      .catch(() => { /* the search stays where it was */ })
+      .finally(() => { if (!gone) setParams((p) => { p.delete("instrument"); p.delete("q"); return p; }, { replace: true }); });
+    return () => { gone = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linkedId, linkedQ]);
 
   function backToUnderlying() {
     setPendingLegs(null);
@@ -212,7 +234,7 @@ export function TradePage({ me }: { me: Me }) {
               <TradeBlotter portfolios={me.portfolios} followOrderId={followOrderId} />
             </TabsContent>
             <TabsContent value="positions" className="pt-2">
-              <PositionsPage me={me} />
+              <PositionsPanel me={me} />
             </TabsContent>
           </Tabs>
         </div>
