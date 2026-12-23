@@ -2,8 +2,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: light)" srcset="brand/logo-3d-light.svg">
-    <img alt="openOMS" src="brand/logo-3d.svg" width="72">
+    <source media="(prefers-color-scheme: light)" srcset="brand/logo-light.svg">
+    <img alt="openOMS" src="brand/logo.svg" width="72">
   </picture>
 </p>
 <p align="center">
