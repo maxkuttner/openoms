@@ -11,7 +11,7 @@ use crate::pricing::{step_str, Priced};
 use crate::valuation::Valuation as Ladder;
 use serde::Serialize;
 
-use crate::fees::FeeAmount;
+use crate::money::{BaseTotal, Money};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
@@ -161,6 +161,10 @@ pub struct Valuation {
 /// The fields are `None` when the ladder finds no price.
 /// A position that cannot be valued is a normal state, not an error.
 /// It shows as a gap with `no_price_reason`, not as a zero.
+///
+/// Every money field is a [`Money`]: the amount in the instrument's currency
+/// and, in `base`, the same amount in the portfolio's base currency. Prices
+/// (`avg_cost`, `mark`, `prev_close`) stay in the instrument's currency.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct Position {
     pub portfolio_id: Uuid,
@@ -169,27 +173,50 @@ pub struct Position {
     pub instrument_symbol: Option<String>,
     /// Display name of the instrument; None when the master row is missing.
     pub instrument_name: Option<String>,
-    /// The instrument's own currency. Every amount on this row uses it, with no FX.
+    /// The instrument's own currency: the currency of its prices and of every
+    /// money field's `amount`.
     pub currency: String,
     pub net_qty: f64,
     pub avg_cost: f64,
-    pub realized_pnl: f64,
+    pub realized_pnl: Money,
+    /// `net_qty * mark * contract_size`. It is signed, so shorts are negative. None = no price.
+    pub market_value: Option<Money>,
+    /// `(mark - avg_cost) * net_qty * contract_size`. None = no price.
+    pub unrealized_pnl: Option<Money>,
+    /// Value now minus value at `prev_close`; None without a price or a baseline.
+    pub day_pnl: Option<Money>,
     pub updated_at: DateTime<Utc>,
     #[serde(flatten)]
     pub marked: Marked,
     /// Fees in currencies that do not touch the position (for example BNB on a USDT pair),
     /// summed per currency. Empty when there are none.
-    pub other_fees: Vec<FeeAmount>,
+    pub other_fees: Vec<Money>,
+}
+
+impl Position {
+    /// The money fields of a row, from its marked values, through `fx`.
+    pub fn money_fields(fx: &crate::money::Converter, currency: &str, realized_pnl: f64, m: &Marked) -> (Money, Option<Money>, Option<Money>, Option<Money>) {
+        (
+            fx.money(realized_pnl, currency),
+            m.market_value.map(|v| fx.money(v, currency)),
+            m.unrealized_pnl.map(|v| fx.money(v, currency)),
+            m.day_pnl.map(|v| fx.money(v, currency)),
+        )
+    }
 }
 
 /// The mark-dependent fields of a position row.
+/// The three amounts here are the raw values in the instrument's currency; the
+/// API sends them as [`Money`] on [`Position`] instead.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct Marked {
     /// The price the position is valued at; None = no price.
     pub mark: Option<f64>,
     /// `net_qty * mark * contract_size`. It is signed, so shorts are negative.
+    #[serde(skip)]
     pub market_value: Option<f64>,
     /// `(mark - avg_cost) * net_qty * contract_size`. It is signed, so it is correct for shorts.
+    #[serde(skip)]
     pub unrealized_pnl: Option<f64>,
     /// As-of time of the price: the quote's receipt, or the session's close.
     pub mark_ts: Option<DateTime<Utc>>,
@@ -209,6 +236,7 @@ pub struct Marked {
     /// Official close of the previous session (Day P&L's baseline).
     pub prev_close: Option<f64>,
     /// Value now minus value at `prev_close`; None without a price or a baseline.
+    #[serde(skip)]
     pub day_pnl: Option<f64>,
 }
 
@@ -239,7 +267,7 @@ pub fn mark_position(class: InstrumentClass, net_qty: f64, avg_cost: f64, contra
     }
 }
 
-/// Totals of the positions in one currency.
+/// Totals of the positions in one currency, in that currency's own amounts.
 /// Mark-dependent sums cover priced positions only. `unpriced` counts the open positions left out.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct CurrencyTotals {
@@ -260,22 +288,48 @@ pub struct CurrencyTotals {
     pub day_pnl_missing: u32,
 }
 
-/// Portfolio totals, per currency. Amounts of different currencies are never added.
-/// Also counts the open positions that have no price.
+/// Portfolio totals in the base currency, built only from the rows' `base`
+/// amounts, so amounts in different currencies are never added.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct PortfolioTotals {
     /// Position rows (open and flat).
     pub positions: u32,
     /// Open positions without a price.
     pub unpriced: u32,
-    /// In first-seen currency order.
+    /// The portfolio's base currency. None when it has none: then there are
+    /// no base totals, only `currencies`.
+    pub base_currency: Option<String>,
+    /// The sums in `base_currency`; None without a base currency.
+    pub base: Option<BaseTotals>,
+    /// Per currency, in each currency's own amounts. In first-seen currency order.
     pub currencies: Vec<CurrencyTotals>,
+}
+
+/// Sums in the base currency. A row is left out of a sum when it has no value
+/// for it (no price, no previous close) or no rate into the base currency;
+/// the `*_missing` counts say how many open positions that was.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, utoipa::ToSchema)]
+pub struct BaseTotals {
+    pub market_value: f64,
+    /// Sum of |market_value|.
+    pub gross_exposure: f64,
+    pub unrealized_pnl: f64,
+    pub day_pnl: f64,
+    pub realized_pnl: f64,
+    /// Open positions left out of `market_value`, `gross_exposure` and `unrealized_pnl`.
+    pub value_missing: u32,
+    /// Open positions left out of `day_pnl`.
+    pub day_pnl_missing: u32,
+    /// Rows left out of `realized_pnl` (no rate into the base currency).
+    pub realized_missing: u32,
+    /// Priced rows whose currency has no rate into the base currency.
+    pub unconverted: u32,
 }
 
 /// Sums positions into [`PortfolioTotals`].
 /// A flat position counts toward realized P&L only. It is never "unpriced".
-pub fn totals(positions: &[Position]) -> PortfolioTotals {
-    let mut out = PortfolioTotals::default();
+pub fn totals(positions: &[Position], base_currency: Option<&str>) -> PortfolioTotals {
+    let mut out = PortfolioTotals { base_currency: base_currency.map(str::to_string), ..PortfolioTotals::default() };
     for p in positions {
         let i = match out.currencies.iter().position(|c| c.currency == p.currency) {
             Some(i) => i,
@@ -286,27 +340,63 @@ pub fn totals(positions: &[Position]) -> PortfolioTotals {
         };
         let t = &mut out.currencies[i];
         t.positions += 1;
-        t.realized_pnl += p.realized_pnl;
+        t.realized_pnl += p.realized_pnl.amount;
         if p.net_qty == 0.0 {
             continue;
         }
         t.open += 1;
-        let m = &p.marked;
-        match (m.market_value, m.unrealized_pnl) {
+        match (&p.market_value, &p.unrealized_pnl) {
             (Some(mv), Some(u)) => {
-                t.market_value += mv;
-                t.gross_exposure += mv.abs();
-                t.unrealized_pnl += u;
+                t.market_value += mv.amount;
+                t.gross_exposure += mv.amount.abs();
+                t.unrealized_pnl += u.amount;
             }
             _ => t.unpriced += 1,
         }
-        match m.day_pnl {
-            Some(d) => t.day_pnl += d,
+        match &p.day_pnl {
+            Some(d) => t.day_pnl += d.amount,
             None => t.day_pnl_missing += 1,
         }
     }
     out.positions = out.currencies.iter().map(|c| c.positions).sum();
     out.unpriced = out.currencies.iter().map(|c| c.unpriced).sum();
+    out.base = base_currency.map(|b| base_totals(positions, b));
+    out
+}
+
+fn base_totals(positions: &[Position], base: &str) -> BaseTotals {
+    let (mut mv, mut gross, mut up, mut day, mut realized) =
+        (BaseTotal::new(base), BaseTotal::new(base), BaseTotal::new(base), BaseTotal::new(base), BaseTotal::new(base));
+    let mut out = BaseTotals::default();
+    for p in positions {
+        realized.add(&p.realized_pnl);
+        let converts = |m: &Money| m.base.is_some();
+        if [&p.market_value, &p.unrealized_pnl, &p.day_pnl].iter().any(|m| m.as_ref().is_some_and(|m| !converts(m))) {
+            out.unconverted += 1;
+        }
+        if p.net_qty == 0.0 {
+            continue;
+        }
+        match (&p.market_value, &p.unrealized_pnl) {
+            (Some(m), Some(u)) => {
+                let ok = mv.add(m) & gross.add_mapped(m, f64::abs) & up.add(u);
+                if !ok {
+                    out.value_missing += 1;
+                }
+            }
+            _ => out.value_missing += 1,
+        }
+        match &p.day_pnl {
+            Some(d) if day.add(d) => {}
+            _ => out.day_pnl_missing += 1,
+        }
+    }
+    out.market_value = mv.amount();
+    out.gross_exposure = gross.amount();
+    out.unrealized_pnl = up.amount();
+    out.day_pnl = day.amount();
+    out.realized_pnl = realized.amount();
+    out.realized_missing = realized.missing();
     out
 }
 
@@ -1045,7 +1135,10 @@ pub(crate) mod tests {
             currency: "EUR".into(),
             net_qty: 1.0,
             avg_cost: 2.0,
-            realized_pnl: 0.0,
+            realized_pnl: crate::money::Converter::without_base().money(0.5, "EUR"),
+            market_value: None,
+            unrealized_pnl: None,
+            day_pnl: None,
             updated_at: Utc::now(),
             marked: Marked::default(),
             other_fees: vec![],
@@ -1054,6 +1147,29 @@ pub(crate) mod tests {
         assert_eq!(json["currency"], "EUR");
         // the marked fields sit on the row itself
         assert!(json["mark"].is_null() && json["mark_delayed"] == false && json.get("marked").is_none());
+        // money fields are Money objects, never bare numbers
+        assert_eq!(json["realized_pnl"]["amount"], 0.5);
+        assert_eq!(json["realized_pnl"]["currency"], "EUR");
+        assert!(json["realized_pnl"]["base"].is_null() && json["market_value"].is_null());
+    }
+
+    /// Every money-like field of a position row, and of the totals, is a
+    /// Money object (or the totals' base sums), never a bare number in some
+    /// currency nobody names.
+    #[test]
+    fn position_money_fields_are_money_objects() {
+        let fx = usd_fx();
+        let m = mark_position(InstrumentClass::Spot, 2.0, 10.0, 1.0, &priced(12.0, Step::Mid, Some(11.0)));
+        let p = row_fx(&fx, "EUR", 2.0, m, 1.0);
+        let json = serde_json::to_value(&p).unwrap();
+        for (k, v) in json.as_object().unwrap() {
+            if crate::money::looks_like_money(k) {
+                assert!(v.is_null() || v.get("amount").is_some() || v.is_array(), "{k} is a bare value: {v}");
+            }
+        }
+        let b = &json["market_value"]["base"];
+        assert_eq!(b["currency"], "USD");
+        approx(b["amount"].as_f64().unwrap(), 24.0 * 1.1);
     }
 
     fn priced(price: f64, step: Step, prev_close: Option<f64>) -> Priced {
@@ -1071,7 +1187,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// USD base with a EUR rate of 1.1 and no rate for anything else.
+    fn usd_fx() -> crate::money::Converter {
+        let rate = crate::money::Rate { rate: 1.1, as_of: Utc::now(), source: "EURUSD".into() };
+        crate::money::Converter::new("USD".into(), HashMap::from([("EUR".to_string(), rate)]))
+    }
+
     fn row(currency: &str, net_qty: f64, marked: Marked, realized: f64) -> Position {
+        row_fx(&crate::money::Converter::without_base(), currency, net_qty, marked, realized)
+    }
+
+    fn row_fx(fx: &crate::money::Converter, currency: &str, net_qty: f64, marked: Marked, realized: f64) -> Position {
+        let (realized_pnl, market_value, unrealized_pnl, day_pnl) = Position::money_fields(fx, currency, realized, &marked);
         Position {
             portfolio_id: Uuid::nil(),
             instrument_id: "1".into(),
@@ -1080,7 +1207,10 @@ pub(crate) mod tests {
             currency: currency.into(),
             net_qty,
             avg_cost: 10.0,
-            realized_pnl: realized,
+            realized_pnl,
+            market_value,
+            unrealized_pnl,
+            day_pnl,
             updated_at: Utc::now(),
             marked,
             other_fees: vec![],
@@ -1122,8 +1252,9 @@ pub(crate) mod tests {
         let flat = mark_position(InstrumentClass::Spot, 0.0, 0.0, 1.0, &none);
         let eur = mark_position(InstrumentClass::Spot, 1.0, 10.0, 1.0, &priced(20.0, Step::Close, Some(19.0)));
         let rows = [row("USD", 2.0, a, 1.0), row("USD", -1.0, b, 0.0), row("USD", 5.0, c, 2.0), row("USD", 0.0, flat, 4.0), row("EUR", 1.0, eur, 0.0)];
-        let t = totals(&rows);
+        let t = totals(&rows, None);
         assert_eq!((t.positions, t.unpriced), (5, 1));
+        assert!(t.base.is_none() && t.base_currency.is_none());
         let usd = &t.currencies[0];
         assert_eq!((usd.currency.as_str(), usd.positions, usd.open, usd.unpriced, usd.day_pnl_missing), ("USD", 4, 3, 1, 2));
         approx(usd.realized_pnl, 7.0);
@@ -1135,6 +1266,34 @@ pub(crate) mod tests {
         assert_eq!((eur.currency.as_str(), eur.positions, eur.open, eur.unpriced), ("EUR", 1, 1, 0));
         approx(eur.market_value, 20.0);
         approx(eur.day_pnl, 1.0);
+    }
+
+    /// Base totals add every row's base amount and leave out, and count, what
+    /// has no value or no rate.
+    #[test]
+    fn base_totals_convert_and_leave_out_what_has_no_rate() {
+        let fx = usd_fx();
+        let usd = mark_position(InstrumentClass::Spot, 2.0, 10.0, 1.0, &priced(12.0, Step::Mid, Some(11.0)));
+        let eur = mark_position(InstrumentClass::Spot, 1.0, 10.0, 1.0, &priced(20.0, Step::Close, None));
+        let chf = mark_position(InstrumentClass::Spot, 3.0, 10.0, 1.0, &priced(11.0, Step::Mid, Some(10.0)));
+        let none = Priced { valuation: Ladder::NoPrice { reason: "no quote".into() }, prev_close: None };
+        let unpriced = mark_position(InstrumentClass::Spot, 1.0, 10.0, 1.0, &none);
+        let rows = [
+            row_fx(&fx, "USD", 2.0, usd, 1.0),
+            row_fx(&fx, "EUR", 1.0, eur, 2.0),
+            row_fx(&fx, "CHF", 3.0, chf, 5.0),
+            row_fx(&fx, "USD", 1.0, unpriced, 0.0),
+        ];
+        let t = totals(&rows, Some("USD"));
+        let b = t.base.unwrap();
+        approx(b.market_value, 24.0 + 20.0 * 1.1);
+        approx(b.gross_exposure, 24.0 + 22.0);
+        approx(b.unrealized_pnl, 4.0 + 10.0 * 1.1);
+        approx(b.day_pnl, 2.0);
+        approx(b.realized_pnl, 1.0 + 2.0 * 1.1);
+        // CHF has no rate; the USD row has no price; EUR has no previous close.
+        assert_eq!((b.value_missing, b.day_pnl_missing, b.realized_missing, b.unconverted), (2, 3, 1, 1));
+        assert_eq!(t.base_currency.as_deref(), Some("USD"));
     }
 
     #[test] fn quote_fee_reduces_realized() { let p = PositionMath { net_qty: 1.0, avg_cost: 100.0, realized_pnl: 5.0 }.apply_fee(1.5, FeeEffect::Quote); approx(p.realized_pnl, 3.5); approx(p.net_qty, 1.0); }

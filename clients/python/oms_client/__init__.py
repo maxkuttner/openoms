@@ -23,7 +23,7 @@ from .errors import (
     Rejected,
     Unavailable,
 )
-from .models import Allocation, BlotterRow, Order, Portfolio, Position
+from .models import Allocation, BaseAmount, BlotterRow, Money, Order, Portfolio, Position
 
 __version__ = "0.1.0"
 
@@ -42,5 +42,7 @@ __all__ = [
     "BlotterRow",
     "Portfolio",
     "Position",
+    "Money",
+    "BaseAmount",
     "Allocation",
 ]

@@ -30,7 +30,9 @@ what traded.
 **Other fees** on the position row. It does not touch quantity or P&L. A 0.01 BNB fee
 on BTCUSDT, or a USD commission on a CAD-quoted stock, lands here.
 
-Fees are never converted between currencies. Totals stay per currency.
+Fees are booked in the currency the venue charged. On the Positions page of a portfolio
+with a base currency, each amount also carries its value in that currency; see
+[Base currency](/concepts/base-currency/).
 
 ## Rebates
 

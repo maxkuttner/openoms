@@ -169,7 +169,8 @@ A line that is flat at an end needs no close for that end.
   The response has a `generated_at` time.
 - The OMS is not a book of record. It is a tool to check against your own books.
 - There is no cash balance and no FX. Amounts are in the currency of the instrument.
-  A portfolio base currency is a label only.
+  Statements do not use the portfolio base currency (the Positions page does; see
+  [Base currency](/concepts/base-currency/)).
 - A statement with more than 50 000 trades or fees is refused with `422`.
 
 ## CSV files

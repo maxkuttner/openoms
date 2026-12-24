@@ -1,6 +1,6 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ListView, type ListColumn, type RowAction } from "../../components/ListView";
 import { Notice } from "../../components/common";
 import { PortfolioPicker } from "../../components/PortfolioPicker";
@@ -8,7 +8,8 @@ import { api } from "../../api/client";
 import { useLive } from "../../api/liveUpdates";
 import { formatFees } from "../../fees";
 import type { Me } from "../../access";
-import type { CurrencyTotals } from "../../api/types";
+import { isAdmin } from "../../access";
+import { moneyValue, moneyView, type Money } from "../../money";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { positionLabel } from "../../tradeTimes";
 import { Badge } from "@/components/ui/badge";
@@ -17,8 +18,8 @@ import { positionsRefetchMs } from "../../api/liveUpdatesCore";
 import { daysUntil, rollOffer, venueToday } from "../../futures";
 import { RollDialog, type RollTarget } from "../../components/trading/RollDialog";
 import type { PositionRow } from "../../positions";
-import { DAY_PNL_NOTE, priceDetails, priceLabel } from "../../venueSources";
-import { exposureShares, fmtAmount, fmtPrice, fmtQty, pickBook } from "../../portfolioView";
+import { priceDetails, priceLabel } from "../../venueSources";
+import { exposureShares, fmtAmount, fmtPrice, fmtQty, leftOutOfTotal, pickBook } from "../../portfolioView";
 import { cn } from "@/lib/utils";
 import { useNow } from "@/hooks/use-now";
 
@@ -30,20 +31,6 @@ const remembered = () => { try { return localStorage.getItem(BOOK_KEY); } catch 
 const remember = (id: string) => { try { localStorage.setItem(BOOK_KEY, id); } catch { /* private mode */ } };
 
 const toneClass = (v: number | null | undefined) => (v === null || v === undefined ? undefined : v < 0 ? "text-sell" : v > 0 ? "text-buy" : undefined);
-
-/** A dotted-underline label or figure whose explanation is in a tooltip. */
-function Hint({ children, tip }: { children: ReactNode; tip: ReactNode }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <button type="button" className="cursor-help rounded-sm underline decoration-dotted underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
-          {children}
-        </button>
-      </TooltipTrigger>
-      <TooltipContent>{tip}</TooltipContent>
-    </Tooltip>
-  );
-}
 
 /** A small "!" beside a figure that leaves positions out; why is in the tooltip. */
 function LeftOut({ tip }: { tip: string }) {
@@ -60,40 +47,30 @@ function LeftOut({ tip }: { tip: string }) {
   );
 }
 
-function Figure({ label, value, tone, note }: { label: ReactNode; value: string; tone?: string; note?: string | null }) {
+/** A money field: the base amount (original and rate in the tooltip), or a dash and a "!" without a rate. */
+function MoneyCell({ m, base, tone }: { m: Money | null; base: string | null; tone?: boolean }) {
+  const v = moneyView(m, base);
+  const text = <span className={tone ? toneClass(v.value) : undefined}>{v.text}</span>;
+  if (v.warn) return <span className="inline-flex items-center gap-1.5">{text}<LeftOut tip={v.warn} /></span>;
+  if (!v.tip) return text;
   return (
-    <span className="inline-flex items-baseline gap-1.5">
-      <span className="text-xs text-muted-foreground">{label}</span>
-      <span className={cn("num font-semibold", tone)}>{value}</span>
-      {note && <LeftOut tip={note} />}
-    </span>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button type="button" className="cursor-help rounded-sm underline decoration-dotted underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+          {text}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent>{v.tip}</TooltipContent>
+    </Tooltip>
   );
 }
 
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
-
-/** One line of totals for one currency (no FX: currencies are never summed). */
-function SummaryLine({ t }: { t: CurrencyTotals }) {
-  const unpriced = t.unpriced > 0 ? `${t.unpriced} of ${plural(t.positions, "position")} without a price, left out of these totals` : null;
-  const dayMissing = t.day_pnl_missing > 0 ? `${t.day_pnl_missing} of ${plural(t.open, "open position")} left out: no price or no previous close` : null;
-  const dayKnown = t.day_pnl_missing < t.open;
-  return (
-    <div className="flex flex-wrap items-baseline gap-x-7 gap-y-1.5 rounded-md border bg-card px-4 py-2.5 text-sm">
-      <span className="min-w-10 font-semibold">{t.currency}</span>
-      <Figure label="Market value" value={fmtAmount(t.market_value)} note={unpriced} />
-      <Figure label="Unrealized" value={fmtAmount(t.unrealized_pnl)} tone={toneClass(t.unrealized_pnl)} note={unpriced} />
-      <Figure label={<Hint tip={DAY_PNL_NOTE}>Day P&L</Hint>} value={dayKnown ? fmtAmount(t.day_pnl) : "—"}
-        tone={dayKnown ? toneClass(t.day_pnl) : undefined} note={dayMissing} />
-      <Figure label="Realized" value={fmtAmount(t.realized_pnl)} tone={toneClass(t.realized_pnl)} />
-      <Figure label="Gross exposure" value={fmtAmount(t.gross_exposure)} note={unpriced} />
-      <Figure label="Positions" value={String(t.open)} />
-    </div>
-  );
-}
+/** A figure of the Total row. */
+const total = (v: number | null, tone = true) => <span className={tone ? toneClass(v) : undefined}>{v === null ? "—" : fmtAmount(v)}</span>;
 
 /**
  * The Positions page: the positions of one book (portfolio), with a book picker,
- * one summary line per currency and the list of positions. Not a
+ * the list of positions and a Total row in the book's base currency. Not a
  * portfolio-analysis tool: what a trader glances at before deciding how to execute.
  * The book is in the URL (?book=CODE), so a link opens the same book.
  */
@@ -138,7 +115,6 @@ function BookPositions({ me, portfolioId, onPick }: { me: Me; portfolioId: strin
     refetchInterval: positionsRefetchMs(live),
   });
   const rows = positions.data ?? [];
-  const shares = exposureShares(rows);
 
   // Futures: a held contract near its roll date gets a badge and a Roll action.
   const targets = useRollTargets(portfolioId, live);
@@ -146,13 +122,38 @@ function BookPositions({ me, portfolioId, onPick }: { me: Me; portfolioId: strin
   const today = venueToday();
   const offerFor = (p: PositionRow) => rollOffer(p, targets.data ?? [], today);
 
-  // Totals are per currency and priced by the server, contract size included.
+  // Totals are in the base currency and summed by the server, from the rows' converted amounts.
   const totals = usePortfolioTotals(portfolioId, live).data;
   const now = useNow(1000); // price ages ("12 s") tick
 
   if (portfolioId === null || !book) return <Notice tone="info">You have no portfolio to view.</Notice>;
 
-  const money = (v: number | null) => <span className={toneClass(v)}>{fmtAmount(v)}</span>;
+  // The totals' answer is fresher than /auth/me's, after an admin sets the base currency.
+  const base = totals ? totals.base_currency : book.base_currency;
+  const shares = exposureShares(rows, base);
+  const hb = base ? ` (${base})` : "";
+  const moneyCol = (id: "market_value" | "unrealized_pnl" | "day_pnl" | "realized_pnl", label: string, tone: boolean): ListColumn<PositionRow> => ({
+    id, label: label + hb, value: (p) => moneyValue(p[id], base), align: "right", filter: "range",
+    cell: (p) => <MoneyCell m={p[id]} base={base} tone={tone} />,
+  });
+  const open = totals?.currencies.reduce((n, c) => n + c.open, 0) ?? 0;
+  const leftOut = base ? leftOutOfTotal(rows, base) : [];
+  const footer = base && totals?.base ? {
+    instrument: (
+      <span className="inline-flex items-center gap-1.5">
+        Total
+        {leftOut.length > 0 && <LeftOut tip={`Left out: ${leftOut.join(", ")}`} />}
+      </span>
+    ),
+    market_value: total(totals.base.market_value, false),
+    unrealized_pnl: total(totals.base.unrealized_pnl),
+    day_pnl: total(totals.base.day_pnl_missing >= open ? null : totals.base.day_pnl),
+    realized_pnl: total(totals.base.realized_pnl),
+  } : totals ? {
+    instrument: isAdmin(me)
+      ? <Link to="/admin/portfolios" className="font-normal text-primary underline-offset-2 hover:underline">Set a base currency</Link>
+      : <span className="font-normal text-muted-foreground">No base currency</span>,
+  } : undefined;
   const columns: ListColumn<PositionRow>[] = [
     {
       id: "instrument", label: "Instrument", value: (p) => positionLabel(p).text, filter: "text",
@@ -180,7 +181,7 @@ function BookPositions({ me, portfolioId, onPick }: { me: Me; portfolioId: strin
       },
     },
     { id: "net_qty", label: "Net qty", value: (p) => p.net_qty, align: "right", filter: "range", cell: (p) => fmtQty(p.net_qty) },
-    { id: "avg_cost", label: "Avg cost", value: (p) => p.avg_cost, align: "right", filter: "range", cell: (p) => fmtPrice(p.avg_cost) },
+    { id: "avg_cost", label: "Avg cost", value: (p) => p.avg_cost, align: "right", filter: "range", cell: (p) => `${fmtPrice(p.avg_cost)} ${p.currency}` },
     {
       id: "price", label: "Price", value: (p) => p.mark, align: "right", filter: "range",
       // The price source ("IBKR · close 12-17", "no price" and why) is in the tooltip.
@@ -197,7 +198,7 @@ function BookPositions({ me, portfolioId, onPick }: { me: Me; portfolioId: strin
                   p.mark === null ? "text-sell" : l.tone === "warn" && "text-warn",
                 )}
               >
-                {p.mark === null ? "no price" : fmtPrice(p.mark)}
+                {p.mark === null ? "no price" : `${fmtPrice(p.mark)} ${p.currency}`}
               </button>
             </TooltipTrigger>
             <TooltipContent>
@@ -208,10 +209,10 @@ function BookPositions({ me, portfolioId, onPick }: { me: Me; portfolioId: strin
         );
       },
     },
-    { id: "market_value", label: "Market value", value: (p) => p.market_value, align: "right", filter: "range", cell: (p) => fmtAmount(p.market_value) },
-    { id: "unrealized_pnl", label: "Unrealized", value: (p) => p.unrealized_pnl, align: "right", filter: "range", cell: (p) => money(p.unrealized_pnl) },
-    { id: "day_pnl", label: "Day P&L", value: (p) => p.day_pnl, align: "right", filter: "range", cell: (p) => money(p.day_pnl) },
-    { id: "realized_pnl", label: "Realized", value: (p) => p.realized_pnl, align: "right", filter: "range", cell: (p) => money(p.realized_pnl) },
+    moneyCol("market_value", "Market value", false),
+    moneyCol("unrealized_pnl", "Unrealized", true),
+    moneyCol("day_pnl", "Day P&L", true),
+    moneyCol("realized_pnl", "Realized", true),
     {
       id: "share", label: "% of exposure", value: (p) => shares.get(p.instrument_id) ?? null, align: "right",
       cell: (p) => {
@@ -257,12 +258,6 @@ function BookPositions({ me, portfolioId, onPick }: { me: Me; portfolioId: strin
         <PortfolioPicker portfolios={viewable} value={portfolioId} onChange={onPick} className="w-72" />
       </div>
 
-      {rows.length > 0 && totals && totals.currencies.length > 0 && (
-        <section aria-label="Summary" className="flex flex-col gap-1.5">
-          {totals.currencies.map((t) => <SummaryLine key={t.currency} t={t} />)}
-        </section>
-      )}
-
       <ListView
         id="positions"
         rows={positions.data}
@@ -275,6 +270,7 @@ function BookPositions({ me, portfolioId, onPick }: { me: Me; portfolioId: strin
         loading={positions.isLoading}
         error={positions.error}
         empty={`No positions in ${book.code}.`}
+        footer={footer}
       />
       <RollDialog target={rollTarget} onClose={() => setRollTarget(null)} />
     </div>

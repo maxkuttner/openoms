@@ -159,10 +159,12 @@ pub async fn check_portfolio(
     drop(conn);
 
     // The same Day P&L as the Positions page, in the base currency.
+    // Positions in the base currency only: limits are not FX-converted yet.
     let positions = crate::handlers::load_positions(state, portfolio_id)
         .await
-        .map_err(|e| sqlx::Error::Protocol(e.message))?;
-    let totals = crate::positions::totals(&positions);
+        .map_err(|e| sqlx::Error::Protocol(e.message))?
+        .positions;
+    let totals = crate::positions::totals(&positions, None);
     let base = totals.currencies.iter().find(|c| c.currency == currency);
     let day_pnl = base.map_or(0.0, |c| c.day_pnl);
     // A position without a price or a previous close can hide a loss.
@@ -185,8 +187,9 @@ pub async fn breached_now(state: &AppState, portfolio_id: Uuid) -> Result<bool, 
     let (Some(max), Some(currency)) = (risk.limits.max_daily_loss, risk.base_currency) else { return Ok(false) };
     let positions = crate::handlers::load_positions(state, portfolio_id)
         .await
-        .map_err(|e| sqlx::Error::Protocol(e.message))?;
-    let totals = crate::positions::totals(&positions);
+        .map_err(|e| sqlx::Error::Protocol(e.message))?
+        .positions;
+    let totals = crate::positions::totals(&positions, None);
     let day_pnl = totals.currencies.iter().find(|c| c.currency == currency).map_or(0.0, |c| c.day_pnl);
     Ok(daily_loss_breached(day_pnl, Some(max)))
 }

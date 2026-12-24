@@ -143,28 +143,63 @@ class Portfolio:
 
 
 @dataclass
+class BaseAmount:
+    """A money amount in the portfolio's base currency, and the rate used."""
+
+    amount: float
+    currency: str
+    rate: float
+    rate_as_of: Optional[str] = None
+    rate_source: Optional[str] = None
+
+
+@dataclass
+class Money:
+    """An amount in its own currency and, in ``base``, in the portfolio's base currency.
+
+    ``base`` is `None` when the portfolio has no base currency or there is no rate into it.
+    """
+
+    amount: float
+    currency: str
+    base: Optional[BaseAmount] = None
+
+    @classmethod
+    def from_dict(cls, d: Optional[Dict[str, Any]]) -> Optional["Money"]:
+        if d is None:
+            return None
+        base = d.get("base")
+        return cls(d["amount"], d["currency"], _of(BaseAmount, base) if base else None)
+
+
+@dataclass
 class Position:
     """A position, from ``GET /portfolios/{id}/positions``.
 
     The mark-derived fields are `None` when no live quote exists for the instrument —
-    an unpriceable or expired contract, or a feed that is down.
+    an unpriceable or expired contract, or a feed that is down. Prices (``avg_cost``,
+    ``mark``) are in ``currency``; the money fields are :class:`Money`.
     """
 
     portfolio_id: str
     instrument_id: str
     net_qty: float
     avg_cost: float
-    realized_pnl: float
+    realized_pnl: Money
     updated_at: str
     mark: Optional[float] = None
-    market_value: Optional[float] = None
-    unrealized_pnl: Optional[float] = None
+    market_value: Optional[Money] = None
+    unrealized_pnl: Optional[Money] = None
+    day_pnl: Optional[Money] = None
     mark_ts: Optional[str] = None
-    currency: str = ""  # the instrument's own currency; amounts are never converted
+    currency: str = ""  # the instrument's own currency: of its prices and of every Money's amount
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Position":
-        return _of(cls, d)
+        p = _of(cls, d)
+        for f in ("realized_pnl", "market_value", "unrealized_pnl", "day_pnl"):
+            setattr(p, f, Money.from_dict(d.get(f)))
+        return p
 
 
 @dataclass

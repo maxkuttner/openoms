@@ -31,6 +31,7 @@ from typing import List, Sequence
 
 from .client import OMS
 from .errors import OMSError
+from .models import Money
 
 ENV_URL = "OMS_URL"
 ENV_TOKEN = "OMS_TRADING_TOKEN"
@@ -63,6 +64,11 @@ def _print_table(rows: Sequence, columns: List[str]) -> None:
 def _cell(value) -> str:
     if value is None:
         return "-"
+    if isinstance(value, Money):
+        # The base-currency amount when there is one, else the amount and its currency.
+        if value.base is not None:
+            return f"{value.base.amount:g} {value.base.currency}"
+        return f"{value.amount:g} {value.currency}"
     if isinstance(value, float):
         # Trim the trailing zeros a raw float repr leaves on whole quantities.
         return f"{value:g}"
@@ -91,7 +97,7 @@ def cmd_positions(args: argparse.Namespace) -> None:
     _emit(
         args,
         _client(args).positions(args.portfolio_id),
-        ["instrument_id", "net_qty", "avg_cost", "mark", "market_value", "unrealized_pnl"],
+        ["instrument_id", "net_qty", "avg_cost", "mark", "market_value", "unrealized_pnl", "day_pnl"],
     )
 
 

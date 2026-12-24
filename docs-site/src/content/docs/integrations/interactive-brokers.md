@@ -257,8 +257,9 @@ This is a summary, not legal advice. IBKR's agreements apply.
 
 ### Currencies, P&L and limits
 
-Amounts stay in each instrument's own currency; nothing is converted. Positions and
-Day P&L are totalled per currency. A notional limit applies only to orders in the
+Amounts are booked in each instrument's own currency. The Positions page shows them in
+the portfolio's base currency when there is a rate; see
+[Base currency](/concepts/base-currency/). A notional limit applies only to orders in the
 limit's currency, so for a non-USD instrument without a limit in its currency only
 quantity limits apply. The price band is not applied on this connection.
 

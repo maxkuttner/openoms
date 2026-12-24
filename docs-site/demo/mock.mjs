@@ -315,24 +315,31 @@ function positionRows(ctx) {
       portfolio_id: PORTFOLIO_ID, instrument_id: String(p.iid),
       instrument_symbol: i ? i.symbol : optionSymbol("ANT", opt.expiry, opt.strike, opt.call),
       instrument_name: i ? i.name : optionName(opt.expiry, opt.strike, opt.call),
-      currency: "USD", net_qty: p.qty, avg_cost: r2(p.avg), realized_pnl: r2(p.realized), updated_at: iso(ctx.now()),
-      mark, market_value: mv, unrealized_pnl: r2(p.qty * (mark - p.avg) * mult), mark_ts: iso(ctx.now()), other_fees: [],
+      currency: "USD", net_qty: p.qty, avg_cost: r2(p.avg), realized_pnl: usd(r2(p.realized)), updated_at: iso(ctx.now()),
+      mark, market_value: usd(mv), unrealized_pnl: usd(r2(p.qty * (mark - p.avg) * mult)), mark_ts: iso(ctx.now()), other_fees: [],
       mark_step: "mid", mark_source: sourceOf(p.iid), mark_delayed: false, mark_close_date: null, mark_at_close: false, no_price_reason: null,
-      prev_close: prev, day_pnl: prev === null ? null : r2(p.qty * (mark - prev) * mult),
+      prev_close: prev, day_pnl: prev === null ? null : usd(r2(p.qty * (mark - prev) * mult)),
     };
   });
 }
 
+// Money as the API sends it: the demo book is all USD with a USD base, so the
+// base amount is the amount at rate 1.
+const usd = (amount) => ({ amount, currency: "USD", base: { amount, currency: "USD", rate: 1, rate_as_of: null, rate_source: null } });
+
 function totals(ctx) {
   const rows = positionRows(ctx);
-  const sum = (f) => r2(rows.reduce((s, r) => s + (f(r) ?? 0), 0));
+  const sum = (f) => r2(rows.reduce((s, r) => s + (f(r)?.amount ?? 0), 0));
+  const gross = r2(rows.reduce((s, r) => s + Math.abs(r.market_value.amount), 0));
+  const dayMissing = rows.filter((r) => r.day_pnl === null).length;
+  const figures = {
+    realized_pnl: sum((r) => r.realized_pnl), unrealized_pnl: sum((r) => r.unrealized_pnl), market_value: sum((r) => r.market_value),
+    gross_exposure: gross, day_pnl: sum((r) => r.day_pnl),
+  };
   return {
-    positions: rows.length, unpriced: 0,
-    currencies: [{
-      currency: "USD", positions: rows.length, open: rows.length, unpriced: 0,
-      realized_pnl: sum((r) => r.realized_pnl), unrealized_pnl: sum((r) => r.unrealized_pnl), market_value: sum((r) => r.market_value),
-      gross_exposure: sum((r) => Math.abs(r.market_value)), day_pnl: sum((r) => r.day_pnl), day_pnl_missing: 0,
-    }],
+    positions: rows.length, unpriced: 0, base_currency: "USD",
+    base: { ...figures, value_missing: 0, day_pnl_missing: dayMissing, realized_missing: 0, unconverted: 0 },
+    currencies: [{ currency: "USD", positions: rows.length, open: rows.length, unpriced: 0, ...figures, day_pnl_missing: dayMissing }],
   };
 }
 

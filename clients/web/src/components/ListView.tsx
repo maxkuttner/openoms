@@ -14,7 +14,7 @@ import {
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableFooter } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { clearFilters, initialTable, isActive, type ColumnFilter, type TableState } from "../dataTable";
 import { applyList, countLabel, facetValues, nestRows, pageRows, readPrefs, writePrefs, type ListColumnSpec } from "../listView";
@@ -69,11 +69,13 @@ export type ListViewProps<T> = {
   rowClassName?: (row: T) => string | undefined;
   /** A row's parent: children go under a listed parent, folded until opened. */
   parentKey?: (row: T) => string | null | undefined;
+  /** A Total row kept at the bottom: a cell per column id, the first column's for a label. */
+  footer?: Record<string, ReactNode>;
 };
 
 export function ListView<T>({
   id, rows, columns, rowKey, noun, search, searchPlaceholder, initialSort, initialFilters, actions, onRowClick, selected,
-  primary, tools, loading, error, empty, pageSize = 50, className, rowClassName, parentKey,
+  primary, tools, loading, error, empty, pageSize = 50, className, rowClassName, parentKey, footer,
 }: ListViewProps<T>) {
   const [table, setTable] = useState<TableState>(() => {
     const prefs = readPrefs(id);
@@ -205,6 +207,18 @@ export function ListView<T>({
               </TableRow>
             )}
           </TableBody>
+          {footer && visibleRows.length > 0 && (
+            <TableFooter className="sticky bottom-0 bg-muted">
+              <TableRow className="hover:bg-transparent">
+                {visible.map((c) => (
+                  <TableCell key={c.id} className={cn("whitespace-nowrap font-semibold", c.align === "right" && "text-right num")}>
+                    {footer[c.id]}
+                  </TableCell>
+                ))}
+                {hasActions && <TableCell className="w-10" />}
+              </TableRow>
+            </TableFooter>
+          )}
         </Table>
       </div>
       {shown.length > table.pageSize && <Pager state={state} shown={visibleRows.length} total={shown.length} onChange={setTable} />}

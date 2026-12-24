@@ -16,6 +16,8 @@ mod risk_watch;
 mod approvals;
 mod compliance_api;
 mod positions;
+mod money;
+mod fx;
 mod fees;
 mod funding;
 mod margin_api;
@@ -291,7 +293,8 @@ mod first_run_tests;
         crate::domain::orders::state::OrderStatus,
         crate::positions::Position, crate::positions::Marked,
         bars::BarsResponse, bars::BarRow,
-        crate::positions::PortfolioTotals, crate::positions::CurrencyTotals,
+        crate::positions::PortfolioTotals, crate::positions::CurrencyTotals, crate::positions::BaseTotals,
+        crate::money::Money, crate::money::BaseAmount,
         statements::build::Statement, statements::build::Line, statements::build::Trade, statements::build::Fee, statements::build::CurrencySummary,
         handlers::VenueOption,
         margin_api::MarginView,
@@ -2181,6 +2184,61 @@ mod tests {
             let p = params.iter().find(|p| p["name"] == name).unwrap_or_else(|| panic!("{path} {name}"));
             assert_eq!((p["in"].as_str(), p["required"].as_bool()), (Some("query"), Some(required)), "{path} {name}");
         }
+    }
+
+    /// Money in the API is a `Money` object, which names its currency and
+    /// carries the base-currency amount. A bare number in a money-named field
+    /// fails here unless it is a known exception: a sum whose currency its
+    /// object names (totals), a limit or threshold set in one currency, or a
+    /// field the FX follow-up still has to move over. Do not add to the list
+    /// to make a new field pass; send a `Money` instead.
+    #[test]
+    fn money_fields_are_money_objects() {
+        const KNOWN: &[&str] = &[
+            "AccountMargin.account_value", "AccountMargin.position_notional",
+            "ApprovalBody.threshold_notional",
+            "BaseTotals.day_pnl", "BaseTotals.gross_exposure", "BaseTotals.market_value",
+            "BaseTotals.realized_pnl", "BaseTotals.unrealized_pnl",
+            "CreateRiskLimit.max_order_notional", "CreateRiskLimit.max_position_notional",
+            "CreateStrategy.max_order_notional", "CreateStrategy.max_position_notional",
+            "CurrencySummary.total_pnl",
+            "CurrencyTotals.day_pnl", "CurrencyTotals.gross_exposure", "CurrencyTotals.market_value",
+            "CurrencyTotals.realized_pnl", "CurrencyTotals.unrealized_pnl",
+            "Line.total_pnl", "OrderTca.notional", "PendingOrder.notional",
+            "PortfolioLimits.max_gross_exposure", "PortfolioLimits.max_net_exposure",
+            "PositionMarginView.unrealized_pnl",
+            "PutPortfolioLimits.max_gross_exposure", "PutPortfolioLimits.max_net_exposure",
+            "ReportLeg.notional",
+            "RiskLimit.max_order_notional", "RiskLimit.max_position_notional",
+            "StrategyRow.max_order_notional", "StrategyRow.max_position_notional",
+            "UpdateRiskLimit.max_order_notional", "UpdateRiskLimit.max_position_notional",
+            "UpdateStrategy.max_order_notional", "UpdateStrategy.max_position_notional",
+        ];
+        fn is_number(p: &serde_json::Value) -> bool {
+            let ty = |t: &serde_json::Value| t == "number" || t == "integer";
+            match &p["type"] {
+                serde_json::Value::Array(ts) if ts.iter().any(ty) => return true,
+                t if ty(t) => return true,
+                _ => {}
+            }
+            ["oneOf", "anyOf"].iter().any(|k| p[*k].as_array().is_some_and(|qs| qs.iter().any(is_number)))
+        }
+        let spec: serde_json::Value = serde_json::from_str(&super::openapi_json()).unwrap();
+        let mut bare = vec![];
+        for (schema, s) in spec["components"]["schemas"].as_object().unwrap() {
+            // A flattened struct is an allOf; its own properties sit in a part.
+            let parts = std::iter::once(s).chain(s["allOf"].as_array().into_iter().flatten());
+            for (name, p) in parts.flat_map(|s| s["properties"].as_object().into_iter().flatten()) {
+                if crate::money::looks_like_money(name) && is_number(p) {
+                    bare.push(format!("{schema}.{name}"));
+                }
+            }
+        }
+        let new: Vec<_> = bare.iter().filter(|f| !KNOWN.contains(&f.as_str())).collect();
+        assert!(new.is_empty(), "money fields sent as bare numbers; send crate::money::Money: {new:?}");
+        let gone: Vec<_> = KNOWN.iter().filter(|k| !bare.iter().any(|b| b == *k)).collect();
+        assert!(gone.is_empty(), "no longer bare numbers; take them off the list: {gone:?}");
+        assert!(spec["components"]["schemas"]["Position"].to_string().contains("\"market_value\":{\"allOf\":[{\"$ref\":\"#/components/schemas/Money\""));
     }
 
     #[test]

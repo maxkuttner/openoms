@@ -703,10 +703,24 @@ pub async fn get_portfolio_positions(
     Path(portfolio_id): Path<Uuid>,
 ) -> Result<Json<Vec<Position>>, ApiError> {
     authz::require(state.pool(), auth.principal_id, Permission::PositionsView, portfolio_id).await?;
-    load_positions(&state, portfolio_id).await.map(Json)
+    load_positions(&state, portfolio_id).await.map(|b| Json(b.positions))
 }
 
-pub(crate) async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<Vec<Position>, ApiError> {
+/// A portfolio's positions and the base currency their money is converted into.
+pub(crate) struct PositionBook {
+    pub base_currency: Option<String>,
+    pub positions: Vec<Position>,
+}
+
+/// Every position of the portfolio, valued and with each money field also in
+/// the portfolio's base currency (see [`crate::money`] and [`crate::fx`]).
+pub(crate) async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Result<PositionBook, ApiError> {
+    let base_currency: Option<String> = sqlx::query_scalar("SELECT base_currency FROM portfolio WHERE id = $1")
+        .bind(portfolio_id)
+        .fetch_optional(state.pool())
+        .await
+        .map_err(|e| internal("failed to load the portfolio", e))?
+        .flatten();
 
     // contract_size scales the mark into money (x100 for options, 1 for spot).
     // LEFT JOIN: a position whose master row is missing still returns, valued at 1x.
@@ -747,6 +761,14 @@ pub(crate) async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Resu
             message: format!("failed to load position fees: {:?}", err),
         })?;
 
+    // One converter for every amount on the page: the row currencies and the
+    // currencies of the other fees.
+    let mut currencies: Vec<String> = rows.iter().map(|r| r.get::<String, _>("currency")).collect();
+    currencies.extend(other_fees.values().flatten().map(|f| f.currency.clone()));
+    let fx = crate::fx::converter(state, base_currency.as_deref(), &currencies, Utc::now())
+        .await
+        .map_err(pricing_error)?;
+
     let unknown = crate::pricing::Priced {
         valuation: crate::valuation::Valuation::NoPrice { reason: "unknown instrument".into() },
         prev_close: None,
@@ -760,29 +782,43 @@ pub(crate) async fn load_positions(state: &AppState, portfolio_id: Uuid) -> Resu
             let contract_size: f64 = r.get("contract_size");
             let class = InstrumentClass::from_db(&r.get::<String, _>("instrument_class"));
             let p = instrument_id.parse::<i64>().ok().and_then(|id| priced.get(&id)).unwrap_or(&unknown);
+            let currency: String = r.get("currency");
+            let marked = mark_position(class, net_qty, avg_cost, contract_size, p);
+            let (realized_pnl, market_value, unrealized_pnl, day_pnl) =
+                Position::money_fields(&fx, &currency, r.get("realized_pnl"), &marked);
 
             Position {
                 portfolio_id: r.get("portfolio_id"),
-                other_fees: other_fees.remove(&instrument_id).unwrap_or_default(),
+                other_fees: other_fees
+                    .remove(&instrument_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|f| fx.money(f.amount, &f.currency))
+                    .collect(),
                 instrument_id,
                 instrument_symbol: r.get("instrument_symbol"),
                 instrument_name: r.get("instrument_name"),
-                currency: r.get("currency"),
+                currency,
                 net_qty,
                 avg_cost,
-                realized_pnl: r.get("realized_pnl"),
+                realized_pnl,
+                market_value,
+                unrealized_pnl,
+                day_pnl,
                 updated_at: r.get("updated_at"),
-                marked: mark_position(class, net_qty, avg_cost, contract_size, p),
+                marked,
             }
         })
         .collect();
-    Ok(positions)
+    Ok(PositionBook { base_currency, positions })
 }
 
 /// Totals of a portfolio's positions
 ///
-/// Per currency (never added across currencies). Mark-dependent sums cover only
-/// positions with a price; `unpriced` says how many open positions were left out.
+/// In the base currency (`base`), from each row's converted amounts, and per
+/// currency in its own amounts (`currencies`, never added across currencies).
+/// Mark-dependent sums cover only positions with a value; the `*_missing`
+/// counts say how many open positions were left out.
 #[utoipa::path(
     get, path = "/portfolios/{id}/totals", tag = "orders",
     params(("id" = Uuid, Path, description = "Portfolio ID")),
@@ -798,8 +834,8 @@ pub async fn get_portfolio_totals(
     Path(portfolio_id): Path<Uuid>,
 ) -> Result<Json<PortfolioTotals>, ApiError> {
     authz::require(state.pool(), auth.principal_id, Permission::PositionsView, portfolio_id).await?;
-    let positions = load_positions(&state, portfolio_id).await?;
-    Ok(Json(totals(&positions)))
+    let book = load_positions(&state, portfolio_id).await?;
+    Ok(Json(totals(&book.positions, book.base_currency.as_deref())))
 }
 
 /// One (broker_instrument, broker_connection) pair's usability for a
@@ -2320,16 +2356,43 @@ pub(crate) mod tests {
         insert_close(&pool, instrument_id, last, 12.5).await;
 
         let state = test_app_state(pool);
-        let rows = load_positions(&state, portfolio_id).await.expect("positions");
+        let rows = load_positions(&state, portfolio_id).await.expect("positions").positions;
         let p = rows.iter().find(|p| p.instrument_id == instrument_id.to_string()).unwrap();
         assert_eq!(p.marked.mark, Some(12.5));
         assert_eq!(p.marked.market_value, Some(25.0));
+        assert_eq!(p.market_value.as_ref().map(|m| m.amount), Some(25.0));
         assert_eq!(p.marked.mark_step.as_deref(), Some("close"));
         assert_eq!(p.marked.mark_close_date, Some(last));
         let orphan = rows.iter().find(|p| p.instrument_id == "999999998").unwrap();
         assert!(orphan.marked.mark.is_none() && orphan.marked.no_price_reason.is_some());
-        let t = totals(&rows);
+        let t = totals(&rows, None);
         assert_eq!((t.positions, t.unpriced), (2, 1));
+        assert!(p.market_value.as_ref().unwrap().base.is_none(), "no base currency, no base amount");
+
+        // With the instrument's own currency as base, amounts convert at 1.
+        let ccy: String = sqlx::query_scalar("SELECT currency FROM instrument WHERE id = $1")
+            .bind(instrument_id).fetch_one(state.pool()).await.unwrap();
+        sqlx::query("UPDATE portfolio SET base_currency = $2 WHERE id = $1")
+            .bind(portfolio_id).bind(&ccy).execute(state.pool()).await.unwrap();
+        let book = load_positions(&state, portfolio_id).await.expect("positions");
+        assert_eq!(book.base_currency.as_deref(), Some(ccy.as_str()));
+        let p = book.positions.iter().find(|p| p.instrument_id == instrument_id.to_string()).unwrap();
+        let base = p.market_value.as_ref().unwrap().base.as_ref().unwrap();
+        assert_eq!((base.amount, base.currency.as_str(), base.rate), (25.0, ccy.as_str(), 1.0));
+        let t = totals(&book.positions, book.base_currency.as_deref()).base.unwrap();
+        assert_eq!((t.market_value, t.value_missing), (25.0, 1));
+
+        // A base currency with no priced pair into it: nothing converts, and
+        // the totals say so rather than add the amount anyway.
+        let other: String = sqlx::query_scalar("SELECT code FROM currency WHERE code <> $1 ORDER BY code DESC LIMIT 1")
+            .bind(&ccy).fetch_one(state.pool()).await.unwrap();
+        sqlx::query("UPDATE portfolio SET base_currency = $2 WHERE id = $1")
+            .bind(portfolio_id).bind(&other).execute(state.pool()).await.unwrap();
+        let book = load_positions(&state, portfolio_id).await.expect("positions");
+        let p = book.positions.iter().find(|p| p.instrument_id == instrument_id.to_string()).unwrap();
+        assert!(p.market_value.as_ref().unwrap().base.is_none());
+        let t = totals(&book.positions, book.base_currency.as_deref()).base.unwrap();
+        assert_eq!((t.market_value, t.value_missing, t.unconverted), (0.0, 2, 1));
     }
 
     async fn venue_calendar_of(pool: &sqlx::PgPool, instrument_id: i64) -> (Option<String>, Option<crate::venue_calendar::VenueCalendar>) {
@@ -2777,7 +2840,7 @@ pub(crate) mod tests {
         .execute(&pool).await.unwrap();
 
         let state = test_app_state(pool);
-        let rows = load_positions(&state, portfolio_id).await.expect("positions");
+        let rows = load_positions(&state, portfolio_id).await.expect("positions").positions;
         let known = rows.iter().find(|p| p.instrument_id == instrument_id.to_string()).unwrap();
         assert_eq!(known.instrument_name.as_deref(), Some("Watchlist test instrument"));
         assert!(known.instrument_symbol.as_deref().unwrap().starts_with("WATCHPOSNAME"));

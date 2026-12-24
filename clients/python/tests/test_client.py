@@ -22,7 +22,7 @@ from oms_client.errors import (
     OMSError,
     Rejected,
 )
-from oms_client.models import Order
+from oms_client.models import Order, Position
 
 
 class FakeResponse:
@@ -350,3 +350,17 @@ def test_orders_history_is_wired_into_the_cli():
 
     assert args.func is cmd_orders_history
     assert args.order_id == "o-1"
+
+
+def test_position_money_fields_parse_with_their_base_amount():
+    row = {
+        "portfolio_id": "p", "instrument_id": "1", "net_qty": 2.0, "avg_cost": 10.0, "updated_at": "t",
+        "currency": "EUR", "mark": 12.0,
+        "realized_pnl": {"amount": 1.0, "currency": "EUR", "base": None},
+        "market_value": {"amount": 24.0, "currency": "EUR",
+                         "base": {"amount": 26.4, "currency": "USD", "rate": 1.1, "rate_as_of": "t", "rate_source": "EURUSD"}},
+        "unrealized_pnl": None, "day_pnl": None,
+    }
+    p = Position.from_dict(row)
+    assert p.market_value.base.amount == 26.4 and p.market_value.base.currency == "USD"
+    assert p.realized_pnl.base is None and p.unrealized_pnl is None

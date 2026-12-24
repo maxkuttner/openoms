@@ -40,7 +40,7 @@ export default defineConfig({
           label: "Configuration",
           items: ["configuration/reference", "configuration/file-locations", "configuration/login"],
         },
-        { label: "Concepts", items: ["concepts/architecture", "concepts/market-data", "concepts/fees", "concepts/reconciliation"] },
+        { label: "Concepts", items: ["concepts/architecture", "concepts/market-data", "concepts/fees", "concepts/base-currency", "concepts/reconciliation"] },
         { label: "Trade", items: ["trade/order-entry", "trade/stop-orders", "trade/strategies", "trade/risk-and-kill", "trade/compliance", "trade/allocations", "trade/algos", "trade/reports", "trade/api"] },
         {
           label: "Integrations",

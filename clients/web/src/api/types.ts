@@ -422,11 +422,31 @@ export interface CurrencyTotals {
   day_pnl_missing: number;
 }
 
+/** The sums of GET /portfolios/{id}/totals in the base currency, from each row's converted amount. */
+export interface BaseTotals {
+  market_value: number;
+  gross_exposure: number;
+  unrealized_pnl: number;
+  day_pnl: number;
+  realized_pnl: number;
+  /** Open positions left out of market value, gross exposure and unrealized (no price or no rate). */
+  value_missing: number;
+  /** Open positions left out of day_pnl. */
+  day_pnl_missing: number;
+  /** Rows left out of realized_pnl (no rate). */
+  realized_missing: number;
+  /** Rows with a value in a currency that has no rate into the base currency. */
+  unconverted: number;
+}
+
 /** GET /portfolios/{id}/totals */
 export interface PortfolioTotals {
   positions: number;
   unpriced: number;
-  /** In the order currencies first appear; never summed across currencies. */
+  /** Null when the portfolio has no base currency: then there are no base totals. */
+  base_currency: string | null;
+  base: BaseTotals | null;
+  /** In the order currencies first appear, each in its own amounts; never summed across currencies. */
   currencies: CurrencyTotals[];
 }
 

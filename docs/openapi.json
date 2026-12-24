@@ -6222,7 +6222,7 @@
           "orders"
         ],
         "summary": "Totals of a portfolio's positions",
-        "description": "Per currency (never added across currencies). Mark-dependent sums cover only\npositions with a price; `unpriced` says how many open positions were left out.",
+        "description": "In the base currency (`base`), from each row's converted amounts, and per\ncurrency in its own amounts (`currencies`, never added across currencies).\nMark-dependent sums cover only positions with a value; the `*_missing`\ncounts say how many open positions were left out.",
         "operationId": "get_portfolio_totals",
         "parameters": [
           {
@@ -7211,6 +7211,102 @@
             "type": "string",
             "description": "Why there is no history, e.g. \"No bar history from this source\".",
             "nullable": true
+          }
+        }
+      },
+      "BaseAmount": {
+        "type": "object",
+        "description": "An amount converted into the base currency, with the rate used.",
+        "required": [
+          "amount",
+          "currency",
+          "rate"
+        ],
+        "properties": {
+          "amount": {
+            "type": "number",
+            "format": "double"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "rate": {
+            "type": "number",
+            "format": "double",
+            "description": "Units of the base currency per unit of the original currency.\n1 when the amount is already in the base currency."
+          },
+          "rate_as_of": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the rate was priced. None when no conversion was needed.",
+            "nullable": true
+          },
+          "rate_source": {
+            "type": "string",
+            "description": "The pair the rate comes from (for example `USDTUSD`), with \" (inverted)\"\nwhen its price was turned round. None when no conversion was needed.",
+            "nullable": true
+          }
+        }
+      },
+      "BaseTotals": {
+        "type": "object",
+        "description": "Sums in the base currency. A row is left out of a sum when it has no value\nfor it (no price, no previous close) or no rate into the base currency;\nthe `*_missing` counts say how many open positions that was.",
+        "required": [
+          "market_value",
+          "gross_exposure",
+          "unrealized_pnl",
+          "day_pnl",
+          "realized_pnl",
+          "value_missing",
+          "day_pnl_missing",
+          "realized_missing",
+          "unconverted"
+        ],
+        "properties": {
+          "day_pnl": {
+            "type": "number",
+            "format": "double"
+          },
+          "day_pnl_missing": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Open positions left out of `day_pnl`.",
+            "minimum": 0
+          },
+          "gross_exposure": {
+            "type": "number",
+            "format": "double",
+            "description": "Sum of |market_value|."
+          },
+          "market_value": {
+            "type": "number",
+            "format": "double"
+          },
+          "realized_missing": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rows left out of `realized_pnl` (no rate into the base currency).",
+            "minimum": 0
+          },
+          "realized_pnl": {
+            "type": "number",
+            "format": "double"
+          },
+          "unconverted": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Priced rows whose currency has no rate into the base currency.",
+            "minimum": 0
+          },
+          "unrealized_pnl": {
+            "type": "number",
+            "format": "double"
+          },
+          "value_missing": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Open positions left out of `market_value`, `gross_exposure` and `unrealized_pnl`.",
+            "minimum": 0
           }
         }
       },
@@ -8283,7 +8379,7 @@
       },
       "CurrencyTotals": {
         "type": "object",
-        "description": "Totals of the positions in one currency.\nMark-dependent sums cover priced positions only. `unpriced` counts the open positions left out.",
+        "description": "Totals of the positions in one currency, in that currency's own amounts.\nMark-dependent sums cover priced positions only. `unpriced` counts the open positions left out.",
         "required": [
           "currency",
           "positions",
@@ -9639,18 +9735,12 @@
       },
       "Marked": {
         "type": "object",
-        "description": "The mark-dependent fields of a position row.",
+        "description": "The mark-dependent fields of a position row.\nThe three amounts here are the raw values in the instrument's currency; the\nAPI sends them as [`Money`] on [`Position`] instead.",
         "required": [
           "mark_at_close",
           "mark_delayed"
         ],
         "properties": {
-          "day_pnl": {
-            "type": "number",
-            "format": "double",
-            "description": "Value now minus value at `prev_close`; None without a price or a baseline.",
-            "nullable": true
-          },
           "mark": {
             "type": "number",
             "format": "double",
@@ -9687,12 +9777,6 @@
             "description": "As-of time of the price: the quote's receipt, or the session's close.",
             "nullable": true
           },
-          "market_value": {
-            "type": "number",
-            "format": "double",
-            "description": "`net_qty * mark * contract_size`. It is signed, so shorts are negative.",
-            "nullable": true
-          },
           "no_price_reason": {
             "type": "string",
             "description": "Why there is no price (e.g. \"no data source set up\", \"IBKR line limit\").",
@@ -9702,12 +9786,6 @@
             "type": "number",
             "format": "double",
             "description": "Official close of the previous session (Day P&L's baseline).",
-            "nullable": true
-          },
-          "unrealized_pnl": {
-            "type": "number",
-            "format": "double",
-            "description": "`(mark - avg_cost) * net_qty * contract_size`. It is signed, so it is correct for shorts.",
             "nullable": true
           }
         }
@@ -9780,6 +9858,31 @@
         "properties": {
           "mfa_verified": {
             "type": "boolean"
+          }
+        }
+      },
+      "Money": {
+        "type": "object",
+        "description": "An amount in its own currency, with its value in the base currency.",
+        "required": [
+          "amount",
+          "currency"
+        ],
+        "properties": {
+          "amount": {
+            "type": "number",
+            "format": "double"
+          },
+          "base": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BaseAmount"
+              }
+            ],
+            "nullable": true
+          },
+          "currency": {
+            "type": "string"
           }
         }
       },
@@ -10633,19 +10736,32 @@
       },
       "PortfolioTotals": {
         "type": "object",
-        "description": "Portfolio totals, per currency. Amounts of different currencies are never added.\nAlso counts the open positions that have no price.",
+        "description": "Portfolio totals in the base currency, built only from the rows' `base`\namounts, so amounts in different currencies are never added.",
         "required": [
           "positions",
           "unpriced",
           "currencies"
         ],
         "properties": {
+          "base": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BaseTotals"
+              }
+            ],
+            "nullable": true
+          },
+          "base_currency": {
+            "type": "string",
+            "description": "The portfolio's base currency. None when it has none: then there are\nno base totals, only `currencies`.",
+            "nullable": true
+          },
           "currencies": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/CurrencyTotals"
             },
-            "description": "In first-seen currency order."
+            "description": "Per currency, in each currency's own amounts. In first-seen currency order."
           },
           "positions": {
             "type": "integer",
@@ -10685,7 +10801,15 @@
               },
               "currency": {
                 "type": "string",
-                "description": "The instrument's own currency. Every amount on this row uses it, with no FX."
+                "description": "The instrument's own currency: the currency of its prices and of every\nmoney field's `amount`."
+              },
+              "day_pnl": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/Money"
+                  }
+                ],
+                "nullable": true
               },
               "instrument_id": {
                 "type": "string"
@@ -10700,6 +10824,14 @@
                 "description": "Ticker of the instrument; None when the master row is missing.",
                 "nullable": true
               },
+              "market_value": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/Money"
+                  }
+                ],
+                "nullable": true
+              },
               "net_qty": {
                 "type": "number",
                 "format": "double"
@@ -10707,7 +10839,7 @@
               "other_fees": {
                 "type": "array",
                 "items": {
-                  "$ref": "#/components/schemas/FeeAmount"
+                  "$ref": "#/components/schemas/Money"
                 },
                 "description": "Fees in currencies that do not touch the position (for example BNB on a USDT pair),\nsummed per currency. Empty when there are none."
               },
@@ -10716,8 +10848,15 @@
                 "format": "uuid"
               },
               "realized_pnl": {
-                "type": "number",
-                "format": "double"
+                "$ref": "#/components/schemas/Money"
+              },
+              "unrealized_pnl": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/Money"
+                  }
+                ],
+                "nullable": true
               },
               "updated_at": {
                 "type": "string",
@@ -10726,7 +10865,7 @@
             }
           }
         ],
-        "description": "A position row as returned by the API.\n\n`realized_pnl` comes from the projection.\nThe mark-dependent fields come from the valuation ladder at request time (see [`crate::pricing`]).\nThe ladder uses the mid, the last trade, or the last official close.\nThe fields are `None` when the ladder finds no price.\nA position that cannot be valued is a normal state, not an error.\nIt shows as a gap with `no_price_reason`, not as a zero."
+        "description": "A position row as returned by the API.\n\n`realized_pnl` comes from the projection.\nThe mark-dependent fields come from the valuation ladder at request time (see [`crate::pricing`]).\nThe ladder uses the mid, the last trade, or the last official close.\nThe fields are `None` when the ladder finds no price.\nA position that cannot be valued is a normal state, not an error.\nIt shows as a gap with `no_price_reason`, not as a zero.\n\nEvery money field is a [`Money`]: the amount in the instrument's currency\nand, in `base`, the same amount in the portfolio's base currency. Prices\n(`avg_cost`, `mark`, `prev_close`) stay in the instrument's currency."
       },
       "PositionMarginView": {
         "type": "object",
