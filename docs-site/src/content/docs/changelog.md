@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.54.0 (2026-12-24)
+
+### Feat
+
+- **docs**: animated landing intro and a gruvbox-style light theme
+
 ## v0.53.0 (2026-12-23)
 
 ### Feat
