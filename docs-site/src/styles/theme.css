@@ -64,24 +64,39 @@ h1#_top {
   --docs-current: rgb(37 176 131 / 0.12);
 }
 :root[data-theme="light"] {
-  --sl-color-accent-low: #c8f1e1;
-  --sl-color-accent: #14805d;
-  --sl-color-accent-high: #0b3d2c;
+  /* Light scheme: gruvbox-style warm paper and ink. Starlight uses
+     --sl-color-white for the darkest text, the gray scale for the rest and
+     --sl-color-black for the page. */
+  --oms-paper: #fbf1c7;          /* bg0 */
+  --oms-paper-raised: #f2e5bc;   /* bg0 soft */
+  --oms-paper-border: #d5c4a1;   /* bg2 */
+  --sl-color-white: #282828;     /* fg0 */
+  --sl-color-gray-1: #3c3836;    /* fg1 */
+  --sl-color-gray-2: #504945;    /* fg2 */
+  --sl-color-gray-3: #665c54;    /* fg3 */
+  --sl-color-gray-4: #7c6f64;    /* fg4 */
+  --sl-color-gray-5: #bdae93;    /* bg3 */
+  --sl-color-gray-6: #d5c4a1;    /* bg2 */
+  --sl-color-gray-7: #ebdbb2;    /* bg1 */
+  --sl-color-text: #3c3836;
+  --sl-color-accent-low: #e5e2b9;
+  --sl-color-accent: #427b58;    /* aqua */
+  --sl-color-accent-high: #2b5038;
   --sl-color-black: var(--oms-paper);
   --sl-color-bg-nav: var(--oms-paper);
   --sl-color-bg-sidebar: var(--oms-paper);
-  --sl-color-bg-inline-code: #ffffff;
+  --sl-color-bg-inline-code: #ebdbb2;
   --sl-color-hairline: var(--oms-paper-border);
   --sl-color-hairline-light: var(--oms-paper-border);
   --sl-color-hairline-shade: var(--oms-paper-border);
-  --docs-box: rgb(255 255 255 / 0.7);
-  --docs-box-hover: #ffffff;
+  --docs-box: rgb(242 229 188 / 0.75);
+  --docs-box-hover: #f2e5bc;
   --docs-box-border: var(--oms-paper-border);
-  --docs-box-border-hover: #c3c8d1;
-  --docs-tile: #ffffff;
-  --docs-muted: #5b6472;
-  --docs-code-bg: #ffffff;
-  --docs-current: rgb(20 128 93 / 0.1);
+  --docs-box-border-hover: #bdae93;
+  --docs-tile: #ebdbb2;
+  --docs-muted: #665c54;
+  --docs-code-bg: #f2e5bc;
+  --docs-current: rgb(66 123 88 / 0.12);
 }
 
 /* ---------------------------------------------------------------------------
@@ -269,13 +284,13 @@ site-search button[data-open-modal] {
   border-color: var(--docs-box-border-hover);
 }
 :root[data-theme="light"] .sl-link-button.primary {
-  background: #14805d;
-  border-color: #14805d;
-  color: #ffffff;
+  background: #427b58;
+  border-color: #427b58;
+  color: #fbf1c7;
 }
 :root[data-theme="light"] .sl-link-button.primary:hover {
-  background: color-mix(in srgb, #14805d 85%, black);
-  border-color: color-mix(in srgb, #14805d 85%, black);
+  background: color-mix(in srgb, #427b58 85%, black);
+  border-color: color-mix(in srgb, #427b58 85%, black);
 }
 
 /* ---------------------------------------------------------------------------
@@ -308,7 +323,7 @@ site-search button[data-open-modal] {
   background: transparent;
 }
 :root[data-theme="light"][data-has-hero] header.header {
-  background-color: rgb(255 255 255 / 0.5);
+  background-color: rgb(251 241 199 / 0.55);
   backdrop-filter: blur(8px);
 }
 /* The landing boxes need a firmer fill to hold up over the glow. */
@@ -320,4 +335,10 @@ site-search button[data-open-modal] {
 [data-has-hero] .sl-link-card,
 [data-has-hero] .expressive-code .frame {
   backdrop-filter: blur(6px);
+}
+/* The intro's arrow (Hero.astro) glides down to the overview. */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-has-hero] {
+    scroll-behavior: smooth;
+  }
 }

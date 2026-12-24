@@ -1,21 +1,35 @@
 ---
-// Starlight's hero, with the product clip beside the headline on the home
-// page (text and buttons left, clip right; stacked on phones). Any other page
-// with a hero keeps Starlight's own.
+// Starlight's hero. On the home page it opens with a full-screen intro, the
+// name and one line over the drops animation (GrainBackground.astro);
+// scrolling down
+// reaches the headline with the product clip beside it (text and buttons
+// left, clip right; stacked on phones). Any other page with a hero keeps
+// Starlight's own.
 import Default from "@astrojs/starlight/components/Hero.astro";
 import { LinkButton } from "@astrojs/starlight/components";
 import PlatformDemo from "./PlatformDemo.astro";
 
 const isHome = Astro.url.pathname === import.meta.env.BASE_URL;
 const { data } = Astro.locals.starlightRoute.entry;
-const { title = data.title, tagline, actions = [] } = data.hero || {};
+const { tagline, actions = [] } = data.hero || {};
 ---
 
 {
   isHome ? (
+    <>
+    <section class="intro" aria-label="openOMS">
+      <div class="intro-copy">
+        <p class="intro-title">OpenOMS</p>
+        <p class="intro-line">Order management for every venue you trade.</p>
+      </div>
+      <a class="intro-next" href="#_top" aria-label="Scroll to the overview">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+      </a>
+    </section>
     <div class="home-hero">
       <div class="copy">
-        <h1 id="_top" data-page-title set:html={title} />
+        {/* The intro already shows the name, so this section leads with what it does. */}
+        <h1 id="_top" data-page-title>Efficient and transparent order management</h1>
         {tagline && <div class="tagline" set:html={tagline} />}
         {actions.length > 0 && (
           <div class="actions">
@@ -30,12 +44,63 @@ const { title = data.title, tagline, actions = [] } = data.hero || {};
       </div>
       <PlatformDemo />
     </div>
+    </>
   ) : (
     <Default />
   )
 }
 
 <style>
+  /* Full screen below the top bar. It stays in the content column, so its
+     text lines up with the overview below; the animation is a fixed
+     background and fills the screen anyway. */
+  .intro {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-height: calc(100svh - var(--sl-nav-height) - 2rem);
+  }
+  /* Paragraphs, not headings: the page's one h1 is the headline below. */
+  .intro-title {
+    margin: 0;
+    font-size: clamp(2.5rem, 7vw, 6rem);
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    line-height: 1;
+    color: var(--sl-color-white);
+  }
+  .intro-line {
+    margin: 1.125rem 0 0;
+    max-width: 34ch;
+    font-size: clamp(1rem, 1.6vw, 1.375rem);
+    color: var(--sl-color-gray-2);
+  }
+  .intro-next {
+    position: absolute;
+    bottom: 1.5rem;
+    left: 50%;
+    translate: -50% 0;
+    color: var(--sl-color-gray-3);
+    opacity: 0.7;
+    animation: intro-nudge 2.4s ease-in-out infinite;
+  }
+  .intro-next:hover {
+    opacity: 1;
+  }
+  @keyframes intro-nudge {
+    50% {
+      transform: translateY(0.35rem);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .intro-next {
+      animation: none;
+    }
+  }
+  #_top {
+    scroll-margin-top: calc(var(--sl-nav-height) + 4rem);
+  }
   .home-hero {
     display: grid;
     grid-template-columns: 100%;
@@ -47,8 +112,8 @@ const { title = data.title, tagline, actions = [] } = data.hero || {};
     display: flex;
     flex-direction: column;
     gap: 1.25rem;
-    align-items: center;
-    text-align: center;
+    align-items: flex-start;
+    text-align: start;
   }
   .copy > * {
     max-width: 34ch;
@@ -67,7 +132,7 @@ const { title = data.title, tagline, actions = [] } = data.hero || {};
     display: flex;
     gap: 1rem 2rem;
     flex-wrap: wrap;
-    justify-content: center;
+    justify-content: flex-start;
     max-width: none;
   }
   @media (min-width: 50rem) {

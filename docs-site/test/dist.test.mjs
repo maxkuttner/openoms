@@ -254,6 +254,15 @@ test("the landing page has its background image, in dark mode only", () => {
   assert.ok(existsSync(join(DIST, url.slice(BASE.length))), `${url} is not built`);
 });
 
+// The landing page's scripts that draw the background, inline or bundled.
+function grainScripts(html) {
+  const inline = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  const bundled = [...html.matchAll(/<script[^>]*src="([^"]+\.js)"/g)]
+    .filter((m) => m[1].startsWith(BASE + "_astro/"))
+    .map((m) => readFileSync(join(DIST, m[1].slice(BASE.length)), "utf8"));
+  return inline.concat(bundled).filter((src) => src.includes("grain-bg"));
+}
+
 test("the landing page ships the interactive grain canvas", () => {
   const html = readFileSync(join(DIST, "index.html"), "utf8");
   assert.match(html, /<canvas[^>]*id="grain-bg"/, "no grain canvas on the landing page");
@@ -262,17 +271,14 @@ test("the landing page ships the interactive grain canvas", () => {
   assert.ok(!other.includes('id="grain-bg"'), "grain canvas leaked onto a docs page");
 });
 
-test("the landing background never moves: no animation loop, no pointer tracking", () => {
+test("the landing background loops, holds still for reduced motion, ignores the pointer", () => {
   const html = readFileSync(join(DIST, "index.html"), "utf8");
   // Only the script that draws the grain: Starlight's own scripts on the page
   // (code blocks, search) legitimately use requestAnimationFrame.
-  const inline = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
-  const bundled = [...html.matchAll(/<script[^>]*src="\/openoms\/(_astro\/[^"]+\.js)"/g)].map((m) =>
-    readFileSync(join(DIST, m[1]), "utf8"),
-  );
-  const grain = inline.concat(bundled).filter((src) => src.includes("grain-bg"));
+  const grain = grainScripts(html);
   assert.equal(grain.length, 1, "expected exactly one script drawing the grain background");
-  assert.ok(!/requestAnimationFrame/.test(grain[0]), "grain background still animates");
+  assert.ok(/requestAnimationFrame/.test(grain[0]), "drops background does not animate");
+  assert.ok(/prefers-reduced-motion/.test(grain[0]), "drops background ignores reduced motion");
   assert.ok(!/pointermove/.test(grain[0]), "grain background still follows the pointer");
 });
 
@@ -289,7 +295,7 @@ test("the grain background shows in light mode too", () => {
   const reveal = css.match(/([^{}]*)#grain-bg(?::where\([^)]*\))?\[data-ready\][^{]*\{[^}]*opacity:\s*1/);
   assert.ok(reveal, "no rule revealing the drawn canvas");
   assert.ok(!/data-theme=["']?dark/.test(reveal[1]), `reveal rule is dark-only: ${reveal[1].trim()}`);
-  assert.match(html, /uniform float light/, "shader has no light-scheme variant");
+  assert.match(grainScripts(html).join("\n"), /uniform float light/, "shader has no light-scheme variant");
 });
 
 test("installation has OS tabs and links the installer source, not the raw script", () => {

@@ -1,30 +1,30 @@
 ---
-// The landing page's background: the static gradient (public/landing-bg.webp)
-// redrawn by a WebGL shader at the screen's full resolution — a green glow
-// bottom-left, an orange glow top-right, and film grain one CSS pixel per dot,
-// crisp on any display where the 1344px image would be stretched soft.
+// The landing page's background: two soft drops, green and orange, behind
+// frosted glass. They sit on the landing diagonal (green bottom-left, orange
+// top-right), drift together, merge like water drops, part on the other side
+// with their colours switched, and merge again on the way back. One loop
+// takes 24 s and the last frame equals the first, so it never jumps.
 //
-// Light scheme: a white base with the same glows in darker tones, blended in
-// at partial strength so text keeps its contrast.
+// Light scheme: a negative of the dark one, the same green and amber drops
+// over warm gruvbox-style paper.
 //
-// Nothing moves: it draws once, and again only when the window is resized or
-// the theme changes. In the dark scheme the static image stays underneath
-// (theme.css) for browsers without WebGL or JS; the light scheme falls back
-// to Starlight's plain background.
+// With "reduce motion" set, it draws one still frame and only redraws on a
+// resize or theme change. In the dark scheme the static image
+// (public/landing-bg.webp) stays underneath (theme.css) for browsers without
+// WebGL or JS; the light scheme falls back to Starlight's plain background.
 ---
 
 <canvas id="grain-bg" aria-hidden="true"></canvas>
 
 <script>
+  const LOOP_SECONDS = 24;
+
   const VERTEX = `
     attribute vec2 p;
     void main() { gl_Position = vec4(p, 0.0, 1.0); }
   `;
 
-  // Colours sampled from the source image.
   const FRAGMENT = `
-    // highp where available: the hash loses its randomness at mediump for
-    // the large pixel coordinates of a high-resolution canvas.
     #ifdef GL_FRAGMENT_PRECISION_HIGH
     precision highp float;
     #else
@@ -32,48 +32,126 @@
     #endif
     uniform vec2 res;
     uniform float dpr;
-    uniform float light;   // 1.0 in the light scheme
+    uniform float phase;      // 0 → 2π over one loop
+    uniform float light;      // 1.0 in the light scheme
+    uniform float grainSeed;
+    const float glass = 1.0;  // frost strength
 
-    float hash(vec2 q) {
-      return fract(sin(dot(q, vec2(12.9898, 78.233))) * 43758.5453);
+    float hash(vec2 q){ return fract(sin(dot(q, vec2(12.9898,78.233))) * 43758.5453); }
+    vec2 hash2(vec2 p){ p = vec2(dot(p,vec2(127.1,311.7)), dot(p,vec2(269.5,183.3)));
+      return -1.0 + 2.0*fract(sin(p)*43758.5453123); }
+    float noise(vec2 p){ vec2 i = floor(p), f = fract(p); vec2 u = f*f*(3.0-2.0*f);
+      return mix(mix(dot(hash2(i), f), dot(hash2(i+vec2(1,0)), f-vec2(1,0)), u.x),
+                 mix(dot(hash2(i+vec2(0,1)), f-vec2(0,1)), dot(hash2(i+vec2(1,1)), f-vec2(1,1)), u.x), u.y); }
+
+    // One drop's contribution to the metaball field, with a slow wobble of
+    // its rim so it reads as liquid. Wobble is periodic in phase.
+    float drop(vec2 p, vec2 c, float r, float seed){
+      vec2 d = p - c;
+      float ang = atan(d.y, d.x);
+      float wob = 1.0 + 0.035*sin(3.0*ang + phase + seed) + 0.02*sin(5.0*ang - 2.0*phase + seed*1.7);
+      float rr = r * wob;
+      return rr*rr / (dot(d,d) + 1e-4);
     }
 
-    // r is a fraction of the screen's shorter side: on a portrait phone,
-    // sizing by the height would let the glows cover the whole screen.
-    float glow(vec2 uv, vec2 c, float r) {
-      vec2 d = (uv - c) * res / min(res.x, res.y);
-      return exp(-dot(d, d) / (r * r));
-    }
-
-    void main() {
+    void main(){
       vec2 uv = gl_FragCoord.xy / res;
+      vec2 asp = res / min(res.x, res.y);
+      vec2 p = (uv - 0.5) * asp;               // centred, shorter side = 1
 
-      float gGreen = glow(uv, vec2(-0.05, -0.05), 0.55);
-      float gOrange = glow(uv, vec2(1.05, 1.05), 0.58);
-      // Grain: one value per CSS pixel, strongest where it's lit, as in the source.
-      float g = hash(floor(gl_FragCoord.xy / dpr)) - 0.5;
+      // Frosted glass: bend the view by a fine, static texture.
+      // Two octaves at a coarser scale, rotated against each other, so the
+      // texture reads as larger, uneven frost rather than a fine tile.
+      mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+      float n1 = 0.65*noise(p * 9.0) + 0.35*noise(rot * p * 17.0 + 3.1);
+      float n2 = 0.65*noise(p * 9.0 + 7.3) + 0.35*noise(rot * p * 17.0 + 11.7);
+      vec2 pg = p + vec2(n1, n2) * 0.032 * glass;
+
+      // Drops travel along the diagonal (bottom-left ↔ top-right).
+      vec2 axis = normalize(vec2(asp.x, asp.y * 0.85));
+      float span = 0.78 * length(asp) * 0.5;
+      float s = cos(phase);                    // +1 start, -1 swapped, 0 merged
+      // Plain cosine travel: no kink at the merge, smooth all the way round.
+      float e = s;
+      // A small sideways offset makes the pass a swirl, not a straight crossing.
+      vec2 side = vec2(-axis.y, axis.x) * 0.08 * sin(phase);
+      vec2 cG = -axis * span * e + side;
+      vec2 cO =  axis * span * e - side;
+      float r = 0.42;
+
+      float fG = drop(pg, cG, r, 0.0);
+      float fO = drop(pg, cO, r, 2.1);
+      float f = fG + fO;
+
+      // Soft rim: wider with heavier glass.
+      float soft = 0.55 * glass;
+      // Saturating field: rises gently and levels off, so no hard rim and no
+      // dense spike at the centre (the raw field goes to infinity there).
+      float fs = f / (f + 1.0);
+      float body = smoothstep(0.18, 0.5 + 0.25 * soft, fs);
+      // Wide halo, as light scattered by the glass.
+      float halo = 1.0 - exp(-f * 0.35);
+
+      // Colour mixes where the drops share the field, so the neck blends.
+      float wG = fG / max(f, 1e-4);
+      vec3 green  = vec3(0.10, 0.62, 0.36);    // #25b083 family
+      vec3 greenH = vec3(0.31, 0.84, 0.66);    // #4fd6a8
+      vec3 orange = vec3(0.85, 0.48, 0.08);    // #d97a14
+      vec3 amber  = vec3(0.92, 0.75, 0.41);    // #ebbe68
+      // Muted: pull the colours part way to a neutral grey for a quieter background.
+      vec3 grey = vec3(0.30);
+      vec3 base = mix(mix(orange, green, wG), grey, 0.2);
+      vec3 hi   = mix(mix(amber, greenH, wG), grey, 0.2);
+      // Inner light: brighter towards each drop's core, like a lit droplet.
+      float core = smoothstep(0.45, 0.95, fs);
+      vec3 drops = mix(base, hi, core * 0.25);
+      // Brightness wiggle: a few percent per drop, out of step with each other,
+      // plus a slow ripple across each drop. Integer multiples of phase only,
+      // so the loop stays seamless.
+      float flickG = 0.043*sin(12.0*phase + 0.7) + 0.024*sin(22.0*phase + 2.3);
+      float flickO = 0.043*sin(13.0*phase + 1.9) + 0.024*sin(20.0*phase + 0.4);
+      float ripple = 0.034 * noise(p * 2.2 + 0.6 * vec2(cos(6.0*phase), sin(6.0*phase)));
+      drops *= 1.0 + mix(flickO, flickG, wG) + ripple;
+
+      // Glass sheen: a faint diagonal band and the frost texture lit slightly.
+      float sheen = smoothstep(0.35, 0.0, abs(p.x*0.6 + p.y - 0.25)) * 0.035;
+      float frost = (n1 * 0.5 + 0.5) * 0.035 * glass;
+      float g = hash(floor(gl_FragCoord.xy / dpr) + grainSeed) - 0.5;
 
       vec3 col;
       if (light > 0.5) {
-        // Darker tones of the same two colours, mixed into white.
-        col = vec3(1.0);
-        col = mix(col, vec3(0.04, 0.40, 0.20), gGreen * 0.75);
-        col = mix(col, vec3(0.72, 0.36, 0.03), gOrange * 0.75);
-        float tint = max(gGreen, gOrange);
-        col += g * (0.02 + 0.12 * tint);
+        // A negative of the dark scheme: warm gruvbox-style paper with the drops in
+        // the brand's own green and amber. The drops are mixed over the paper
+        // rather than multiplied into it, so they keep their full colour and
+        // shine through instead of turning muddy; the halo is a faint stain,
+        // the frost and sheen darken instead of lighten, and the grain is
+        // dark specks.
+        vec3 inkG = vec3(0.145, 0.690, 0.514);   // #25b083
+        vec3 inkA = vec3(0.808, 0.604, 0.231);   // #ce9a3b
+        vec3 ink = mix(inkA, inkG, wG);
+        vec3 paper = vec3(0.949, 0.898, 0.737);  // #f2e5bc, gruvbox bg0 soft
+        // A touch brighter towards the core, so the drops glow; the same
+        // wiggle as the dark scheme.
+        vec3 lit = ink * mix(1.0, 1.12, core) * (1.0 + mix(flickO, flickG, wG) + ripple);
+        col = mix(paper, ink, halo * 0.18);
+        col = mix(col, lit, body * 0.8);
+        col *= 1.0 - frost * 0.8 - sheen * 0.6;
+        col += g * 0.014;
       } else {
-        col = vec3(0.08, 0.55, 0.28) * gGreen + vec3(0.85, 0.48, 0.08) * gOrange;
+        col = vec3(0.094);                     // #181818
+        col += base * halo * 0.18;
+        col = mix(col, drops * 0.9, body * 0.75);
+        col += vec3(frost + sheen);
         float lit = max(col.r, max(col.g, col.b));
-        col += g * (0.03 + 0.22 * lit);
+        col += g * (0.010 + 0.05 * lit);
       }
-
       gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
     }
   `;
 
   const canvas = document.getElementById("grain-bg") as HTMLCanvasElement | null;
-  // preserveDrawingBuffer: it is drawn once and must survive the browser
-  // recompositing the page.
+  // preserveDrawingBuffer: with reduced motion it is drawn once and must
+  // survive the browser recompositing the page.
   const gl = canvas?.getContext("webgl", { antialias: false, alpha: false, preserveDrawingBuffer: true });
 
   if (canvas && gl) {
@@ -98,31 +176,75 @@
       const uRes = gl.getUniformLocation(prog, "res");
       const uDpr = gl.getUniformLocation(prog, "dpr");
       const uLight = gl.getUniformLocation(prog, "light");
+      const uPhase = gl.getUniformLocation(prog, "phase");
+      const uGrain = gl.getUniformLocation(prog, "grainSeed");
 
-      const draw = () => {
-        const dpr = devicePixelRatio || 1;
+      const still = matchMedia("(prefers-reduced-motion: reduce)");
+      let t = 0;
+      let last = performance.now();
+      let frame = 0;
+      let running = false;
+
+      const resize = () => {
+        // Capped at 2: the drops are soft, and a 3x canvas costs far more
+        // than it shows.
+        const dpr = Math.min(devicePixelRatio || 1, 2);
         canvas.width = Math.round(innerWidth * dpr);
         canvas.height = Math.round(innerHeight * dpr);
         gl.viewport(0, 0, canvas.width, canvas.height);
         gl.uniform2f(uRes, canvas.width, canvas.height);
         gl.uniform1f(uDpr, dpr);
+      };
+
+      const render = () => {
         gl.uniform1f(uLight, document.documentElement.dataset.theme === "light" ? 1 : 0);
+        gl.uniform1f(uPhase, (2 * Math.PI * t) / LOOP_SECONDS);
+        // New grain every third frame: per-frame grain reads as jitter.
+        gl.uniform1f(uGrain, (Math.floor(frame / 3) % 8) * 17);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         // Revealed only once drawn: an undrawn canvas is black, and would hide
         // the static image underneath.
         canvas.dataset.ready = "";
       };
 
+      const tick = (now: number) => {
+        if (!running) return;
+        // Clamped, so a tab coming back from the background resumes where it
+        // left off instead of jumping.
+        t = (t + Math.min(now - last, 100) / 1000) % LOOP_SECONDS;
+        last = now;
+        frame++;
+        render();
+        requestAnimationFrame(tick);
+      };
+
+      const start = () => {
+        if (still.matches) {
+          running = false;
+          render();
+        } else if (!running) {
+          running = true;
+          last = performance.now();
+          requestAnimationFrame(tick);
+        }
+      };
+
       let resizeTimer: ReturnType<typeof setTimeout> | undefined;
       addEventListener("resize", () => {
         clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(draw, 150);
+        resizeTimer = setTimeout(() => {
+          resize();
+          render();
+        }, 150);
       });
-      new MutationObserver(draw).observe(document.documentElement, {
+      new MutationObserver(render).observe(document.documentElement, {
         attributes: true,
         attributeFilter: ["data-theme"],
       });
-      draw();
+      still.addEventListener("change", start);
+
+      resize();
+      start();
     }
   }
 </script>
