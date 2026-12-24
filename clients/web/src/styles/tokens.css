@@ -46,6 +46,8 @@
   /* The flat logo mark (components/Logo.tsx): tile and spread bar. */
   --logo-tile: #181818;
   --logo-bar: #3a3a3a;
+  --logo-green: #25b083;
+  --logo-amber: #ce9a3b;
   --chart-1: #25b083;
   --chart-2: #ce9a3b;
   --chart-3: #db3440;
@@ -56,47 +58,52 @@
 
 /* Light theme: same brand hues, darkened so they read on white. */
 :root.light {
-  --background: #f6f7f9;
-  --card: #ffffff;
-  --sidebar: #ffffff;
-  --popover: #ffffff;
-  --accent: #eceef2;
-  --secondary: #eceef2;
-  --muted: #eceef2;
-  --border: #d9dde3;
-  --input: #d9dde3;
-  --border-subtle: #eceef2;
+  /* Light: gruvbox-style warm paper and ink, the same palette as the docs
+     site's light theme (docs-site/src/styles/theme.css). */
+  --background: #fbf1c7; /* bg0 */
+  --card: #f9f0cc;
+  --sidebar: #f2e5bc; /* bg0 soft */
+  --popover: #f9f0cc;
+  --accent: #ebdbb2; /* bg1 */
+  --secondary: #ebdbb2;
+  --muted: #ebdbb2;
+  --border: #d5c4a1; /* bg2 */
+  --input: #d5c4a1;
+  --border-subtle: #ebdbb2;
 
-  --foreground: #16191e;
-  --foreground-2: #4b5563;
-  --muted-foreground: #5f6673; /* 5:1 on the background */
-  --card-foreground: #16191e;
-  --popover-foreground: #16191e;
-  --secondary-foreground: #16191e;
-  --accent-foreground: #16191e;
+  --foreground: #282828; /* fg0 */
+  --foreground-2: #504945; /* fg2 */
+  --muted-foreground: #665c54; /* fg3, 5.9:1 on the background */
+  --card-foreground: #282828;
+  --popover-foreground: #282828;
+  --secondary-foreground: #282828;
+  --accent-foreground: #282828;
 
-  --primary: #138a63;
-  --primary-foreground: #ffffff;
-  --ring: #138a63;
-  --warn: #a86f0f;
+  --primary: #427b58; /* aqua */
+  --primary-foreground: #fbf1c7;
+  --ring: #427b58;
+  --warn: #b57614; /* yellow */
   --brand-amber: #ce9a3b;
-  --buy: #138a63;
-  --sell: #d22f3d;
-  --destructive: #d22f3d;
+  --buy: #427b58;
+  --sell: #9d0006; /* red */
+  --destructive: #9d0006;
 
-  --sidebar-foreground: #4b5563;
-  --sidebar-primary: #138a63;
-  --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: #eceef2;
-  --sidebar-accent-foreground: #16191e;
-  --sidebar-border: #d9dde3;
-  --sidebar-ring: #138a63;
-  --logo-tile: #ffffff;
-  --logo-bar: #d9dde3;
-  --chart-1: #138a63;
-  --chart-2: #a86f0f;
-  --chart-3: #d22f3d;
-  --chart-4: #4b5563;
-  --chart-5: #6b7280;
+  --sidebar-foreground: #504945;
+  --sidebar-primary: #427b58;
+  --sidebar-primary-foreground: #fbf1c7;
+  --sidebar-accent: #ebdbb2;
+  --sidebar-accent-foreground: #282828;
+  --sidebar-border: #d5c4a1;
+  --sidebar-ring: #427b58;
+  /* The logo keeps its dark tile and brand colours in both themes. */
+  --logo-tile: #181818;
+  --logo-bar: #3a3a3a;
+  --logo-green: #25b083;
+  --logo-amber: #ce9a3b;
+  --chart-1: #427b58;
+  --chart-2: #b57614;
+  --chart-3: #9d0006;
+  --chart-4: #504945;
+  --chart-5: #7c6f64;
   color-scheme: light;
 }

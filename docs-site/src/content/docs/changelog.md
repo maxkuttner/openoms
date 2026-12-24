@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.55.0 (2026-12-24)
+
+### Feat
+
+- Positions in the book's base currency, with a Total row (ERO-55)
+
 ## v0.54.0 (2026-12-24)
 
 ### Feat
