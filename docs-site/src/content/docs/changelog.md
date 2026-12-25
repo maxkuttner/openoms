@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.55.1 (2026-12-25)
+
+### Fix
+
+- spell the product name OpenOMS everywhere a person reads it (ERO-57)
+
 ## v0.55.0 (2026-12-24)
 
 ### Feat
