@@ -14,7 +14,7 @@ Create `~/.config/systemd/user/oms.service`:
 
 ```ini
 [Unit]
-Description=openoms
+Description=OpenOMS
 After=network-online.target
 
 [Service]
@@ -54,7 +54,7 @@ For a machine-wide install, run it as a dedicated user with the config in
 
 ```ini
 [Unit]
-Description=openoms
+Description=OpenOMS
 After=network-online.target postgresql.service
 
 [Service]

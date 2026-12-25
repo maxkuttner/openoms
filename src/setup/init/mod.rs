@@ -354,7 +354,7 @@ fn ensure_gitignored(cfg_path: &std::path::Path) {
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(gitignore) {
         use std::io::Write;
-        let _ = writeln!(f, "\n# openoms bootstrap config — holds the master key\n{name}");
+        let _ = writeln!(f, "\n# OpenOMS bootstrap config — holds the master key\n{name}");
         println!("  added {name} to .gitignore");
     }
 }

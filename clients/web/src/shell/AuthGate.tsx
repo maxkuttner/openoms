@@ -32,7 +32,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
   if (state === "pending") return <PendingScreen />;
   if (state === "change_password") return <ForcedPasswordChange onDone={load} />;
   if (state === "unavailable" || !me) {
-    return <Frame title="openOMS"><p>The OMS isn't responding. Try again.</p></Frame>;
+    return <Frame title="OpenOMS"><p>The OMS isn't responding. Try again.</p></Frame>;
   }
 
   return (

@@ -1,5 +1,5 @@
 # Development stack (compose.yaml next to this is the user install).
-# A Postgres for openoms to run against, so "have a database somewhere" stops
+# A Postgres for OpenOMS to run against, so "have a database somewhere" stops
 # being the hardest step of the install.
 #
 #     docker compose -f compose.dev.yaml up -d

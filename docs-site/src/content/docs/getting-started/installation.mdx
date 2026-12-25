@@ -5,7 +5,7 @@ description: Install oms with the install script, or build it from source. Add i
 
 import { Tabs, TabItem, Aside, LinkCard, CardGrid } from "@astrojs/starlight/components";
 
-openoms ships as one `oms` binary. Install it with one command, or build it from source.
+OpenOMS ships as one `oms` binary. Install it with one command, or build it from source.
 
 ## Overview
 
@@ -42,7 +42,7 @@ follow the **macOS & Linux** tab.
 </TabItem>
 <TabItem label="Docker">
 
-Runs openoms and PostgreSQL 16 together with Docker Compose:
+Runs OpenOMS and PostgreSQL 16 together with Docker Compose:
 
 ```sh
 mkdir openoms && cd openoms
@@ -220,7 +220,7 @@ Inside WSL 2, use the **macOS & Linux** command.
 In the directory with `compose.yaml`:
 
 ```sh
-docker compose down      # stops openoms and Postgres, keeps the volumes
+docker compose down      # stops OpenOMS and Postgres, keeps the volumes
 docker compose down -v   # also deletes the database and oms.toml with its master key
 ```
 

@@ -27,8 +27,8 @@ FROM debian:bookworm-slim
 ARG VERSION=dev
 LABEL org.opencontainers.image.source="https://github.com/maxkuttner/openoms" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.title="openoms" \
-      org.opencontainers.image.description="openoms order management system: server, cockpit and CLI"
+      org.opencontainers.image.title="OpenOMS" \
+      org.opencontainers.image.description="OpenOMS order management system: server, cockpit and CLI"
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/* \

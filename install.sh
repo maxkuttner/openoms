@@ -1,5 +1,5 @@
 #!/bin/sh
-# openoms installer.
+# OpenOMS installer.
 #
 #   curl -fsSL https://openoms.dev/install.sh | sh
 #
@@ -161,7 +161,7 @@ add_to_path() {
 
 	if [ -n "$profile" ] && ask "Add $INSTALL_DIR to your PATH in $profile?"; then
 		mkdir -p "$(dirname "$profile")"
-		printf '\n# openoms\n%s\n' "$line" >>"$profile"
+		printf '\n# OpenOMS\n%s\n' "$line" >>"$profile"
 		printf '\nadded %s to PATH in %s\nopen a new terminal to use oms, or run now:\n\n    %s\n' \
 			"$INSTALL_DIR" "$profile" "$line"
 		return 0

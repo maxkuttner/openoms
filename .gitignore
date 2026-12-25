@@ -35,7 +35,7 @@ TODO.md
 # FIX protocol spec PDFs kept locally for reference, not committed.
 FIX-*.pdf
 
-# openoms bootstrap config — holds the master key
+# OpenOMS bootstrap config — holds the master key
 oms.toml
 # per-boot admin token the server writes beside oms.toml
 host-token

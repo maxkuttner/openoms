@@ -1,6 +1,6 @@
 #!/bin/sh
 # Every colour in the cockpit and the trader UI comes from src/styles/tokens.css, the
-# one list of openoms colours. A hex literal anywhere else in src/ is a colour
+# one list of OpenOMS colours. A hex literal anywhere else in src/ is a colour
 # that drifted out of the scheme.
 set -eu
 cd "$(dirname "$0")"

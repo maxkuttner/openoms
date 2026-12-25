@@ -4,4 +4,4 @@
 - `logo-light.svg` — the same flat mark on a white tile, for light themes.
 - `logo-3d.svg` — the shaded mark, kept for the favicons: it reads at 16 px on light and dark tab bars. The cockpit and docs favicons are copies of it, and a docs test keeps them byte-equal.
 - `logo-3d-light.svg` — the shaded mark on a light tile.
-- The "openOMS" wordmark is drawn in code with the app font: `clients/web/src/components/Logo.tsx`.
+- The "OpenOMS" wordmark is drawn in code with the app font: `clients/web/src/components/Logo.tsx`.

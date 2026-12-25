@@ -13,14 +13,13 @@ function Mark({ size }: { size: number }) {
   );
 }
 
-// "openOMS" wordmark in the app font — muted "open", "OMS" in the foreground colour.
+// "OpenOMS" wordmark in the app font, one colour, spelled as on the landing page.
 export function Logo({ size = 15 }: { size?: number }) {
   return (
     <span className="inline-flex items-center gap-2 whitespace-nowrap">
       <Mark size={size + 7} />
-      <span style={{ fontSize: size, lineHeight: 1 }}>
-        <span className="font-semibold text-muted-foreground">open</span>
-        <span className="font-semibold text-foreground">OMS</span>
+      <span className="font-semibold text-foreground" style={{ fontSize: size, lineHeight: 1 }}>
+        OpenOMS
       </span>
     </span>
   );

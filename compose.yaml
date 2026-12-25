@@ -1,4 +1,4 @@
-# openoms + PostgreSQL 16. Guide:
+# OpenOMS + PostgreSQL 16. Guide:
 # https://openoms.dev/getting-started/installation/
 #
 #   [ -f .env ] || {
