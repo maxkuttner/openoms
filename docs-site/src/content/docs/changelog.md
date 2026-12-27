@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.55.2 (2026-12-27)
+
+### Fix
+
+- **docs**: keep the landing background moving on phones (ERO-58)
+
 ## v0.55.1 (2026-12-25)
 
 ### Fix
