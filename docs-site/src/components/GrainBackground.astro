@@ -9,9 +9,13 @@
 // over warm gruvbox-style paper.
 //
 // With "reduce motion" set, it draws one still frame and only redraws on a
-// resize or theme change. In the dark scheme the static image
-// (public/landing-bg.webp) stays underneath (theme.css) for browsers without
-// WebGL or JS; the light scheme falls back to Starlight's plain background.
+// resize or theme change. It rests while the tab is hidden, and picks up
+// again after a phone takes WebGL away and gives it back. Without WebGL, a
+// CSS gradient of the same colours moves instead (theme.css, data-bg="css").
+// In the dark scheme the static image (public/landing-bg.webp) stays
+// underneath for browsers without JS.
+//
+// openoms.dev/?bg=debug shows one line saying what it is doing.
 ---
 
 <canvas id="grain-bg" aria-hidden="true"></canvas>
@@ -150,102 +154,209 @@
   `;
 
   const canvas = document.getElementById("grain-bg") as HTMLCanvasElement | null;
+  const root = document.documentElement;
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+
+  // ?bg=debug: one line saying what the background is doing, to check a phone.
+  const debug = new URLSearchParams(location.search).get("bg") === "debug";
+  const status = { mode: "starting", fps: 0, scale: 0, lost: 0 };
+  let debugLine: HTMLElement | null = null;
+  const showStatus = () => {
+    if (!debug) return;
+    if (!debugLine) {
+      debugLine = document.createElement("div");
+      debugLine.style.cssText =
+        "position:fixed;left:8px;bottom:8px;z-index:9999;padding:2px 6px;border-radius:4px;" +
+        "font:12px/1.4 ui-monospace,monospace;background:rgb(0 0 0/.7);color:#fff;pointer-events:none";
+      document.body.append(debugLine);
+    }
+    debugLine.textContent =
+      `bg: ${status.mode} · reduced motion: ${still.matches ? "on" : "off"} · ` +
+      `fps: ${status.fps} · scale: ${status.scale} · contexts lost: ${status.lost}`;
+  };
+
+  // No WebGL (some in-app browsers, Lockdown Mode): a CSS gradient in the same
+  // two colours that still moves (theme.css, [data-bg="css"]).
+  const fallBack = (why: string) => {
+    root.dataset.bg = "css";
+    status.mode = `css (${why})`;
+    showStatus();
+  };
+
   // preserveDrawingBuffer: with reduced motion it is drawn once and must
   // survive the browser recompositing the page.
   const gl = canvas?.getContext("webgl", { antialias: false, alpha: false, preserveDrawingBuffer: true });
 
-  if (canvas && gl) {
-    const compile = (type: number, src: string) => {
-      const s = gl.createShader(type)!;
-      gl.shaderSource(s, src);
-      gl.compileShader(s);
-      return s;
-    };
-    const prog = gl.createProgram()!;
-    gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERTEX));
-    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAGMENT));
-    gl.linkProgram(prog);
+  if (!canvas || !gl) {
+    fallBack("no webgl");
+  } else {
+    type Uniforms = Record<"res" | "dpr" | "light" | "phase" | "grainSeed", WebGLUniformLocation | null>;
+    let u: Uniforms | null = null;
 
-    if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    // Builds the program. Run again after the browser gives a lost context
+    // back, because everything on the GPU went with it.
+    const setup = (): boolean => {
+      const compile = (type: number, src: string) => {
+        const s = gl.createShader(type)!;
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        return s;
+      };
+      const prog = gl.createProgram()!;
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERTEX));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAGMENT));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
       gl.useProgram(prog);
       gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
       const loc = gl.getAttribLocation(prog, "p");
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-      const uRes = gl.getUniformLocation(prog, "res");
-      const uDpr = gl.getUniformLocation(prog, "dpr");
-      const uLight = gl.getUniformLocation(prog, "light");
-      const uPhase = gl.getUniformLocation(prog, "phase");
-      const uGrain = gl.getUniformLocation(prog, "grainSeed");
-
-      const still = matchMedia("(prefers-reduced-motion: reduce)");
-      let t = 0;
-      let last = performance.now();
-      let frame = 0;
-      let running = false;
-
-      const resize = () => {
-        // Capped at 2: the drops are soft, and a 3x canvas costs far more
-        // than it shows.
-        const dpr = Math.min(devicePixelRatio || 1, 2);
-        canvas.width = Math.round(innerWidth * dpr);
-        canvas.height = Math.round(innerHeight * dpr);
-        gl.viewport(0, 0, canvas.width, canvas.height);
-        gl.uniform2f(uRes, canvas.width, canvas.height);
-        gl.uniform1f(uDpr, dpr);
+      u = {
+        res: gl.getUniformLocation(prog, "res"),
+        dpr: gl.getUniformLocation(prog, "dpr"),
+        light: gl.getUniformLocation(prog, "light"),
+        phase: gl.getUniformLocation(prog, "phase"),
+        grainSeed: gl.getUniformLocation(prog, "grainSeed"),
       };
+      return true;
+    };
 
-      const render = () => {
-        gl.uniform1f(uLight, document.documentElement.dataset.theme === "light" ? 1 : 0);
-        gl.uniform1f(uPhase, (2 * Math.PI * t) / LOOP_SECONDS);
-        // New grain every third frame: per-frame grain reads as jitter.
-        gl.uniform1f(uGrain, (Math.floor(frame / 3) % 8) * 17);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-        // Revealed only once drawn: an undrawn canvas is black, and would hide
-        // the static image underneath.
-        canvas.dataset.ready = "";
-      };
+    let t = 0;
+    let last = performance.now();
+    let frame = 0;
+    let running = false;
+    let lost = false;
+    let fpsFrames = 0;
+    let fpsSince = performance.now();
 
-      const tick = (now: number) => {
-        if (!running) return;
-        // Clamped, so a tab coming back from the background resumes where it
-        // left off instead of jumping.
-        t = (t + Math.min(now - last, 100) / 1000) % LOOP_SECONDS;
-        last = now;
-        frame++;
-        render();
-        requestAnimationFrame(tick);
-      };
+    const resize = () => {
+      if (!u) return;
+      // Phones draw at one canvas pixel per CSS pixel: the drops are soft, so
+      // it looks the same, and a weak GPU keeps a smooth frame rate. Elsewhere
+      // capped at 2, as a 3x canvas costs far more than it shows.
+      const phone = Math.min(innerWidth, innerHeight) < 600;
+      const dpr = phone ? 1 : Math.min(devicePixelRatio || 1, 2);
+      // The canvas's own box, not innerHeight: on phones innerHeight changes
+      // as the address bar slides, and the canvas would be rebuilt each time.
+      const w = Math.round((canvas.clientWidth || innerWidth) * dpr);
+      const h = Math.round((canvas.clientHeight || innerHeight) * dpr);
+      status.scale = dpr;
+      if (canvas.width === w && canvas.height === h) return;
+      canvas.width = w;
+      canvas.height = h;
+      gl.viewport(0, 0, w, h);
+      gl.uniform2f(u.res, w, h);
+      gl.uniform1f(u.dpr, dpr);
+    };
 
-      const start = () => {
-        if (still.matches) {
-          running = false;
-          render();
-        } else if (!running) {
-          running = true;
-          last = performance.now();
-          requestAnimationFrame(tick);
-        }
-      };
+    const render = () => {
+      if (!u || lost) return;
+      gl.uniform1f(u.light, root.dataset.theme === "light" ? 1 : 0);
+      gl.uniform1f(u.phase, (2 * Math.PI * t) / LOOP_SECONDS);
+      // New grain every third frame: per-frame grain reads as jitter.
+      gl.uniform1f(u.grainSeed, (Math.floor(frame / 3) % 8) * 17);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      // Revealed only once drawn: an undrawn canvas is black, and would hide
+      // the static image underneath.
+      canvas.dataset.ready = "";
+    };
 
-      let resizeTimer: ReturnType<typeof setTimeout> | undefined;
-      addEventListener("resize", () => {
-        clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(() => {
-          resize();
-          render();
-        }, 150);
-      });
-      new MutationObserver(render).observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ["data-theme"],
-      });
-      still.addEventListener("change", start);
+    const tick = (now: number) => {
+      if (!running) return;
+      // Clamped, so a tab coming back from the background resumes where it
+      // left off instead of jumping.
+      t = (t + Math.min(now - last, 100) / 1000) % LOOP_SECONDS;
+      last = now;
+      frame++;
+      render();
+      fpsFrames++;
+      if (now - fpsSince >= 1000) {
+        status.fps = Math.round((fpsFrames * 1000) / (now - fpsSince));
+        fpsFrames = 0;
+        fpsSince = now;
+        showStatus();
+      }
+      requestAnimationFrame(tick);
+    };
 
+    const stop = () => {
+      running = false;
+      status.fps = 0;
+      showStatus();
+    };
+
+    // Starts (or restarts) drawing: once for reduced motion, else every frame.
+    // A hidden tab draws nothing, and picks up when it is shown again.
+    const start = () => {
+      if (lost || !u) return;
       resize();
+      if (still.matches) {
+        running = false;
+        render();
+        status.mode = "webgl, still";
+        showStatus();
+      } else if (document.hidden) {
+        stop();
+      } else if (!running) {
+        running = true;
+        last = fpsSince = performance.now();
+        fpsFrames = 0;
+        status.mode = "webgl, moving";
+        showStatus();
+        requestAnimationFrame(tick);
+      }
+    };
+
+    // Phones drop WebGL when the browser goes to the background. Asking for
+    // it back (preventDefault) and rebuilding on restore keeps the drops
+    // moving instead of freezing on the last frame.
+    canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      lost = true;
+      u = null;
+      status.lost++;
+      status.mode = "webgl lost, waiting";
+      stop();
+      // The lost canvas is blank: show the static image until it is back.
+      delete canvas.dataset.ready;
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      lost = false;
+      canvas.width = canvas.height = 0; // force resize() to set the new context up
+      if (setup()) start();
+      else fallBack("webgl restore failed");
+    });
+
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+    addEventListener("resize", () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resize();
+        render();
+      }, 150);
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) return start();
+      if (!lost) status.mode = "webgl, paused (tab hidden)";
+      stop();
+    });
+    // Back/forward cache: the page comes back without reloading the script.
+    addEventListener("pageshow", (e) => {
+      if (e.persisted) {
+        running = false;
+        start();
+      }
+    });
+    new MutationObserver(render).observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+    still.addEventListener("change", () => {
+      running = false;
       start();
-    }
+    });
+
+    if (setup()) start();
+    else fallBack("shader failed");
   }
 </script>
 

@@ -282,6 +282,34 @@ test("the landing background loops, holds still for reduced motion, ignores the 
   assert.ok(!/pointermove/.test(grain[0]), "grain background still follows the pointer");
 });
 
+// Phones drop WebGL when the browser goes to the background (ERO-58). The
+// background must pick up again once WebGL comes back, and rest while hidden.
+test("the landing background recovers a lost WebGL context and pauses while hidden", () => {
+  const grain = grainScripts(readFileSync(join(DIST, "index.html"), "utf8")).join("\n");
+  assert.match(grain, /webglcontextlost/, "a lost WebGL context is not handled");
+  assert.match(grain, /webglcontextrestored/, "a restored WebGL context is not picked up again");
+  assert.match(grain, /visibilitychange/, "the background keeps drawing while the tab is hidden");
+  assert.match(grain, /pageshow/, "a page restored from the back/forward cache is not resumed");
+});
+
+test("without WebGL the landing background falls back to a moving gradient", () => {
+  const html = readFileSync(join(DIST, "index.html"), "utf8");
+  const css = readdirSync(join(DIST, "_astro"))
+    .filter((f) => f.endsWith(".css"))
+    .map((f) => readFileSync(join(DIST, "_astro", f), "utf8"))
+    .concat([...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1]))
+    .join("\n");
+  assert.match(grainScripts(html).join("\n"), /bg\s*=\s*["'`]css["'`]/, "the script never switches to the CSS fallback");
+  assert.match(css, /\[data-bg=["']?css["']?\][^{]*::?before\{[^}]*radial-gradient/, "no CSS fallback gradient");
+  assert.match(css, /\[data-bg=["']?css["']?\][^{]*::?before\{[^}]*animation:/, "the CSS fallback does not move");
+});
+
+test("?bg=debug shows what the landing background is doing", () => {
+  const grain = grainScripts(readFileSync(join(DIST, "index.html"), "utf8")).join("\n");
+  assert.match(grain, /["'`]bg["'`]\)\s*===\s*["'`]debug["'`]/, "no ?bg=debug switch");
+  for (const word of ["webgl", "reduced motion", "fps"]) assert.ok(grain.includes(word), `debug line lacks "${word}"`);
+});
+
 test("the grain background shows in light mode too", () => {
   const html = readFileSync(join(DIST, "index.html"), "utf8");
   // Astro inlines a small component stylesheet into the page; check both.

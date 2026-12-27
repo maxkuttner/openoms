@@ -326,6 +326,40 @@ site-search button[data-open-modal] {
   background-color: rgb(251 241 199 / 0.55);
   backdrop-filter: blur(8px);
 }
+/* No WebGL (some in-app browsers, Lockdown Mode): GrainBackground.astro sets
+   data-bg="css" and this draws the two drops as soft gradients instead,
+   drifting along the same diagonal on the same 24 s loop. */
+:root[data-has-hero][data-bg="css"]::before {
+  content: "";
+  position: fixed;
+  inset: -20%;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(closest-side, rgb(37 176 131 / 0.55), transparent) 20% 75% / 60vmax 60vmax no-repeat,
+    radial-gradient(closest-side, rgb(217 122 20 / 0.5), transparent) 80% 25% / 60vmax 60vmax no-repeat;
+  filter: blur(24px);
+  animation: oms-drops 24s ease-in-out infinite alternate;
+}
+:root[data-theme="dark"][data-has-hero][data-bg="css"] {
+  background-image: none;
+}
+:root[data-theme="light"][data-has-hero][data-bg="css"] {
+  background-color: #f2e5bc;
+}
+:root[data-theme="light"][data-has-hero][data-bg="css"]::before {
+  opacity: 0.7;
+}
+@keyframes oms-drops {
+  from { background-position: 20% 75%, 80% 25%; }
+  50% { background-position: 45% 50%, 55% 50%; }
+  to { background-position: 80% 25%, 20% 75%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root[data-has-hero][data-bg="css"]::before {
+    animation: none;
+  }
+}
 /* The landing boxes need a firmer fill to hold up over the glow. */
 :root[data-theme="dark"][data-has-hero] {
   --docs-box: rgb(19 23 29 / 0.72);
