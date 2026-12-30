@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.56.0 (2026-12-30)
+
+### Feat
+
+- price US stocks from Alpaca SIP and Databento EQUS.MINI (ERO-60)
+
 ## v0.55.2 (2026-12-27)
 
 ### Fix
