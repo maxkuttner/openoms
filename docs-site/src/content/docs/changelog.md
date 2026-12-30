@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.57.0 (2026-12-30)
+
+### Feat
+
+- Trade entry analytics panel replaces the orders and positions tabs (ERO-54)
+
 ## v0.56.0 (2026-12-30)
 
 ### Feat
