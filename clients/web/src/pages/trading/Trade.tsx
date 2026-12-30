@@ -1,14 +1,15 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useDefaultLayout } from "react-resizable-panels";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
-import { useQueryClient } from "@tanstack/react-query";
-import { useSearchParams } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../../api/client";
 import type { Instrument } from "../../components/InstrumentSelect";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import type { Me } from "../../access";
-import { TradeBlotter } from "../../components/trading/TradeBlotter";
+import { AnalyticsPanel, useAnalyticsTab, type InstrumentFigures } from "../../components/trading/AnalyticsPanel";
+import { analyticsContext } from "../../analytics";
 import { OrderTicket } from "../../components/trading/OrderTicket";
 import { StrategyTicket } from "../../components/trading/StrategyTicket";
 import { AlertBanner } from "../../components/trading/AlertBanner";
@@ -24,26 +25,15 @@ import { Notice } from "../../components/common";
 import { TradesTape } from "../../components/market/TradesTape";
 import { useMarketStream } from "../../components/market/useMarketStream";
 import { StatusNote, useBookView } from "../../components/market/OrderBook";
-import { PositionsPanel } from "./Positions";
 import type { Side, StrategyLeg } from "../../components/trading/types";
 import type { Market } from "../../strategyModel";
 
 export function TradePage({ me }: { me: Me }) {
   const queryClient = useQueryClient();
 
-  // The order the ticket last put into the system. POST /orders/submit answers
-  // 204 with an empty body, so the only way to observe what happened to it is
-  // to fetch it: the blotter takes this id, moves to that order's row and polls
-  // GET /orders/{id} until it leaves `submitted`. That is the spec's "after
-  // submission" behaviour, and it is what makes a recorded-but-never-routed
-  // order visible to the trader instead of leaving it looking live.
-  const [followOrderId, setFollowOrderId] = useState<string | null>(null);
-
-  // Orders and positions used to be separate routes; they are now tabs over
-  // the same blotter panel so a trader never has to leave the ticket to check
-  // either one. Submitting an order always jumps back to the Orders tab, since
-  // that is where `followOrderId` becomes visible.
-  const [activeTab, setActiveTab] = useState<string | null>("orders");
+  // The order the ticket last put into the system: "View order" opens it in Orders,
+  // where its state is followed (Orders and Positions have their own pages).
+  const [lastOrderId, setLastOrderId] = useState<string | null>(null);
 
   // The instrument a trader last clicked in the Watchlist — the full row
   // (id/symbol/venue/name), not just the id: OrderTicket needs the full
@@ -85,6 +75,24 @@ export function TradePage({ me }: { me: Me }) {
   const [chosenTab, setChosenTab] = useState<MarketTab>("chart");
   const marketTab = tabs.includes(chosenTab) ? chosenTab : "chart";
 
+  // The listing's class (the panel shows funding for a perpetual), dividend yield and funding rates.
+  const figures = useQuery<InstrumentFigures>({
+    queryKey: ["/instruments", instrumentId, "figures"],
+    queryFn: () => api.get<InstrumentFigures>(`/instruments/${instrumentId}/figures`),
+    enabled: instrumentId !== null,
+    staleTime: 60_000,
+  });
+  const context = analyticsContext({
+    strategyOpen: pendingLegs !== null,
+    optionsTab: marketTab === "options",
+    instrumentClass: figures.data?.instrument_class ?? null,
+  });
+  const [analyticsTab, setAnalyticsTab] = useAnalyticsTab(context);
+  // The panel's portal target: the Options tab and a strategy ticket render their analytics into it.
+  const [slot, setSlot] = useState<HTMLDivElement | null>(null);
+  const panelTitle = !selectedInstrument ? "" : context === "strategy" ? "Strategy payoff"
+    : context === "options" ? `${selectedInstrument.symbol} options` : selectedInstrument.symbol;
+
   function pickUnderlying(i: { id: string; symbol: string; venue: string; name: string }) {
     setPendingLegs(null);
     setTicketPick(null);
@@ -116,8 +124,7 @@ export function TradePage({ me }: { me: Me }) {
   }
 
   function onOrdersSubmitted(latestOrderId: string) {
-    setFollowOrderId(latestOrderId);
-    setActiveTab("orders");
+    setLastOrderId(latestOrderId);
     queryClient.invalidateQueries({ queryKey: ["/orders"] });
   }
 
@@ -162,6 +169,7 @@ export function TradePage({ me }: { me: Me }) {
                     stream={stream}
                     onPickContract={(pick) => { setPendingLegs(null); setTicketPick(pick); }}
                     onPickLegs={(legs, market) => { setTicketPick(null); setPendingLegs(legs); setPendingMarket(market); }}
+                    analytics={context === "options" ? { slot, tab: analyticsTab } : null}
                   />
                 </TabsContent>
                 <TabsContent value="futures" className="min-h-0 flex-1">
@@ -208,6 +216,7 @@ export function TradePage({ me }: { me: Me }) {
               legs={pendingLegs}
               market={pendingMarket}
               onCancel={() => setPendingLegs(null)}
+              payoffSlot={context === "strategy" ? slot : null}
               onSubmitted={(orderIds) => {
                 if (orderIds.length > 0) onOrdersSubmitted(orderIds[orderIds.length - 1]);
               }}
@@ -221,24 +230,27 @@ export function TradePage({ me }: { me: Me }) {
               onSubmitted={onOrdersSubmitted}
             />
           </div>
+          {lastOrderId && (
+            <Link to={`/orders?q=${encodeURIComponent(lastOrderId)}`} className="self-start text-sm underline-offset-2 hover:underline">
+              View order →
+            </Link>
+          )}
         </div>
           }
-          bottom={
-        <div className="min-w-0">
-          <Tabs value={activeTab ?? "orders"} onValueChange={setActiveTab}>
-            <TabsList>
-              <TabsTrigger value="orders">Orders</TabsTrigger>
-              <TabsTrigger value="positions">Positions</TabsTrigger>
-            </TabsList>
-            <TabsContent value="orders" className="pt-2">
-              <TradeBlotter portfolios={me.portfolios} followOrderId={followOrderId} />
-            </TabsContent>
-            <TabsContent value="positions" className="pt-2">
-              <PositionsPanel me={me} />
-            </TabsContent>
-          </Tabs>
-        </div>
-          }
+          bottom={selectedInstrument ? (
+            <AnalyticsPanel
+              // keyed by context, so the portal target is a fresh element when the content's owner changes
+              key={context}
+              context={context}
+              title={panelTitle}
+              tab={analyticsTab}
+              onTab={setAnalyticsTab}
+              onSlot={setSlot}
+              instrumentId={Number(selectedInstrument.id)}
+              quote={quote.quote}
+              figures={figures.data}
+            />
+          ) : null}
         />
       </div>
     </>
@@ -259,7 +271,7 @@ function useWide(): boolean {
 }
 
 /**
- * Left: chart over the orders and positions tabs; right: order book over the ticket, full
+ * Left: chart over the analytics panel; right: order book over the ticket, full
  * height. On wide screens the chart/tabs split (left column only) and the left/right split
  * have drag handles, remembered per browser; narrow screens stack.
  */

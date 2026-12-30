@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -33,8 +34,11 @@ import { fmt, ListingNotice, MarketSwitch, PriceButton, useListingLoad, useMarks
 const QUOTED_STRIKES = 10;
 
 /** The Options tab: a market switch when several markets list options, then that market's chain. */
+/** Where the chain's analytics render (the Trade screen's bottom panel) and which tab it shows. */
+export type OptionsAnalytics = { slot: HTMLElement | null; tab: string };
+
 export function OptionsTab({
-  underlying, entries, underlyingRef, stream, onPickContract, onPickLegs,
+  underlying, entries, underlyingRef, stream, onPickContract, onPickLegs, analytics,
 }: {
   underlying: { id: number; symbol: string };
   entries: DerivativesEntry[];
@@ -43,6 +47,7 @@ export function OptionsTab({
   stream: LiveStream;
   onPickContract: (pick: ContractPick) => void;
   onPickLegs: (legs: StrategyLeg[], market: Market | null) => void;
+  analytics: OptionsAnalytics | null;
 }) {
   const markets = entries.filter((e) => e.kind === "options");
   const [venue, setVenue] = useState<string | null>(null);
@@ -53,13 +58,13 @@ export function OptionsTab({
       <MarketSwitch markets={markets} venue={entry.venue} onChange={setVenue} />
       {/* keyed so a new underlying or market starts from its own first expiry, root and no legs */}
       <OptionsMarket key={`${underlying.id}:${entry.venue}`} underlying={underlying} entry={entry}
-        underlyingRef={underlyingRef} stream={stream} onPickContract={onPickContract} onPickLegs={onPickLegs} />
+        underlyingRef={underlyingRef} stream={stream} onPickContract={onPickContract} onPickLegs={onPickLegs} analytics={analytics} />
     </div>
   );
 }
 
 function OptionsMarket({
-  underlying, entry, underlyingRef, stream, onPickContract, onPickLegs,
+  underlying, entry, underlyingRef, stream, onPickContract, onPickLegs, analytics,
 }: {
   underlying: { id: number; symbol: string };
   entry: DerivativesEntry;
@@ -67,6 +72,7 @@ function OptionsMarket({
   stream: LiveStream;
   onPickContract: (pick: ContractPick) => void;
   onPickLegs: (legs: StrategyLeg[], market: Market | null) => void;
+  analytics: OptionsAnalytics | null;
 }) {
   const [chosenExpiry, setExpiry] = useState<string | null>(null);
   // null = the server's default root for the expiry (the underlying's own, if it lists it);
@@ -75,7 +81,10 @@ function OptionsMarket({
   const [mode, setMode] = useState<"single" | "strategy">("single");
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [legs, setLegs] = useState<StrategyLeg[]>([]);
-  const [view, setView] = useState<"prices" | "greeks" | "smile" | "term" | "surface">("prices");
+  const [view, setView] = useState<"prices" | "greeks">("prices");
+  // The contract last put on the ticket from the chain: the panel's Greeks tab shows it.
+  const [focus, setFocus] = useState<{ id: number; kind: "call" | "put"; strike: number; symbol: string } | null>(null);
+  const tab = analytics?.tab ?? null;
   const [width, setWidth] = useState(2);
 
   const ready = entry.status === "ready" && entry.expiries.length > 0;
@@ -151,7 +160,7 @@ function OptionsMarket({
   const atmVol = market ? atmIv(smilePoints, market.spot) : null;
   const years = market ? yearsTo(market.expiresAt, now) : 0;
   const move = market && atmVol !== null ? expectedMove(market.spot, atmVol, years) : null;
-  const skew = view === "smile" && market ? skew25(smilePoints, market, now) : null;
+  const skew = tab === "smile" && market ? skew25(smilePoints, market, now) : null;
 
   /** The server's model values for a contract, else the same model run here on its mid. */
   function modelOf(id: number | undefined, kind: "call" | "put", strike: number): ModelQuote | null {
@@ -223,6 +232,7 @@ function OptionsMarket({
     const leg = legFor(row, side, tradeSide);
     if (!leg) return;
     if (mode === "single") {
+      setFocus({ id: Number(leg.instrumentId), kind: side, strike: row.strike, symbol: leg.symbol });
       onPickContract({
         id: leg.instrumentId, symbol: leg.symbol, venue: entry.venue, name: leg.symbol, side: tradeSide, fromChain: true,
         price: leg.referencePrice ?? undefined,
@@ -269,6 +279,19 @@ function OptionsMarket({
   };
   const span = view === "greeks" ? 5 : 3;
 
+  /** The picked contract's greeks, else the at-the-money call and put. */
+  function greekRows(): GreekRow[] {
+    if (focus && rows.some((r) => r.call?.instrument_id === focus.id || r.put?.instrument_id === focus.id)) {
+      return [{ symbol: focus.symbol, model: modelOf(focus.id, focus.kind, focus.strike) }];
+    }
+    const row = atm === null ? undefined : rows[atm];
+    if (!row) return [];
+    return (["call", "put"] as const).flatMap((k) => {
+      const c = k === "call" ? row.call : row.put;
+      return c ? [{ symbol: c.symbol, model: modelOf(c.instrument_id, k, row.strike) }] : [];
+    });
+  }
+
   // No net while any leg lacks a price: summing it as 0 would show a wrong debit or credit.
   const net = strategyNet(legs);
 
@@ -307,9 +330,6 @@ function OptionsMarket({
               onValueChange={(v) => { if (v) setView(v as typeof view); }} aria-label="Chain view">
               <ToggleGroupItem value="prices">Prices</ToggleGroupItem>
               <ToggleGroupItem value="greeks">Greeks</ToggleGroupItem>
-              <ToggleGroupItem value="smile">Smile</ToggleGroupItem>
-              <ToggleGroupItem value="term">Term</ToggleGroupItem>
-              <ToggleGroupItem value="surface">Surface</ToggleGroupItem>
             </ToggleGroup>
             <ToggleGroup type="single" variant="outline" size="sm" value={mode}
               onValueChange={(v) => { if (v) { setMode(v as "single" | "strategy"); setLegs([]); } }} aria-label="Order mode">
@@ -325,11 +345,16 @@ function OptionsMarket({
             </div>
           )}
           <p className={cn("text-xs", delayed ? "text-warn" : "text-muted-foreground")}>{relayLine(entry, delayed)}</p>
-          {view === "smile" && (
-            <SmileChart points={smilePoints} spot={market?.spot ?? null} skew={skew} closed={!usOptionsOpen(now)} />
+          {analytics?.slot && createPortal(
+            <div className="flex h-full min-h-0 flex-col gap-2">
+              <p className="num text-xs text-muted-foreground">{underlying.symbol} options · exp {expiry}</p>
+              {tab === "smile" && <SmileChart points={smilePoints} spot={market?.spot ?? null} skew={skew} closed={!usOptionsOpen(now)} />}
+              {(tab === "term" || tab === "surface") && <VolSurface underlyingId={underlying.id} venue={entry.venue} view={tab} />}
+              {tab === "greeks" && <ContractGreeks rows={greekRows()} />}
+            </div>,
+            analytics.slot,
           )}
-          {(view === "term" || view === "surface") && <VolSurface underlyingId={underlying.id} venue={entry.venue} view={view} />}
-          <div ref={scroller} className={cn("min-h-0 flex-1 overflow-auto", (view === "smile" || view === "term" || view === "surface") && "hidden")}>
+          <div ref={scroller} className="min-h-0 flex-1 overflow-auto">
             {chain.isLoading && <p className="p-3 text-xs text-muted-foreground">Loading the chain…</p>}
             {chain.isSuccess && rows.length === 0 && (
               <p className="p-3 text-xs text-muted-foreground">{root ? `No ${root} contracts on ${expiry}` : `No contracts on ${expiry}`}</p>
@@ -418,5 +443,37 @@ function StatusLine({ quotes, underlyingRef }: { quotes: ChainQuote[]; underlyin
       </div>
       {status.guidance && <p className="text-xs text-muted-foreground">{status.guidance}</p>}
     </div>
+  );
+}
+
+type GreekRow = { symbol: string; model: ModelQuote | null };
+
+/** IV and greeks per contract (the server's model, else the same model on the mid). */
+function ContractGreeks({ rows }: { rows: GreekRow[] }) {
+  const cell = (m: ModelQuote | null, f: (m: ModelQuote) => string) => (
+    <TableCell className="num py-0.5 text-right">{m ? f(m) : "—"}</TableCell>
+  );
+  return (
+    <Table className="text-xs">
+      <TableHeader>
+        <TableRow className="hover:bg-transparent">
+          {["Contract", "IV", "Δ", "Γ", "Θ/day", "Vega"].map((h, i) => (
+            <TableHead key={h} className={cn("h-6", i > 0 && "text-right")}>{h}</TableHead>
+          ))}
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {rows.map((r) => (
+          <TableRow key={r.symbol}>
+            <TableCell className="py-0.5">{r.symbol}</TableCell>
+            {cell(r.model, (m) => `${(m.iv * 100).toFixed(1)}%`)}
+            {cell(r.model, (m) => m.delta.toFixed(3))}
+            {cell(r.model, (m) => m.gamma.toFixed(4))}
+            {cell(r.model, (m) => m.theta.toFixed(3))}
+            {cell(r.model, (m) => m.vega.toFixed(3))}
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
   );
 }

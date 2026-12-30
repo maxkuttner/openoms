@@ -88,8 +88,13 @@ side of the money get live quotes; the others show their last mark, greyed.
   wide as the width you choose. The footer shows the legs and the net debit or credit, per
   share and per contract (×100); **Open strategy ticket** sends the legs to the strategy ticket.
 
-**Prices, Greeks, Smile.** **Greeks** adds each contract's implied volatility, delta and
-theta per day to the chain. **Smile** draws the expiry's implied volatility by strike,
+**Prices, Greeks.** **Greeks** adds each contract's implied volatility, delta and
+theta per day to the chain.
+
+The chain's analytics show in the panel below the chart, so the chain stays in view: **Smile**,
+**Term**, **Surface** and **Greeks**. **Greeks** shows the IV, delta, gamma, theta per day
+and vega of the contract you last put on the ticket, else of the at-the-money call and put.
+**Smile** draws the expiry's implied volatility by strike,
 from the out-of-the-money side (puts below the underlying, calls above), with the
 bid–ask band and the spot marked. A strike with no bid/ask, as when the market is closed,
 uses its last trade instead; its point is hollow, with no band. Also shown: the 25-delta risk reversal (call IV − put IV) and
@@ -113,7 +118,7 @@ an admin, 0 by default) and the time to expiry (to the venue's close, else 16:00
 US equity options are American; the model treats them as European, which underprices
 early exercise, mostly on deep in-the-money puts and calls before a dividend.
 
-**Strategy ticket.** The payoff chart shows the strategy's P&L in dollars by underlying
+**Strategy ticket.** While it is open, the panel below the chart shows its **Payoff**. The payoff chart shows the strategy's P&L in dollars by underlying
 price: at expiry and on the date the **Date** slider picks, with every leg's IV moved by
 the **IV shift** slider (each leg starts at the IV its price implies). Below it: max
 loss and max profit at expiry, the breakevens, the chance of profit (the model's
@@ -129,8 +134,22 @@ contract to put it on the ticket as it is.
 While a contract is on the ticket, the header, chart and book stay on your pick.
 **← back to &lt;symbol&gt;** puts the ticket back as it was before the first contract.
 
-Working orders, fills and positions show below the chart. Cancel an order from the
-blotter. Drag the handles to resize the chart and side column.
+## Analytics panel
+
+The panel below the chart follows what you are looking at:
+
+| On screen | Panel |
+|---|---|
+| Options tab | Smile, Term, Surface, Greeks (see above) |
+| A strategy ticket | Payoff |
+| A perpetual | **Funding**: the rates the venue applied to the contract, newest first, with the latest and the mean. Taken from the funding payments the OMS booked, so only from times one of your accounts held it. Then **Key figures**. |
+| Any other listing | **Key figures**: last price and change, the latest session's range and volume, realised volatility over 30 daily returns, the range over the loaded daily bars (up to a year) and, for a stock, the dividend yield an admin set |
+
+The panel remembers its height and, per kind of view, its last tab.
+
+Orders and positions have their own pages. After you place an order, **View order →** opens
+it under **Orders**. When the listing has working orders, the header links to them
+("2 working orders →"). Drag the handles to resize the chart, the panel and the side column.
 
 Placing and cancelling needs **trade** access on the portfolio and, if MFA is required,
 a session that passed it. See [Sign-in and users](/configuration/login/).

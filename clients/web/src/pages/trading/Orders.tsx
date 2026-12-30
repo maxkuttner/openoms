@@ -12,10 +12,12 @@ const FILTERS: [StatusFilter, string][] = [["all", "All"], ["open", "Open"], ["f
 /** Every order the user may see: status buckets and search over the blotter (portfolio picker, cancel, timeline). */
 export function OrdersPage({ me }: { me: Me }) {
   const viewable = me.portfolios.filter((p) => p.can_view);
-  // A link can open it on one book and a search (Positions › Orders: ?book=CODE&q=SYMBOL).
+  // A link can open it on one book, a status bucket and a search
+  // (Positions › Orders: ?book=CODE&q=SYMBOL; Trade's working orders: ?status=open&q=SYMBOL).
   const [params] = useSearchParams();
   const linked = viewable.find((p) => p.code === params.get("book"))?.portfolio_id ?? null;
-  const [filter, setFilter] = useState<StatusFilter>("all");
+  const linkedStatus = FILTERS.find(([v]) => v === params.get("status"))?.[0] ?? "all";
+  const [filter, setFilter] = useState<StatusFilter>(linkedStatus);
   const [query, setQuery] = useState(params.get("q") ?? "");
   const [portfolioId, setPortfolioId] = useState<string | null>(linked);
   return (

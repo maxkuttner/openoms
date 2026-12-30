@@ -15,6 +15,10 @@ import { headerPriceSource, markPriceFields } from "../../venueSources";
 import { headerQuote, type HeaderQuote, type StreamState } from "../../marketStream";
 import { rootPick, searchRootEntries } from "../../futures";
 import type { MarkRow } from "./types";
+import type { BlotterRow } from "../../api/types";
+import { useLive } from "../../api/liveUpdates";
+import { TERMINAL } from "../../orders";
+import { workingCount } from "../../analytics";
 import type { SearchInstrument } from "./types";
 
 export type PickedInstrument = { id: string; symbol: string; venue: string; name: string };
@@ -179,6 +183,24 @@ function InstrumentPicker({
   );
 }
 
+/** "2 working orders →": this listing's unfinished orders, linked to Orders filtered to them. */
+function WorkingOrders({ instrument }: { instrument: PickedInstrument }) {
+  const live = useLive();
+  // the chart's query: one shared fetch of the newest orders
+  const orders = useQuery<BlotterRow[]>({
+    queryKey: ["/orders", { limit: 200, scope: "chart" }],
+    queryFn: () => api.get<BlotterRow[]>("/orders?limit=200"),
+    refetchInterval: live ? false : 2000,
+  });
+  const n = workingCount(orders.data ?? [], Number(instrument.id), TERMINAL);
+  if (n === 0) return null;
+  return (
+    <Link to={`/orders?status=open&q=${encodeURIComponent(instrument.symbol)}`} className="text-sm underline-offset-2 hover:underline">
+      {n} working {n === 1 ? "order" : "orders"} →
+    </Link>
+  );
+}
+
 export type InstrumentQuote = { mark: MarkRow | null; loading: boolean; quote: HeaderQuote };
 
 /** The picked instrument's quote as the header shows it (stream over /marks). Trade reads it too,
@@ -217,6 +239,7 @@ export function InstrumentHeader({
             )}
           </div>
           <Stat label="Bid / Ask">{q.bid === null ? "—" : fmt(q.bid)} / {q.ask === null ? "—" : fmt(q.ask)}</Stat>
+          <WorkingOrders instrument={instrument} />
           {!quote.loading && <PriceSource mark={quote.mark} stream={stream} />}
         </>
       )}

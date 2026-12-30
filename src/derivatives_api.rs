@@ -846,6 +846,68 @@ pub async fn get_option_model(
     Ok(Json(OptionModelInputs { risk_free_rate: crate::config::risk_free_rate(), dividend_yield, expires_at }))
 }
 
+/// What the Trade screen's analytics panel shows for one instrument, beyond its quote.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct InstrumentFigures {
+    pub instrument_class: String,
+    pub asset_class: String,
+    /// Annual dividend yield an admin set (0.013 = 1.3 %); `None` while it is 0 (not set).
+    pub dividend_yield: Option<f64>,
+    /// Funding rates the venue applied, newest first (perpetuals only): from the funding
+    /// payments the OMS booked, so only times an account held the contract.
+    pub funding: Vec<FundingRatePoint>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct FundingRatePoint {
+    pub paid_at: DateTime<Utc>,
+    /// The rate for that interval (0.0001 = 0.01 %).
+    pub rate: f64,
+}
+
+/// How many funding rates the panel shows.
+const FUNDING_POINTS: i64 = 30;
+
+/// An instrument's class, dividend yield and recent funding rates
+#[utoipa::path(
+    get, path = "/instruments/{id}/figures", tag = "orders",
+    params(("id" = i64, Path, description = "Instrument id")),
+    responses(
+        (status = 200, description = "Class, dividend yield and (perpetuals) recent funding rates", body = InstrumentFigures),
+        (status = 404, description = "Unknown instrument"),
+    ),
+    security(("basic_auth" = []), ("bearer_token" = []))
+)]
+pub async fn get_figures(State(state): State<AppState>, Path(id): Path<i64>) -> Result<Json<InstrumentFigures>, ApiError> {
+    let row: Option<(String, String, f64)> = sqlx::query_as(
+        "SELECT instrument_class, asset_class, dividend_yield::float8 FROM public.instrument WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(internal)?;
+    let (instrument_class, asset_class, dividend_yield) = row.ok_or_else(not_found)?;
+    let dividend_yield = (dividend_yield > 0.0).then_some(dividend_yield);
+    let funding = if instrument_class == "PERPETUAL" {
+        // One rate per payment time: several accounts paid at the same time share the venue's rate.
+        sqlx::query_as::<_, (DateTime<Utc>, f64)>(
+            "SELECT paid_at, max(rate)::float8 FROM funding_payment \
+              WHERE instrument_id = $1 AND rate IS NOT NULL GROUP BY paid_at ORDER BY paid_at DESC LIMIT $2",
+        )
+        .bind(id.to_string())
+        .bind(FUNDING_POINTS)
+        .fetch_all(state.pool())
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(|(paid_at, rate)| FundingRatePoint { paid_at, rate })
+        .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Json(InstrumentFigures { instrument_class, asset_class, dividend_yield, funding }))
+}
+
 /// List the futures a market lists on an instrument's root
 #[utoipa::path(
     get, path = "/instruments/{id}/futures", tag = "orders",
@@ -1470,6 +1532,23 @@ mod tests {
         // Another expiry has no rows.
         assert!(option_chain(&pool, u.id, "OPRA", expiry().succ_opt().unwrap(), None).await.unwrap().is_empty());
 
+        cleanup(&pool, u.id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs OMS_TEST_DATABASE_URL pointing at a disposable Postgres"]
+    async fn figures_name_the_class_and_a_set_dividend_yield() {
+        let pool = test_pool().await;
+        let u = equity(&pool).await;
+        let state = state(&pool, &[], vec![]);
+        let Json(f) = get_figures(State(state.clone()), Path(u.id)).await.unwrap();
+        assert_eq!((f.instrument_class.as_str(), f.dividend_yield, f.funding.len()), ("SPOT", None, 0), "0 means not set");
+        crate::admin::set_dividend_yield(State(state.clone()), Path(u.id), Json(crate::admin::DividendYieldUpdate { dividend_yield: 0.013 }))
+            .await
+            .unwrap();
+        let Json(f) = get_figures(State(state.clone()), Path(u.id)).await.unwrap();
+        assert_eq!(f.dividend_yield, Some(0.013));
+        assert_eq!(get_figures(State(state), Path(-1)).await.unwrap_err().status, StatusCode::NOT_FOUND);
         cleanup(&pool, u.id).await;
     }
 

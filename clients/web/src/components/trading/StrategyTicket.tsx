@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Select } from "../form";
@@ -57,6 +58,7 @@ export function StrategyTicket({
   market,
   onCancel,
   onSubmitted,
+  payoffSlot = null,
 }: {
   portfolios: GrantedPortfolio[];
   legs: StrategyLeg[];
@@ -64,6 +66,8 @@ export function StrategyTicket({
   market: Market | null;
   onCancel: () => void;
   onSubmitted: (orderIds: string[]) => void;
+  /** Where the payoff renders (the Trade screen's analytics panel); inline without one. */
+  payoffSlot?: HTMLElement | null;
 }) {
   const tradeable = portfolios.filter((p) => p.can_trade && p.status === "ACTIVE");
   const [portfolioId, setPortfolioId] = useState<string | null>(
@@ -216,11 +220,12 @@ export function StrategyTicket({
         </div>
       )}
 
-      {allLegsPriced && legs.length > 0 ? (
-        <StrategyPayoff legs={legs} market={market} />
-      ) : (
-        <p className="text-muted-foreground">Payoff needs a price on every leg.</p>
-      )}
+      {(() => {
+        const payoff = allLegsPriced && legs.length > 0
+          ? <StrategyPayoff legs={legs} market={market} />
+          : <Notice tone="info">Payoff needs a price on every leg.</Notice>;
+        return payoffSlot ? createPortal(payoff, payoffSlot) : payoff;
+      })()}
 
       {phase !== "done" && (
         <>

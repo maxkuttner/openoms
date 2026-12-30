@@ -182,6 +182,7 @@ mod first_run_tests;
         vol_sweep::get_surface,
         vol_sweep::start_sweep,
         derivatives_api::get_futures,
+        derivatives_api::get_figures,
         admin::create_trading_token,
         admin::list_trading_tokens,
         admin::revoke_trading_token,
@@ -338,6 +339,7 @@ mod first_run_tests;
         instruments_api::ChainLeg, instruments_api::ChainRow, derivatives_api::OptionModelInputs, vol_sweep::Surface, vol_sweep::IvPoint, vol_sweep::SweepStatus, vol_sweep::SweepState,
         derivatives_api::DerivativesEntry, derivatives_api::ListingStatus, derivatives_api::Relay,
         derivatives_api::LoadStarted, derivatives_api::FutureContractRow,
+        derivatives_api::InstrumentFigures, derivatives_api::FundingRatePoint,
         admin::ExpirySweepResult,
         users_api::SetupStatus,
         auth_api::MeResponse,
@@ -1102,6 +1104,7 @@ fn build_app(
         .route("/instruments/:id/options/surface", get(vol_sweep::get_surface))
         .route("/instruments/:id/options/surface/sweep", post(vol_sweep::start_sweep))
         .route("/instruments/:id/futures", get(derivatives_api::get_futures))
+        .route("/instruments/:id/figures", get(derivatives_api::get_figures))
         .route("/futures/roots", get(futures::api::list_roots))
         .route("/futures/roll-targets", get(futures::api::list_roll_targets))
         .route("/alerts", get(alerts::list_alerts))
