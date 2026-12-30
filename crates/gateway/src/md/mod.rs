@@ -7,6 +7,8 @@
 pub mod bars;
 pub mod closes;
 pub mod contracts;
+pub(crate) mod dbhist;
+pub mod equs;
 pub mod live;
 pub mod occ;
 pub mod opra;

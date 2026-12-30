@@ -49,8 +49,11 @@ Examples are an IBKR market-data subscription, a Databento dataset, or the excha
 own public feed. The crypto exchanges (Binance, Bybit, OKX, Coinbase) are priced from
 their own feed only.
 
-Alpaca's free IEX feed is a different market from the exchange you trade on. The OMS
-never uses it for a mark; the board shows it as **different market**.
+US stocks are priced from the consolidated tape (the SIP): the national best bid and
+offer across all US exchanges. Alpaca relays it on an Algo Trader Plus plan, and
+Databento sells it as `EQUS.MINI`. One exchange's book, such as Alpaca's free IEX feed or
+Databento's `XNAS.ITCH`, is a different market from the exchange you trade on. The OMS
+never uses it for a mark.
 
 ## Derivatives markets and contract sources
 
@@ -80,6 +83,8 @@ What a source offers differs, and the Trade page says so rather than filling gap
 | Binance | stored | yes | 20 levels |
 | IBKR (TWS) | stored | yes | top of book only |
 | Databento OPRA | stored | yes | top of book only |
+| Databento EQUS.MINI | stored | none | top of book only |
+| Alpaca (SIP) | stored | none | top of book only |
 | Bybit, OKX, Coinbase | none | none | top of book only |
 
 Bars of a source that stores them are kept by the OMS: **1m** for 30 days, **1h** for a
@@ -163,7 +168,7 @@ The close is the figure the venue itself publishes:
 | Listing | Close |
 | --- | --- |
 | Futures | Settlement price |
-| Stocks, ETFs | Official close |
+| Stocks, ETFs | Official close; from Databento, the consolidated close of `EQUS.SUMMARY`; from Alpaca, the SIP daily bar |
 | Options | Official close; from Databento, the last trade of the day (`ohlcv-1d`) |
 | Crypto | The 00:00 UTC daily candle |
 
@@ -173,8 +178,8 @@ its recent closes are backfilled: the last session's, and while the venue is clo
 one before it too, so Day P&L shows from the start (on a Saturday, Friday against
 Thursday).
 
-Alpaca has no close source. A stock held only through Alpaca, with no IBKR connection
-for its venue, has no previous close and so no Day P&L.
+Alpaca's closes and bars come from its SIP history, which every Alpaca plan can read once
+it is 15 minutes old. A Basic plan therefore gets closes and Day P&L, but no live price.
 
 ## Day P&L
 
@@ -206,7 +211,7 @@ one status:
 - **Remove:** **×** takes a source off the venue; it goes back to the picker.
 - **Add:** **+ Add source** lists the venue's other sources in three groups: **Ready** (can
   be added; new ones are marked), **Listed only** (no feed for it in this OMS version yet,
-  such as most Databento datasets) and **Different market** (never used for prices). Only
+  such as most Databento futures datasets) and **Different market** (never used for prices). Only
   Ready sources can be added.
 
 Derivatives markets have a row even before any of their contracts are loaded. A product
@@ -219,8 +224,8 @@ A change shows a preview of what it does to your listings, and takes effect when
 instrument** shows which product prices a listing right now, and why.
 
 Credentials for a product are entered in its own panel; see the
-[Databento](/integrations/databento/) and [Interactive Brokers](/integrations/interactive-brokers/)
-pages.
+[Alpaca](/integrations/alpaca/), [Databento](/integrations/databento/) and
+[Interactive Brokers](/integrations/interactive-brokers/) pages.
 
 ## Instruments
 

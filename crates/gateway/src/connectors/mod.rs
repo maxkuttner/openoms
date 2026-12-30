@@ -156,6 +156,9 @@ pub struct ConnectionFeed {
     /// The stream-health scope that goes with the connector's code (for example "QUOTES").
     pub scope: &'static str,
     pub quotes: fn() -> Arc<dyn QuoteSource>,
+    /// The feed's symbology, for callers that hold only a product code (the source board, preflight).
+    /// `None` when the symbology needs the running session.
+    pub symbology: Option<&'static dyn dataprovider::FeedSymbology>,
     pub closes: fn() -> Arc<dyn crate::md::closes::CloseSource>,
     pub bars: fn() -> Arc<dyn crate::md::bars::BarSource>,
     /// Runs when the feed stops, because no connection is left.

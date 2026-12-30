@@ -1,0 +1,5 @@
+[{"T":"success","msg":"connected"}]
+[{"T":"success","msg":"authenticated"}]
+[{"T":"subscription","trades":[],"quotes":["AAPL"],"bars":[]}]
+[{"T":"q","S":"AAPL","bx":"V","bp":254.3,"bs":200,"ax":"Q","ap":254.33,"as":100,"c":["R"],"z":"C","t":"2026-12-23T15:04:05.123456789Z"},{"T":"t","S":"AAPL","p":254.31,"s":10,"t":"2026-12-23T15:04:05.2Z"}]
+[{"T":"error","code":409,"msg":"insufficient subscription"}]

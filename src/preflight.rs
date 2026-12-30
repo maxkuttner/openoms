@@ -320,14 +320,15 @@ mod tests {
         }
     }
 
-    /// The common case: SPY equity on ARCX. It is *not*
-    /// priceable by the OPRA feed — that feed carries options only — so preflight
-    /// must report it rather than let it sit silently unmarked.
+    /// The common case: SPY equity on ARCX. The OPRA feed carries options only.
+    /// The US stock feeds (Databento EQUS.MINI, Alpaca SIP) price it.
     #[test]
     fn equity_is_not_covered_by_the_opra_feed() {
         let held = row("SPY", "SPOT", "EQUITY", "ARCX");
         assert!(!covers(&gateway::md::opra::DatabentoOpraFeed::new(String::new()), &held));
-        assert!(!crate::feeds::all().iter().any(|f| covers(*f, &held)));
+        let mut by: Vec<&str> = crate::feeds::all().iter().filter(|f| covers(**f, &held)).map(|f| f.code()).collect();
+        by.sort_unstable();
+        assert_eq!(by, ["ALPACA", "DATABENTO_EQUS_MINI"]);
     }
 
     #[test]

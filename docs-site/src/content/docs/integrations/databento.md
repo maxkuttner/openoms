@@ -1,10 +1,11 @@
 ---
-title: Databento / OPRA
-description: Live US options prices from Databento's OPRA feed, to mark option positions.
+title: Databento
+description: Live US options and US stock prices from Databento's OPRA and EQUS.MINI datasets.
 ---
 
-Databento's OPRA feed gives the OMS live prices for US equity options, so option
-positions are marked to market and show unrealized P&L. It is a **price source only**.
+Databento gives the OMS live prices for US equity options (OPRA) and US stocks
+(`EQUS.MINI`), so those positions are marked to market and show unrealized P&L. It is a
+**price source only**.
 
 ## What it covers
 
@@ -19,11 +20,22 @@ Databento is one data product for the OPRA venue; its order against others is se
 Data feeds board (see [Market data](/concepts/market-data/)). For options, its official
 close is the last trade of the day (`ohlcv-1d`).
 
+## US stocks (EQUS.MINI)
+
+- Live: the consolidated top of book across US exchanges (`EQUS.MINI`, `mbp-1`) for the
+  stocks you hold on XNAS, XNYS, ARCX, XASE, BATS and IEXG.
+- Closes: the official consolidated close from `EQUS.SUMMARY` (`ohlcv-1d`), shown on the
+  board under `EQUS.MINI`.
+- Bars: 1m, 1h and 1D from `EQUS.MINI`.
+
+The same API key runs both OPRA and `EQUS.MINI`. If the key lacks access to one of them, only that
+feed fails. Its chip shows **down** with Databento's reason.
+
 ## Other Databento datasets
 
 Databento sells one dataset per venue. The Data feeds board lists each one on the venue
-rows it covers, so you can see what is available, but only OPRA is streamed today; the
-others show **not set up** ("Listed only").
+rows it covers, so you can see what is available. Only OPRA and `EQUS.MINI` are streamed
+today; the others show **not set up** ("Listed only").
 
 | Venue rows | Dataset | On the board |
 |---|---|---|
@@ -32,7 +44,7 @@ others show **not set up** ("Listed only").
 | XEEE (EEX) | `XEEE.EOBI` | the venue's data |
 | IFEU, IFLL, IFUS, NDEX (ICE) | `IFEU.IMPACT`, `IFLL.IMPACT`, `IFUS.IMPACT`, `NDEX.IMPACT` | the venue's data |
 | XCBF (Cboe futures) | `XCBF.PITCH` | the venue's data |
-| US stocks (XNAS, XNYS, ARCX, XASE, BATS, IEXG) | `EQUS.MINI`, `EQUS.SUMMARY` | consolidated across US exchanges |
+| US stocks (XNAS, XNYS, ARCX, XASE, BATS, IEXG) | `EQUS.MINI` (streamed), `EQUS.SUMMARY` (listed; its closes are used under `EQUS.MINI`) | consolidated across US exchanges |
 | One US exchange each (XNAS, XNYS, ARCX, Cboe, IEX, MEMX, …) | `XNAS.ITCH`, `XNAS.BASIC`, `XNYS.PILLAR`, `ARCX.PILLAR`, `BATS.PITCH`, … | **different market**: one exchange's book, never used for a US listing's price |
 
 ## Credentials
@@ -47,4 +59,5 @@ curl -s -X POST localhost:3001/admin/connections/reload \
   -H "Authorization: Bearer $(cat ~/.config/oms/host-token)"
 ```
 
-`databento-opra` should report `Registered`.
+`databento-opra` should report `Registered`. The connection keeps that name; it runs the
+`EQUS.MINI` feed too.

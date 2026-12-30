@@ -185,22 +185,21 @@ mod tests {
         let n = seed(&pool, &["XNAS".into(), "OPRA".into(), "BINANCE".into()]).await.unwrap();
         assert_eq!(n, 10);
         let p = VenuePolicy::load(&pool).await.unwrap();
-        // broker relay, vendors, then different markets (disabled)
+        // broker relays, vendors, then different markets (disabled)
         let t = |c: &str, on: bool| (c.to_string(), on);
         assert_eq!(
             p.order("XNAS"),
             vec![
                 t("IBKR_TWS", true),
-                t("DATABENTO_EQUS_MINI", false),
+                t("ALPACA", true),
+                t("DATABENTO_EQUS_MINI", true),
                 t("DATABENTO_EQUS_SUMMARY", false),
-                t("ALPACA", false),
                 t("DATABENTO_XNAS_ITCH", false),
                 t("DATABENTO_XNAS_BASIC", false),
             ]
         );
-        // OPRA lists options: Alpaca relays that list (enabled) though it never prices OPRA.
-        assert_eq!(p.order("OPRA"), vec![t("IBKR_TWS", true), t("DATABENTO", true), t("ALPACA", true)]);
-        assert_eq!(p.rank("OPRA", "ALPACA"), None, "no prices from a different market");
+        // OPRA lists options: Alpaca relays that list. Its feed prices no option, so Databento still marks them.
+        assert_eq!(p.order("OPRA"), vec![t("IBKR_TWS", true), t("ALPACA", true), t("DATABENTO", true)]);
         assert_eq!(p.order("BINANCE"), vec![("BINANCE".to_string(), true)]);
         assert_eq!(seed(&pool, &["XNAS".into()]).await.unwrap(), 0, "idempotent");
     }
@@ -236,8 +235,8 @@ mod tests {
         let get = |code: &str| products().into_iter().find(|p| p.code == code).unwrap();
         let alpaca = get("ALPACA");
         assert!(starts_enabled(&alpaca, &[ContractKindTag::Options]), "OPRA lists options");
-        assert!(!starts_enabled(&alpaca, &[]), "XNAS lists none: a different market stays off");
-        assert!(!starts_enabled(&alpaca, &[ContractKindTag::Futures]));
+        assert!(starts_enabled(&alpaca, &[]), "it prices US stocks");
+        assert!(!starts_enabled(&get("DATABENTO_XNAS_ITCH"), &[]), "a different market stays off");
         assert!(starts_enabled(&get("IBKR_TWS"), &[]), "it prices the venue");
     }
 
@@ -265,10 +264,10 @@ mod tests {
         clear(&pool).await;
         seed(&pool, &["XNAS".into()]).await.unwrap();
         // Even a user-enabled DifferentMarket product never ranks.
-        sqlx::query("UPDATE venue_source SET enabled = true WHERE venue='XNAS' AND product='ALPACA'").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE venue_source SET enabled = true WHERE venue='XNAS' AND product='DATABENTO_XNAS_ITCH'").execute(&pool).await.unwrap();
         let p = VenuePolicy::load(&pool).await.unwrap();
         assert_eq!(p.rank("XNAS", "IBKR_TWS"), Some(0));
-        assert_eq!(p.rank("XNAS", "ALPACA"), None);
+        assert_eq!(p.rank("XNAS", "DATABENTO_XNAS_ITCH"), None);
         assert_eq!(p.rank("XNAS", "NOPE"), None);
         assert_eq!(p.rank("XXXX", "IBKR_TWS"), None);
         sqlx::query("UPDATE venue_source SET enabled = false WHERE venue='XNAS' AND product='IBKR_TWS'").execute(&pool).await.unwrap();

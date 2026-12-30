@@ -26,7 +26,10 @@ use dataprovider::{
     DataProvider, FeedHealth, FeedSymbology, InstrumentFilter, LiveQuoteFeed, LiveSink, ProviderError, Quote,
     Priority, SymbolChanges,
 };
-use crate::md::bars::{Bar, BarOrigin, BarSource, BarTier, FetchError};
+use crate::md::bars::{BarSource, BarTier, FetchError};
+use crate::md::dbhist;
+#[cfg(test)]
+use crate::md::dbhist::Chunk;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -219,82 +222,52 @@ fn px(v: i64) -> Option<f64> {
 }
 
 // ---------------------------------------------------------------------------
-// Official closes from Databento's historical API
+// Official closes and bar history from Databento's historical API
 // ---------------------------------------------------------------------------
 
-/// Databento's historical timeseries endpoint (HTTP, basic auth with the key).
-const HIST_URL: &str = "https://hist.databento.com/v0/timeseries.get_range";
-
-/// One option's `ohlcv-1d` bar for `session`, as JSON lines.
+/// One option's `ohlcv-1d` bar for `session`.
 ///
 /// Why `ohlcv-1d` and not `statistics`: OPRA's statistics carry open interest,
 /// not a closing price, and OPRA has no settlement. The daily bar's close is
 /// the last consolidated trade of the session, which is what an option's
 /// "close" is (what IBKR's daily bar reports too). Bars are dated by UTC day,
 /// which holds OPRA's whole session. No trade that day = no bar = no close.
-pub(crate) fn daily_close_query(raw_symbol: &str, session: chrono::NaiveDate) -> Vec<(&'static str, String)> {
-    vec![
-        ("dataset", OPRA_DATASET.to_string()),
-        ("schema", "ohlcv-1d".to_string()),
-        ("stype_in", "raw_symbol".to_string()),
-        ("symbols", raw_symbol.to_string()),
-        ("start", session.to_string()),
-        ("end", (session + chrono::Duration::days(1)).to_string()),
-        ("encoding", "json".to_string()),
-    ]
+#[cfg(test)]
+fn daily_close_query(raw_symbol: &str, session: chrono::NaiveDate) -> Vec<(&'static str, String)> {
+    dbhist::daily_close_query(OPRA_DATASET, raw_symbol, session)
 }
 
-/// A historical query on [`HIST_URL`], percent-encoded (OSI roots are space-padded).
-fn hist_url(query: &[(&'static str, String)]) -> String {
-    let enc = |v: &str| {
-        v.bytes()
-            .map(|b| match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-                _ => format!("%{b:02X}"),
-            })
-            .collect::<String>()
-    };
-    let q: Vec<String> = query.iter().map(|(k, v)| format!("{k}={}", enc(v))).collect();
-    format!("{HIST_URL}?{}", q.join("&"))
-}
-
-/// [`daily_close_query`] on [`HIST_URL`].
+#[cfg(test)]
 fn daily_close_url(raw_symbol: &str, session: chrono::NaiveDate) -> String {
-    hist_url(&daily_close_query(raw_symbol, session))
+    dbhist::hist_url(&daily_close_query(raw_symbol, session))
 }
 
-/// The close of the bar dated `session` in a JSON-lines answer (64-bit fields
-/// come as strings; prices are fixed-point 1e-9). A non-record line (an error
-/// `{"detail": …}`) is an error.
-pub(crate) fn parse_daily_close(body: &str, session: chrono::NaiveDate) -> Result<Option<f64>, String> {
-    let want = (crate::md::closes::utc_day_ms(session) as i128) * 1_000_000;
-    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let rec: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("Databento answer unreadable: {e}"))?;
-        if let Some(detail) = rec.get("detail") {
-            return Err(format!("Databento: {detail}"));
-        }
-        let ts = |v: &serde_json::Value| match v {
-            serde_json::Value::String(s) => s.parse::<i128>().ok(),
-            other => other.as_i64().map(i128::from),
-        };
-        if rec["hd"].get("ts_event").and_then(ts) != Some(want) {
-            continue;
-        }
-        let close = ts(&rec["close"]).filter(|c| *c != UNDEF_PRICE as i128).map(|c| c as f64 / 1e9);
-        return Ok(close);
-    }
-    Ok(None)
+#[cfg(test)]
+fn parse_daily_close(body: &str, session: chrono::NaiveDate) -> Result<Option<f64>, String> {
+    dbhist::parse_daily_close(body, session)
+}
+
+#[cfg(test)]
+fn bars_url(raw_symbol: &str, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> String {
+    dbhist::bars_url(OPRA_DATASET, raw_symbol, tier, from, to)
+}
+
+#[cfg(test)]
+fn parse_bars(body: &str) -> Result<Vec<crate::md::bars::Bar>, String> {
+    dbhist::parse_bars(body, SOURCE_CODE)
+}
+
+#[cfg(test)]
+fn classify(status: reqwest::StatusCode, body: &str) -> Chunk {
+    dbhist::classify(status, body, SOURCE_CODE)
 }
 
 /// OPRA option closes from Databento's historical API, on the OPRA feed's own credential.
-pub struct DatabentoCloses {
-    api_key: String,
-    http: reqwest::Client,
-}
+pub struct DatabentoCloses(dbhist::Hist);
 
 impl DatabentoCloses {
     pub fn new(api_key: String) -> Self {
-        Self { api_key, http: crate::md::closes::http_client() }
+        Self(dbhist::Hist::new(api_key, OPRA_DATASET, SOURCE_CODE))
     }
 }
 
@@ -306,91 +279,17 @@ impl crate::md::closes::CloseSource for DatabentoCloses {
 
     async fn close(&self, inst: &dataprovider::InstrumentRef, session: chrono::NaiveDate) -> Result<Option<(f64, crate::md::closes::CloseKind)>, String> {
         let feed = DatabentoOpraFeed::new(String::new());
-        if !dataprovider::covers(&feed, inst) {
-            return Ok(None);
-        }
-        let Some(raw) = feed.to_feed_symbol(&inst.symbol) else { return Ok(None) };
-        let resp = self
-            .http
-            .get(daily_close_url(&raw, session))
-            .basic_auth(&self.api_key, Some(""))
-            .send()
-            .await
-            .map_err(|e| format!("Databento close request failed: {e}"))?;
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err("Databento rate limited (429); retrying later".into());
-        }
-        let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("Databento answer unreadable: {e}"))?;
-        if !status.is_success() {
-            // The body is `{"detail": …}`; never echo the key (it is not in it).
-            return Err(format!("Databento answered {status}: {}", parse_daily_close(&body, session).err().unwrap_or_default()));
-        }
-        Ok(parse_daily_close(&body, session)?.map(|px| (px, crate::md::closes::CloseKind::OfficialClose)))
+        let Some(raw) = feed.feed_symbol_of(inst) else { return Ok(None) };
+        Ok(self.0.daily_close(&raw, session).await?.map(|px| (px, crate::md::closes::CloseKind::OfficialClose)))
     }
-}
-
-
-// ---------------------------------------------------------------------------
-// Bar history from Databento's historical API
-// ---------------------------------------------------------------------------
-
-/// The `ohlcv` schema of a stored tier.
-fn bar_schema(tier: BarTier) -> &'static str {
-    match tier {
-        BarTier::M1 => "ohlcv-1m",
-        BarTier::H1 => "ohlcv-1h",
-        BarTier::D1 => "ohlcv-1d",
-    }
-}
-
-/// The historical request for one option's bars of `tier` in `[from, to)`.
-fn bars_url(raw_symbol: &str, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> String {
-    let iso = |t: DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    hist_url(&[
-        ("dataset", OPRA_DATASET.to_string()),
-        ("schema", bar_schema(tier).to_string()),
-        ("stype_in", "raw_symbol".to_string()),
-        ("symbols", raw_symbol.to_string()),
-        ("start", iso(from)),
-        ("end", iso(to)),
-        ("encoding", "json".to_string()),
-    ])
-}
-
-/// The bars of a JSON-lines `ohlcv` answer (64-bit fields come as strings,
-/// prices fixed-point 1e-9, `ts_event` the bar's start in ns). A line without
-/// a record (an error `{"detail": …}`) is an error.
-fn parse_bars(body: &str) -> Result<Vec<Bar>, String> {
-    let num = |v: &serde_json::Value| match v {
-        serde_json::Value::String(s) => s.parse::<i128>().ok(),
-        other => other.as_i64().map(i128::from),
-    };
-    let mut out = Vec::new();
-    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let rec: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("Databento answer unreadable: {e}"))?;
-        if let Some(detail) = rec.get("detail") {
-            return Err(format!("Databento: {detail}"));
-        }
-        let price = |k: &str| num(&rec[k]).filter(|p| *p != UNDEF_PRICE as i128).map(|p| p as f64 / 1e9);
-        let ts = rec["hd"].get("ts_event").and_then(num).ok_or("Databento bar without a time")?;
-        let open_time = DateTime::from_timestamp_millis((ts / 1_000_000) as i64).ok_or("Databento bar time out of range")?;
-        let (Some(open), Some(high), Some(low), Some(close)) = (price("open"), price("high"), price("low"), price("close")) else { continue };
-        out.push(Bar { open_time, open, high, low, close, volume: num(&rec["volume"]).map(|v| v as f64), origin: BarOrigin::Venue, product: SOURCE_CODE.to_string() });
-    }
-    out.sort_by_key(|b| b.open_time);
-    Ok(out)
 }
 
 /// OPRA option bar history from Databento's historical API, on the OPRA feed's own credential.
-pub struct OpraBars {
-    api_key: String,
-    http: reqwest::Client,
-}
+pub struct OpraBars(dbhist::Hist);
 
 impl OpraBars {
     pub fn new(api_key: String) -> Self {
-        Self { api_key, http: crate::md::closes::http_client() }
+        Self(dbhist::Hist::new(api_key, OPRA_DATASET, SOURCE_CODE))
     }
 }
 
@@ -400,81 +299,11 @@ impl BarSource for OpraBars {
         SOURCE_CODE
     }
 
-    /// Asks newest first, so a failure keeps the newer bars and says from
-    /// where on they are complete; Databento saying the range starts before
-    /// its history ends the listing's history there.
-    async fn bars(&self, inst: &dataprovider::InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<Bar>, FetchError> {
+    async fn bars(&self, inst: &dataprovider::InstrumentRef, tier: BarTier, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<crate::md::bars::Bar>, FetchError> {
         let feed = DatabentoOpraFeed::new(String::new());
-        if !dataprovider::covers(&feed, inst) {
-            return Ok(Vec::new());
-        }
-        let Some(raw) = feed.to_feed_symbol(&inst.symbol) else { return Ok(Vec::new()) };
-        let mut out: Vec<Bar> = Vec::new();
-        // Answered so far: [answered_from, to).
-        let mut answered_from = to;
-        for (start, end) in crate::md::bars::request_chunks(tier, from, to).into_iter().rev() {
-            match self.chunk(&raw, tier, start, end).await {
-                Chunk::Bars(page) => out.extend(page.into_iter().filter(|b| b.open_time >= from && b.open_time < to)),
-                Chunk::BeforeHistory => break,
-                Chunk::Failed(message) => {
-                    out.sort_by_key(|b| b.open_time);
-                    let covered = (answered_from < to).then_some((answered_from, to));
-                    return Err(FetchError::partial(message, out, covered));
-                }
-            }
-            answered_from = start;
-        }
-        out.sort_by_key(|b| b.open_time);
-        Ok(out)
+        let Some(raw) = feed.feed_symbol_of(inst) else { return Ok(Vec::new()) };
+        self.0.bars(&raw, tier, from, to).await
     }
-}
-
-/// One Databento request's answer.
-enum Chunk {
-    Bars(Vec<Bar>),
-    /// The range starts before Databento's history of the dataset: nothing older exists.
-    BeforeHistory,
-    Failed(String),
-}
-
-impl OpraBars {
-    async fn chunk(&self, raw: &str, tier: BarTier, start: DateTime<Utc>, end: DateTime<Utc>) -> Chunk {
-        let resp = match self.http.get(bars_url(raw, tier, start, end)).basic_auth(&self.api_key, Some("")).send().await {
-            Ok(r) => r,
-            Err(e) => return Chunk::Failed(format!("Databento bar request failed: {e}")),
-        };
-        let status = resp.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Chunk::Failed("Databento rate limited (429); retrying later".into());
-        }
-        let body = match resp.text().await {
-            Ok(b) => b,
-            Err(e) => return Chunk::Failed(format!("Databento answer unreadable: {e}")),
-        };
-        classify(status, &body)
-    }
-}
-
-/// What a Databento bar answer means. Out-of-range answers (422) are not
-/// failures: a start before the dataset's history ends the history; an end
-/// past what is published yet is an empty answer (asked again once the range
-/// is no longer settled-recent, see the bars service).
-fn classify(status: reqwest::StatusCode, body: &str) -> Chunk {
-    if status.is_success() {
-        return match parse_bars(body) {
-            Ok(b) => Chunk::Bars(b),
-            Err(e) => Chunk::Failed(e),
-        };
-    }
-    if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-        if body.contains("before_available_start") {
-            return Chunk::BeforeHistory;
-        }
-        if body.contains("after_available_end") {
-            return Chunk::Bars(Vec::new());
-        }
-    }
-    Chunk::Failed(format!("Databento answered {status}: {}", parse_bars(body).err().unwrap_or_default()))
 }
 
 #[cfg(test)]

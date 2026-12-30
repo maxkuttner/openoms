@@ -19,6 +19,7 @@ use sqlx::PgPool;
 use crate::app_state::{AppState, StreamRegistry};
 use gateway::credentials::BrokerCredentials;
 use crate::credentials::{Connection, CredentialState};
+use gateway::md::equs;
 use gateway::md::opra::{self, DatabentoOpraFeed};
 use gateway::stream_health::{StreamHealthRegistry, StreamKind};
 use gateway::md::MarketDataGateway;
@@ -259,7 +260,7 @@ pub async fn build_registry(
     RegistrationOutput { registry, report, exec_streams }
 }
 
-/// (Re)start the Databento OPRA feed session under (possibly new) credentials,
+/// (Re)start the Databento feed sessions (OPRA options and EQUS.MINI US stocks) under (possibly new) credentials,
 /// publishing the fresh handle into `streams` under the code ("databento-opra")
 /// this feed always runs under. It runs on the market data gateway, so it prices
 /// what every other feed is told is held and feeds the same mark router.
@@ -282,13 +283,21 @@ pub async fn restart_databento_feed(
     bars: &gateway::md::bars::BarSources,
 ) {
     streams.abort_and_remove(opra::STREAM_CODE).await;
-    // The same credential fetches OPRA closes from Databento's historical API.
+    streams.abort_and_remove(equs::STREAM_CODE).await;
+    // The same credential fetches closes and bars from Databento's historical API.
     closes.set(Arc::new(opra::DatabentoCloses::new(api_key.clone())));
     bars.set(Arc::new(opra::OpraBars::new(api_key.clone())));
+    closes.set(Arc::new(equs::EquityCloses::new(api_key.clone())));
+    bars.set(Arc::new(equs::EquityBars::new(api_key.clone())));
     let health = stream_health.handle("DATABENTO", "OPRA", StreamKind::Feed);
     health.set_connecting();
-    let handle = md.start_vendor_feed(Arc::new(DatabentoOpraFeed::new(api_key)), opra::LABEL, health);
+    let handle = md.start_vendor_feed(Arc::new(DatabentoOpraFeed::new(api_key.clone())), opra::LABEL, health);
     streams.insert(opra::STREAM_CODE, handle);
+    // US stocks from EQUS.MINI. A key without that dataset fails this session only, and the board shows why.
+    let health = stream_health.handle(equs::SOURCE_CODE, equs::HEALTH_SCOPE, StreamKind::Feed);
+    health.set_connecting();
+    let handle = md.start_vendor_feed(Arc::new(equs::DatabentoEquityFeed::new(api_key)), equs::LABEL, health);
+    streams.insert(equs::STREAM_CODE, handle);
 }
 
 /// Run each connector's connection-served market data (its quote feed on the

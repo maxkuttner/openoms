@@ -92,13 +92,12 @@ fn own(code: &'static str, provider: &'static str, label: &'static str, covers: 
     Product { code, provider, label, covers: Covers::By(covers), quotes: true, closes: true, kind: ProductKind::OwnFeed, bars: &[], trades: false, depth: 1, contracts: &[] }
 }
 
-/// The Alpaca product for a market-data feed. It only shows on the board.
-/// No Alpaca quote or close source exists.
-/// `sip` is the consolidated tape, a relay of the venue's data.
-/// Any other feed (free `iex`) prices IEX only.
-pub fn alpaca(feed: &str) -> Product {
-    let kind = if feed.eq_ignore_ascii_case("sip") { ProductKind::BrokerRelay } else { ProductKind::DifferentMarket };
-    Product { code: "ALPACA", provider: "Alpaca", label: "Alpaca", covers: Covers::By(alpaca_us), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0, contracts: &[ContractKindTag::Options] }
+/// Alpaca's market data on the connection's own keys.
+/// Live quotes come from the SIP stream (Algo Trader Plus). A Basic plan is refused live SIP quotes.
+/// Its IEX feed prices one exchange, so the OMS never uses it.
+/// Closes and bar history come from SIP history, which every plan can read once it is 15 minutes old.
+pub fn alpaca() -> Product {
+    Product { code: "ALPACA", provider: "Alpaca", label: "Alpaca (SIP)", covers: Covers::By(alpaca_us), quotes: true, closes: true, kind: ProductKind::BrokerRelay, bars: ALL_TIERS, trades: false, depth: 1, contracts: &[ContractKindTag::Options] }
 }
 
 pub fn products() -> Vec<Product> {
@@ -112,8 +111,7 @@ pub fn products() -> Vec<Product> {
         // Databento OPRA keeps its original code.
         // The `venue_source` rows and the OPRA feed's `source_code` already use it.
         Product { code: "DATABENTO", provider: "Databento", label: "Databento OPRA.PILLAR", covers: Covers::By(opra), quotes: true, closes: true, kind: ProductKind::Vendor, bars: ALL_TIERS, trades: true, depth: 1, contracts: &[] },
-        // The credentials have no Alpaca data-feed setting, so the free IEX feed is the default.
-        alpaca("iex"),
+        alpaca(),
     ]
     .into_iter()
     .chain(DATABENTO_DATASETS.iter().map(databento))
@@ -121,7 +119,7 @@ pub fn products() -> Vec<Product> {
 }
 
 /// A Databento dataset other than OPRA.
-/// The board lists it for the venues it covers. No feed or close source exists for it yet.
+/// The board lists it for the venues it covers. Only EQUS.MINI has a feed.
 pub struct Dataset {
     /// The product code: `DATABENTO_` plus the dataset id, with `.` changed to `_`.
     pub code: &'static str,
@@ -148,7 +146,7 @@ macro_rules! us1 {
 }
 
 /// The US equity listing venues that the consolidated EQUS datasets cover.
-const US_EQUITY_MICS: &[&str] = &["XNAS", "XNYS", "ARCX", "XASE", "BATS", "IEXG"];
+pub(crate) const US_EQUITY_MICS: &[&str] = &["XNAS", "XNYS", "ARCX", "XASE", "BATS", "IEXG"];
 
 /// Databento's venue datasets, except OPRA (docs: databento.com/docs/venues-and-datasets).
 /// The list omits reference data (security master, corporate actions) and the DBIX indices.
@@ -186,10 +184,15 @@ pub const DATABENTO_DATASETS: &[Dataset] = &[
     us1!("DATABENTO_OCEA_MEMOIR", "OCEA.MEMOIR", &["OCEA"]),
 ];
 
-/// The product for a Databento dataset. It is only listed. No feed exists yet.
+/// The product for a Databento dataset other than OPRA.
+/// EQUS.MINI has a feed (quotes, bars, and closes from EQUS.SUMMARY, see `md::equs`). The others are only listed.
 fn databento(d: &'static Dataset) -> Product {
     let kind = if d.single_us_exchange { ProductKind::DifferentMarket } else { ProductKind::Vendor };
-    Product { code: d.code, provider: "Databento", label: d.label, covers: Covers::Mics(d.mics), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0, contracts: &[] }
+    let listed = Product { code: d.code, provider: "Databento", label: d.label, covers: Covers::Mics(d.mics), quotes: false, closes: false, kind, bars: &[], trades: false, depth: 0, contracts: &[] };
+    if d.code == crate::md::equs::SOURCE_CODE {
+        return Product { quotes: true, closes: true, bars: ALL_TIERS, depth: 1, ..listed };
+    }
+    listed
 }
 
 
@@ -206,8 +209,8 @@ mod tests {
     fn contract_lists_come_from_ibkr_and_alpaca() {
         let listing: Vec<_> = products().into_iter().filter(|p| !p.contracts.is_empty()).map(|p| p.code).collect();
         assert_eq!(listing, ["IBKR_TWS", "ALPACA"]);
-        // Alpaca lists OPRA's contracts but relays no OPRA quotes.
-        assert!(get("ALPACA").covers.venue("OPRA") && !get("ALPACA").quotes);
+        // Alpaca lists OPRA's contracts. Its feed prices US stocks only (see `connectors::alpaca::feed`).
+        assert!(get("ALPACA").covers.venue("OPRA"));
     }
 
     #[test]
@@ -226,22 +229,22 @@ mod tests {
         assert_eq!(p.kind, ProductKind::BrokerRelay);
     }
 
-    /// Every product with a close source sets `closes`. Alpaca has none.
+    /// Every product with a close source sets `closes`.
     #[test]
     fn products_with_close_sources_offer_closes() {
-        for code in ["BINANCE", "BYBIT", "OKX", "COINBASE", "IBKR_TWS", "DATABENTO"] {
+        for code in ["BINANCE", "BYBIT", "OKX", "COINBASE", "IBKR_TWS", "DATABENTO", "ALPACA", "DATABENTO_EQUS_MINI"] {
             assert!(get(code).closes, "{code}");
         }
         assert!(get("IBKR_TWS").quotes, "IBKR TWS streams quotes");
-        assert!(!get("ALPACA").closes);
+        assert!(!get("DATABENTO_EQUS_SUMMARY").closes, "its closes are served under EQUS.MINI");
     }
 
+    /// Alpaca's feed is SIP, the consolidated tape: a relay of the venue's data.
     #[test]
-    fn alpaca_iex_is_a_different_market() {
-        assert_eq!(get("ALPACA").kind, ProductKind::DifferentMarket);
-        assert_eq!(alpaca("iex").kind, ProductKind::DifferentMarket);
-        assert_eq!(alpaca("sip").kind, ProductKind::BrokerRelay);
-        assert!(alpaca("sip").covers.venue("XNAS"));
+    fn alpaca_relays_the_us_stock_market() {
+        let a = get("ALPACA");
+        assert_eq!(a.kind, ProductKind::BrokerRelay);
+        assert!(a.quotes && a.covers.venue("XNAS") && a.covers.venue("OTCM"));
     }
 
     #[test]
@@ -263,8 +266,9 @@ mod tests {
         let b = get("BINANCE");
         assert!(b.bars.contains(&BarTier::H1) && b.trades);
         assert_eq!(b.depth, 20);
-        assert_eq!(get("ALPACA").depth, 0);
-        assert!(get("ALPACA").bars.is_empty() && !get("ALPACA").trades);
+        assert_eq!((get("ALPACA").depth, get("ALPACA").bars.len(), get("ALPACA").trades), (1, 3, false));
+        assert_eq!((get("DATABENTO_EQUS_MINI").depth, get("DATABENTO_EQUS_MINI").bars.len()), (1, 3));
+        assert_eq!((get("DATABENTO_EQUS_SUMMARY").quotes, get("DATABENTO_XNAS_ITCH").quotes), (false, false), "listed only");
         assert_eq!((get("BYBIT").depth, get("BYBIT").bars.len(), get("BYBIT").trades), (1, 0, false));
         assert_eq!((get("IBKR_TWS").depth, get("IBKR_TWS").bars.len()), (1, 3));
         assert_eq!((get("DATABENTO").depth, get("DATABENTO").bars.len()), (1, 3));

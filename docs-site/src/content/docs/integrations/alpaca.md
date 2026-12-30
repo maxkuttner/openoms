@@ -1,6 +1,6 @@
 ---
 title: Alpaca
-description: Route US equities and options to Alpaca, paper or live.
+description: Route US equities and options to Alpaca, paper or live, and price US stocks from its SIP feed.
 ---
 
 Alpaca is the quickest way to a working setup: free paper trading, US equities and
@@ -14,7 +14,7 @@ options, REST order entry and a streaming execution feed.
 | Executions | Alpaca's trade-updates stream: fills, partial fills, cancels, rejects |
 | Instruments | US equities and ETFs; US options (listed when you open an underlying's Options tab) |
 | Catalog | Admin Panel → Connectivity → Broker connections → **Instrument universe** |
-| Prices | Not from Alpaca — see [Limits](#limits) |
+| Prices | US stocks: live SIP quotes (Algo Trader Plus), closes and bars (every plan). See [Market data](#market-data) |
 
 ## Credentials
 
@@ -73,17 +73,33 @@ Option chains are not part of the universe. Alpaca lists an underlying's US opti
 when its Options tab is opened, if Alpaca is enabled for the US options market (OPRA)
 in Data feeds.
 
+## Market data
+
+While an Alpaca connection is registered, the OMS reads US stock prices on its keys (the
+live connection's, if there is one, else paper's; both see the same data):
+
+| | Basic | Algo Trader Plus |
+|---|---|---|
+| Live quotes (SIP, the consolidated tape) | refused by Alpaca | yes |
+| Closes (SIP daily bar) | yes | yes |
+| Bars 1m, 1h, 1D (SIP history) | yes, up to 15 minutes ago | yes |
+
+Alpaca's free IEX feed prices one exchange, not the US market, so the OMS never uses it.
+On Basic, the Data feeds board shows the Alpaca chip as **down** with Alpaca's reason, and
+the OMS retries every 30 seconds in case the plan changes. Rank another source (IBKR or
+Databento `EQUS.MINI`) first for live prices. Alpaca allows one market-data stream per
+account, so another program streaming on the same keys takes the stream away from the OMS.
+
+Alpaca relays the US stock venues (XNAS, XNYS, ARCX, XASE, BATS, IEXG, OTCM). It does not
+price options; their prices come from another product, such as
+[Databento OPRA](/integrations/databento/).
+
 ## Data plan
 
-Alpaca's market data depends on your subscription. **Basic** gives the IEX feed, which is
-a different market from the exchange you trade on, so it is never used for marks.
-**Algo Trader Plus** gives the SIP feed (the consolidated tape), which could price US
-listings. The OMS has no Alpaca feed yet, so with Algo Trader Plus the Data feeds board
-shows Alpaca as a broker relay that is **listed only**: it is not used for marks or
-closes.
+When you **Save** or **Test** the credential, the OMS detects your plan (Basic or
+Algo Trader Plus).
 
-When you **Save** or **Test** the credential, the OMS detects your plan. The drawer's
-**Data plan** section shows it, with a **Re-check** button, and lets you choose **Auto
+The drawer's **Data plan** section shows it, with a **Re-check** button, and lets you choose **Auto
 (detect)** or set a plan by hand. A plan set by hand still shows what was last detected
 beneath it. Clearing the credential forgets the detected plan. See
 [Market data](/concepts/market-data/#data-plans).
@@ -95,14 +111,9 @@ An admin grants a portfolio the Alpaca connection under **Portfolios → Venues*
 
 ## Limits
 
-- **No Alpaca prices.** Alpaca's IEX feed is a different market from the exchange you
-  trade on, so the OMS never uses it for a mark. Equity, ETF and option positions are
-  priced from another product for their venue, such as
-  [IBKR](/integrations/interactive-brokers/) or [Databento OPRA](/integrations/databento/).
-  See [Market data](/concepts/market-data/).
-- **No Alpaca closes.** The OMS has no Alpaca close source, so a stock you hold only
-  through Alpaca, with no other product for its venue, has no previous close and no
-  Day P&L.
+- **No live prices on Basic.** Alpaca refuses SIP quotes to a Basic plan, and IEX is
+  never used. Closes, Day P&L and charts still work.
+- **No option prices from Alpaca.** Options are priced from another product for OPRA.
 - A handful of Alpaca assets on exchanges the OMS has no venue code for (for example
   `TXSE`) are skipped during sync, with a warning naming them.
 - Market orders outside US market hours wait at Alpaca for the open (`day`) — they show

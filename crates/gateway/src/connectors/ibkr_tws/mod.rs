@@ -208,6 +208,7 @@ impl Connector for IbkrTws {
             stream_code: feed::STREAM_CODE,
             scope: "QUOTES",
             quotes: || Arc::new(feed::IbkrQuotes::process_wide()),
+            symbology: None,
             closes: || Arc::new(feed::IbkrCloses::process_wide()),
             bars: || Arc::new(feed::IbkrBars::process_wide()),
             stopped: feed::clear_refusals,

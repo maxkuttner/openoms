@@ -360,7 +360,8 @@ const NO_LISTINGS: &str = "no listings it can price";
 fn setup_hint(p: Option<&Product>) -> String {
     match p.map(|p| p.code) {
         Some(IBKR_TWS) => "Add an IBKR (TWS) broker connection to use it.".into(),
-        Some("DATABENTO") => "Add a Databento API key to use it.".into(),
+        Some("DATABENTO" | gateway::md::equs::SOURCE_CODE) => "Add a Databento API key to use it.".into(),
+        Some("ALPACA") => "Add an Alpaca broker connection to use it.".into(),
         Some(_) => format!("Set up a {} connection to use it.", p.map(|p| p.provider).unwrap_or_default()),
         None => "Not available in this build.".into(),
     }
@@ -1107,7 +1108,7 @@ mod tests {
         assert_eq!(a.kind, SourceKind::BrokerRelay);
         assert_eq!(a.covers, 3, "as a relay it covers the venue's listings");
         assert_eq!(a.status, SourceStatus::NotSetUp);
-        assert!(a.note.as_deref().unwrap().contains("Listed only"), "{:?}", a.note);
+        assert!(a.note.as_deref().unwrap().contains("Alpaca"), "the feed is not running in this test: {:?}", a.note);
         assert_eq!((a.rank, a.enabled), (b.rank, b.enabled), "ranking is unchanged");
         let plan = a.plan.as_ref().unwrap();
         assert_eq!((plan.label.as_str(), plan.source.as_str()), ("Algo Trader Plus (SIP)", "detected"));
@@ -1357,8 +1358,8 @@ mod tests {
         let equs = product(xnas, "DATABENTO_EQUS_MINI");
         assert_eq!((equs.status, equs.label.as_str()), (SourceStatus::NotSetUp, "Databento EQUS.MINI"));
         let alpaca = product(xnas, "ALPACA");
-        assert_eq!((alpaca.status, alpaca.rank, alpaca.enabled, alpaca.covers), (SourceStatus::DifferentMarket, None, false, 0), "never prices anything");
-        assert_eq!(alpaca.kind, SourceKind::DifferentMarket);
+        assert_eq!((alpaca.status, alpaca.rank, alpaca.enabled, alpaca.covers), (SourceStatus::NotSetUp, None, false, 3), "the fixture's row is off");
+        assert_eq!(alpaca.kind, SourceKind::BrokerRelay);
         let ibkr = product(xnas, IBKR_TWS);
         assert_eq!((ibkr.status, ibkr.rank, ibkr.enabled, ibkr.covers), (SourceStatus::NotSetUp, Some(1), true, 1), "only AAPL has a conId");
         assert_eq!(ibkr.kind, SourceKind::BrokerRelay);
@@ -1489,7 +1490,7 @@ mod tests {
         assert_eq!((aapl.listing.instrument_id, aapl.listing.venue.as_str(), aapl.listing.held), (f.aapl, "XNAS", true));
         assert_eq!(aapl.winner.unwrap().code, IBKR_TWS);
         assert!(aapl.backups.is_empty());
-        assert_eq!(aapl.skipped[0], SkippedProduct { code: "ALPACA".into(), label: "Alpaca".into(), reason: "prices a different market".into() });
+        assert_eq!(aapl.skipped[0], SkippedProduct { code: "ALPACA".into(), label: "Alpaca (SIP)".into(), reason: "disabled for this venue".into() });
         assert!(aapl.skipped[1..].iter().all(|s| s.code.starts_with("DATABENTO_")), "{:?}", aapl.skipped);
 
         let Json(msft) = check("MSFT", Some("XNAS")).await.unwrap();

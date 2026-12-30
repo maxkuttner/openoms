@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod contracts;
+pub mod feed;
 pub mod stream;
 
 use futures_util::future::BoxFuture;
@@ -85,6 +86,8 @@ impl Connector for Alpaca {
     fn connect(&self, env: &'static str, creds: &BrokerCredentials, _: &RegistrationDeps) -> Result<Connected, String> {
         let c: crate::connectors::alpaca::adapter::AlpacaCredentials = typed(creds, MANIFEST.credential_kind)?;
         let adapter = Arc::new(crate::connectors::alpaca::adapter::AlpacaAdapter::new(c.key.clone(), c.secret.clone(), env));
+        // The market-data feed reads US stock prices on these keys.
+        feed::remember_keys(env, c.key.clone(), c.secret.clone());
         // Venue events only: the reconciler books every fill (exactly once,
         // through ingest) and pulls what the stream missed.
         Ok(Connected {
@@ -93,6 +96,20 @@ impl Connector for Alpaca {
             venue_stream: Some(Arc::new(move |health, tx| {
                 Box::pin(crate::connectors::alpaca::stream::run(env, c.key.clone(), c.secret.clone(), health, tx))
             })),
+        })
+    }
+
+    /// SIP quotes, closes and bars for US stocks, while any Alpaca connection is registered.
+    fn connection_feed(&self) -> Option<super::ConnectionFeed> {
+        Some(super::ConnectionFeed {
+            label: feed::LABEL,
+            stream_code: feed::STREAM_CODE,
+            scope: "QUOTES",
+            quotes: || Arc::new(feed::AlpacaQuotes),
+            symbology: Some(&feed::AlpacaQuotes),
+            closes: || Arc::new(feed::AlpacaCloses::new()),
+            bars: || Arc::new(feed::AlpacaBars::new()),
+            stopped: feed::forget_keys,
         })
     }
 

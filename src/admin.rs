@@ -1401,9 +1401,15 @@ async fn stop_execution_stream(state: &AppState, broker: &str, environment: &str
 }
 
 async fn stop_databento_feed(state: &AppState) {
+    use gateway::md::equs;
     state.streams().abort_and_remove("databento-opra").await;
-    state.close_sources().remove("DATABENTO");
+    state.streams().abort_and_remove(equs::STREAM_CODE).await;
+    for product in ["DATABENTO", equs::SOURCE_CODE] {
+        state.close_sources().remove(product);
+        state.bar_sources().remove(product);
+    }
     state.stream_health().remove("DATABENTO", "OPRA", gateway::stream_health::StreamKind::Feed);
+    state.stream_health().remove(equs::SOURCE_CODE, equs::HEALTH_SCOPE, gateway::stream_health::StreamKind::Feed);
 }
 
 /// Whether `reload_connections` must refuse rather than swap: the same
