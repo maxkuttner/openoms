@@ -3,8 +3,9 @@ title: Alpaca
 description: Route US equities and options to Alpaca, paper or live, and price US stocks from its SIP feed.
 ---
 
-Alpaca is the quickest way to a working setup: free paper trading, US equities and
-options, REST order entry and a streaming execution feed.
+Alpaca offers free paper trading, which makes it a quick way to get a working setup. The
+OMS trades US equities and options on it, sends orders over REST and receives executions
+on Alpaca's stream.
 
 ## What it covers
 
@@ -30,8 +31,9 @@ Paper and live accounts have separate keys.
 
 Enter them in the Admin Panel under **Connectivity → Broker connections → alpaca-paper → Credentials**
 (**Test**, then **Save**). They are stored encrypted with your
-[master key](/operations/master-key-and-backups/), never in a file. Apply them to a
-running server without a restart:
+[master key](/operations/master-key-and-backups/), never in a file. Saving applies them to
+the running server, so you don't need to restart. To reload all stored credentials by
+hand, run:
 
 ```sh
 # the host token is the file host-token next to your oms.toml (default ~/.config/oms/host-token);
@@ -44,9 +46,10 @@ curl -s -X POST localhost:3001/admin/connections/reload \
 
 ### Paper or live
 
-`ALPACA_ENV` chooses which Alpaca connection the OMS uses: `PAPER` (the default) or
-`LIVE`. The connection is named after it — `alpaca-paper` or `alpaca-live` — and holds
-that environment's keys.
+`ALPACA_ENV` is `PAPER` (the default) or `LIVE`. It chooses the Alpaca connection that
+the OMS creates at startup (`alpaca-paper` or `alpaca-live`) and loads instruments
+through. Each connection holds its own environment's keys, and an order goes to the paper
+or live account of the connection the portfolio is granted.
 
 ```sh
 ALPACA_ENV=LIVE
@@ -54,11 +57,12 @@ ALPACA_ENV=LIVE
 
 ## Loading instruments
 
-Saving the credentials offers to load Alpaca's instrument universe — every tradable US
-equity and ETF it lists, about 14,400 — as a background job that takes a few seconds.
+Saving the credentials offers to load Alpaca's instrument universe (the US equities and
+ETFs it lists, about 14,400) as a background job that takes a few seconds.
 After that, the **Instrument universe** column on **Broker connections** shows its state
 (○ Not loaded, ◐ Loading, ● Loaded, ◑ Partial, ✕ Failed) with **Load**, **Reload**,
-**Load again** or **Retry**. **Jobs** in the top bar has each load's progress and log.
+**Load again** or **Retry**. You can load only through the connection that `ALPACA_ENV`
+names. **Jobs** in the top bar has each load's progress and log.
 
 At startup, a connection with credentials whose instruments were never loaded gets a
 load automatically; `OMS_SYNC_ON_BOOT=never` turns that off.
@@ -75,8 +79,9 @@ in Data feeds.
 
 ## Market data
 
-While an Alpaca connection is registered, the OMS reads US stock prices on its keys (the
-live connection's, if there is one, else paper's; both see the same data):
+While an Alpaca connection is registered, the OMS reads US stock prices with its keys. It
+uses the live connection's keys if there is one, otherwise the paper keys. Both see the
+same data.
 
 | | Basic | Algo Trader Plus |
 |---|---|---|
@@ -84,11 +89,12 @@ live connection's, if there is one, else paper's; both see the same data):
 | Closes (SIP daily bar) | yes | yes |
 | Bars 1m, 1h, 1D (SIP history) | yes, up to 15 minutes ago | yes |
 
-Alpaca's free IEX feed prices one exchange, not the US market, so the OMS never uses it.
-On Basic, the Data feeds board shows the Alpaca chip as **down** with Alpaca's reason, and
-the OMS retries every 30 seconds in case the plan changes. Rank another source (IBKR or
-Databento `EQUS.MINI`) first for live prices. Alpaca allows one market-data stream per
-account, so another program streaming on the same keys takes the stream away from the OMS.
+Alpaca's free IEX feed prices a single exchange instead of the whole US market, so the OMS
+never uses it. On Basic, the Data feeds board shows the Alpaca chip as **down** with
+Alpaca's reason, and the OMS keeps retrying (at most 30 seconds apart) in case the plan
+changes. For live prices on Basic, rank another source (IBKR or Databento `EQUS.MINI`)
+first. Alpaca allows one market-data stream per account, so another program streaming on
+the same account can keep the OMS from getting the stream.
 
 Alpaca relays the US stock venues (XNAS, XNYS, ARCX, XASE, BATS, IEXG, OTCM). It does not
 price options; their prices come from another product, such as
@@ -96,8 +102,8 @@ price options; their prices come from another product, such as
 
 ## Data plan
 
-When you **Save** or **Test** the credential, the OMS detects your plan (Basic or
-Algo Trader Plus).
+The OMS detects your plan (Basic or Algo Trader Plus) when you **Save** or **Test** the
+credential, and again at startup and once a day.
 
 The drawer's **Data plan** section shows it, with a **Re-check** button, and lets you choose **Auto
 (detect)** or set a plan by hand. A plan set by hand still shows what was last detected
@@ -106,16 +112,16 @@ beneath it. Clearing the credential forgets the detected plan. See
 
 ## Trading on Alpaca
 
-An admin grants a portfolio the Alpaca connection under **Portfolios → Venues**; see
-[Grants](/configuration/login/#grants). Without it, the portfolio cannot trade on Alpaca.
+Before a portfolio can trade on Alpaca, an admin has to grant it the Alpaca connection
+under **Portfolios → Venues**. See [Grants](/configuration/login/#grants).
 
 ## Limits
 
-- **No live prices on Basic.** Alpaca refuses SIP quotes to a Basic plan, and IEX is
-  never used. Closes, Day P&L and charts still work.
-- **No option prices from Alpaca.** Options are priced from another product for OPRA.
+- There are no live prices on Basic, because Alpaca refuses SIP quotes to that plan.
+  Closes, Day P&L and charts still work.
+- Alpaca doesn't price options here. Their prices come from another OPRA data product.
 - A handful of Alpaca assets on exchanges the OMS has no venue code for (for example
   `TXSE`) are skipped during sync, with a warning naming them.
-- Market orders outside US market hours wait at Alpaca for the open (`day`) — they show
+- Market `day` orders placed outside US market hours wait at Alpaca for the open, and show
   `routed` until then.
-- Fees: Alpaca charges no commission, so none is booked; see [Fees](/concepts/fees/).
+- Alpaca charges no commission, so the OMS books no fee. See [Fees](/concepts/fees/).

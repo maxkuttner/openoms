@@ -1,9 +1,10 @@
 ---
 title: Stop orders and contingencies
-description: Stop, stop-limit and trailing orders, plus bracket and OCO. Native or held by the OMS.
+description: Stop, stop-limit and trailing orders, plus bracket and OCO, held by the venue or by the OMS.
 ---
 
-Open **Advanced** in the order ticket to place these orders. The panel is closed by default.
+To place a stop, trailing stop, bracket or OCO order, open **Advanced** in the order ticket. The panel is
+closed by default.
 
 ## Order types
 
@@ -11,67 +12,67 @@ Open **Advanced** in the order ticket to place these orders. The panel is closed
 |---|---|
 | **Market** | Fills at once at the best price. |
 | **Limit** | Fills at your limit price or better. |
-| **Stop** | Waits for the stop price. Then it becomes a market order. |
-| **Stop-limit** | Waits for the stop price. Then it becomes a limit order. |
-| **Trailing stop** | A stop that follows the price. You set a trail by amount or by percent. |
+| **Stop** | Waits for the stop price, then becomes a market order. |
+| **Stop-limit** | Waits for the stop price, then becomes a limit order. |
+| **Trailing stop** | A stop that follows the price. You set the distance as an amount or a percent. |
 
 ## Native or synthetic
 
-A **native** order is held by the venue. The venue watches the price and fires it.
+A **native** stop is held by the venue, which watches the price and fires it.
 
-A **synthetic** order is held by the OMS. The OMS watches the price and sends a
-market order when the stop price is reached. Until then the venue does not know the order.
+A **synthetic** stop is held by the OMS. The OMS watches the price and sends a market order when the stop
+price is reached. Until then the venue doesn't know about the order.
 
-The OMS decides, per venue. You do not choose. To see which one you got:
-
-- The blotter shows a **synthetic** tag on the order.
-- A synthetic stop has the status **Armed** until it fires.
-- The ticket lists an order type as "not on this venue" when the venue and the OMS cannot take it.
+Which one you get depends on the venue. You don't choose. The order ticket shows it, and an order type
+that neither the venue nor the OMS can take is marked "(not on this venue)". In the blotter, a synthetic
+stop has a **synthetic** tag and the status **Armed** until it fires.
 
 | Venue | Stop | Stop-limit | Trailing stop |
 |---|---|---|---|
 | IBKR TWS | Native | Native | Synthetic |
 | Alpaca (equities) | Native | Native | Synthetic |
-| Alpaca (crypto) | Not held. Use stop-limit. | Native | Synthetic |
+| Alpaca (crypto) | Rejected. Use stop-limit. | Native | Synthetic |
+| Hyperliquid | Native | Native | Synthetic |
 | Binance spot | Synthetic | Native | Synthetic |
 | Other venues | Synthetic | Refused | Synthetic |
 
-Rules by venue:
+A few venues have extra rules:
 
-- **Alpaca:** a stop order takes the time in force **Day** or **GTC** only.
-  Alpaca crypto has no plain stop. Use a stop-limit.
-- **Binance:** the venue holds a stop-limit only. A plain stop is synthetic.
-- A venue that holds no stop-limit refuses it. The OMS does not simulate a stop-limit.
+- Alpaca stops must have the time in force **Day** or **GTC**. Alpaca rejects a plain stop for crypto, so
+  use a stop-limit there.
+- Binance holds stop-limits only, so a plain stop is synthetic.
+- The OMS doesn't simulate stop-limits. A venue that can't hold one refuses it.
 
 ## A synthetic stop
 
-Rules:
+A synthetic stop must be **GTC**, and the OMS refuses any other time in force. Option orders must be
+**Day**, so you can't place a synthetic stop, including a trailing stop, on an option.
 
-- A synthetic stop must be **GTC**. The OMS refuses other times in force.
-- The OMS checks the order against your risk limits when you place it.
-- The stop is stored in the database. It survives a restart.
+The OMS checks the order against your risk limits when you place it. The stop is stored in the database,
+so it survives a restart.
 
 ### When it fires
 
-- A **sell** stop fires when the **bid** is at or below the stop price.
-- A **buy** stop fires when the **ask** is at or above the stop price.
-- The price must have a bid and an ask. It must be less than 30 seconds old.
-  It must also be newer than the moment the stop was armed.
-  The OMS never fires on a stale or one-sided price. It waits for a fresh one.
-- The OMS sends a **market order**. It can fill away from the stop price.
-  In a fast market the fill can be much worse.
+A **sell** stop fires when the **bid** is at or below the stop price. A **buy** stop fires when the
+**ask** is at or above it.
+
+The quote needs both a bid and an ask, must be no more than 30 seconds old and must be newer than the
+moment the stop was armed. The OMS waits for a usable quote and never fires on a stale or one-sided one.
+
+When the stop fires, the OMS sends a **market order**. It can fill away from the stop price, and in a fast
+market much worse.
 
 ### Risk is checked again
 
-The OMS checks the risk limits a second time when the stop fires.
-The check uses the price at that moment.
+When the stop fires, the OMS runs the risk and compliance checks again at the current price.
 
-- If the check refuses the order, the OMS **cancels** the stop.
-  The cancel reason starts with `stop not sent:` and the blotter shows it.
-  The OMS also raises a `STOP_NOT_SENT` alert.
-- If the venue is down, the stop **stays armed**. The OMS tries again on the next pass.
-- If the OMS cannot tell whether the venue got the order, it raises a
-  `STOP_NOT_SENT` alert. Check the order at the venue.
+- If a check refuses the order, the OMS **cancels** the stop. The cancel reason shows in the blotter and
+  starts with `stop not sent:`, or with `compliance:` for a compliance refusal. The OMS also raises a
+  `STOP_NOT_SENT` alert.
+- A stop is also cancelled if the instrument can no longer be traded at the venue.
+- If the broker isn't connected, the stop **stays armed** and the OMS tries again.
+- If the OMS can't tell whether the venue got the order, it raises a `STOP_NOT_SENT` alert. Check the
+  order at the venue.
 
 ## Trailing stop
 
@@ -80,50 +81,63 @@ A trailing stop is always synthetic. Set one of these:
 - **Trail amount:** a price distance, for example 2.00.
 - **Trail percent:** a percentage of the best price, more than 0 and less than 100.
 
-For a sell, the OMS tracks the highest price. The stop sits the trail distance below it.
-For a buy, the OMS tracks the lowest price. The stop sits the trail distance above it.
-The stop moves with the best price. It never moves back. A fire needs a later price than the move.
+For a sell, the OMS tracks the highest bid and keeps the stop the trail distance below it. For a buy, it
+tracks the lowest ask and keeps the stop the same distance above. The stop only moves in your favour,
+never back. A quote that moves the stop can't also fire it.
 
 ## Bracket and OCO
 
-**Bracket:** an entry order with two exits. One exit takes profit. The other cuts the loss.
-Fill one exit and the other is cancelled.
+A **bracket** is an entry order with two exits, one to take profit and one to cut the loss. When one exit
+fills, the other is cancelled.
 
-**OCO** (one cancels the other): two orders. When one fills, the OMS cancels the other.
+An **OCO** (one cancels the other) is a pair of orders. When one fills, the OMS cancels the other. Both
+must be in the same portfolio and instrument.
 
-Set **Take profit** and **Stop loss** for a bracket. Use the **OCO** switch for an OCO.
+Set **Take profit** and **Stop loss** for a bracket, or use the **OCO** switch for an OCO.
 
-Rules:
+### Bracket rules
 
-- The exits wait for the **entry to fill**. Then the OMS releases them.
-  The OMS checks risk again at that moment.
-- A partial fill of one exit cancels the other exit. Use exits of the **full size**,
-  so a partial take-profit fill never leaves a position without a stop.
-- A bracket exit must be on the other side of the entry.
-  A take profit and a stop loss must lie on the correct sides of the price.
-- A trailing stop cannot be a bracket entry.
-- An exit is a limit or stop order. A stop exit follows the stop rules above.
-  A venue with no native stop uses a synthetic stop loss.
-  A bracket with a stop-limit loss is refused on a venue that holds no stop-limit.
+- In a linked bracket (see below), the exits wait until the **entry is done**. That means filled, or
+  cancelled or expired after a partial fill. **A partially filled entry has no stop loss until then.**
+  The exits are sized to the filled quantity. If nothing filled, they're cancelled.
+- The OMS checks risk again when it releases the exits. If it refuses one, it cancels it with a reason
+  starting `exit not sent:` and raises a `STOP_NOT_SENT` alert.
+- Both exits are on the opposite side of the entry and are GTC. The take profit and stop loss must be on
+  the correct sides of the entry price.
+- The take profit is a limit order. The stop loss is a stop, or a stop-limit if you use the API. The
+  stop rules above apply to it, so a venue with no native stop gets a synthetic stop loss.
+- A bracket with a stop-limit loss is refused on a venue that can't hold a stop-limit.
+- A trailing stop can't be a bracket entry.
+
+:::caution
+In a linked pair, any fill of one order, even a partial one, cancels the other order completely. After a
+partial take-profit fill, the rest of the position has no stop.
+:::
 
 ### Native or linked
 
-The ticket shows a badge on a bracket or an OCO.
+The ticket shows a badge on a bracket or OCO:
 
-- **Native:** the venue holds the group and cancels the partner itself.
-  IBKR TWS and Alpaca hold brackets and OCO. Binance spot holds OCO.
-- **Linked:** the OMS holds the group. It sends and cancels each order itself.
+- **Native:** the venue holds the group and cancels the partner itself. IBKR TWS and Alpaca can hold
+  brackets and OCOs. Binance spot can hold OCOs.
+- **Linked:** the OMS holds the group and sends and cancels each order itself.
+
+The badge reflects what the venue supports. A particular group can still end up linked. A native bracket
+needs a market or limit entry and a stop loss the venue can hold. A native OCO needs one limit order and
+one stop or stop-limit, with the same side, quantity and account, both held by the venue. On Binance that
+means the stop has to be a stop-limit. A native bracket's exits are live at the venue from the first fill.
 
 ### Double fill
 
-A linked pair can fill twice. The OMS cancels one order after the other fills.
-In that gap, the venue can fill both orders. The OMS books both fills and raises an
-`OCO_DOUBLE_FILL` alert. Check your position.
+A linked pair can fill twice. The OMS cancels the second order only after the first one fills, and the
+venue can fill both in between. The OMS books both fills and raises an `OCO_DOUBLE_FILL` alert. Check your
+position.
 
 ## Kill and restart
 
-- **Kill** cancels the armed stops and every waiting leg of a bracket or an OCO.
-  See [Risk limits and the kill switch](/trade/risk-and-kill/).
-- A **restart** loses nothing. Armed stops are in the database. The OMS reads them at boot
-  and starts watching again. It sends a released exit that never reached its venue.
-- Cancel an armed stop from the blotter, as with any open order.
+A [kill](/trade/risk-and-kill/) cancels armed stops and every waiting leg of a bracket or OCO.
+
+A restart loses nothing. The OMS reads armed stops from the database at boot and starts watching them
+again. It also sends any released exit that never reached its venue.
+
+To cancel an armed stop, cancel it from the blotter like any open order.

@@ -14,6 +14,7 @@ const brokers = [
   { name: "Binance", file: "binance" },
   { name: "Bybit", file: "bybit" },
   { name: "Coinbase", file: "coinbase" },
+  { name: "Hyperliquid", file: "hyperliquid" },
   { name: "Interactive Brokers", file: "ibkr" },
   { name: "OKX", file: "okx" },
 ];
@@ -25,13 +26,13 @@ const marks = import.meta.glob<string>("../assets/brokers/*.svg", {
 });
 const markFor = (file: string) => marks[`../assets/brokers/${file}.svg`];
 
-// Six names are narrower than the content column, so each copy repeats them
+// A single set of names is narrower than the content column, so each copy repeats them
 // until it is wider than any viewport; otherwise the loop shows a gap.
 const strip = [...brokers, ...brokers, ...brokers];
 ---
 
-<section class="brokers" aria-label="Supported adapters">
-  <p class="brokers-title">Supported Adapters</p>
+<section class="brokers" aria-label="Supported brokers and exchanges">
+  <p class="brokers-title">Supported brokers and exchanges</p>
   <div class="brokers-viewport">
     <div class="brokers-track">
       {[false, true].map((hidden) => (

@@ -1,12 +1,12 @@
 ---
 title: Getting started
-description: Install the oms binary, let oms init set up the database and web app, start the server and log in.
+description: Install the oms binary, set up its database with oms init, start the server and create the admin account.
 ---
 
 import { Aside } from "@astrojs/starlight/components";
 
-OpenOMS is a single `oms` binary: the server, the web app and the command-line tool in
-one file. Follow the steps to go from installation to managing OpenOMS in the web app.
+OpenOMS is a single `oms` binary that contains the server, the web app and the command-line
+tool. This page takes you from installing it to signing in to the web app.
 
 ## 1. Install
 
@@ -15,32 +15,31 @@ come back here.
 
 ## 2. Set up
 
-Run the following command to set up OpenOMS for the first time.
+Run this once to set up OpenOMS.
 
 ```sh
 oms init
 ```
 
-The program will prompt you to answer some basic questions on
+It asks you:
 
-- whether to use your own PostgresSQL (16.0) database or whether you would like to use the pre-configured docker image
-- which port the oms should listen on for requests
+- where the database should live: a PostgreSQL 16 that it starts for you in Docker, or one
+  you already run (then it also asks for the host, port, database name, superuser name and
+  password)
+- which address and port the server should listen on (default `localhost:3001`)
 
 Then it writes `~/.config/oms/oms.toml` (mode `0600`), creates the database, applies every
-migration and loads reference data (currencies, ~2,800 venues, trading calendars).
+migration and loads reference data: currencies, about 2,800 venues and trading calendars.
 
 <Aside type="caution" title="Back up oms.toml">
 The master key in `oms.toml` is the only thing that can decrypt the broker credentials you
-store later. Lose it and they are gone. See
+store later. If you lose it, you lose them. See
 [Master key and backups](/operations/master-key-and-backups/).
-
-TODO: Come up with better system than master key.
 </Aside>
 
-There a couple of commands that let you work and setup the database for this application (see)
-To upgrade an existing
-database, use `oms database migrate` — with a Docker database, see
-[Updating](/operations/updating/) for where its superuser password lives.
+You only need `oms init` once. To upgrade the database after a new release, use
+`oms database migrate`. With a Docker database, that command needs the superuser password;
+[Updating](/operations/updating/) shows where to find it.
 
 ## 3. Start
 
@@ -48,22 +47,25 @@ database, use `oms database migrate` — with a Docker database, see
 oms
 ```
 
-It logs what it found and listens where you told it. On a fresh install, expect a note that
-the instrument catalog is empty — the Admin Panel fills it in the next guide.
+The server logs what it found and the address it listens on. On a fresh install, expect a
+warning that the instrument catalog is empty. It fills once you add a broker's credentials
+in the Admin Panel and load its instruments; see the Integrations pages, for example
+[Alpaca](/integrations/alpaca/).
 
 ## 4. Open the web app
 
-Open `http://localhost:3001/app/` and **create the admin account** (name, email and a
-password of at least 15 characters): on a fresh install the first account signed up is the
-admin. See [Sign-in and users](/configuration/login/). On a remote
-server, tunnel the port first:
+Open `http://localhost:3001/app/` and **create the admin account** with your name, email
+and a password of at least 15 characters. On a fresh install, the first account signed up
+is the admin. See [Sign-in and users](/configuration/login/). If the server is remote,
+tunnel the port first:
 
 ```sh
 ssh -L 3001:localhost:3001 your-server
 ```
 
-Lost the link or the authenticator? Run `oms auth recover-admin --email <you>` on the
-server; see [Sign-in and users](/configuration/login/#recover-an-admin-from-the-host).
+If you lose your password or authenticator, run `oms auth recover-admin --email <you>` on
+the server. It needs the database superuser password; see
+[Sign-in and users](/configuration/login/#recover-an-admin-from-the-host).
 
 ## Updating
 

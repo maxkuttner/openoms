@@ -3,9 +3,9 @@ title: Hyperliquid
 description: Trade Hyperliquid perpetuals, testnet or live, with funding booked to your positions.
 ---
 
-Hyperliquid perpetuals, settled in USDC. The OMS signs orders with a Hyperliquid
-**API wallet** and receives order updates, fills and funding payments on Hyperliquid's
-WebSocket. It marks positions from Hyperliquid's public best bid and offer.
+You can trade Hyperliquid perpetuals, which settle in USDC. The OMS signs orders with a
+Hyperliquid API wallet, receives order updates, fills and funding payments over
+Hyperliquid's WebSocket, and marks positions from Hyperliquid's public best bid and offer.
 
 :::note
 This integration is tested against Hyperliquid's documented API and its SDK's signatures.
@@ -24,19 +24,19 @@ It has not yet been verified end to end with a real Hyperliquid account.
 
 ## Credentials
 
-Hyperliquid has no API keys. An **API wallet** signs orders for your account instead. It can
-trade but it cannot withdraw. Create one at [app.hyperliquid.xyz/API](https://app.hyperliquid.xyz/API)
-(for PAPER, use [the testnet](https://app.hyperliquid-testnet.xyz/API)). Approve it, and copy
-its private key: it is shown once.
+Hyperliquid has no API keys. Instead, an API wallet signs orders for your account. It can
+trade but it can't withdraw. Create one at [app.hyperliquid.xyz/API](https://app.hyperliquid.xyz/API)
+(for PAPER, use [the testnet](https://app.hyperliquid-testnet.xyz/API)), approve it, and copy
+its private key. The key is shown only once.
 
-Create a broker connection with **Hyperliquid** as the venue. Its credentials drawer has these fields:
+Create a broker connection with Hyperliquid as the venue. Its credentials drawer has these fields:
 
 | Field | What it is | Where to get it |
 |---|---|---|
 | Account address | Your account's 0x address: the wallet that holds the USDC | Your wallet, or the top right of app.hyperliquid.xyz |
 | API wallet private key | The key that signs orders | Shown once, when you create the API wallet |
 
-The account address is not secret: Hyperliquid's account data is public by address.
+The account address isn't secret, because Hyperliquid's account data is public by address.
 **Test** checks that the API wallet is approved for that account. **Save** applies the
 credentials right away, with no restart. The Hyperliquid stream appears under
 **Live execution streams** once it connects.
@@ -45,7 +45,7 @@ For a sub-account, enter the sub-account's address and an API wallet approved fo
 
 ## Loading instruments
 
-Saving the credentials offers to load Hyperliquid's perpetuals as a background job. The
+When you save the credentials, the app offers to load Hyperliquid's perpetuals in a background job. The
 **Instrument universe** column on **Broker connections** shows the job's state and has
 **Load** / **Reload**. From a terminal: `oms setup sync-broker --broker hyperliquid`.
 
@@ -64,55 +64,61 @@ connection under **Portfolios → Venues**.
 
 ## Orders
 
-- A **market** order is an immediate-or-cancel limit 5% through the mid price, as on
-  Hyperliquid's own app. What the book cannot fill at that price is cancelled.
-- A **limit** price is rounded to what Hyperliquid accepts: at most 5 significant figures.
-  A buy rounds down and a sell rounds up, so the price never gets worse.
+- A market order goes out as an immediate-or-cancel limit 5% through the mid price, as on
+  Hyperliquid's own app. Whatever the book can't fill at that price is cancelled.
+- A limit price is rounded to what Hyperliquid accepts: at most 5 significant figures and
+  6 minus the coin's size decimals after the point (whole-number prices always pass).
+  A buy rounds down and a sell rounds up, so you never get a worse price than you asked for.
   Quantities are rounded to the coin's size step.
-- A **stop** or **stop-limit** order is a Hyperliquid stop-loss trigger. A stop triggers a
-  market order; a stop-limit triggers a limit at your price.
-- **Reduce-only**: the order can only shrink the account's position on Hyperliquid. Any type.
-- **Post-only**: a limit order (GTC or Day) that Hyperliquid cancels rather than let it fill at
-  once (Hyperliquid's add-liquidity-only).
+- Stop and stop-limit orders are Hyperliquid stop-loss triggers. A stop triggers a
+  market order, and a stop-limit triggers a limit order at your price.
+- A reduce-only order, of any type, can only shrink the account's position on Hyperliquid.
+- A post-only order is a limit order (GTC or Day) that Hyperliquid cancels if it would fill
+  at once (Hyperliquid calls this add-liquidity-only).
+- Reduce-only and post-only work on single orders, not on algo or block orders.
 - Hyperliquid refuses orders worth less than 10 USDC.
 
-Reduce-only applies to the whole Hyperliquid account. If several portfolios share the account,
-an order that reduces one portfolio can still open a position on Hyperliquid, and then
-Hyperliquid refuses it.
+Reduce-only applies to the whole Hyperliquid account. When several portfolios share the
+account, an order that reduces one portfolio's position could still open or enlarge the
+account's position, and Hyperliquid then refuses it.
 
 ## Margin
 
-When the venue is Hyperliquid, the ticket shows the account's margin in USDC: account value,
-available, margin used and maintenance margin. For the chosen perpetual it shows the leverage and
-margin mode (cross or isolated), the largest buy and sell the free margin allows, and the
+When the venue is Hyperliquid, the order ticket shows the account's margin in USDC: account value,
+available, margin used and maintenance margin. For the chosen perpetual it also shows the leverage,
+the margin mode (cross or isolated), the largest buy and sell the free margin allows, and the
 account's position with its liquidation price.
 
-Before an order is sent, the OMS asks Hyperliquid how much the account can buy or sell of that
-perpetual. A larger order is refused with `insufficient_margin` and stays on record as a risk
-rejection. A reduce-only order skips the check. If Hyperliquid does not answer within 2 seconds,
-the order goes on and Hyperliquid checks the margin itself.
+Before it sends an order, the OMS asks Hyperliquid how much of that perpetual the account can
+buy or sell. A larger order is refused with `insufficient_margin` and stays on record as a risk
+rejection. Reduce-only orders, **Flatten** orders, algo parent orders and trailing stops (which the
+OMS holds itself) skip this check. If Hyperliquid doesn't answer within 2 seconds or returns an
+error, the order goes ahead and Hyperliquid checks the margin itself.
 
 The API is `GET /portfolios/{id}/margin?account_id=…&instrument_id=…`.
 
 ## Funding
 
-Hyperliquid settles funding every hour. Each payment the account pays or receives is booked
-once, to the portfolios holding the perpetual at that moment, in proportion to their
-positions. A payment changes the position's realized P&L, like a fee. If the OMS holds no
-position in that perpetual, the payment goes to the connection's default portfolio.
-The stream delivers each payment; the reconciler re-reads the last hours and fills any gap.
+Hyperliquid settles funding every hour. The OMS books each payment, paid or received, once and
+splits it across the portfolios that held the perpetual through this account at that moment, in
+proportion to their positions. Like a fee, a payment changes the position's realized P&L. If no
+portfolio held the position, the payment goes to the connection's default portfolio. Without a
+default portfolio, it's recorded but not assigned to any portfolio.
+
+Payments arrive on the stream. The reconciler also reads them again, starting an hour before the
+newest one booked, and books any that were missed.
 
 ## Prices
 
-The OMS subscribes to Hyperliquid's public best bid and offer on mainnet (no account, no key).
-It uses them to mark Hyperliquid positions. Testnet positions are marked at mainnet prices.
+The OMS marks Hyperliquid positions from the public best bid and offer on mainnet, which needs
+no account or key. Testnet positions are marked at mainnet prices too.
 
 ## Limits
 
-- Perpetuals of the main perp dex only. Spot pairs and HIP-3 dexes are not loaded.
-- Leverage and margin mode are set on Hyperliquid; the OMS shows them but does not change them.
-- No take-profit triggers, and no fill-or-kill (Hyperliquid has none).
-- Bracket and OCO exit legs are not sent reduce-only.
-- A liquidation arrives as fills of an order the OMS did not place. Reconciliation handles it
-  like any other outside order; see [Reconciliation](/concepts/reconciliation/).
-- Fees: booked per fill, in the token Hyperliquid charges; see [Fees](/concepts/fees/).
+- Only perpetuals of the main perp dex are loaded, not spot pairs or HIP-3 dexes.
+- You set leverage and margin mode on Hyperliquid. The OMS shows them but can't change them.
+- There are no take-profit triggers and no fill-or-kill (Hyperliquid has none).
+- Bracket and OCO exit legs aren't sent as reduce-only.
+- A liquidation arrives as fills of an order the OMS didn't place. Reconciliation handles it
+  like any other outside order (see [Reconciliation](/concepts/reconciliation/)).
+- Fees are booked per fill, in the token Hyperliquid charges (see [Fees](/concepts/fees/)).

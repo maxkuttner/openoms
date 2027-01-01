@@ -20,7 +20,7 @@
       From top to bottom: users, strategies and an optional external identity provider for single sign-on; the OMS core with the order
       engine, event store, event bus and the users and access records (local accounts, invites, roles, identities) that the OMS itself owns; the order and market data gateways;
       the brokers, crypto venues and data vendors they connect to. Strategies
-      trade on their own and report their fills to the OMS over HTTP.
+      send orders over FIX, or trade on their own and report their fills to the OMS over HTTP.
     </desc>
     <defs>
       {["order", "event", "price", "auth"].map((k) => (
@@ -65,7 +65,7 @@
     <path class="arch-edge arch-edge-price" d="M660,828 L660,776" />
 
     <!-- Users -->
-    <g class="arch-box arch-user"><rect x="60" y="34" width="130" height="62" rx="8" /><text x="125" y="60" text-anchor="middle" class="arch-name">Admin Panel</text><text x="125" y="78" text-anchor="middle" class="arch-sub">users, setup, blotter</text></g>
+    <g class="arch-box arch-user"><rect x="60" y="34" width="130" height="62" rx="8" /><text x="125" y="60" text-anchor="middle" class="arch-name">Admin Panel</text><text x="125" y="78" text-anchor="middle" class="arch-sub">users and setup</text></g>
     <g class="arch-box arch-user"><rect x="202" y="34" width="130" height="62" rx="8" /><text x="267" y="60" text-anchor="middle" class="arch-name">Web app</text><text x="267" y="78" text-anchor="middle" class="arch-sub">trade, positions</text></g>
     <g class="arch-box arch-strategy"><rect x="344" y="34" width="130" height="62" rx="8" /><text x="409" y="60" text-anchor="middle" class="arch-name">Strategies</text><text x="409" y="78" text-anchor="middle" class="arch-sub">FIX · REST · fills</text></g>
     <g class="arch-box arch-ext"><rect x="486" y="34" width="130" height="62" rx="8" /><text x="551" y="60" text-anchor="middle" class="arch-name">Other systems</text><text x="551" y="78" text-anchor="middle" class="arch-sub">risk, accounting…</text></g>
@@ -76,7 +76,7 @@
     <g class="arch-box arch-key"><rect x="310" y="180" width="180" height="60" rx="8" /><text x="400" y="205" text-anchor="middle" class="arch-name">Order engine</text><text x="400" y="223" text-anchor="middle" class="arch-sub">the only place fills book</text></g>
     <g class="arch-box"><rect x="560" y="180" width="180" height="60" rx="8" /><text x="650" y="205" text-anchor="middle" class="arch-name">Event store</text><text x="650" y="223" text-anchor="middle" class="arch-sub">append-only, Postgres</text></g>
 
-    <g class="arch-box"><rect x="60" y="262" width="180" height="60" rx="8" /><text x="150" y="287" text-anchor="middle" class="arch-name">Order recon</text><text x="150" y="305" text-anchor="middle" class="arch-sub">asks the gateway on reconnect</text></g>
+    <g class="arch-box"><rect x="60" y="262" width="180" height="60" rx="8" /><text x="150" y="287" text-anchor="middle" class="arch-name">Order recon</text><text x="150" y="305" text-anchor="middle" class="arch-sub">on reconnect and on a timer</text></g>
     <g class="arch-box"><rect x="560" y="262" width="180" height="60" rx="8" /><text x="650" y="287" text-anchor="middle" class="arch-name">Kafka outbox</text><text x="650" y="305" text-anchor="middle" class="arch-sub">optional · from the store</text></g>
 
     <rect class="arch-bus" x="310" y="334" width="430" height="80" rx="10" />
@@ -98,7 +98,7 @@
     <!-- Gateways -->
     <g class="arch-gw"><rect x="60" y="626" width="330" height="150" rx="10" /><text x="225" y="650" text-anchor="middle" class="arch-name">Order gateway</text><text x="225" y="667" text-anchor="middle" class="arch-sub">orders and fills only · sessions, reconnect, health</text></g>
     {[
-      ["Alpaca", 76], ["IBKR · FIX", 180], ["Binance", 284],
+      ["Alpaca", 76], ["IBKR", 180], ["Binance", 284],
     ].map(([label, x]) => (
       <g class="arch-chip"><rect x={x} y="678" width="96" height="26" rx="13" /><text x={(x as number) + 48} y="695" text-anchor="middle">{label}</text></g>
     ))}
@@ -108,19 +108,19 @@
       <g class="arch-chip"><rect x={x} y="710" width="96" height="26" rx="13" /><text x={(x as number) + 48} y="727" text-anchor="middle">{label}</text></g>
     ))}
 
-    <g class="arch-gw"><rect x="410" y="626" width="330" height="150" rx="10" /><text x="575" y="650" text-anchor="middle" class="arch-name">Market data gateway</text><text x="575" y="667" text-anchor="middle" class="arch-sub">prices only · instruments the OMS holds</text></g>
+    <g class="arch-gw"><rect x="410" y="626" width="330" height="150" rx="10" /><text x="575" y="650" text-anchor="middle" class="arch-name">Market data gateway</text><text x="575" y="667" text-anchor="middle" class="arch-sub">prices · held, ordered and viewed</text></g>
     {[
       ["Binance", 426], ["Bybit", 530], ["OKX", 634],
     ].map(([label, x]) => (
       <g class="arch-chip arch-chip-price"><rect x={x} y="678" width="96" height="26" rx="13" /><text x={(x as number) + 48} y="695" text-anchor="middle">{label}</text></g>
     ))}
     <g class="arch-chip arch-chip-price"><rect x="426" y="710" width="96" height="26" rx="13" /><text x="474" y="727" text-anchor="middle">Coinbase</text></g>
-    <g class="arch-chip arch-chip-price"><rect x="530" y="710" width="200" height="26" rx="13" /><text x="630" y="727" text-anchor="middle">OPRA · US options</text></g>
+    <g class="arch-chip arch-chip-price"><rect x="530" y="710" width="200" height="26" rx="13" /><text x="630" y="727" text-anchor="middle">Databento · IBKR · Alpaca</text></g>
 
     <!-- Outside -->
     <g class="arch-box arch-venue"><rect x="60" y="828" width="160" height="62" rx="8" /><text x="140" y="854" text-anchor="middle" class="arch-name">Brokers</text><text x="140" y="872" text-anchor="middle" class="arch-sub">IBKR · Alpaca</text></g>
-    <g class="arch-box arch-venue"><rect x="240" y="828" width="320" height="62" rx="8" /><text x="400" y="854" text-anchor="middle" class="arch-name">Crypto venues</text><text x="400" y="872" text-anchor="middle" class="arch-sub">Binance · Bybit · OKX · Coinbase · orders and prices</text></g>
-    <g class="arch-box arch-venue"><rect x="580" y="828" width="160" height="62" rx="8" /><text x="660" y="854" text-anchor="middle" class="arch-name">Data vendors</text><text x="660" y="872" text-anchor="middle" class="arch-sub">OPRA · prices</text></g>
+    <g class="arch-box arch-venue"><rect x="240" y="828" width="320" height="62" rx="8" /><text x="400" y="854" text-anchor="middle" class="arch-name">Crypto venues · orders and prices</text><text x="400" y="872" text-anchor="middle" class="arch-sub">Binance · Bybit · OKX · Coinbase · Hyperliquid</text></g>
+    <g class="arch-box arch-venue"><rect x="580" y="828" width="160" height="62" rx="8" /><text x="660" y="854" text-anchor="middle" class="arch-name">Data vendors</text><text x="660" y="872" text-anchor="middle" class="arch-sub">Databento · prices</text></g>
 
   </svg>
   </div>

@@ -1,22 +1,29 @@
 ---
 title: API
-description: Trade programmatically with a personal API key.
+description: Trade from your own programs with a personal API key.
 ---
 
-Open **Trade → API Keys** and click **Create new key**. Name it, then copy the full key
-(`key_id.secret`): it is shown **once**. The table lists each key's id, never its secret.
-A key acts as you, with your portfolio access; revoke it there (trash icon) at any time.
+To create a key, open **Trade → API Keys** and click **Create new key**. Give it a name and copy the
+full key (`key_id.secret`) right away, because it's shown only **once**. The table lists each key's id,
+never its secret. To create a key you need a session verified with two-factor sign-in (2FA) and the
+"Personal API keys" grant, which users have by default.
 
-Send it as `Authorization: Bearer <key>`:
+A key acts as you, with your portfolio access and grants. It isn't asked for 2FA, and it can't open the
+`/admin/*` endpoints. You can revoke it at any time from the row's **...** menu (**Revoke**), which also
+needs 2FA. Programs using the key stop working at once.
 
-- `POST /orders/submit`, `POST /orders/cancel`: place and cancel. A cancel of an algo parent can answer `202` with `{"warnings": [...]}` when a child could not be cancelled; the parent is cancelled.
-- `GET /orders`, `GET /orders/{id}/events`: orders and their history.
+Send the key as `Authorization: Bearer <key>`. These are the main endpoints:
+
+- `POST /orders/submit` and `POST /orders/cancel` place and cancel orders. Cancelling an algo parent can answer `202` with `{"warnings": [...]}` when a child couldn't be cancelled. The parent is still cancelled.
+- `GET /orders` and `GET /orders/{id}/events` return orders and their history.
 - Add an `allocation` field to `POST /orders/submit` to place a [block order](/trade/allocations/).
-- Add an `algo` field to `POST /orders/submit` to place an [execution algorithm](/trade/algos/) (TWAP, VWAP or POV). `GET /orders` and the order detail then return an `algo` block with the state, progress, average price, arrival price and slippage in bps.
-- `GET /orders/{id}/tca`: the [execution quality](/trade/reports/) of one order: arrival price, VWAP and both slippages in bps, or `pending`, or `not_measured` with a reason. `GET /tca`: the totals per strategy, portfolio or order (`group`, `from`, `to`, `portfolio_id`, `format=csv`).
-- `GET /portfolios/{id}/statement?date=YYYY-MM-DD` (`&format=csv&section=`), `GET /portfolios/{id}/exports/trades` and `.../exports/fees`: the [daily statement](/trade/reports/#the-statement) and the CSV exports. Each CSV download is logged.
-- `POST /orders/{id}/allocations`: move the fills of a done order to other portfolios.
-- `GET /orders/{id}/allocation-report` (`?format=csv`) and `GET /allocations`: the allocation report.
+- Add an `algo` field to `POST /orders/submit` to use an [execution algorithm](/trade/algos/) (TWAP, VWAP or POV). `GET /orders` and the order detail then include an `algo` block with the state, progress, average price, arrival price and slippage in basis points (bps).
+- `GET /orders/{id}/tca` returns the [execution quality](/trade/reports/) of one order: the arrival price, VWAP and the slippage against each in bps. It can also answer `pending`, or `not_measured` with a reason. `GET /tca` returns totals per strategy, portfolio or order (`group`, `from`, `to`, `portfolio_id`, `format=csv`).
+- `GET /portfolios/{id}/statement?date=YYYY-MM-DD` (`&format=csv&section=`) returns the [daily statement](/trade/reports/#the-statement). `GET /portfolios/{id}/exports/trades` and `.../exports/fees` return CSV exports. The OMS logs each CSV download.
+- `POST /orders/{id}/allocations` moves fills of a done order to other portfolios.
+- `GET /orders/{id}/allocation-report` (`?format=csv`) and `GET /allocations` return allocation reports.
+
+An order looks like this:
 
 ```json
 {
@@ -33,7 +40,11 @@ Send it as `Authorization: Bearer <key>`:
 }
 ```
 
-Orders pass the same pre-trade checks as the web app; a rejection answers `422` with the
-reason. Every order gets an arrival price when it is accepted. `GET /orders/{id}/tca` shows it. It is empty when the quote was stale.
+API orders pass the same pre-trade checks as orders from the web app. A rejected order answers `422`
+with the reason.
 
-Every endpoint is in the [API reference](/api/).
+The OMS records an arrival price for each accepted order, and `GET /orders/{id}/tca` shows it. An order
+held for [approval](/trade/compliance/) gets it when it's approved, and a synthetic
+[stop](/trade/stop-orders/) when it fires. The arrival price is empty if there was no fresh quote.
+
+The [API reference](/api/) lists every endpoint.

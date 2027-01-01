@@ -9,39 +9,42 @@ import overview from "../../../diagrams/overview.mmd?raw";
 import er from "../../../diagrams/er.mmd?raw";
 import runtime from "../../../diagrams/runtime.mmd?raw";
 
-The central OMS is one program. Its core owns durable accounting state in
-Postgres. Two embedded gateways connect it to venues: one for orders and fills,
-one for prices. Strategies run elsewhere and report their fills over HTTP.
+OpenOMS runs as one program. Its core keeps the accounting state (orders, fills,
+positions) in Postgres. Two embedded gateways connect it to venues, one for orders
+and fills and one for prices. Strategies run elsewhere, and either send orders over
+FIX or trade on their own and report their fills over HTTP.
 
 <ArchitectureDiagram />
 
 ## The order path
 
-1. An order arrives from the web app (`/app/`; admins also see its Admin Panel), or over the REST API.
+1. An order arrives from the web app (`/app/`, where admins also see the Admin Panel),
+   over the REST API, or from a strategy over FIX.
 2. **Order API + Risk** checks it against the portfolio's limits and current
    positions, then stores it.
-3. The **order gateway** sends it to the venue through that venue's connector.
-4. The venue's executions come back through the same connector as plain
-   venue events, to that connection's reconciler.
-5. The **order engine** applies them. It is the only place that books a fill,
-   and it books each fill once, however often it is reported.
-6. Every change is appended to the **event store**, then published on the event
-   bus.
+3. The order gateway sends it to the venue through that venue's connector.
+4. The venue's executions come back through the same connector as venue events,
+   which go to that connection's reconciler.
+5. The order engine applies them. It books each venue fill once, however often the
+   venue reports it.
+6. Each change is appended to the event store and then published on the event bus.
 
-**The reconciler** of each connection pulls the venue's fills and open orders
-after every reconnect and on a timer, so anything missed while a stream was
-down still books once.
+Each connection has its own reconciler. It pulls the venue's fills and open orders
+after every reconnect and on a timer, so a fill missed while a stream was down still
+gets booked, and only once. [External orders and reconciliation](/concepts/reconciliation/)
+covers this in detail.
 
 ## The price path
 
-- The **market data gateway** subscribes to the instruments the OMS holds, on
-  the crypto venues' public feeds and on OPRA for options.
-- It turns each venue's messages into one shared quote.
-- **Pricing** keeps the best live source per instrument and fails over when it
-  goes stale.
+- The market data gateway subscribes to the instruments you hold, have open orders
+  on, are viewing in Trade or have on your watchlist. Its sources are the crypto
+  venues' public feeds, Interactive Brokers, Alpaca and Databento.
+- It turns each venue's messages into one shared quote format.
+- Pricing uses the best live source for each instrument and switches to the next one
+  when it goes stale.
 
-Prices never wait for orders and orders never wait for prices: the two paths
-share no queue.
+Orders and prices don't share a queue, so a burst on one path doesn't delay the
+other. [Market data](/concepts/market-data/) explains how a price is chosen.
 
 ## The event bus
 
@@ -49,65 +52,67 @@ The bus is in memory and has two lanes:
 
 | Lane | Carries | Guarantee |
 |---|---|---|
-| Order lane | order events, fills, position changes | published only after the event is stored; a subscriber that falls behind re-reads the event store |
-| Price lane | marks | latest value wins; a slow subscriber skips ahead and slows nothing |
+| Order lane | order events, fills, position changes | published only after the event is stored; a subscriber that falls behind has to catch up from the database |
+| Price lane | marks | the latest value wins; a slow subscriber skips ahead and doesn't slow the sender |
 
-Positions & P&L, UI updates (one WebSocket to every open screen) and the
-strategy reports subscribe to it. The **Kafka outbox** reads the event store
-rather than the bus, so other systems catch up after an outage. Kafka is
-optional; without it the OMS runs fully. Admins can read the published messages in the web app (see [Kafka events](/operations/service/#kafka-events)).
+Live updates to open screens (one WebSocket each) and the FIX execution reports sent
+to strategies come from the bus. The Kafka outbox reads the database rather than the
+bus, so events queued during a Kafka outage are sent once Kafka is back. Kafka is
+optional and the OMS runs fully without it. Admins can read the published messages
+in the web app (see [Kafka events](/operations/service/#kafka-events)).
 
 ## Strategies
 
-A strategy trades its venue on its own and reports its fills to the OMS over HTTP.
-The OMS books them into the strategy's portfolio like any other fill. See
-[Strategies](/trade/strategies/).
+A strategy can work in one of two ways. It can log on to the OMS over FIX and send
+its orders through the same order path as everyone else. Or it can trade the venue
+itself and report its fills over HTTP, in which case the OMS books them into the
+strategy's portfolio. See [Strategies](/trade/strategies/) for the HTTP reporting setup.
 
 ## Instrument model
 
-One canonical instrument catalog sits in the middle, with two independent
-mappings off it: a broker's tradable handle (`broker_instrument`, a table) and a
-data feed's pricing symbol (`FeedSymbology`, derived in code). Whether an
-instrument can be **priced** and whether it can be **traded** are independent.
+The instrument catalog holds one entry per instrument and venue. Two separate
+mappings hang off it. One says how a broker refers to the instrument
+(`broker_instrument`, a table). The other says what a data feed calls it
+(`FeedSymbology`, computed in code). An instrument can be priced without being
+tradable, and the other way round.
 
 | | What it is |
 |---|---|
-| **Master** — `instrument` | Canonical identity, keyed `(symbol, venue)`. Asset and instrument class, microstructure. Option legs live in `instrument_derivative`. |
-| **Execution** — `broker_instrument` | The tradable mapping: one row per instrument per broker, with `broker_symbol`, `native_id` and limits. Written by `oms setup sync-broker` from the broker adapter's instrument list. A row existing means the instrument is tradable through that broker. |
-| **Market data** — `FeedSymbology` | The pricing mapping, one-to-many — and a pure function, not a table. `candidates()` picks the slice of the catalog a feed covers; `to_feed_symbol()` renames each hit into the feed's own symbol. One symbol can price the same pair on several venues. Evaluated at subscribe time. |
+| **Master**: `instrument` | The instrument's identity, keyed `(symbol, venue)`, with its asset class, instrument class and trading increments. Option legs live in `instrument_derivative`. |
+| **Execution**: `broker_instrument` | The tradable mapping: one row per instrument per broker, with `broker_symbol`, `native_id` and limits. `oms setup sync-broker` writes it from the broker adapter's instrument list. An instrument is tradable through a broker when its row is marked tradeable. |
+| **Market data**: `FeedSymbology` | The pricing mapping, a function rather than a table. `candidates()` picks the part of the catalog a feed covers, and `to_feed_symbol()` renames each instrument into the feed's own symbol. One feed symbol can price listings on several venues. It is evaluated when the feed subscribes. |
 
 ## End to end
 
-One catalog in the middle, an adapter at each end. **Brokers write it:**
-`sync-broker` asks each broker what it lists and stores that as an `instrument`
-plus a `broker_instrument` routing row. **Feeds only read it:** at subscribe
-time, `FeedSymbology.candidates()` picks the slice of the catalog that feed
-covers and `to_feed_symbol()` renames each instrument into whatever that feed
-calls it.
+The catalog sits in the middle with an adapter at each end. Brokers write it:
+`sync-broker` asks a broker what it lists and stores each item as an `instrument`
+plus a `broker_instrument` routing row. Feeds read it: when a feed subscribes,
+`FeedSymbology.candidates()` picks the instruments it covers and
+`to_feed_symbol()` translates their symbols.
 
-That second mapping is computed, not stored — there is no feed table anywhere.
-It is rebuilt from the catalog on every subscription, which is why a broker
-sync that adds instruments needs no follow-up step to make them priceable, and
-why nothing can go stale. Each adapter owns its own symbology, so neither end
-knows the other exists.
+Because the feed mapping is computed from the catalog on each subscription, there
+is no feed table to keep up to date. Instruments added by a broker sync can be
+priced without any further step.
 
 <Mermaid name="overview" code={overview} full="overview" caption="Brokers write the catalog; feeds read it and rename in memory." />
 
 ## Tables and relationships
 
-Foreign keys are shown. `broker_instrument` references the master
-`instrument`. There is no feed table: the pricing mapping is derived in code.
-Two links are soft, by code rather than foreign key: `broker_code` →
-`broker_connection`, and the venue's data products, ordered per venue in
-`venue_source` (see [Market data](/concepts/market-data/)).
+The diagram shows the foreign keys. `broker_instrument` references the master
+`instrument`. There is no feed table, since the pricing mapping is computed in code.
+Two links are by code only, without a foreign key: `broker_code` to
+`broker_connection`, and each venue's data products, whose order is stored per venue
+in `venue_source` (see [Market data](/concepts/market-data/)).
 
 <Mermaid name="er" code={er} full="er" caption="Tables and foreign keys, with instrument at the centre." />
 
-## Runtime — the two paths
+## Runtime: the two paths
 
-Pricing derives its symbols through `FeedSymbology`; order routing reads
-`broker_instrument`. The two never cross — a feed can price an instrument no
-broker trades, and a broker can trade an instrument no feed prices.
+Pricing finds its symbols through `FeedSymbology`, and order routing reads
+`broker_instrument`. A feed can price an instrument that no broker trades, and a
+broker can trade an instrument that no feed prices. Interactive Brokers market data
+is the one overlap: IBKR identifies a contract by its own id (conId), which the
+feed reads from `broker_instrument`.
 
 <Mermaid name="runtime" code={runtime} full="runtime" caption="The pricing path and the execution path never cross." />
 

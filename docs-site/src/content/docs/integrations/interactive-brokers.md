@@ -8,31 +8,31 @@ recommended one. The [FIX session](#fix-session-experimental) is experimental.
 
 ## TWS API connection
 
-You run IB Gateway (or TWS), logged into your IBKR account; the OMS connects to it
-and trades through the TWS API. Instruments come from IBKR's own contract search, so
-you can import what you want to trade.
+You run IB Gateway (or TWS), logged into your IBKR account. The OMS connects to it
+and trades through the TWS API. You pick the instruments you want to trade from IBKR's
+own contract search and import them.
 
 ### What you need
 
 - An IBKR account. Start with a paper account.
 - IB Gateway or TWS, running where the OMS can reach it, logged in, with the API
-  enabled. Run it any way you like:
+  enabled. You can run it in any of these ways:
   - the Docker image `ghcr.io/gnzsnz/ib-gateway`, with `TWS_USERID`, `TWS_PASSWORD`
     and `TRADING_MODE` (`paper` or `live`) set. It serves the API on port 4004
     (paper) or 4003 (live). When the OMS runs in Docker too (the
     [Docker Compose install](/getting-started/installation/)), put it on the same
-    network and use its service name as the host;
-  - IBKR's IB Gateway installer, on the OMS's machine or another one;
+    network and use its service name as the host.
+  - IBKR's IB Gateway installer, on the OMS's machine or another one.
   - TWS, with **Enable ActiveX and Socket Clients** on (Configure > API > Settings).
 
-  IB Gateway installed from IBKR listens on 4002 (paper) or 4001 (live) by default; TWS
-  on 7497 (paper) or 7496 (live). Allow the OMS's address in the API settings
-  (**Trusted IPs**) when it is not on the same machine.
+  By default, IB Gateway installed from IBKR listens on 4002 (paper) or 4001 (live), and
+  TWS on 7497 (paper) or 7496 (live). If the OMS is on another machine, add its address
+  to **Trusted IPs** in the API settings.
 
 ### Create the connection
 
-Create a broker connection with **Interactive Brokers (TWS API)** as the venue. Pick
-the **paper** environment first. In its credentials drawer, set **Gateway address** to
+Create a broker connection with **Interactive Brokers (TWS API)** as the venue. Start
+with the **paper** environment. In its credentials drawer, set **Gateway address** to
 the gateway's `host:port`, for example `ib-gateway:4004` or `127.0.0.1:4002`. The IBKR
 login lives in your gateway, not in the OMS.
 
@@ -49,42 +49,53 @@ beside it (hover the status) says why:
 | stopped | port 4003 is IB Gateway's live port; a PAPER connection uses 4004 (or the reverse) | The address points at the other environment's port. Fix it and save. |
 | stopped | IB Gateway at ... is logged into a live account but this connection is PAPER (or the reverse) | The gateway's trading mode does not match the connection's environment. Fix it and save the credentials again. |
 
-- **Two-factor.** The gateway's login may need approval in the IBKR Mobile app. Until it
-  is logged in, the connection shows `down` with `IB Gateway at … not reachable`.
-- **Daily restart.** IBKR restarts its gateways once a day. The OMS reconnects when the
-  gateway is back; nothing to do.
-- **Wrong password.** Repeated failed logins can lock the account: give a gateway in
-  Docker a capped restart policy, not "always", and stop it before fixing a bad login.
-- **One environment per gateway.** With the Docker image's ports, a PAPER connection
-  takes port 4004 and a LIVE one 4003; saving the other one is refused. On connecting,
-  the OMS also checks the accounts the gateway is logged into (paper account ids start
-  with `D`): a PAPER connection on a live account, or a LIVE connection on a paper one,
-  is `stopped` until you fix it and save the credentials again.
-- **Test.** The credentials drawer's **Test** connects briefly to the address and says
-  whether the gateway answers, whether it is logged in, and to which kind of account.
-  It connects as API client id 999 (998 when the connection itself uses 999); if
-  another API client holds that id, the test says so.
-- **Upgrading from the OMS-managed gateway.** On a host where an older OMS ran IB Gateway
-  for you, remove its container (`docker rm -f oms-ibgw-<connection code, lowercase>`;
-  `docker ps -a --filter name=oms-ibgw` lists it): IBKR allows one
-  session per user, so the old gateway would keep logging your own gateway out.
+The gateway's login may need approval in the IBKR Mobile app (two-factor
+authentication). Until the gateway is logged in, the connection typically shows `down`
+with `IB Gateway at … not reachable`.
 
-Never expose the API port to the internet: anyone who reaches it can trade on
+IBKR restarts its gateways once a day. The OMS reconnects when the gateway is back, so
+you don't need to do anything.
+
+Repeated failed logins can lock the account. Give a gateway in Docker a capped restart
+policy instead of "always", and stop it before you fix a bad login.
+
+Each gateway serves one environment. With the Docker image's ports, a PAPER connection
+uses port 4004 and a LIVE one 4003, and saving the other environment's port is refused.
+On connecting, the OMS also checks the accounts the gateway is logged into (paper account
+ids start with `D`). A PAPER connection on a live account, or a LIVE connection on a paper
+one, is `stopped` until you fix it and save the credentials again.
+
+**Test** in the credentials drawer tells you whether the gateway answers, whether it is
+logged in, and to which kind of account. If the OMS already has a session to that address,
+the test uses it. Otherwise it connects briefly as API client id 999 (998 when the
+connection itself uses 999), and tells you if another API client holds that id.
+
+If an older OMS ran IB Gateway for you on this host, remove its container with
+`docker rm -f oms-ibgw-<connection code, lowercase>`
+(`docker ps -a --filter name=oms-ibgw` lists it). IBKR allows one session per user, so the
+old gateway would keep logging your own gateway out.
+
+Never expose the API port to the internet. Anyone who reaches it can trade on
 the account.
 
 ### Instruments
 
 Each instrument is an IBKR contract, identified by its IBKR contract id (conId) and
 listed under its listing exchange's MIC, for example `XETR` for SAP. Orders always go
-out by conId.
+out by conId, and stock orders are routed through IBKR's SMART router.
 
-In the Admin Panel, open **Connectivity → Broker connections** and press **Import instruments** on the IBKR_TWS
-connection: choose a CSV file, check the preview, pick a contract for any ambiguous row,
-then save. The same dialog has a search for single instruments.
+To import from the Admin Panel:
 
-The CSV needs a header with a `symbol` or `conid` column; `exchange` and `currency`
-narrow the search, and a `conid` pins an exact contract. Leave `exchange` empty to let
-IBKR route it.
+1. Open **Connectivity → Broker connections** and press **Import instruments** on the
+   IBKR_TWS connection.
+2. Choose a CSV file and check the preview.
+3. Pick a contract for any ambiguous row, then save.
+
+The same dialog has a search for single instruments.
+
+The CSV needs a header with a `symbol` or `conid` column. The `exchange` and `currency`
+columns narrow the search, and a `conid` picks an exact contract. Leave `exchange` empty
+to match a contract on any exchange.
 
 ```csv
 symbol,exchange,currency
@@ -124,36 +135,40 @@ To import from a terminal instead, with the OMS running and connected:
 oms setup sync-broker --symbols symbols.csv
 ```
 
-This uses the paper environment unless `IBKR_TWS_ENV=LIVE` is set. It prints rows that
-are ambiguous or not found; add a `conid` column to settle those. A nightly refresh at
-06:00 UTC updates the imported contracts and marks any whose conId IBKR no longer knows
-as untradeable.
+This uses the paper environment unless `IBKR_TWS_ENV=LIVE` is set. It saves the rows
+that match exactly one contract, prints the ambiguous and not-found ones, and then exits
+with an error. Add a `conid` column to settle those rows.
+
+A nightly refresh at 06:00 UTC updates the imported stocks and options, and marks any
+whose conId IBKR no longer knows as untradeable. It uses the same `IBKR_TWS_ENV`
+environment. If that connection isn't up, it retries every 10 minutes for up to 2 hours.
 
 ### Prices
 
-The TWS connection streams live quotes for the listings you hold or have open orders on,
-within IBKR's limits.
-It is one data product among those a venue can have; see
+The TWS connection streams live quotes, within IBKR's limits, for the listings the OMS
+needs: the ones you hold, have open orders on, are looking at or keep on a watchlist.
+IBKR is one of the data products a venue can have. See
 [Market data](/concepts/market-data/).
 
-- **Line limit.** The OMS opens up to 90 market-data lines. When they are all taken, held
-  listings come first, then listings with open orders. A listing that matters more takes
-  the line of one that matters less, never the other way round. Listings left without a
-  line have no quote and show "IBKR line limit"; they get a line as soon as one frees up.
-  A listing you no longer hold or have orders on gives its line back at once.
-- **Delayed data.** Without a market-data subscription for a venue, IBKR sends delayed
-  data. The OMS uses it and labels it delayed.
-- **Refused lines.** When IBKR refuses a line, the board shows IBKR's own reason.
-- **Pacing.** TWS messages are paced at 40 per second. Rebuilding the lines can delay an
-  order send by up to about 2 seconds. Cancels are never delayed.
+The OMS opens up to 90 market-data lines. When they are all taken, held listings come
+first, then listings with open orders, then listings someone is looking at, then
+watchlists. A listing that ranks higher takes the line of one that ranks lower. A listing
+left without a line has no IBKR quote and shows "IBKR line limit" until a line frees up.
+A listing that nothing needs any more gives its line back at once.
+
+Without a market-data subscription for a venue, IBKR sends delayed data. The OMS uses it
+and labels it delayed. When IBKR refuses a line, the OMS shows the reason.
+
+The OMS sends at most 40 TWS messages per second. Rebuilding the lines can delay an order
+send by up to about 2 seconds. Cancels are never delayed.
 
 ### Futures
 
 CME index futures trade through the TWS API connection: **ES**, **MES** and **NQ** on
 CME (`XCME`). The OMS loads their contracts once a day, and on demand with
 `POST /admin/futures/sync` (admin), from the first contract source in the market's Data
-feeds order — IBKR, while it is connected. Each root is a row in the `future_root`
-table, so adding another root means adding a row there. Its code is the symbol IBKR
+feeds order (IBKR, while it is connected). Each root is a row in the `future_root`
+table, so to add another root you add a row there. The row's code is the symbol IBKR
 knows the root by.
 
 ### Options
@@ -162,26 +177,26 @@ While connected, IBKR lists US options (the `OPRA` market) when an underlying's 
 tab is opened, and routes orders for any US option, whichever source listed it: the OMS
 looks up IBKR's contract on the first order.
 
-**Front month.** Type the root, for example `ES`, in instrument search to get the
-current front contract. The front contract switches on the roll date, which is the last
+To get the current front-month future, type the root, for example `ES`, in instrument
+search. The front contract switches on the roll date, which is the last
 trade date minus 8 days, in Chicago time.
 
-**Roll warnings.** When you hold a contract, the OMS raises a `ROLL_DUE` alert
+When you hold a contract, the OMS raises a `ROLL_DUE` alert
 `roll_warn_days` (3) days before its roll date. The cockpit shows a badge on the
 position and a banner. Alerts are also published to the Kafka `oms.alerts` topic
 (change it with `KAFKA_ALERTS_TOPIC`; key = portfolio id, value = the alert as JSON),
 listed by `GET /alerts` and acknowledged with `POST /alerts/{id}/ack`, which needs the
-right to trade the portfolio. Dismissing an alert hides the banner only: the position
-keeps its Roll action, past the roll date too.
+right to trade the portfolio. **Dismiss** acknowledges the alert and hides the banner.
+The position keeps its **Roll** action, including after the roll date.
 
-**One-click roll.** The roll dialog sends one IBKR combo (BAG) order on the calendar
+The roll dialog sends one IBKR combo (BAG) order on the calendar
 spread. For a long position it sells the held contract and buys the next; for a short
 position it buys the held contract back and sells the next. The legs appear as child
 orders of the roll order. The spread price is the net debit per spread, buy-leg prices
 minus sell-leg prices, and it can be negative. It must be a multiple of the root's
 spread tick (`future_root.spread_tick`, 0.05 index points for ES, MES and NQ); the
-dialog's suggested price is rounded to it. Quantities are whole contracts. A roll is
-never automatic; you start it.
+dialog's suggested price is rounded to it. Quantities are whole contracts, and a roll is
+a day order, market or limit. The OMS never rolls a position on its own.
 
 Limits:
 
@@ -190,7 +205,7 @@ Limits:
 - When IBKR gives no last-trade time, the expiry instant is approximated from the
   venue's calendar.
 - Option chains are in the Trade page's [Options tab](/trade/order-entry/#options-and-futures-tabs).
-- Perpetual futures are not supported yet.
+- This connection doesn't trade perpetual futures.
 
 ### Getting option prices from IBKR
 
@@ -215,7 +230,8 @@ Use this list when the Options tab shows no live prices.
 On the Options tab, the expiry buttons are **Next**, **1W**, **1M**, **3M** and **6M**.
 Each picks the first listed date on or after that distance from today. **Other date**
 opens a date picker. The at-the-money strike comes from the underlying's live mid. If
-there is none, it uses the live last trade, then the stored close.
+there is none, the OMS uses the live last trade, then the latest chart bar's close, then
+the stored price (last mark or close).
 
 | Status | Meaning |
 | --- | --- |
@@ -234,24 +250,24 @@ IBKR refusal codes:
 - **200**: IBKR has no such contract. Check the expiry, strike and right.
 
 The [Data feeds](/concepts/market-data/#data-plans) page and the connection's **Data
-plan** section show what the OMS learned about your subscriptions. `data_plan_detect`
-runs each day. Prices the OMS observes also update the plan.
+plan** section show what the OMS learned about your subscriptions. For IBKR it learns
+this from the quotes it receives (see [Data plan](#data-plan)).
 
 ### Market data licence
 
 IBKR market data comes with your IBKR account, under IBKR's terms. OpenOMS does not
 include or resell any market data. Read the terms that you signed with IBKR. In short:
 
-- **Bring your own data.** Each OMS connects to its own IBKR account and uses that
+- Bring your own data. Each OMS connects to its own IBKR account and uses that
   account's subscriptions.
-- **One subscription for each person.** Non-professional subscriptions are for one
+- Non-professional subscriptions are for one
   person. If several OMS users see prices from one IBKR account, each user usually
   needs their own subscription, often a professional one. Ask IBKR which one applies
   to you.
-- **Do not share the data.** Do not publish IBKR prices, charts or exports, or put
+- Do not share the data. Do not publish IBKR prices, charts or exports, or put
   them on systems that other parties can open.
-- **Own trading only.** The Market Data API Acknowledgement allows use for trading
-  in your own IBKR accounts.
+- The Market Data API Acknowledgement allows use for trading in your own IBKR
+  accounts only.
 
 This is a summary, not legal advice. IBKR's agreements apply.
 
@@ -259,15 +275,17 @@ This is a summary, not legal advice. IBKR's agreements apply.
 
 Amounts are booked in each instrument's own currency. The Positions page shows them in
 the portfolio's base currency when there is a rate; see
-[Base currency](/concepts/base-currency/). A notional limit applies only to orders in the
-limit's currency, so for a non-USD instrument without a limit in its currency only
-quantity limits apply. The price band is not applied on this connection.
+[Base currency](/concepts/base-currency/). 
+The default notional limits are in US dollars, and this connection doesn't apply them to
+instruments in other currencies. For a non-USD instrument (USDT and USDC count as USD),
+only quantity limits apply unless you set a notional limit on that instrument. The price
+band is not applied on this connection.
 
 Commissions are booked as fees; see [Fees](/concepts/fees/).
 
 ### Known gaps
 
-- After a long outage, fills from before the current day come back as totals, not as
+- After a long outage, fills from before the current day come back as totals instead of
   individual fills.
 - A cancel while the gateway is disconnected is refused with a temporary error; it is
   never queued.
@@ -291,12 +309,15 @@ The FIX session's fields are listed under [FIX session](#fix-session-experimenta
 
 The OMS can run a FIX order-entry session to Interactive Brokers, using the QuickFIX
 engine built into the binary. QuickFIX handles logon, heartbeats, sequence numbers,
-resends, TLS and reconnects.
+TLS and reconnects. Sequence numbers reset at each logon, so messages missed during an
+outage aren't resent. Instead, the OMS asks IBKR for the open orders after every logon
+and on a timer. The session sends market and limit orders for spot instruments only.
 
 :::caution[Experimental]
-There is no catalog sync for IBKR: `oms setup sync-broker` does not support it, so no
-command creates the IBKR mappings an order needs to route. IBKR order entry works only
-for instruments that already have one. Prefer the TWS API connection above.
+There is no catalog sync for the FIX connection. `oms setup sync-broker` does not
+support it, so no command creates the IBKR mapping an order needs to route. Order entry
+works only for instruments that already have one. Use the TWS API connection above unless
+you specifically need FIX.
 :::
 
 ### Credentials
@@ -319,12 +340,14 @@ and, under **FIX session**:
 | TargetCompID | IBKR's side of the session | `IBKR` |
 | TLS | Encrypt the session; leave on unless IBKR says otherwise | on |
 
-Then restart the OMS: a FIX session starts at boot and cannot be swapped while running.
+Then restart the OMS. A FIX session starts at boot and cannot be swapped while the OMS
+is running.
 
 ## Data plan
 
-IBKR market-data entitlements are learned from the quote lines the TWS connection
-receives: a venue whose quotes arrive live is realtime, one that arrives delayed is
-delayed, and one IBKR refuses is not subscribed. These are shown as **observed** in the
-connection drawer's **Data plan** section and on the Data feeds board. Nothing to
-configure; see [Market data](/concepts/market-data/#data-plans).
+The OMS learns your IBKR market-data entitlements from the quote lines the TWS
+connection receives. A venue whose quotes arrive live is realtime, one whose quotes
+arrive delayed is delayed, and one where IBKR refuses every line for lack of a
+subscription is not subscribed. The connection drawer's **Data plan** section and the
+Data feeds board show these as **observed**. There is nothing to configure. See
+[Market data](/concepts/market-data/#data-plans).

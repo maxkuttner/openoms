@@ -4,7 +4,7 @@ description: Keep the OMS running across logouts, crashes and reboots with syste
 ---
 
 `oms` runs in the foreground and logs to stderr. On Linux, let systemd keep it running.
-There is no installer for this yet — you write one small unit file.
+There is no installer for this yet, so you write one small unit file.
 
 ## As your user
 
@@ -30,7 +30,7 @@ WantedBy=default.target
 `%h` is your home directory. `WorkingDirectory` puts the server next to its `oms.toml`
 and `.env`.
 
-Start it, and start it at every boot:
+Start it now and at every boot:
 
 ```sh
 systemctl --user daemon-reload
@@ -38,14 +38,14 @@ systemctl --user enable --now oms
 loginctl enable-linger "$USER"   # keep it running when you are logged out
 ```
 
-Logs, and status:
+Follow the logs and check the status:
 
 ```sh
 journalctl --user -u oms -f
 systemctl --user status oms
 ```
 
-If the process dies, systemd starts it again after five seconds.
+If the process fails, systemd starts it again after five seconds.
 
 ## As a system service
 
@@ -95,21 +95,25 @@ Broker streams
 ```
 
 It reads the same `oms.toml` and environment as the server, so run it as the same
-user. Postgres, the login provider and Kafka are checked even when the OMS is down;
-the broker streams come from the running OMS. It exits 1 when anything configured
+user. Postgres, the login provider and Kafka are checked even when the OMS is down,
+but the broker streams come from the running OMS. It exits 1 when anything configured
 is down, so a script or health check can use it.
 
 ## Background jobs
 
-The OMS runs recurring loops in the background. The **Jobs** page in the web app
-lists them in two tabs. **Scheduled** has one line for each loop: its last run,
-its next run and its status (running, ok, failed or stale). Stale and failed jobs
-come first. Click a line to open its description, schedule and recent runs in a
-side panel. **One-off** lists the jobs you start yourself, such as an import.
+The OMS runs recurring loops in the background. The **Jobs** page in the web app,
+which only an admin can open, lists them in two tabs. **Scheduled** has one line for
+each loop with its last run, next run and status (running, ok, failed, stale or never
+run). Stale and failed jobs come first. Click a line to open its description, schedule
+and recent runs in a side panel. **One-off** lists the jobs you start yourself, such
+as an import.
 
-The page is read only. There is no "Run now". Only an admin can open it.
+The page is read only. There is no "Run now".
 
-These 19 loops are listed, each once its loop has started. The key is the job's name in the API and the run history. `ibkr_instrument_refresh` starts only with an IBKR_TWS connection. `order_recon` starts when the first reconciler starts. Times are UTC.
+There are 19 loops, each listed once it has started. The key is the job's name in the
+API and the run history. `order_recon` starts when the first reconciler starts.
+`ibkr_instrument_refresh` is always listed. Without a live IBKR_TWS session at 06:00 it
+tries again every 10 minutes for up to 2 hours, then records a failed run. Times are UTC.
 
 | Job | Key | Schedule | What it does |
 |---|---|---|---|
@@ -133,7 +137,7 @@ These 19 loops are listed, each once its loop has started. The key is the job's 
 | IBKR instrument refresh | `ibkr_instrument_refresh` | daily 06:00 | Re-resolves imported IBKR instruments while a TWS session is live. |
 | End-of-day executions | `eod_sweep` | daily 00:15 | Pulls missed executions of each connection and books them. |
 
-Streams are not jobs. The order engine, market data, FIX sessions and the Kafka
+Long-running streams are not jobs. The order engine, market data, FIX sessions and the Kafka
 outbox run all the time and have no passes. Use `oms status` and the connection
 status pages for them.
 
@@ -152,22 +156,24 @@ interval job gets a new grace period.
 
 ### Idle passes and run history
 
-A quiet loop checks often and finds nothing to do. These idle passes are counted,
-not stored. So the page shows the last run that did something, with the count of
-idle passes since then. Repeated passes with the same status within 60 s are
-merged into one run, shown as "+N similar passes". Runs of an event job are never merged.
+A quiet loop checks often and finds nothing to do. For jobs that run more than once an
+hour, these idle passes are counted and not stored, so the page shows the last run that
+did something, with the count of idle passes since then. Jobs that run hourly or less
+often store an idle pass as a run too. Repeated passes with the same status within 60 s
+are merged into one run, shown as "+N similar passes". Runs of an event job are never
+merged.
 
 The OMS keeps the last 200 runs of each job. `job_run_prune` deletes the older
 ones each day.
 
 A panic in `approval_expiry`, `risk_watch`, `stop_watch`, `tca_sweep`,
 `algo_scheduler` or `allocation_finalize` is recorded as a failed run, and the
-loop is restarted. In all other loops a panic stops the loop. The job then shows
-as stale.
+loop is restarted. In the other loops a panic stops the loop, and the job shows as
+stale once it misses its schedule.
 
-The list of jobs and their state live in the memory of one OMS process. After a
-restart they start empty and fill as each loop reports. The stored runs stay in
-the database.
+The live state of the jobs is held in the memory of one OMS process. After a restart
+the list starts empty and fills as each loop reports. The stored runs stay in the
+database.
 
 ### API
 
@@ -183,9 +189,10 @@ Kafka. Only an admin can open it. It has three parts.
 
 - The **endpoint panel** shows the brokers, the client id, the security mode, the
   outbox backlog, the last send and the last error. It lists each topic with its
-  partitions and its low and high offsets.
-- The **messages** list shows the newest messages first. Each row has the topic,
-  partition, offset, time, key, headers and payload. Large payloads and headers are cut.
+  number of partitions and its low and high offsets, summed over the partitions.
+- The **messages** list shows the newest messages first, with the time, topic, key,
+  offset and payload. Click a row to see the headers and the whole payload. Large
+  payloads and headers are cut.
 - The **pending** group shows messages that are stored but not yet sent. They come
   from the outbox tables in the database, not from Kafka.
 
@@ -195,11 +202,11 @@ The tab reads again every 30 s. It stops while the browser tab is hidden.
 
 The OMS reads the topics with a manual partition assignment. It uses a new
 throwaway group id, `oms-events-reader-<uuid>`, for each read. It never commits
-an offset and never contacts the group coordinator. So a read creates no
+an offset and never contacts the group coordinator, so a read creates no
 consumer group and moves no offset.
 
-- Each partition gives its newest 200 messages by default. The most is 1000.
-- The list shows 200 rows by default. The most is 1000.
+- Each partition gives its newest 200 messages by default, and at most 1000.
+- The list shows 200 rows by default, and at most 1000.
 - A read stops after 4 s and returns what it has. The whole request stops after 5 s.
 - At most 2 reads run at once. A third gets a normal answer that says
   "busy, try again". Try again after a moment.
@@ -207,14 +214,15 @@ consumer group and moves no offset.
 ### Limits
 
 - You see history only as far back as the topic keeps it (its retention).
-- The filters (topic, key, text, time) work on the window that was read. They do
-  not search all history. To look further back, raise the limit or narrow the time.
-- The Kafka user needs Describe and Read on the topics.
+- The filters (topic, key, text, time) work on the window that was read. They don't
+  search all history. To look further back, call the API with a higher `per_partition`.
+- If the broker enforces ACLs, the OMS, which connects without authentication, needs
+  Describe and Read on the topics.
 
 ### Security
 
-The OMS has no TLS or SASL setting today. The panel says `plaintext`. The OMS
-holds no Kafka credentials, so none can be shown.
+The OMS has no TLS or SASL setting for Kafka today, and the panel says `plaintext`.
+The OMS holds no Kafka credentials, so none can be shown.
 
 ### Not configured
 
@@ -236,14 +244,19 @@ query gives 400.
 
 ## After an update
 
-`oms update` replaces the binary but leaves the running process alone. Migrate, then
-restart:
+`oms update` replaces the binary but leaves the running process alone. Apply the
+database migrations, then restart:
 
 ```sh
 oms database migrate
 systemctl --user restart oms
 ```
 
+The migration connects as the Postgres superuser. [Updating](/operations/updating/)
+explains where to find that password.
+
 ## Docker
 
-No Docker image is published yet. Run the binary directly, as above.
+You don't need systemd for a Docker install. Each release publishes an image,
+`ghcr.io/maxkuttner/openoms`, and a `compose.yaml` that restarts the containers unless you
+stop them. See [Installation](/getting-started/installation/).

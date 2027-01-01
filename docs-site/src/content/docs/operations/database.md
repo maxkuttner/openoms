@@ -11,16 +11,17 @@ oms database init --resume    # finish an init that failed partway through
 oms database drop             # destroy the database (the oms role is kept)
 ```
 
-`oms init` already runs `oms database init` for you, after writing `oms.toml`. Use these
-directly to upgrade, inspect, or start over.
+`oms init` already runs `oms database init` for you after writing `oms.toml`. Run these
+commands yourself to upgrade, inspect or start over.
 
-- `init`, `migrate` and `drop` connect as the Postgres **superuser** — they prompt for its
-  password, or take `--password` / `POSTGRES_PASSWORD`. `status` connects as the `oms`
-  role.
-- `init` refuses if the role or the database already exists. `--resume` creates only
+- `init`, `migrate` and `drop` connect as the Postgres **superuser** (`postgres` by
+  default). They don't prompt for its password: pass `--password` or set
+  `POSTGRES_PASSWORD`, otherwise they try `postgres`. `status` connects as the `oms` role
+  and falls back to the superuser if that fails.
+- `init` refuses to run if the role or the database already exists. `--resume` creates only
   what is missing and re-runs the remaining steps, all of which are safe to repeat.
-- `drop` against a database that is not on `localhost` needs `--yes`.
-- The server itself never creates or migrates anything: after an
+- `drop` needs `--yes` when the database is not on `localhost`. It keeps the `oms` role.
+- Starting the server never creates or migrates the database, so after an
   [update](/operations/updating/), run `oms database migrate`.
 
 ```sh
@@ -36,12 +37,13 @@ migrations: 61 applied, 0 pending
 
 ## What's in it
 
-One role, `oms`, owns everything. The `public` schema holds shared reference data —
-instruments, venues, currencies. The `oms` schema holds the OMS's own tables — orders and
-their events, portfolios, users, strategies, roles, grants, positions, and encrypted credentials.
+One role, `oms`, owns everything. The `public` schema holds shared reference data such as
+instruments, venues and currencies. The `oms` schema holds the application's own tables:
+orders and their events, positions, portfolios, users, strategies, roles, grants and
+encrypted credentials.
 
-Users and access are a small cluster in the `oms` schema. Every person and every strategy
-has one row in the identity record that orders and audit entries point at:
+The user and access tables are in the `oms` schema too. Every person and every strategy
+has one identity row, which orders and audit entries point at:
 
 ```text
 role ──< role_permission                what each role may do

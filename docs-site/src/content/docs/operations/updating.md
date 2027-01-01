@@ -1,6 +1,6 @@
 ---
 title: Updating
-description: Move to a new release with oms update, migrate, restart — or roll back.
+description: Move to a new release with oms update, migrate and restart, or roll back.
 ---
 
 ## Update
@@ -15,21 +15,22 @@ installer (`curl -fsSL https://openoms.dev/install.sh | sh`); from then
 on, `oms update` works.
 :::
 
-It looks up the latest release, downloads the binary for your platform with the
-release's `SHA256SUMS`, and refuses on a checksum mismatch. It then runs the new binary to
-check it reports the expected version, and only then swaps it in place of the running
-one. The swap is a rename in the same directory, so an interrupted update leaves the old
-binary untouched.
+`oms update` looks up the latest release and downloads the binary for your platform
+(macOS on Apple silicon or Linux on x86_64) along with the release's `SHA256SUMS`. It
+stops on a checksum mismatch. It then runs the new binary to check that it reports the
+expected version, and only then puts it in place of the old one. The swap is a rename
+within the same directory, so an interrupted update leaves the old binary untouched.
 
 ```text
 updating oms 0.2.0 → 0.3.0 (x86_64-unknown-linux-gnu)
 checksum ok; replaced /home/you/.local/bin/oms
 ```
 
-Then finish the update yourself — `oms update` deliberately does neither step:
+`oms update` leaves the database and the running server alone, so finish the update
+yourself:
 
-1. **Apply any new migrations.** The server never changes its database on its own;
-   this command is the only thing that does:
+1. **Apply any new migrations.** Starting the server never migrates the database, so
+   run:
 
    ```sh
    oms database migrate
@@ -42,8 +43,8 @@ Then finish the update yourself — `oms update` deliberately does neither step:
    POSTGRES_PASSWORD="$(docker exec oms-postgres printenv POSTGRES_PASSWORD)" oms database migrate
    ```
 
-2. **Restart the server**, so it runs the new binary. A running server keeps executing
-   the old one until then.
+2. **Restart the server** so it runs the new binary. Until then it keeps executing the
+   old one.
 
 ## Check without installing
 
@@ -59,8 +60,8 @@ Prints whether a newer release exists, and changes nothing.
 oms update --version v0.2.0
 ```
 
-Installs exactly that release — older ones included. Note that migrations only go
-forward: rolling the binary back does not undo `oms database migrate`.
+This installs exactly that release, including an older one. Migrations only go forward,
+so rolling the binary back does not undo `oms database migrate`.
 
 ## Built from source?
 
@@ -69,13 +70,27 @@ forward: rolling the binary back does not undo `oms database migrate`.
 
 ```sh
 git pull
-(cd cockpit && npm ci && npm run build)
+(cd clients/web && npm ci && npm run build)
 cargo build --release
 ```
 
+## Running in a container?
+
+`oms update` also refuses to replace the binary inside the published Docker image. The
+`compose.yaml` from a release is pinned to that release's image, so first download the new
+release's `compose.yaml` into the same directory, or set `OMS_VERSION` in `.env`. Then pull
+the new image, migrate and restart:
+
+```sh
+docker compose pull && docker compose run --rm oms database migrate && docker compose up -d
+```
+
+`oms update --check` still works both here and in a source build.
+
 ## Reinstalling instead
 
-The installer works for updates too, and always installs the latest release:
+The installer works for updates too. It installs the latest release unless you set
+`OMS_VERSION`:
 
 ```sh
 curl -fsSL https://openoms.dev/install.sh | sh

@@ -1,10 +1,10 @@
 ---
 title: OpenOMS
-description: An open source multi-client order management system. One command to install.
+description: Open source order management for trading through several brokers and exchanges, with one server and web app.
 template: splash
 editUrl: false
 hero:
-  tagline: An open source multi-client order management system — order routing across brokers over FIX and REST, with a web-based admin UI.
+  tagline: Open source order management for people and teams who trade through more than one broker or exchange. You run it yourself, send orders from the web app or the API, and track positions per portfolio.
   actions:
     - text: Get started
       link: /getting-started/
@@ -25,17 +25,16 @@ import BrokerCarousel from "../../components/BrokerCarousel.astro";
 ## Features
 
 <CardGrid>
-  <Card title="Multi-broker routing" icon="random">
-    Orders routed to Alpaca, Binance, Bybit, Coinbase, OKX and Interactive Brokers, over FIX and REST.
+  <Card title="Brokers and exchanges" icon="random">
+    Send orders to Alpaca, Binance, Bybit, Coinbase, Hyperliquid, OKX and Interactive Brokers. OpenOMS talks to each one's API, so your users and programs only deal with OpenOMS.
   </Card>
-  <Card title="One web app" icon="laptop">
-    Trade ticket, blotter and positions in the browser for every user, plus an Admin Panel for connections, users and limits.
+  <Card title="Web app" icon="laptop">
+    Users get a trade ticket, order history and positions in the browser. Admins manage broker connections, users and risk limits in the Admin Panel.
   </Card>
-  <Card title="Control trading access" icon="approve-check">
-    Users sign up (an admin approves them) or are added by an admin, and see only the portfolios they were given.
+  <Card title="Access per portfolio" icon="approve-check">
+    People sign up and wait for an admin to approve them, or an admin adds them. They see only the portfolios they have access to.
   </Card>
-  <Card title="Risk and reconciliation" icon="warning">
-    Pre-trade risk checks, and order reconciliation.
+  <Card title="Risk checks and reconciliation" icon="warning">
+    Orders are checked against your risk limits before they're sent. OpenOMS also reads orders and fills back from the broker, including ones placed outside it.
   </Card>
 </CardGrid>
-

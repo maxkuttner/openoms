@@ -20,7 +20,7 @@ const { tagline, actions = [] } = data.hero || {};
     <section class="intro" aria-label="OpenOMS">
       <div class="intro-copy">
         <p class="intro-title">OpenOMS</p>
-        <p class="intro-line">Order management for every venue you trade.</p>
+        <p class="intro-line">Send orders to your brokers and exchanges from one place.</p>
       </div>
       <a class="intro-next" href="#_top" aria-label="Scroll to the overview">
         <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
@@ -29,7 +29,7 @@ const { tagline, actions = [] } = data.hero || {};
     <div class="home-hero">
       <div class="copy">
         {/* The intro already shows the name, so this section leads with what it does. */}
-        <h1 id="_top" data-page-title>Efficient and transparent order management</h1>
+        <h1 id="_top" data-page-title>One order ticket and history for all your brokers</h1>
         {tagline && <div class="tagline" set:html={tagline} />}
         {actions.length > 0 && (
           <div class="actions">

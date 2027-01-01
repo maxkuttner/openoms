@@ -8,18 +8,19 @@ import overview from "../../../diagrams/market-data-overview.mmd?raw";
 
 ## How market data flows
 
-Market data passes through four layers, from the provider to your screen.
+Market data passes through four layers on its way from the provider to your screen.
 
 <Mermaid name="market-data-overview" code={overview} fit full="market-data" caption="Sources feed the gateway; the OMS turns their data into marks, live book and trades, and stored bars; the cockpit reads them." />
 
-1. **Sources.** Exchange feeds (Binance, Bybit, OKX, Coinbase) relay their own
-   market. A broker relays the exchanges you trade there (IBKR). A vendor sells data per
-   venue (Databento). Each source says what it offers: live quotes, trades, book depth
-   (how many levels) and bar history.
-2. **Market data gateway.** It decides what to subscribe and with which source. Listings
-   are wanted by **owners**: what you hold, what has open orders, what is open in Trade,
-   and your watchlist. When a source limits lines (IBKR allows about 90), the owners take
-   them in that priority order, so a viewed listing never takes the line of one you hold.
+1. **Sources.** Exchange feeds (Binance, Bybit, OKX, Coinbase, Hyperliquid) carry
+   their own market. A broker (Interactive Brokers, Alpaca) relays the exchanges you
+   trade through it. A vendor (Databento) sells data per venue. Each source says what
+   it offers: live quotes, trades, book depth (how many levels) and bar history.
+2. **Market data gateway.** It decides what to subscribe to and with which source. It
+   subscribes to a listing for one of four reasons, in this order of priority: you hold
+   it, it has open orders, it is open in Trade, or it is on your watchlist. When a source
+   limits the number of subscriptions (IBKR allows about 90 lines), they are handed out in
+   that order, so a listing you are only viewing never takes the line of one you hold.
    A listing nobody needs any more is unsubscribed.
 3. **Inside the OMS.** The live data goes three ways:
    - the **mark router** turns quotes into marks for valuing positions (see the
@@ -30,37 +31,38 @@ Market data passes through four layers, from the provider to your screen.
    Bar history is fetched from the sources on demand, stored, and reused (see
    [Bars, the book and trades](#bars-the-book-and-trades)). Official closes are fetched
    once per session (see [Official closes](#official-closes)).
-4. **Cockpit.** Positions and Portfolios read marks and closes. Trade reads stored bars
-   and a live stream per listing for the chart, the book and the tape.
+4. **Cockpit** (the web app). Positions and Portfolios read marks and closes. Trade
+   reads stored bars and a live stream per listing for the chart, the order book and the
+   trade tape.
 
-Over all of it sit the [Data feeds board](#the-data-feeds-board) and
-[data plans](#data-plans). Together they decide which source may serve each venue, and in
-which order. The same rules apply to marks, history, the book and the tape.
+The [Data feeds board](#the-data-feeds-board) and [data plans](#data-plans) decide which
+source may serve each venue, and in which order. They apply to marks, history, the book
+and the tape alike.
 
 ## One venue, one price
 
 A listing is an instrument on a venue (`symbol@venue`). It is priced only from data
-of **its own venue**. Another exchange's price is never used, even when the instrument
-trades there too: a US stock listed on two exchanges has two listings, each with its own
+of its own venue. Another exchange's price is never used, even when the instrument
+trades there too: a stock listed on two exchanges has two listings, each with its own
 mark.
 
-Each venue has one or more **data products**: the provider's product for that venue.
-Examples are an IBKR market-data subscription, a Databento dataset, or the exchange's
-own public feed. The crypto exchanges (Binance, Bybit, OKX, Coinbase) are priced from
-their own feed only.
+Each venue has one or more **data products**, meaning a provider's product for that
+venue: an IBKR market-data subscription, a Databento dataset or the exchange's own
+public feed. The crypto exchanges (Binance, Bybit, OKX, Coinbase, Hyperliquid) are
+priced from their own feed only.
 
-US stocks are priced from the consolidated tape (the SIP): the national best bid and
-offer across all US exchanges. Alpaca relays it on an Algo Trader Plus plan, and
+US stocks are priced from the consolidated tape (the SIP), which carries the national
+best bid and offer across all US exchanges. Alpaca relays it on an Algo Trader Plus plan, and
 Databento sells it as `EQUS.MINI`. One exchange's book, such as Alpaca's free IEX feed or
-Databento's `XNAS.ITCH`, is a different market from the exchange you trade on. The OMS
-never uses it for a mark.
+Databento's `XNAS.ITCH`, is a different market from the consolidated one. The OMS never
+uses it for a mark.
 
 ## Derivatives markets and contract sources
 
 Options and futures are listed by a **derivatives market**, such as US listed options or
-a futures exchange. The market is the source of both its contracts and their prices. A
-data product only relays them, so the Trade page names the market first and the relay
-second: "US listed options — via IBKR (TWS) · Delayed". Another market's prices or
+a futures exchange. Both the contract list and the prices belong to that market, and a
+data product only relays them. The Trade page therefore names the market first and the
+relay second: "US listed options — via IBKR (TWS) · Delayed". Another market's prices or
 contract list are never used for a contract.
 
 A product that can list a market's contracts is a **contract source** for it, shown with a
@@ -70,13 +72,14 @@ the kind (options or futures); if loading from it fails, the next one is tried. 
 disable products as you would for prices.
 
 Contracts are loaded on demand, when you open an instrument's Options or Futures tab, and
-refreshed daily for what you view or hold. Expired contracts are removed after expiry. Only
-the contracts on screen get live quotes: for options, the visible expiry's ten strikes
-either side of the money.
+refreshed daily for what you view or hold. Expired contracts are marked expired and drop
+out. Live quotes cover only the contracts on screen. For options, that is the visible
+expiry, ten strikes either side of the money.
 
 ## Bars, the book and trades
 
-What a source offers differs, and the Trade page says so rather than filling gaps:
+Sources offer different things. Where one lacks something, the Trade page says so and
+leaves the gap:
 
 | Source | Bars | Trades | Book |
 | --- | --- | --- | --- |
@@ -85,23 +88,26 @@ What a source offers differs, and the Trade page says so rather than filling gap
 | Databento OPRA | stored | yes | top of book only |
 | Databento EQUS.MINI | stored | none | top of book only |
 | Alpaca (SIP) | stored | none | top of book only |
-| Bybit, OKX, Coinbase | none | none | top of book only |
+| Bybit, OKX, Coinbase, Hyperliquid | none | none | top of book only |
 
-Bars of a source that stores them are kept by the OMS: **1m** for 30 days, **1h** for a
-year and **1D** indefinitely. Other sizes are built from these: 3m, 5m, 15m and 30m from
-1m; 2h, 4h, 8h and 12h from 1h; 3D, 1W and 1M from 1D. Nothing is shown below 1m. 1m and
-1h bars align to UTC; 1D bars to the venue's session date; weeks start on Monday and months
-on the 1st. A bar is either a **venue** bar (the venue's own) or a **built** one (made from
-the trade stream); a venue bar replaces a built one, never the reverse, and each bar keeps
-the product it came from. A source with only quote updates and no trade stream shows live
-candles built from the last price, but they are never stored.
+"Stored" means the OMS keeps that source's bars: **1m** bars for 30 days, **1h** bars for
+a year and **1D** bars indefinitely. Other sizes are built from these (3m, 5m, 15m and 30m
+from 1m; 2h, 4h, 8h and 12h from 1h; 3D, 1W and 1M from 1D). Nothing is shown below 1m.
+1m and 1h bars align to UTC and 1D bars to the venue's session date. Weeks start on Monday
+and months on the 1st.
 
-Daily bars are for the chart only. The official close below stays the figure Day P&L uses.
+A bar is either a **venue** bar (the venue's own) or a **built** one (made from the trade
+stream). A venue bar replaces a built one, never the reverse, and each bar records the
+product it came from. A source that sends quotes but no trades shows live candles built
+from the last price, and these are never stored.
+
+Daily bars are for the chart only. Day P&L uses the [official close](#official-closes).
 
 ## Data plans
 
-Each broker connection has a **data plan**: what market data its account is entitled to.
-The OMS learns it one of three ways, shown on the Data feeds board next to the product:
+A broker connection's **data plan** is the market data its account is entitled to. The
+OMS learns it in one of three ways, and the Data feeds board shows which next to the
+product:
 
 - **Detected**: the connection asks the broker (Alpaca, when you save or **Test** its
   credential, press **Re-check**, at startup and daily).
@@ -111,17 +117,17 @@ The OMS learns it one of three ways, shown on the Data feeds board next to the p
 The default setting is **Auto (detect)**, for connectors that can detect their plan.
 Choose a plan by hand to override it, for example when detection is unavailable.
 
-A plan changes how a product is shown, for instance a product that only gives another
-market's prices is marked **different market**. It never changes the order you set for
-the venue.
+A product that only gives another market's prices under your plan is marked **different
+market**. The chart, book and tape also skip a product known to carry no data or another
+market's. A plan never changes the order you set for the venue.
 
 ## Priority per venue
 
-Each venue has an ordered list of products. The first one that works wins. If it goes
-silent for 10 seconds **and its stream is no longer live**, the next takes over, and the
-first resumes when its data returns. A quiet book on a live stream (an illiquid listing
-that simply isn't trading) keeps its product: the OMS does not flap to a backup just
-because nothing happened. You set the order on the Data feeds board (below).
+Each venue has an ordered list of products, and the first one that works is used. If it
+sends nothing for 10 seconds **and its stream is no longer live**, the next one takes over.
+The first resumes when its data returns. A listing that simply isn't trading keeps its
+product as long as the stream is live, so the OMS doesn't switch to a backup only because
+nothing happened. You set the order on the [Data feeds board](#the-data-feeds-board).
 
 A venue that appears after the OMS started (an instrument import, a universe load) gets
 its default product order within a minute.
@@ -137,19 +143,20 @@ The mark of a listing is the first rung that has a price:
 4. **No price**, with the reason shown (for example "IBKR line limit", "not subscribed",
    "no data source set up" or "no IBKR contract (conId) for this listing").
 
-A quote is **fresh** when it is at most 60 seconds old, or when its product's stream has
-been live (heartbeat fresh) without a break since the quote arrived, and the quote is from
-the current session. So a quiet book during trading hours keeps its mid or last; a dead
-stream falls to the close after 60 seconds; and at the open, yesterday's last quote is not
-shown as current. For IBKR, a broken market data farm (IBKR message 2103) counts as a
-stream that is not live, until IBKR reports the farm OK again.
+A quote is **fresh** when it is at most 60 seconds old. An older one still counts if it is
+from the current session and its product's stream has been live (sending heartbeats)
+without a break since the quote arrived. A quiet book during trading hours therefore keeps
+its mid or last, a dead stream falls back to the close after 60 seconds, and yesterday's
+last quote is not shown as current at the open. For IBKR, a broken market data farm
+(IBKR message 2103) counts as a stream that is not live until IBKR reports the farm OK
+again.
 
-**At close.** After the venue closes, until the official close of that session is
-stored, the listing is priced at the session's last quote, labelled **at close** (its mid
-when two-sided). Only a quote from that session counts: from its open up to ten minutes
-after its close, which takes in closing auctions such as London's and Xetra's. A later
-after-hours quote does not replace it. The quote must have been fresh at the bell. Once
-the official close is stored, it takes over. A quote from another session is never used.
+**At close.** Between the venue closing and the official close of that session being
+stored, the listing is priced at the session's last quote (the mid when two-sided),
+labelled **at close**. The quote must come from that session, counting from its open to
+ten minutes after its close, which takes in closing auctions such as London's and Xetra's.
+It must also have been fresh at the bell. A later after-hours quote does not replace it,
+and the official close takes over once it is stored.
 
 Delayed data is labelled **delayed** wherever it is shown.
 
@@ -173,28 +180,29 @@ The close is the figure the venue itself publishes:
 | Crypto | The 00:00 UTC daily candle |
 
 The OMS fetches each venue's closes about 15 minutes after its session closes (crypto at
-00:05 UTC) and retries every 10 minutes until they arrive. When you first hold a listing,
-its recent closes are backfilled: the last session's, and while the venue is closed the
-one before it too, so Day P&L shows from the start (on a Saturday, Friday against
-Thursday).
+00:05 UTC). If a close isn't available yet, it retries every 10 minutes for as long as that
+session's close is still needed. When you first hold a listing, the last session's close is
+backfilled. While the venue is closed, the one before it is fetched too, so Day P&L shows
+from the start (on a Saturday, Friday against Thursday).
 
 Alpaca's closes and bars come from its SIP history, which every Alpaca plan can read once
-it is 15 minutes old. A Basic plan therefore gets closes and Day P&L, but no live price.
+it is 15 minutes old. A Basic plan therefore gets closes and Day P&L but no live price from
+Alpaca.
 
 ## Day P&L
 
 Day P&L = today's quantity × (price − previous session's close).
 
 After the bell, an **at close** price is compared with the previous session's close as
-usual. A position valued at a close that is not newer than the previous session's (its
-own session's close not stored yet) shows "—": the difference would not be a day's change.
-Totals show "—", never 0.00, when no open position has Day P&L.
+usual. If a position is valued at a close that is no newer than the previous session's,
+because its own session's close isn't stored yet, Day P&L shows "—": the difference would
+not be a day's change. Totals also show "—", never 0.00, when no open position has Day P&L.
 
 ## The Data feeds board
 
-**Admin → Connectivity → Data feeds** has one row per venue. The row shows the sources the
-venue uses, as chips in priority order; the first that works prices the venue. A chip shows
-one status:
+**Admin → Connectivity → Data feeds** has one row per venue. Each row shows the sources the
+venue uses as chips in priority order, and the first one that works prices the venue. A chip
+shows one status:
 
 | Status | Meaning |
 | --- | --- |
@@ -207,21 +215,20 @@ one status:
 | not subscribed | The provider refused the data (no subscription) |
 | different market | Not the venue's own market; never used |
 
-- **Reorder:** drag a chip by its handle (or focus the handle and use the arrow keys).
-- **Remove:** **×** takes a source off the venue; it goes back to the picker.
-- **Add:** **+ Add source** lists the venue's other sources in three groups: **Ready** (can
-  be added; new ones are marked), **Listed only** (no feed for it in this OMS version yet,
-  such as most Databento futures datasets) and **Different market** (never used for prices). Only
-  Ready sources can be added.
+- **Reorder:** drag a chip by its handle, or focus the handle and use the arrow keys.
+- **Remove:** **×** takes a source off the venue and returns it to the picker.
+- **Add:** **+ Add source** lists the venue's other sources in three groups. **Ready**
+  sources can be added, and new ones are marked. **Listed only** sources have no feed in
+  this OMS version yet, such as the Databento futures datasets. **Different market** sources
+  are never used for prices. Only Ready sources can be added.
 
 Derivatives markets have a row even before any of their contracts are loaded. A product
 that lists contracts for the row's market carries a **Contracts** badge; when no enabled
 product does, the row says "No contract source for &lt;market&gt;: set up a source". See
 [Derivatives markets and contract sources](#derivatives-markets-and-contract-sources).
 
-A change shows a preview of what it does to your listings, and takes effect when you press
-**Save**. **Check an
-instrument** shows which product prices a listing right now, and why.
+A change shows a preview of what it does to your listings and takes effect when you press
+**Save**. **Check an instrument** shows which product prices a listing right now, and why.
 
 Credentials for a product are entered in its own panel; see the
 [Alpaca](/integrations/alpaca/), [Databento](/integrations/databento/) and
@@ -231,11 +238,12 @@ Credentials for a product are entered in its own panel; see the
 
 **Admin Panel → Trading → Instruments** lists the whole catalog, in every status. Instruments
 come from each broker's catalog, loaded per connection on **Broker connections**. Which of
-them a data feed can price is worked out from that feed's own symbols when the OMS starts.
+them a data feed can price is worked out from the feed's symbol rules when it subscribes
+(IBKR also needs the contract's conId).
 
 Click a column name to sort by it, and again to reverse. The funnel next to it filters the
-column: text for Symbol and Name, a list of values for Venue, Asset class and Status, and a
-range in percent for Dividend yield. Filters and the search box combine. **Columns** shows or
+column: by text for Symbol and Name, by a list of values for Venue, Asset class and Status,
+and by a range in percent for Dividend yield. Filters and the search box combine. **Columns** shows or
 hides columns. The table shows 50 rows a page; sorting and filtering cover the whole
 catalog, not only the page on screen. Click a dividend yield to change it.
 

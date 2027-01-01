@@ -1,18 +1,18 @@
 ---
 title: Installation
-description: Install oms with the install script, or build it from source. Add it to your PATH, upgrade, pin a version, download a release directly, or uninstall.
+description: Install oms with the install script, Docker Compose or from source, then upgrade, pin a version or uninstall.
 ---
 
 import { Tabs, TabItem, Aside, LinkCard, CardGrid } from "@astrojs/starlight/components";
 
-OpenOMS ships as one `oms` binary. Install it with one command, or build it from source.
+OpenOMS ships as one `oms` binary. You can install it with a script, run it with Docker
+Compose, or build it from source.
 
 ## Overview
 
-`oms` is a single executable: the server, the web app and the command-line tool in one
-file. It needs no runtime, and the web app is embedded. Its only outside dependency is a
-PostgreSQL 16 database, which [`oms init`](/getting-started/) can start for you in
-Docker.
+The executable contains the server, the web app and the command-line tool, and needs no
+language runtime. It does need a PostgreSQL 16 database, which
+[`oms init`](/getting-started/) can start for you in Docker.
 
 ## Installation
 
@@ -24,10 +24,10 @@ curl -fsSL https://openoms.dev/install.sh | sh
 ```
 
 <Aside type="note" title="Supported systems">
-macOS on Apple Silicon (M1 or newer), and Linux x86_64 with glibc and OpenSSL 3, as on
-Ubuntu 22.04, Debian 12 or newer. Ubuntu 20.04, RHEL 8 and Amazon Linux 2 ship OpenSSL
-1.1, and Intel Macs have no prebuilt binary: [build from source](#build-from-source)
-there.
+The script supports macOS on Apple Silicon (M1 or newer) and Linux x86_64 with glibc and
+OpenSSL 3, which Ubuntu 22.04, Debian 12 and newer releases have. Ubuntu 20.04, RHEL 8 and
+Amazon Linux 2 ship OpenSSL 1.1, and there is no prebuilt binary for Intel Macs. On those,
+[build from source](#build-from-source).
 </Aside>
 
 </TabItem>
@@ -42,7 +42,7 @@ follow the **macOS & Linux** tab.
 </TabItem>
 <TabItem label="Docker">
 
-Runs OpenOMS and PostgreSQL 16 together with Docker Compose:
+This runs OpenOMS and PostgreSQL 16 together with Docker Compose:
 
 ```sh
 mkdir openoms && cd openoms
@@ -55,39 +55,42 @@ curl -fsSLO https://github.com/maxkuttner/openoms/releases/latest/download/compo
 docker compose up -d
 ```
 
-Then open `http://localhost:3001/app/` and create the admin account (the first account
-signed up is the admin). See
-[Sign-in and users](/configuration/login/).
+Then open `http://localhost:3001/app/` and create the admin account. The first account
+signed up is the admin; see [Sign-in and users](/configuration/login/).
 
 - [compose.yaml](https://github.com/maxkuttner/openoms/releases/latest/download/compose.yaml) comes with each release and runs that release's
   `ghcr.io/maxkuttner/openoms` image (amd64 and arm64) next to `postgres:16`.
 - The web app is published on this machine only (`127.0.0.1:3001`). On a remote server,
   reach it through an SSH tunnel or Tailscale. To use another port, for example for a
   second install on the same machine, add `OMS_PORT=3002` to `.env`.
-- Settings come from `.env`; nothing to set up by hand. The first start creates the database;
-  every later start applies pending migrations.
-- **Back up `.env`.** `OMS_MASTER_KEY` is the only key to stored broker credentials: lose
-  it and they are gone. The `.env` lines above never replace an existing file.
-- Reached at any other URL than `http://localhost:3001` (a domain, a reverse proxy,
-  Tailscale)? Add `OMS_PUBLIC_BASE_URL=https://your.url` to `.env`, or sign-in is refused.
+- All settings come from `.env`. The first start creates the database, and every later
+  start applies pending migrations.
+- Back up `.env`. `OMS_MASTER_KEY` is the only key to stored broker credentials, so if you
+  lose it, you lose them. The commands above never replace an existing `.env`.
+- If you reach the web app at any URL other than `http://localhost:3001` (a domain, a
+  reverse proxy, Tailscale), add `OMS_PUBLIC_BASE_URL=https://your.url` to `.env`.
+  Otherwise sign-in is refused.
 - The database lives in the `openoms_oms-pgdata` volume.
-- Trading through Interactive Brokers (TWS API)? Run IB Gateway yourself and give the
-  connection its address: see [Interactive Brokers](/integrations/interactive-brokers/#tws-api-connection).
-- **Upgrading an install set up with the earlier one-off init step?** Its role password and master key live in
-  `oms.toml` in the `openoms_oms-config` volume, and keep working with the new
-  `compose.yaml`. A URL other than `http://localhost` set there must move to
-  `OMS_PUBLIC_BASE_URL` in `.env`. Do **not** add new `OMS_PASSWORD` or `OMS_MASTER_KEY` values to `.env`:
-  they override the file, so the server could no longer log in to its database or decrypt
-  stored broker credentials. To move them to `.env`, copy the values from `oms.toml`:
-  `docker compose exec oms cat /config/oms.toml`.
+- To trade through Interactive Brokers over the TWS API, run IB Gateway yourself and give
+  the connection its address; see [Interactive Brokers](/integrations/interactive-brokers/#tws-api-connection).
+
+If you set this install up with the earlier one-off init step, its role password and master
+key live in `oms.toml` in the `openoms_oms-config` volume and keep working with the new
+`compose.yaml`. If you set a URL other than `http://localhost` there, move it to
+`OMS_PUBLIC_BASE_URL` in `.env`. Don't add new `OMS_PASSWORD` or `OMS_MASTER_KEY` values to
+`.env`: they override the file, so the server could no longer log in to its database or
+decrypt stored broker credentials. To move them to `.env`, copy the values from `oms.toml`,
+which this command prints:
+`docker compose exec oms cat /config/oms.toml`.
 
 </TabItem>
 </Tabs>
 
 The install script downloads the latest release for your platform, checks it against the
-release's `SHA256SUMS`, and puts it in `~/.local/bin`. It needs no sudo and starts
-nothing. [Read install.sh on GitHub](https://github.com/maxkuttner/openoms/blob/main/install.sh)
-before you pipe it into a shell. When it finishes, it offers to run `oms init`.
+release's `SHA256SUMS`, and puts it in `~/.local/bin`. It doesn't use sudo. When it
+finishes, it offers to run `oms init` unless you already have a config file. You can
+[read install.sh on GitHub](https://github.com/maxkuttner/openoms/blob/main/install.sh)
+before you pipe it into a shell.
 
 To check that `oms` was installed:
 
@@ -97,11 +100,12 @@ oms --version
 
 ### Add oms to your PATH
 
-If `~/.local/bin` is not on your `PATH`, the install script asks before adding it to
+If `~/.local/bin` isn't on your `PATH`, the install script asks before adding it to
 `~/.zshrc`, `~/.bashrc` (`~/.bash_profile` on macOS) or fish's `config.fish`. Say yes and
 open a new terminal.
 
-If you said no, use another shell, or ran the script without a terminal, add it yourself:
+If you said no, use a different shell, or ran the script without a terminal, add it
+yourself:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -109,36 +113,40 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ### Build from source
 
-For any other platform. You need Rust (stable), cmake with a C++ compiler (the embedded
-FIX engine is C++), OpenSSL 3 (`brew install openssl@3` on macOS) and Node 22 for the
-web app.
+Build from source on any platform without a prebuilt binary. You need Rust (stable), cmake
+with a C++ compiler (the embedded FIX engine is C++), OpenSSL 3
+(`brew install openssl@3` on macOS) and Node 22 for the web app.
 
 ```sh
 git clone https://github.com/maxkuttner/openoms.git && cd openoms
-(cd cockpit && npm ci && npm run build)   # build the web app first: it is embedded
+(cd clients/web && npm ci && npm run build)   # build the web app first: it is embedded
 cargo build --release
 cp target/release/oms ~/.local/bin/
 ```
 
-A binary built without the web app bundle serves a 404 at `/app/`.
+If you skip the web app build, the binary returns a 404 at `/app/`.
 
 ## Upgrading
 
-Once installed, `oms` upgrades itself:
+An installed `oms` can upgrade itself:
 
 ```sh
 oms update
 ```
 
-`oms update --check` only reports whether a newer release exists. A binary a container
-owns refuses to overwrite itself and names the command to use:
+`oms update --check` only reports whether a newer release exists. `oms update` won't
+replace a binary inside a container or one built from source. Upgrade those this way:
 
 | Installed with | Upgrade |
 |---|---|
 | Docker Compose | `docker compose pull && docker compose run --rm oms database migrate && docker compose up -d` |
 | From source | `git pull`, then rebuild |
 
-After upgrading outside Docker, apply new database migrations; see
+The `compose.yaml` from a release is pinned to that release's image, so download the new
+`compose.yaml` into the same directory before you run the Docker Compose command. Setting
+`OMS_VERSION` in `.env` overrides the pinned version.
+
+After upgrading outside Docker, apply new database migrations and restart the server; see
 [Updating](/operations/updating/).
 
 ## Installing older versions
@@ -170,19 +178,19 @@ oms update --version v0.4.0
 
 Every release is on the
 [GitHub releases page](https://github.com/maxkuttner/openoms/releases). Download a
-tarball, check it against `SHA256SUMS`, and put `oms` on your `PATH`.
+tarball, check it against `SHA256SUMS`, unpack it and put `oms` on your `PATH`.
 
 ### Latest version downloads
 
 <CardGrid>
   <LinkCard
     title="macOS (Apple Silicon)"
-    description="oms-aarch64-apple-darwin.tar.gz — M1 or newer"
+    description="oms-aarch64-apple-darwin.tar.gz (M1 or newer)"
     href="https://github.com/maxkuttner/openoms/releases/latest/download/oms-aarch64-apple-darwin.tar.gz"
   />
   <LinkCard
     title="Linux x64"
-    description="oms-x86_64-unknown-linux-gnu.tar.gz — glibc, OpenSSL 3"
+    description="oms-x86_64-unknown-linux-gnu.tar.gz (glibc, OpenSSL 3)"
     href="https://github.com/maxkuttner/openoms/releases/latest/download/oms-x86_64-unknown-linux-gnu.tar.gz"
   />
 </CardGrid>
@@ -198,7 +206,7 @@ tarball, check it against `SHA256SUMS`, and put `oms` on your `PATH`.
 | Linux | x86_64 | glibc and OpenSSL 3 (Ubuntu 22.04, Debian 12 or newer) |
 | Anything else | any | build from source |
 
-The server also needs PostgreSQL 16, either your own or one `oms init` starts in Docker.
+The server also needs PostgreSQL 16, either your own or one that `oms init` starts in Docker.
 
 ## Uninstall
 
@@ -227,7 +235,11 @@ docker compose down -v   # also deletes the database and oms.toml with its maste
 </TabItem>
 </Tabs>
 
-Outside Docker, this leaves your configuration and data. To remove those too:
+`down -v` deletes the volumes, including any `oms.toml` and master key stored there.
+Your `.env` file stays.
+
+If you installed the binary, removing it leaves your configuration and data. To remove
+those too:
 
 ```sh
 rm -r ~/.config/oms                                       # config and master key
@@ -235,7 +247,7 @@ docker rm -f oms-postgres && docker volume rm oms-pgdata  # only if oms init sta
 ```
 
 <Aside type="caution">
-Deleting `~/.config/oms` deletes the master key. Without it, the broker credentials stored
-in the database cannot be decrypted. Removing the `oms-pgdata` volume deletes the
+Deleting `~/.config/oms` deletes the master key, and without it the broker credentials
+stored in the database can't be decrypted. Removing the `oms-pgdata` volume deletes the
 database.
 </Aside>

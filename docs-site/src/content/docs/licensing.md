@@ -19,11 +19,12 @@ OpenOMS is licensed under the
 
 ## Commercial licenses
 
-If the AGPL-3.0 does not fit, for example because you want to offer a changed OpenOMS as
+If the AGPL-3.0 doesn't work for you, for example because you want to offer a changed OpenOMS as
 a service without publishing your changes, a commercial license is available. Ask through
 [GitHub](https://github.com/maxkuttner/openoms/issues).
 
 ## Contributing
 
-Pull requests need the
+To submit a pull request, you need to agree to the
 [Contributor License Agreement](https://github.com/maxkuttner/openoms/blob/main/CLA.md).
+The agreement gives the line to add to the pull request description.
