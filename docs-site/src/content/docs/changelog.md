@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.58.1 (2027-01-01)
+
+### Fix
+
+- **docs**: regenerate openapi.json for the AGPL-3.0-only license field
+
 ## v0.58.0 (2027-01-01)
 
 ### Feat
