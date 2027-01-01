@@ -65,6 +65,7 @@ export default defineConfig({
             "operations/master-key-and-backups",
           ],
         },
+        { label: "Licensing", slug: "licensing" },
         { label: "Changelog", slug: "changelog" },
         ...openAPISidebarGroups,
       ],

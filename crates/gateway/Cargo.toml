@@ -3,7 +3,7 @@ name = "gateway"
 version = "0.1.0"
 edition = "2021"
 description = "Venue connectivity for the OMS: adapters, execution streams, feeds and FIX sessions."
-license = "MIT"
+license = "AGPL-3.0-only"
 
 [dependencies]
 databento = { version = "0.54.0", default-features = false, features = ["live", "chrono"]}

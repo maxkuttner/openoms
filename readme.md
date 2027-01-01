@@ -73,3 +73,10 @@ The `real_docker` test replaces the local `oms-postgres` container, so skip it.
 - [Architecture](docs/contributing/architecture.md): the parts of the OMS and where the code lives.
 - [Adding a connector](docs/contributing/adding-a-connector.md): connect a new broker or exchange.
 - [User documentation](https://openoms.dev): setup, configuration, trading. The source is in `docs-site/`.
+
+## License
+
+OpenOMS is licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only).
+Commercial licenses are available for anyone who needs other terms; see [Licensing](https://openoms.dev/licensing/).
+
+Contributions need the [Contributor License Agreement](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).

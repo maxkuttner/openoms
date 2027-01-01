@@ -1,0 +1,29 @@
+name: CLA
+
+# Every outside pull request must carry the agreement line from CLA.md.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  cla:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the pull request agrees to the CLA
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          OWNER: ${{ github.repository_owner }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          case "$AUTHOR" in
+            "$OWNER"|"dependabot[bot]") echo "No CLA needed for $AUTHOR."; exit 0 ;;
+          esac
+          if printf '%s' "$BODY" | grep -qF "I have read the OpenOMS CLA (CLA.md) and I agree to it."; then
+            echo "CLA agreed by $AUTHOR."
+          else
+            echo "::error::Add this line to the pull request description: I have read the OpenOMS CLA (CLA.md) and I agree to it."
+            exit 1
+          fi

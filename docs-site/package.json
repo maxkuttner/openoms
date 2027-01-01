@@ -1,6 +1,7 @@
 {
   "name": "openoms-docs",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "predev": "node scripts/copy-install.mjs && node scripts/openapi-samples.mjs",

@@ -6,6 +6,7 @@ resolver = "2"
 name = "rustoms"
 version = "0.57.0"
 edition = "2021"
+license = "AGPL-3.0-only"
 default-run = "oms"
 
 # The server + setup CLI ships as the `oms` binary (`oms setup universe …`).

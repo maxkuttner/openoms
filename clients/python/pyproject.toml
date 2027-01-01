@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "oms-client"
 version = "0.1.0"
 description = "Python client for the OMS trading API"
+license = { text = "AGPL-3.0-only" }
 requires-python = ">=3.9"
 dependencies = ["requests>=2.31.0"]
 

@@ -3,6 +3,7 @@ name = "risk"
 version = "0.1.0"
 edition = "2021"
 description = "Pure pre-trade risk rules shared by the OMS and embedded runtimes"
+license = "AGPL-3.0-only"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
