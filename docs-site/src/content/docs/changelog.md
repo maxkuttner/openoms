@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.58.0 (2027-01-01)
+
+### Feat
+
+- license OpenOMS under AGPL-3.0 with a contributor licence agreement (ERO-63)
+
 ## v0.57.0 (2026-12-30)
 
 ### Feat
