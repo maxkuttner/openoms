@@ -5,6 +5,12 @@ description: What changed in each OpenOMS release.
 
 Generated from the commit history by `cz bump` on every release.
 
+## v0.58.3 (2027-01-02)
+
+### Fix
+
+- **risk**: own kill halts owned strategies; closed portfolios refuse orders (ERO-65..70)
+
 ## v0.58.2 (2027-01-01)
 
 ## v0.58.1 (2027-01-01)
