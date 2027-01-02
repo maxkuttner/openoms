@@ -51,7 +51,7 @@ export function KillButton() {
               <span className="flex flex-col">
                 <span>Also flatten positions</span>
                 <span className="text-xs text-muted-foreground">
-                  {flatten ? "Sends market orders to close positions. Needs a 2FA sign-in." : "Sends market orders to close positions. Not for the \"own\" scope."}
+                  {flatten ? "Closes positions with limit orders 5% through the mid, or inside a strategy's price band. Needs a 2FA sign-in." : "Closes positions with limit orders 5% through the mid, or inside a strategy's price band. Not for the \"own\" scope."}
                 </span>
               </span>
             </label>
@@ -93,6 +93,7 @@ function ReportView({ report }: { report: KillReport }) {
     <div className="flex flex-col gap-2 text-sm">
       <p>Cancelled orders: {report.cancelled}</p>
       <p>Flatten orders sent: {report.flatten_sent}</p>
+      {report.halted_strategies.length > 0 && <p>Halted strategies: {report.halted_strategies.join(", ")}</p>}
       <Failures title="Cancel failures" items={report.cancel_failures} />
       <Failures title="Flatten failures" items={report.flatten_failures} />
     </div>

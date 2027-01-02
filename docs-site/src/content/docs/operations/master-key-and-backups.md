@@ -60,7 +60,7 @@ transaction, and prints the new key. Users don't need to enrol their authenticat
 looks like this:
 
 ```text
-rotated 2 credential(s) to a new master key.
+rotated 2 sealed secret(s) (connection credentials and TOTP secrets) to a new master key.
 
 new master key: base64:…
 ```

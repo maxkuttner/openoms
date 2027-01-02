@@ -1,7 +1,7 @@
 flowchart TB
   subgraph PRICE["Pricing path (market data)"]
     direction LR
-    LF["Live feeds<br/>Databento · Binance · Bybit"]:::feed
+    LF["Live feeds<br/>Databento · Alpaca · IBKR<br/>Binance · Bybit · OKX · Coinbase · Hyperliquid"]:::feed
     QF["subscribe held<br/>via FeedSymbology"]:::feed
     MR["mark_router<br/>per-venue products, by priority"]:::feed
     MS[("MarkStore")]:::feed

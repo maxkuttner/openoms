@@ -1,9 +1,9 @@
 flowchart LR
   subgraph SRC["Sources"]
     direction TB
-    VF["Exchange feeds<br/>Binance · Bybit · OKX · Coinbase"]:::feed
-    BR["Broker relay<br/>IBKR"]:::feed
-    VD["Vendors<br/>Databento"]:::feed
+    VF["Exchange feeds<br/>Binance · Bybit · OKX<br/>Coinbase · Hyperliquid"]:::feed
+    BR["Broker feeds<br/>IBKR · Alpaca"]:::feed
+    VD["Vendors<br/>Databento OPRA · EQUS.MINI"]:::feed
   end
   subgraph GW["Market data gateway"]
     direction TB

@@ -137,6 +137,15 @@ pub async fn kill(state: &AppState, code: &str) -> Result<ControlReport, ApiErro
     Ok(report)
 }
 
+/// Halt for the owner's kill switch: cancel every open order. REST and the
+/// FIX session stay as they are, like the other kill scopes. The owner
+/// resumes with `enable`.
+pub(crate) async fn halt_for_kill(state: &AppState, code: &str) -> Result<ControlReport, ApiError> {
+    let rest_enabled = state.strategies().by_code(code).map_or(true, |s| s.rest_enabled);
+    let strategy = set_state(state, code, "HALTED", rest_enabled).await?;
+    Ok(cancel_open(state, &strategy, false, "kill switch").await)
+}
+
 pub async fn enable(state: &AppState, code: &str) -> Result<(), ApiError> {
     super::admin::require_responsible(state.pool(), code).await?;
     let strategy = set_state(state, code, "ACTIVE", true).await?;

@@ -9628,7 +9628,8 @@
           "cancel_failures",
           "flatten_sent",
           "flatten_failures",
-          "halted_portfolios"
+          "halted_portfolios",
+          "halted_strategies"
         ],
         "properties": {
           "cancel_failures": {
@@ -9666,6 +9667,13 @@
             "type": "string",
             "format": "uuid",
             "nullable": true
+          },
+          "halted_strategies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Codes of the strategies the actor owns that an `own` kill halted."
           }
         }
       },

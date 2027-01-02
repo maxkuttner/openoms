@@ -1,6 +1,6 @@
 flowchart LR
-  ALP["Alpaca<br/>equities · options"]:::exec
-  BNB["Binance<br/>crypto spot"]:::exec
+  ALP["Alpaca<br/>US equities · options"]:::exec
+  BNB["Binance · Bybit · OKX<br/>Coinbase · Hyperliquid<br/>crypto spot · perpetuals"]:::exec
   IP["InstrumentProvider<br/>list_instruments()"]:::exec
 
   subgraph STORE["the catalog — two Postgres tables, survive restarts"]
@@ -13,9 +13,9 @@ flowchart LR
     FS["FeedSymbology<br/>candidates() picks the slice<br/>to_feed_symbol() renames it"]:::feed
   end
 
-  DBN["Databento<br/>OPRA options"]:::feed
-  BNF["Binance<br/>spot book"]:::feed
-  BYF["Bybit<br/>spot book"]:::feed
+  DBN["Databento<br/>OPRA options · EQUS.MINI"]:::feed
+  BNF["Crypto exchanges<br/>books and trades"]:::feed
+  BYF["Alpaca · IBKR<br/>broker feeds"]:::feed
 
   ALP --> IP
   BNB --> IP

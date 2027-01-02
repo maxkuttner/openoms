@@ -28,9 +28,9 @@ export function flattenAllowed(scope: KillScope): boolean {
 }
 
 export function killSummary(scope: KillScope, flatten: boolean): string {
-  const what = scope === "all" ? "all users" : scope === "managed" ? "your managed portfolios" : "your own trading";
+  const what = scope === "all" ? "all users" : scope === "managed" ? "your managed portfolios" : "your own trading and the strategies you own";
   const base = `Cancel all open orders and halt ${what}. Strategy sessions stay connected.`;
-  return flatten ? `${base} Then close all positions with market orders.` : base;
+  return flatten ? `${base} Then close all positions with limit orders 5% through the mid, or inside a strategy's price band.` : base;
 }
 
 /** A readable text for a failed risk call. Only an `mfa_required` body means a missing 2FA sign-in. */

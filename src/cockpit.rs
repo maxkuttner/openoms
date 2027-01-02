@@ -25,7 +25,7 @@ const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const NO_CACHE: &str = "no-cache";
 
 const NOT_BUNDLED: &str =
-    "cockpit not bundled in this build — run `cd cockpit && npm run dev` for the dev UI on :5173\n";
+    "cockpit not bundled in this build — run `cd clients/web && npm run dev` for the dev UI on :5173\n";
 
 pub struct Asset {
     pub body: &'static [u8],

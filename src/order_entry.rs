@@ -1160,6 +1160,21 @@ pub(crate) async fn risk_gate(
     // Its state may have changed since then, for example by a Kill.
     // The lock serializes its submits and its session-end cancels.
     // A portfolio that the snapshot missed still belongs to the strategy.
+    // A closed portfolio takes no new order, except a flatten (it only reduces)
+    // or an order the venue reports that the OMS did not place.
+    if !matches!(origin, Origin::Flatten | Origin::External) {
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM portfolio WHERE id = $1")
+            .bind(portfolio_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(RiskCheckError::Data)?;
+        if status.as_deref() == Some("CLOSED") {
+            return Err(RiskCheckError::Rejected(RiskRejection {
+                code: "portfolio_closed".into(),
+                message: "the portfolio is closed".into(),
+            }));
+        }
+    }
     // A halted person sends nothing, except a flatten (it only reduces).
     // A strategy's halt is its own state, so skip it.
     let halted = if strategy.is_some() || matches!(origin, Origin::Flatten) {
@@ -3679,6 +3694,28 @@ pub(crate) mod tests {
         let r = submit(&state, &auth, request(pf, "SSYM", &conn), Origin::Api).await;
         assert!(r.as_ref().is_err_and(|e| !e.message.contains("venue")), "{r:?}");
         assert_eq!(g_order_conn(&pool, pf).await, vec![conn]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn a_closed_portfolio_refuses_new_orders_but_not_a_flatten() {
+        use crate::access_grants::GrantKey;
+        let pool = crate::authz_schema_tests::migrated_db().await;
+        let state = test_support::state(pool.clone());
+        let pf = crate::groups_api::tests::portfolio(&pool).await;
+        let trader = g_trader(&pool, pf).await;
+        let inst = g_instrument(&pool, "GC").await;
+        let a = g_connection(&pool, "GCA").await;
+        g_list(&pool, inst, "GCA").await;
+        grant_venues(&pool, pf, &[&a]).await;
+        g_defaults(&pool, &[GrantKey::Orders]).await;
+        sqlx::query("UPDATE portfolio SET status = 'CLOSED' WHERE id = $1").bind(pf).execute(&pool).await.unwrap();
+        let e = submit(&state, &trader, g_request(pf, inst), Origin::Api).await.unwrap_err();
+        assert!(e.message.contains("portfolio_closed"), "{}", e.message);
+        let e = submit(&state, &trader, g_request(pf, inst), Origin::Fix { cl_ord_id: "closed-1".into() }).await.unwrap_err();
+        assert!(e.message.contains("portfolio_closed"), "{}", e.message);
+        let f = submit(&state, &trader, g_request(pf, inst), Origin::Flatten).await.unwrap_err();
+        assert!(!f.message.contains("portfolio_closed"), "{}", f.message);
     }
 
     #[tokio::test]

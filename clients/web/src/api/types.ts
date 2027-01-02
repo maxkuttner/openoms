@@ -491,6 +491,7 @@ export type KillReport = {
   flatten_failures: string[];
   halted_portfolios: string[];
   halted_principal: string | null;
+  halted_strategies: string[];
 };
 
 /** Target of `POST /risk/resume`: exactly one is set. */

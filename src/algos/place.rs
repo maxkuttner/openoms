@@ -399,9 +399,17 @@ mod tests {
             holidays: Default::default(),
             closed: false,
         };
+        // Start at the next session's open, so the window runs past that
+        // session's close on any day of the week.
+        let start = session_start(&cal, Utc::now()).max(Utc::now()) + Duration::minutes(1);
+        let end = start + Duration::hours(23);
         let venue: String = sqlx::query_scalar("SELECT venue FROM instrument WHERE id = $1").bind(w.inst).fetch_one(w.state.pool()).await.unwrap();
         w.state.calendars().set_for_test(std::collections::HashMap::from([(venue, cal)]));
-        let message = refused(&w, algo(serde_json::json!({ "kind": "vwap", "end_at": end_in(24 * 60 - 5) }))).await;
+        let message = refused(
+            &w,
+            algo(serde_json::json!({ "kind": "vwap", "start_at": start.to_rfc3339(), "end_at": end.to_rfc3339() })),
+        )
+        .await;
         assert_eq!(message, "vwap window must end inside one session");
     }
 

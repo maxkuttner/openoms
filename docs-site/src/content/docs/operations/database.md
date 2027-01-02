@@ -32,8 +32,11 @@ oms database status
 server:   localhost:5432
 database: ods (present)
 role:     oms
-migrations: 61 applied, 0 pending
+migrations: 140 applied, 0 pending
 ```
+
+The count goes up with each release that adds migrations. Pending migrations are listed one per line
+below it.
 
 ## What's in it
 

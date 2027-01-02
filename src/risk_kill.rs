@@ -52,6 +52,8 @@ pub struct KillReport {
     pub flatten_failures: Vec<String>,
     pub halted_portfolios: Vec<Uuid>,
     pub halted_principal: Option<Uuid>,
+    /// Codes of the strategies the actor owns that an `own` kill halted.
+    pub halted_strategies: Vec<String>,
     /// Orders that got a cancel in this kill. A later pass of the same kill skips them.
     #[serde(skip)]
     pub(crate) asked: std::collections::HashSet<Uuid>,
@@ -303,6 +305,7 @@ pub async fn kill(state: &AppState, actor: &Actor, scope: KillScope, flatten: bo
     cancel_open(state, &who, (scope == KillScope::Own).then_some(actor.principal_id), &portfolios, &mut report).await;
     if scope == KillScope::Own {
         cancel_open(state, &who, Some(actor.principal_id), &portfolios, &mut report).await;
+        halt_owned_strategies(state, actor, &mut report).await;
     }
 
     // 3. Flatten, then halt for good.
@@ -331,6 +334,32 @@ pub async fn kill(state: &AppState, actor: &Actor, scope: KillScope, flatten: bo
         tracing::error!(error = %e, "kill: cannot store the cancel count");
     }
     Ok(report)
+}
+
+/// Halt each strategy the actor owns and cancel its open orders. A strategy
+/// trades as its own principal, so the person's halt does not reach it.
+async fn halt_owned_strategies(state: &AppState, actor: &Actor, report: &mut KillReport) {
+    let codes: Vec<String> = match sqlx::query_scalar("SELECT code FROM strategy WHERE owner_principal_id = $1 ORDER BY code")
+        .bind(actor.principal_id)
+        .fetch_all(state.pool())
+        .await
+    {
+        Ok(codes) => codes,
+        Err(e) => {
+            report.cancel_failures.push(format!("could not list your strategies: {e}"));
+            return;
+        }
+    };
+    for code in codes {
+        match control::halt_for_kill(state, &code).await {
+            Ok(done) => {
+                report.cancelled += done.cancelled as u32;
+                report.cancel_failures.extend(done.cancel_failures.into_iter().map(|f| format!("strategy {code}: {f}")));
+                report.halted_strategies.push(code);
+            }
+            Err(e) => report.cancel_failures.push(format!("halt strategy {code}: {}", e.message)),
+        }
+    }
 }
 
 /// Send the closing orders of one portfolio. A strategy portfolio is traded
@@ -787,6 +816,35 @@ mod tests {
         assert!(portfolio_risk::principal_halted(&mut conn, me.principal_id).await.unwrap());
         assert!(!portfolio_risk::principal_halted(&mut conn, other.principal_id).await.unwrap());
         assert_eq!(pf_state(&w, pf).await, ("ACTIVE".into(), None));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via OMS_RELOAD_TEST_DATABASE_URL"]
+    async fn kill_own_halts_the_owned_strategies_and_cancels_their_orders() {
+        let w = world().await;
+        let (mine, other) = (t::seed_strategy(&w.pool).await, t::seed_strategy(&w.pool).await);
+        w.state.strategies().reload(&w.pool).await.unwrap();
+        let (owner, pf, service): (Uuid, Uuid, Uuid) =
+            sqlx::query_as("SELECT owner_principal_id, portfolio_id, principal_id FROM strategy WHERE code = $1")
+                .bind(&mine)
+                .fetch_one(&w.pool)
+                .await
+                .unwrap();
+        let (other_pf, other_service): (Uuid, Uuid) =
+            sqlx::query_as("SELECT portfolio_id, principal_id FROM strategy WHERE code = $1").bind(&other).fetch_one(&w.pool).await.unwrap();
+        let (o1, o2) = (order(&w, pf, service, "FIX").await, order(&w, other_pf, other_service, "FIX").await);
+        let me = Actor { principal_id: owner, is_admin: false };
+        let report = kill(&w.state, &me, KillScope::Own, false).await.unwrap();
+        assert_eq!(report.halted_strategies, vec![mine.clone()]);
+        assert_eq!((status(&w, o1).await, status(&w, o2).await), ("canceled".into(), "submitted".into()));
+        let states: Vec<(String, String, bool)> =
+            sqlx::query_as("SELECT code, state, rest_enabled FROM strategy WHERE code = ANY($1) ORDER BY code = $2 DESC")
+                .bind(vec![mine.clone(), other.clone()])
+                .bind(&mine)
+                .fetch_all(&w.pool)
+                .await
+                .unwrap();
+        assert_eq!(states, vec![(mine, "HALTED".into(), true), (other, "ACTIVE".into(), true)]);
     }
 
     #[tokio::test]

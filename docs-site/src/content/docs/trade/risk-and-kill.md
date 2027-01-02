@@ -72,12 +72,14 @@ confirm dialog, where you choose the scope and click **Kill now**:
 
 | Scope | Label in the dialog | What it stops | Who may use it |
 |---|---|---|---|
-| **Own** | My own orders and strategies | Your own orders. You're halted until you're resumed. | Traders and portfolio managers |
+| **Own** | My own orders and strategies | Your own orders and the strategies you own. You're halted until you're resumed. | Traders and portfolio managers |
 | **Managed** | Portfolios I manage | The portfolios you manage. | Portfolio managers |
 | **All** | Everything (all users) | Every portfolio. | Admins |
 
-An **Own** kill cancels only the orders you placed yourself. It doesn't cancel orders sent by a
-strategy, and it doesn't cancel other people's [block orders](/trade/allocations/).
+An **Own** kill cancels the orders you placed yourself. It also halts each strategy you're the
+responsible user of and cancels that strategy's open orders. It doesn't cancel other people's
+[block orders](/trade/allocations/). A halted strategy trades again after an admin clicks **Enable** on
+the [strategies admin page](/trade/strategies/#stop-a-strategy).
 
 A kill sets the state to **Halted** and then cancels the open orders in scope. These include armed
 [stop orders](/trade/stop-orders/), orders waiting for [approval](/trade/compliance/), every waiting leg
@@ -88,8 +90,8 @@ block already has are still allocated.
 One failed cancel doesn't stop the rest. The **Kill done** dialog lists what was cancelled and what
 failed, so check it.
 
-A kill doesn't log out strategy FIX sessions or change the state of a strategy. Orders for a halted
-strategy portfolio are still refused.
+A kill doesn't log out strategy FIX sessions. A **Managed** or **All** kill doesn't change the state of a
+strategy, but orders for a halted strategy portfolio are still refused.
 
 ### Flatten
 
